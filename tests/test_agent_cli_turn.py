@@ -36,7 +36,6 @@ from mindroom.agent_cli.session import (
     CliAuthenticationError,
     CliBashWindowRequiredError,
     CliCallConflictError,
-    CliCatalogReloadedError,
     CliOperationError,
     CliTurnOwner,
     TurnToolRegistry,
@@ -48,7 +47,6 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.api.agent_cli import bind_agent_cli_registry, router
 from mindroom.cancellation import request_task_cancel
-from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
@@ -83,18 +81,14 @@ from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_funct
 from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
 from tests.minimal_agent_fixtures import (
-    agent_cli_api,  # noqa: F401 - pytest fixture
     capture_bash_batch,
     cli_window,
     run_bash_batch,
     settled_receipt,
 )
-from tests.runtime_fakes import ready_runtime
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.sessions import stored_session_state
 from tests.support.turn_inputs import live_turn_tools_for_test
-from tests.test_agent_cli_authority import _bound_owner, _runtime_context
-from tests.test_agent_cli_authority import _catalog as _authority_catalog
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_agent_tool_calls import _catalog, _function, _toolkit
 from tests.test_tool_hooks import _plugin
@@ -105,7 +99,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
-    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
 # Scripted shells call the owner directly; only the real `mindroom-agent` test dials this URL.
 _SHELL_ENV = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
@@ -2661,69 +2654,6 @@ async def test_named_singletons_bind_before_considering_exact_owners(tmp_path: P
     finally:
         await owner.close()
     assert loaded == ["capture", "sleep", "press"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("failure", ["denied", "empty", "duplicate", "reload"])
-async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
-    tmp_path: Path,
-    failure: str,
-) -> None:
-    """A refused same-named toolkit must not redirect a bare selector to a different owner."""
-    loaded: list[str] = []
-    checked: list[str] = []
-    name = "mcp_almanac"
-
-    def authorize(function: ToolFunction) -> bool:
-        checked.append(function.name)
-        return function.name != "read_index"
-
-    runtime = _runtime_context(tmp_path)
-    current = runtime.config
-    runtime = replace(
-        runtime,
-        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
-        config_provider=lambda: current,
-        tool_function_filter=authorize,
-    )
-    catalog = _authority_catalog(runtime)
-    await catalog.prepare([_toolkit("mcp_library", _named_tool(name))])
-    tools = [] if failure == "empty" else [_named_tool("read_index")]
-    if failure == "duplicate":
-        tools.append(_named_tool(name))
-    if failure == "reload":
-        tools.append(_named_tool("read_entry"))
-    declared = _deferred_toolkit(name, tools, loaded, functions=frozenset({"read_index", "read_entry"}))
-
-    async def materialize() -> AdaptedToolkit:
-        nonlocal current
-        if failure == "reload":
-            current = runtime.config.model_copy(deep=True)
-            current.tool_approval.rules = [ApprovalRuleConfig(match="read_index", action="require_approval")]
-        return await declared.materialize()
-
-    catalog.add_deferred(replace(declared, materialize=materialize))
-    async with response_cli_lifetime() as lifetime:
-        owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
-        async with owner._window("bash") as window:
-            selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
-            qualified = selector.model_copy(update={"toolkit": "mcp_library", "function": name})
-            assert (await owner.operation(window=window, operation=qualified))["function"] == name
-            checked.clear()
-            if failure == "reload":
-                with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
-                    await owner.operation(window=window, operation=selector)
-            else:
-                with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
-                    await owner.operation(window=window, operation=selector)
-                if failure == "empty":
-                    with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
-                        await owner.operation(window=window, operation=selector)
-                    assert not checked
-                    assert (await owner.operation(window=window, operation=qualified))["function"] == name
-    assert checked == {"denied": ["read_index"], "empty": [name]}.get(failure, [])
-    assert loaded == [name]
 
 
 @pytest.mark.asyncio

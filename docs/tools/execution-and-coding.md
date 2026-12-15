@@ -586,7 +586,9 @@ calculate("is_prime", 97)
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
 Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct OS access, including shell, filesystem, network, environment, or subprocess access.
 Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-`describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
+Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)`.
+`describe_tool("toolkit")` lists its callable descriptors even for a single-function toolkit, and a toolkit name takes precedence over a matching exact function name.
+For one descriptor use `describe_tool("function")` when no toolkit shares that name, or qualify it as `describe_tool("toolkit.function")` or `describe_tool(toolkit, function)`.
 Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
 The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), and tools that wait for human input.
@@ -596,13 +598,14 @@ Tools may return structured dicts or lists, or JSON strings you can parse with `
 ```python
 import json
 
-first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
+first = json.loads(tool("calculate", action="multiply", a=6, b=7))
 second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
 second["result"]  # 43
 ```
 
 Concurrent `code_mode` calls within a turn run one at a time.
-Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently and get one result or error per item, in input order.
+Use `batch(calls, max_concurrent=8)` to mix `(selector, kwargs)` pairs with bare or dotted selectors and `(toolkit, function, kwargs)` triples.
+It caps concurrency at 8 and returns one result or error per item in input order.
 A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
 Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.

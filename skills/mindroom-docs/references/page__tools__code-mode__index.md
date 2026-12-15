@@ -156,7 +156,7 @@ Background scripts and durable workflows import the shared helpers they use expl
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
 Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)` in any mode.
-A bare single-function toolkit name works only in CLI Code Mode.
+In CLI Code Mode only, a bare toolkit name is shorthand when it has a single function and the name is unambiguous.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
@@ -178,18 +178,8 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 ## Shell-Free Code Mode (`code_mode`)
 
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool("function")` for one compact schema, or `describe_tool("toolkit.function")` to qualify it.
-A toolkit name returns a list even for a single-function toolkit, and takes precedence when the names overlap.
-Call one with `tool("function", **arguments)` when the exact name is unambiguous, or qualify it with its toolkit.
-`batch(calls, max_concurrent=8)` accepts `(selector, arguments)` pairs with a bare or dotted selector alongside `(toolkit, function, arguments)` triples, and clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
-The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
-If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
-Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
-Pass `reset_state=True` to start a call with a fresh namespace.
-Media returned by successful inner tool calls attaches natively to the `code_mode` result.
+Use exact function names or toolkit-qualified names to compose eligible tools in one snippet, and batch independent calls to run them concurrently.
+See the [Monty helper reference](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) for discovery, selector syntax, state, and limits.
 Nested calls leave summaries in history, not their arguments or raw results.
 
 ### Keep Toolkit Schemas Out Of Standard Requests

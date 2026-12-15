@@ -642,7 +642,8 @@ rows = describe_tool('data')
 assert [row['name'] for row in rows] == ['read', 'total']
 assert rows[0].get('instructions', []) == {expected!r}
 assert 'instructions' not in rows[1]
-assert describe_tool('data.total').get('instructions', []) == {expected!r}
+for selector in ('data.total', 'total'):
+    assert describe_tool(selector).get('instructions', []) == {expected!r}
 len(rows)
 """,
         authority,
@@ -1461,7 +1462,8 @@ async def test_guest_failure_details_surface_actionable_errors_and_refusals(
         authority,
         adapt_toolkit(Toolkit(name="data", tools=[fail]), key="data"),
     )
-    assert f"Result: {expected or 'Tool data.fail failed or rejected its arguments'}" in result
+    fallback = "Tool data.fail failed or rejected its arguments; check the tool's schema and availability."
+    assert f"Result: {expected or fallback}" in result
     assert "secret" not in result
     if mcp_error:
         assert "Input schema of 'fail':" in result
@@ -2567,7 +2569,7 @@ async def test_bare_completed_failure_without_safe_detail_does_not_claim_unavail
         adapt_toolkit(Toolkit(name="observatory", tools=[catalogue]), key="observatory"),
     )
     assert effects == ["map", "chart"]
-    assert result.count("Tool failed or rejected its arguments") == 2
+    assert result.count("Tool failed or rejected its arguments; check the tool's schema.") == 2
     assert "not available" not in result
     assert "observatory" not in result
     assert "private host payload" not in result

@@ -540,12 +540,13 @@ class _ScriptCalls:
         self.calls[index] = "invalid", "failed"
         selector = _selector(parts)
         kwargs = _tool_arguments(arguments)
-        failure = _TOOL_UNAVAILABLE
         if isinstance(selector, ToolKey):
             name = f"{selector.toolkit}.{selector.function}"
-            failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
+            step_failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
+            failure = step_failure
         else:
-            name = selector
+            name, failure = selector, _TOOL_UNAVAILABLE
+            step_failure = "Tool failed or rejected its arguments; check the tool's schema."
         try:
             key = self.catalog.exact_key(selector) if isinstance(selector, str) else selector
             if key is None:
@@ -572,11 +573,7 @@ class _ScriptCalls:
                         if isinstance(event, AgentToolCallMedia):
                             pending_media = event.media
                         elif isinstance(event, AgentToolCallStep) and event.kind == "completed":
-                            failure = (
-                                failure
-                                if isinstance(selector, ToolKey)
-                                else "Tool failed or rejected its arguments; check the tool's schema."
-                            )
+                            failure = step_failure
                             result, err = await self._finish_step(index, binding, event, pending_media)
                             if err is None:
                                 return result
@@ -679,22 +676,22 @@ class _ScriptCalls:
                     break
         return visible
 
+    def _single_definition(self, binding: PreparedAgentToolBinding) -> dict[str, object]:
+        return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
+
     async def describe_tool(self, toolkit: str, function: str | None = None) -> object:
         selector = _selector((toolkit,) if function is None else (toolkit, function))
         if isinstance(selector, ToolKey):
             binding = await self.catalog.bind(selector)
             await self._authorize(binding)
-            return _guest_definition(binding, include_instructions=binding.function.name in self.hidden_functions)
+            return self._single_definition(binding)
         toolkit = canonical_tool_name(selector)
         if not self.catalog.prepared_keys(toolkit):
             try:
                 if (key := self.catalog.exact_key(selector)) is not None:
                     binding = await self.catalog.bind(key)
                     if await self._available(binding):
-                        return _guest_definition(
-                            binding,
-                            include_instructions=binding.function.name in self.hidden_functions,
-                        )
+                        return self._single_definition(binding)
             except UnknownToolError:
                 pass  # No exposed exact descriptor, just as for a missing selector.
         definitions = []

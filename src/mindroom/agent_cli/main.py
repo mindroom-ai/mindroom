@@ -50,6 +50,7 @@ _WORKER_SIGNALS = tuple(
 _LOCAL_ARGUMENTS = frozenset(
     {"group", "action", "json", "json_argument", "json_file", "json_stdin", "call_id", "timeout"},
 )
+_TOOL_SELECTORS = "TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION"
 
 
 def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -59,7 +60,7 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     groups = parser.add_subparsers(dest="group", required=True)
     tools = groups.add_parser(
         "tools",
-        help="list, search QUERY, describe TOOLKIT [FUNCTION], call TOOLKIT [FUNCTION] (or TOOLKIT.FUNCTION)",
+        help=f"list, search QUERY; describe or call: {_TOOL_SELECTORS}",
     ).add_subparsers(dest="action", required=True)
     listing = tools.add_parser("list")
     listing.add_argument("toolkit_name", nargs="?", metavar="TOOLKIT", help="list only this toolkit")
@@ -206,18 +207,18 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
 
 
 def _select_tool(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Accept TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION and, for calls, trailing JSON."""
+    """Accept TOOLKIT, FUNCTION, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION, with trailing JSON for calls."""
     call = args.action == "call"
     if call and args.function is not None and args.function.lstrip().startswith("{"):
         if args.json_argument is not None:
             parser.error("give tool arguments once: a JSON argument or one of --json, --json-file, --json-stdin")
         args.function, args.json_argument = None, args.function
     if not args.toolkit:
-        parser.error(f"tools {args.action} needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION")
+        parser.error(f"tools {args.action} needs {_TOOL_SELECTORS}")
     if args.function is None and "." in args.toolkit:
         toolkit, _, function = args.toolkit.rpartition(".")
         if not toolkit or not function:
-            parser.error(f"tools {args.action} needs TOOLKIT, TOOLKIT FUNCTION, or TOOLKIT.FUNCTION")
+            parser.error(f"tools {args.action} needs {_TOOL_SELECTORS}")
         args.toolkit, args.function = toolkit, function
     if call and args.json_argument is not None:
         if args.json is not None or args.json_file is not None or args.json_stdin:
@@ -748,7 +749,7 @@ def _submit_tool_call(
     payload: dict[str, object],
     remember_call_id: Callable[[str], None],
 ) -> dict[str, object]:
-    """Validate arguments, resolve single-function toolkits, submit ``tools.call``, and wait."""
+    """Validate arguments, resolve bare function or toolkit names, submit ``tools.call``, and wait."""
     arguments = _read_call_arguments(args)
     call_id = str(args.call_id or uuid4())
     # Explicit calls retain their call ID if authority setup fails; shorthand waits until describe succeeds.
