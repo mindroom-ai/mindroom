@@ -5583,7 +5583,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.idle_policy"
-depends_on = ["mindroom.config.models", "mindroom.llm", "mindroom.model_usage"]
+depends_on = ["mindroom.llm", "mindroom.model_usage"]
 visibility = ["mindroom.history.idle_keep_warm", "mindroom.loop_hooks", "mindroom.orchestration.idle_compaction_runtime"]
 
 [[modules]]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import replace
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Never, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -23,11 +23,10 @@ from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_TURN_ENDED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, WorkflowPlan
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import PromptCacheStatus
+from mindroom.llm.prompt_cache import EXTENDED_PROMPT_CACHE, PromptCacheStatus
 from mindroom.llm.provider import ModelRequest
 from mindroom.llm.request_identity import v2_digest
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.participation import ParticipationGate
 from mindroom.providers.credentials import prompt_cache_credential_version
@@ -46,6 +45,8 @@ from tests.test_turn_lifecycle_events import _publish_hooks
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import nio
 
     from mindroom.hooks.context import TurnLifecycleContext
     from mindroom.response_turn import ResponseTurnContext
@@ -215,6 +216,23 @@ async def test_nested_planning_is_bounded(tmp_path: Path) -> None:
     assert calls == 3
 
 
+def _seed_expired_thread_root(client: AsyncMock, root_id: str, now: int) -> int:
+    """Seed the root that the locked turn reads from the existing Matrix client fake."""
+    reply_time = now - int(EXTENDED_PROMPT_CACHE.cold_ttl_seconds) - 60
+    default_lookup = client.room_get_event.side_effect
+    assert callable(default_lookup)
+
+    def lookup_event(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
+        response = default_lookup(room_id, event_id)
+        if event_id == root_id:
+            response.event.server_timestamp = reply_time * 1000
+            response.event.source["origin_server_ts"] = response.event.server_timestamp
+        return response
+
+    client.room_get_event.side_effect = lookup_event
+    return reply_time
+
+
 @pytest.mark.asyncio
 async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     tmp_path: Path,
@@ -230,20 +248,11 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     identity = turn.runner.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
     storage = resolve_agent_storage(bot.agent_name, bot.config, bot.runtime_paths, identity)
     now = int(time.time())
-    reply = ResolvedVisibleMessage(
-        turn.runner.deps.matrix_full_id,
-        "reply",
-        (now - 600) * 1000,
-        "$reply",
-        {},
-        "$root",
-        "$reply",
-    )
-    request = replace(request, thread_history=(reply,))
+    reply_time = _seed_expired_thread_root(cast("AsyncMock", bot.client), "$root", now)
     owner = HookRegistryState(HookRegistry.empty()).lifetime()
     answer_message = Message(
         role="assistant",
-        created_at=now - 600,
+        created_at=reply_time,
         meta=MessageMeta(request_identity=v2_digest("prefix"), cache_routing=v2_digest("route")),
     )
     key = warm_frame_key(storage.session_state_root, HistoryScope("agent", bot.agent_name), target.session_id)
@@ -269,7 +278,9 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
 
     _publish_hooks(bot, [plan, observe])
     with patch.object(turn.runner, "_cold_cache_model", new_callable=AsyncMock) as cold_cache:
+        before = time.time()
         await turn.runner.generate_response(request)
+        after = time.time()
     cold_cache.assert_not_awaited()
     [context] = plans
     assert (context.agent_name, context.prompt, context.session_id) == ("general", "hello", target.session_id)
@@ -278,7 +289,7 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     assert context.prompt_cache_idle_estimate.status is PromptCacheStatus.COLD
     idle = context.prompt_cache_idle_estimate.idle_seconds
     assert idle is not None
-    assert idle >= 600
+    assert before - reply_time <= idle <= after - reply_time
     [end] = ended
     assert end.routing_metadata == {"turn-events": {"details": ["opaque-marker"]}}
     assert end.turn_id == context.turn_id

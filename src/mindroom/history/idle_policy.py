@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.config.models import CompactionOverrideConfig
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.model_usage import message_context_tokens
 
@@ -56,10 +55,14 @@ def same_replay_config(previous: Config, current: Config) -> bool:
 def _without_idle_tuning(config: Config) -> dict[str, object]:
     """Compare live config objects, ignoring spend/deadline knobs, not prompt, tool, or credential changes."""
 
-    def normalized(scope: DefaultsConfig | AgentConfig | TeamConfig) -> tuple[object, dict[str, object] | None]:
+    def normalized(
+        scope: DefaultsConfig | AgentConfig | TeamConfig,
+        *,
+        exclude_unset: bool = False,
+    ) -> tuple[object, dict[str, object] | None]:
         compaction = scope.compaction
         authored = (
-            compaction.model_dump(exclude={"idle"}, exclude_unset=isinstance(compaction, CompactionOverrideConfig))
+            compaction.model_dump(exclude={"idle"}, exclude_unset=exclude_unset)
             if compaction is not None
             else None
         )
@@ -68,8 +71,8 @@ def _without_idle_tuning(config: Config) -> dict[str, object]:
     return {
         **vars(config),
         "defaults": normalized(config.defaults),
-        "agents": {key: normalized(agent) for key, agent in config.agents.items()},
-        "teams": {key: normalized(team) for key, team in config.teams.items()},
+        "agents": {key: normalized(agent, exclude_unset=True) for key, agent in config.agents.items()},
+        "teams": {key: normalized(team, exclude_unset=True) for key, team in config.teams.items()},
         "models": {key: model.model_copy(update={"pricing": None}) for key, model in config.models.items()},
     }
 
