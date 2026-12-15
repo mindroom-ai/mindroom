@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
-__all__ = ["bot_ingestion_config", "probe_room_ready", "subscribe_sliding_rooms"]
+__all__ = ["bot_ingestion_config", "probe_initial_room_state", "subscribe_sliding_rooms"]
 
 _SLIDING_SYNC_REQUIRED_STATE: tuple[tuple[str, str], ...] = (
     ("m.room.create", ""),
@@ -40,13 +40,24 @@ def _sliding_sync_room_subscriptions(room_ids: Iterable[str], timeline_limit: in
     return {room_id: _sliding_room_config(timeline_limit) for room_id in room_ids if room_id.startswith("!")}
 
 
-async def probe_room_ready(session: DurableSync, room_id: str) -> bool | None:
-    """Return nio's room-ready answer, or None if nio still waits for room state."""
+async def probe_initial_room_state(session: DurableSync, room_id: str) -> bool | None:
+    """Return whether the joined room is ready, or None while awaiting its state."""
     try:
         async with asyncio.timeout(0):
-            return await session.wait_for_room_ready(room_id)
+            ready = await session.wait_for_room_ready(room_id)
     except TimeoutError:
         return None
+    # Pinned nio can send to a known encrypted rejoin before the Sliding frame that establishes its
+    # receive baseline. Use nio's existing baseline, the same one it uses to classify history.
+    if (
+        ready
+        and (room := session.client.rooms.get(room_id)) is not None
+        and room.encrypted
+        and session.config.sliding is not None
+        and session._metadata.get(room_id, {}).get("baseline") is not True
+    ):
+        return None
+    return ready
 
 
 async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids: Iterable[str]) -> None:
@@ -54,11 +65,13 @@ async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids
 
     Sliding Sync reports a room only through its room list or a subscription, so a joined room outside the list,
     such as one a join just reset or one whose join a restart left unobserved, needs a subscription until its state
-    arrives; a room nio can already send to needs none. A Classic source syncs every room.
+    arrives. A Classic source syncs every room.
     """
     if config.matrix_sync.mode != "sliding":
         return
-    awaited = [room_id for room_id in tuple(session.client.rooms) if await probe_room_ready(session, room_id) is None]
+    awaited = [
+        room_id for room_id in tuple(session.client.rooms) if await probe_initial_room_state(session, room_id) is None
+    ]
     await session.update_sliding_subscriptions(
         _sliding_sync_room_subscriptions((*room_ids, *awaited), config.matrix_sync.sliding_timeline_limit),
     )

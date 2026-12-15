@@ -42,7 +42,7 @@ from mindroom.matrix.presence import build_agent_status_message, set_presence_st
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
-from mindroom.matrix.sync_loop import bot_ingestion_config, probe_room_ready, subscribe_sliding_rooms
+from mindroom.matrix.sync_loop import bot_ingestion_config, probe_initial_room_state, subscribe_sliding_rooms
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
 from mindroom.message_target import MessageTarget
@@ -260,6 +260,7 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
+    _kept_rooms_before_first_sync: frozenset[str]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
     _sync_shutdown_budget: ShutdownBudget | None
     _deferred_stop_required: bool
@@ -327,6 +328,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._kept_rooms_before_first_sync = frozenset()
         self._orchestrator_ready_handled = False
         # The Matrix device this bot sends as, captured at login rather than
         # read off the client per send. A transaction ID only deduplicates
@@ -1765,7 +1767,11 @@ class AgentBot:
                 self._request_call_reconciliation(room_id)
         if joined != (admission.previous_membership == "join"):
             self.steward_duties.mark_joined_for_room_state(room_id)
-            if joined and admission.source is DepartureSource.REPORTED and self.first_sync_complete:
+            if (
+                joined
+                and admission.source is DepartureSource.REPORTED
+                and (self.first_sync_complete or room_id in self._kept_rooms_before_first_sync)
+            ):
                 self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
         if not joined and admission.previous_membership == "join":
             await self._reply_runtime.departed(room_id)
@@ -1779,6 +1785,9 @@ class AgentBot:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
         kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
+        if not self.first_sync_complete:
+            # The first frame can admit a rejoin of a kept room whose journal still says leave at setup.
+            self._kept_rooms_before_first_sync = frozenset(kept)
         self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
             await subscribe_sliding_rooms(self._ingestion_session, self.config, self.rooms)
@@ -1789,7 +1798,7 @@ class AgentBot:
         return (
             session is not None
             and not self.matrix_session_poisoned
-            and await probe_room_ready(session, room_id) is True
+            and await probe_initial_room_state(session, room_id) is True
         )
 
     async def ensure_sliding_room_subscription(self, room_id: str) -> None:
@@ -1880,6 +1889,8 @@ class AgentBot:
         if client is not None:
             await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
+        if first_sync_response:
+            self._kept_rooms_before_first_sync = frozenset()
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
@@ -2123,6 +2134,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._kept_rooms_before_first_sync = frozenset()
         self._orchestrator_ready_handled = False
         clear_matrix_sync_state(self.agent_name)
         await self._emit_agent_lifecycle_event(EVENT_AGENT_STOPPED, stop_reason=shutdown_intent.stop_reason)
