@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from mindroom.providers.model_families import parse_claude_model, parse_openai_gpt_version
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 __all__ = (
     "ANTHROPIC_BASE_URL_DEFAULT",
@@ -17,6 +15,7 @@ __all__ = (
     "AZURE_OPENAI_API_VERSION_DEFAULT",
     "CARTESIA_TTS",
     "CEREBRAS_HOST_DEFAULT",
+    "CODEX_BASE_URL",
     "CODEX_GPT_ALIAS",
     "CODEX_GPT_ENDPOINT",
     "CONFIG_INIT_ADDITIONAL_MODELS",
@@ -57,7 +56,11 @@ __all__ = (
     "claude_rejects_sampling_controls",
     "llama_cpp_server_command",
     "openai_rejects_sampling_controls",
+    "uses_official_codex_endpoint",
 )
+
+
+CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
 
 @dataclass(frozen=True)
@@ -350,3 +353,10 @@ OPENAI_EMBEDDING_DIMENSIONS: Mapping[str, int] = MappingProxyType(
 def llama_cpp_server_command(model_id: str) -> str:
     """Return the llama.cpp OpenAI-compatible server command for a Hugging Face GGUF ref."""
     return f"llama-server -hf {model_id} --host 127.0.0.1 --port 8080"
+
+
+def uses_official_codex_endpoint(extra: Mapping[str, object]) -> bool:
+    """Check the effective endpoint before letting MindRoom-managed OAuth credentials reach it."""
+    params = extra.get("client_params")
+    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
+    return not endpoint or (isinstance(endpoint, str) and endpoint.rstrip("/") == CODEX_BASE_URL)

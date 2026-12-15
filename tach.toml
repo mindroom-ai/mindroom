@@ -16863,6 +16863,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
+    "mindroom.model_defaults",
     "mindroom.credentials.manager",
     "mindroom.ai_policy",
     "mindroom.providers.key_checks",

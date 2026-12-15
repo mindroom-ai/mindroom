@@ -111,7 +111,7 @@ Invalid or unsupported URLs return an error message.
 | `enable_get_video_timestamps` | `boolean` | `true` | Enable `action="timestamps"`. |
 | `all` | `boolean` | `false` | Enable all actions. |
 | `languages` | `string[]` | `null` | Preferred transcript languages, for example `["en", "es"]`; affects only `captions` and `timestamps`. |
-| `timeout` | `number` | `30` | Timeout in seconds for `action="data"`; caption and timestamp requests do not use it. |
+| `timeout` | `number` | `30` | Default timeout in seconds per HTTP request for metadata, captions, and timestamps, not a deadline for the whole action. |
 
 Proxy settings are not configurable.
 

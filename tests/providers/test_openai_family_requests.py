@@ -32,11 +32,10 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+from mindroom.model_defaults import CODEX_BASE_URL, OPENAI_BASE_URL_DEFAULT
 from mindroom.providers.openai.build import accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
