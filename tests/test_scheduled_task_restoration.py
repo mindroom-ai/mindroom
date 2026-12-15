@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, create_autospec, patch
@@ -20,7 +19,6 @@ from nio.durable.model import OwnMembership
 
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
-from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.models import (
     DepartureSource,
@@ -36,13 +34,11 @@ from tests.scheduled_task_room_fixtures import (
     joined_member,
     make_schedule_bot,
     native_reminder,
-    owned_schedule_source,
 )
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import (
     NATIVE_SLOT_ID,
     scheduled_task_state_event,
-    serve_room_schedule_state,
 )
 
 if TYPE_CHECKING:
@@ -125,7 +121,6 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(nativ
     joined = (outgoing, unknown, excluded, kept)
     client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id) for room_id in joined}
     client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse(list(joined)))
-    client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND"))
     leaves = AsyncMock(return_value=True)
     release = asyncio.Event()
     kept_reads = 0
@@ -148,12 +143,12 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(nativ
         return nio.RoomGetStateResponse([joined_member(direct=room_id == kept), reminder, legacy], room_id)
 
     client.room_get_state = AsyncMock(side_effect=state)
-    position = AsyncMock(return_value=RoomMembershipPosition("join", 1))
-    with patch.object(type(bot.journal_principal()), "ingestion_membership_position", position):
-        async with asyncio.timeout(2):
-            await bot.ensure_rooms()
-            release.set()
-            assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+    for room_id in joined:
+        await admit_room_membership(bot.journal_principal(), room_id, "join")
+    async with asyncio.timeout(2):
+        await bot.ensure_rooms()
+        release.set()
+        assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
 
     leaves.assert_awaited_once_with(outgoing, "leave")
     assert client.joined_rooms.await_count == 2  # No third inventory scan for recovery.
@@ -181,7 +176,6 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
     rejoin = await room_membership_admission(principal, kept, "join")
     assert rejoin is not None
     client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([kept]))
-    client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND"))
     release = asyncio.Event()
 
     async def state(room_id: str) -> nio.RoomGetStateResponse:
@@ -235,116 +229,6 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
         assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
     assert [call.args[0] for call in client.room_get_state.await_args_list] == [kept, kept]
     assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
-
-
-def _serve_sliding_membership(session: DurableSync, room_id: str, pos: str, membership: str) -> None:
-    user_id = session.client.user_id
-    own_member = joined_member() | {
-        "state_key": user_id,
-        "sender": user_id,
-        "event_id": f"${pos}",
-        "content": {"membership": membership},
-    }
-    frame = json.dumps(
-        {
-            "pos": pos,
-            "rooms": {room_id: {"initial": True, "membership": membership, "required_state": [own_member]}},
-        },
-    ).encode()
-
-    async def request(_method: str, path: str, _body: str | None = None, **_kwargs: object) -> bytes:
-        if f"pos={pos}" in path:
-            await asyncio.Event().wait()
-        return frame
-
-    session._transport.request = request
-
-
-async def _seed_reported_leave(bot: AgentBot, store: Path, room_id: str) -> RoomMembershipPosition:
-    principal = bot.journal_principal()
-    async with owned_schedule_source(bot, store) as previous, asyncio.timeout(5):
-        user_id = previous.client.user_id
-
-        _serve_sliding_membership(previous, room_id, "left", "leave")
-        source = asyncio.create_task(previous.run())
-        try:
-            while True:
-                await previous.wait_for_work()
-                batch = await previous.next_batch()
-                assert batch is not None
-                await _consume_one_ingestion_batch(previous, principal, account_id=user_id)
-                if batch.completes_sync:
-                    break
-        finally:
-            source.cancel()
-            await asyncio.gather(source, return_exceptions=True)
-    left = await principal.ingestion_membership_position(room_id)
-    assert left is not None
-    assert left.membership == "leave"
-    return left
-
-
-@pytest.mark.asyncio
-async def test_setup_between_sliding_capture_and_first_join_admission_recovers_reminder(
-    native_bot: AgentBot,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A kept room that nio has observed still needs recovery when its journal admits the rejoin."""
-    bot = native_bot
-    bot._first_sync_done = False
-    bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
-    principal = bot.journal_principal()
-    room_id, store = "!rejoined:localhost", tmp_path / "rejoin-source"
-    left = await _seed_reported_leave(bot, store, room_id)
-
-    captured, admit, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(bot, "_run_sync_response_side_effects", AsyncMock(side_effect=lambda **_: completed.set()))
-    async with owned_schedule_source(bot, store) as session, asyncio.timeout(5):
-        client = session.client
-        user_id = client.user_id
-        client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([room_id]))
-        client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND"))
-        serve_room_schedule_state(
-            client,
-            room_id,
-            [joined_member(direct=True), native_reminder(room_id, user_id)],
-            sender=user_id,
-        )
-
-        next_batch = session.next_batch
-
-        async def hold_join_admission() -> SyncBatch | None:
-            batch = await next_batch()
-            if batch is not None and any(record.membership is not None for record in batch.records):
-                captured.set()
-                await admit.wait()
-            return batch
-
-        _serve_sliding_membership(session, room_id, "rejoined", "join")
-        monkeypatch.setattr(session, "next_batch", hold_join_admission)
-        sync = asyncio.create_task(bot.sync_forever())
-        try:
-            await captured.wait()
-            assert await session.wait_for_room_ready(room_id)
-            assert await principal.ingestion_membership_position(room_id) == left
-            await bot.ensure_rooms()
-            assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
-            runtime = bot.orchestrator.scheduled_tasks
-            assert not runtime._runners
-            assert not bot.first_sync_complete
-            admit.set()
-            await completed.wait()
-            assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
-            assert await principal.ingestion_membership_position(room_id) == RoomMembershipPosition(
-                "join",
-                left.membership_epoch,
-            )
-            assert runtime._runners[NATIVE_SLOT_ID][0].room_id == room_id
-        finally:
-            sync.cancel()
-            await asyncio.gather(sync, return_exceptions=True)
-            await bot.orchestrator.scheduled_tasks.stop()
 
 
 @pytest.mark.asyncio

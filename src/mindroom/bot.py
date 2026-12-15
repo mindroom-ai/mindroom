@@ -43,8 +43,8 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
-    SlidingRoomObservations,
     bot_ingestion_config,
+    has_received_sliding_input,
     probe_initial_room_state,
     subscribe_sliding_rooms,
 )
@@ -265,8 +265,8 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
-    _kept_rooms_pending_sync: set[str]
-    _sliding_room_observations: SlidingRoomObservations | None
+    _kept_rooms: set[str]
+    _observed_sliding_rooms: set[str]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
     _sync_shutdown_budget: ShutdownBudget | None
     _deferred_stop_required: bool
@@ -334,8 +334,8 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
-        self._kept_rooms_pending_sync = set()
-        self._sliding_room_observations = None
+        self._kept_rooms = set()
+        self._observed_sliding_rooms = set()
         self._orchestrator_ready_handled = False
         # The Matrix device this bot sends as, captured at login rather than
         # read off the client per send. A transaction ID only deduplicates
@@ -1388,8 +1388,12 @@ class AgentBot:
                 is_authorized=is_authorized,
                 on_http_error=on_http_error,
             )
-        if changed and target_membership == "join":
-            await self._publish_server_state(room_id)
+        if changed:
+            if target_membership == "join":
+                await self._publish_server_state(room_id)
+            else:
+                self._kept_rooms.discard(room_id)
+                self._observed_sliding_rooms.discard(room_id)
         return changed
 
     async def _publish_server_state(self, room_id: str) -> None:
@@ -1737,6 +1741,16 @@ class AgentBot:
         event = admission.event
         if event is None:
             return
+        if (
+            event.kind is EventKind.ROOM_LIFECYCLE
+            and timeline_provenance is None
+            and event.source.get("state_key") == self.matrix_id.full_id
+            and isinstance(content := event.source.get("content"), dict)
+            and content.get("membership") == "join"
+            and has_received_sliding_input(self._ingestion_session)
+        ):
+            # Nio requests $ME on initial Sliding state, even for an unchanged own join.
+            self._observed_sliding_rooms.add(event.room_id)
         live_member = event.kind is EventKind.ROOM_LIFECYCLE and timeline_provenance is nio.TimelineEventProvenance.LIVE
         member_activity = event.kind is EventKind.ROOM_LIFECYCLE and timeline_provenance in {
             nio.TimelineEventProvenance.LIVE,
@@ -1772,17 +1786,23 @@ class AgentBot:
             )
             if joined:
                 self._request_call_reconciliation(room_id)
-        if joined != (admission.previous_membership == "join"):
+        was_joined = admission.previous_membership == "join"
+        if joined != was_joined:
             self.steward_duties.mark_joined_for_room_state(room_id)
+        if joined:
             if (
-                joined
+                not was_joined
                 and admission.source is DepartureSource.REPORTED
-                and (self.first_sync_complete or room_id in self._kept_rooms_pending_sync)
+                and (self.first_sync_complete or room_id in self._kept_rooms)
             ):
                 self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id}, epoch=position.membership_epoch)
-        if not joined and receipt_new:
-            self._kept_rooms_pending_sync.discard(room_id)
-        if not joined and admission.previous_membership == "join":
+            return
+        if receipt_new and (
+            self.config.matrix_sync.mode != "sliding" or has_received_sliding_input(self._ingestion_session)
+        ):
+            self._kept_rooms.discard(room_id)
+            self._observed_sliding_rooms.discard(room_id)
+        if was_joined:
             await self._reply_runtime.departed(room_id)
             if (runtime := get_background_runtime(self.runtime_paths)) is not None:
                 # Nobody here can see or cancel the work this entity leaves behind.
@@ -1794,12 +1814,7 @@ class AgentBot:
         """Join the rooms this entity belongs in and leave the ones it no longer does."""
         remaining = await self._room_lifecycle.join_configured_rooms()
         kept = await self._room_lifecycle.leave_unconfigured_rooms(remaining)
-        # Before the first frame settles, a nio checkpoint may precede the journal's join admission.
-        # Keep the full cleanup-confirmed inventory eligible for that admission's recovery hook.
-        observations = self._sliding_room_observations
-        self._kept_rooms_pending_sync = (
-            observations.unobserved(kept) if self.first_sync_complete and observations is not None else kept.copy()
-        )
+        self._kept_rooms = kept.copy()  # Observation must not consume a pending join's recovery eligibility.
         self.orchestrator.scheduled_tasks.queue_room_recovery(self, kept)
         if self._ingestion_session is not None:
             await self._refresh_sliding_subscriptions(self._ingestion_session)
@@ -1810,7 +1825,8 @@ class AgentBot:
         return (
             session is not None
             and not self.matrix_session_poisoned
-            and not (self.config.matrix_sync.mode == "sliding" and room_id in self._kept_rooms_pending_sync)
+            # A surviving runner can borrow this session before cleanup supplies any inventory.
+            and (self.config.matrix_sync.mode != "sliding" or room_id in self._observed_sliding_rooms)
             and await probe_initial_room_state(session, room_id) is True
         )
 
@@ -1828,11 +1844,8 @@ class AgentBot:
 
     async def _refresh_sliding_subscriptions(self, session: DurableSync, *additional_rooms: str) -> None:
         if self.config.matrix_sync.mode == "sliding":
-            await subscribe_sliding_rooms(
-                session,
-                self.config,
-                (*self.rooms, *additional_rooms, *self._kept_rooms_pending_sync),
-            )
+            unobserved = self._kept_rooms - self._observed_sliding_rooms
+            await subscribe_sliding_rooms(session, self.config, (*self.rooms, *additional_rooms, *unobserved))
 
     async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
         """Build the optional call manager and wire its Matrix callbacks."""
@@ -1909,11 +1922,6 @@ class AgentBot:
         client = self.client
         if client is not None:
             await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
-            if (observations := self._sliding_room_observations) is not None:
-                observations.observe_frame()
-                self._kept_rooms_pending_sync = observations.unobserved(self._kept_rooms_pending_sync)
-            else:
-                self._kept_rooms_pending_sync.difference_update(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
@@ -1968,6 +1976,7 @@ class AgentBot:
         )
         self.client = opened.client
         self._ingestion_session = opened.session
+        self._observed_sliding_rooms.clear()
         return opened.client
 
     async def _close_owned_matrix_after_start_failure(self) -> None:
@@ -2158,8 +2167,8 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
-        self._kept_rooms_pending_sync = set()
-        self._sliding_room_observations = None
+        self._kept_rooms = set()
+        self._observed_sliding_rooms = set()
         self._orchestrator_ready_handled = False
         clear_matrix_sync_state(self.agent_name)
         await self._emit_agent_lifecycle_event(EVENT_AGENT_STOPPED, stop_reason=shutdown_intent.stop_reason)
@@ -2435,8 +2444,6 @@ class AgentBot:
             message = "owned Matrix device ID is missing"
             raise PermanentMatrixStartupError(message)
 
-        if self.config.matrix_sync.mode == "sliding" and self._sliding_room_observations is None:
-            self._sliding_room_observations = SlidingRoomObservations(session)
         runner = asyncio.create_task(
             session.run(),
             name=f"matrix_ingestion_runner_{self.agent_name}",

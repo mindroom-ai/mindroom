@@ -270,11 +270,10 @@ class ScheduledTaskRuntime:
                     continue
             owner = registry.current_entity_name_for_user_id(owner_id)
             if owner is None:
-                with self.lend_client(room_id, client) as writer:
-                    # Legacy admission still checks the restoring account; slots use the runtime's elected writer.
-                    writer_id = (
-                        (writer or client).user_id if event_type == SCHEDULED_SLOT_EVENT_TYPE else client.user_id
-                    )
+                writer_id = client.user_id
+                if event_type == SCHEDULED_SLOT_EVENT_TYPE:
+                    with self.lend_client(room_id, client) as writer:
+                        writer_id = (writer or client).user_id
                 if not room.power_levels.can_user_send_state(writer_id, event_type):
                     logger.warning(
                         "scheduled_task_of_removed_owner_skipped",
@@ -617,12 +616,12 @@ class _TaskRunner:
 
     async def _delivery_room_ready(self, bot: AgentBot, client: nio.AsyncClient) -> bool:
         sliding = self.runtime.config_provider().matrix_sync.mode == "sliding"
+        cached = self.room_id in client.rooms
+        if not cached and not sliding:
+            return True  # Classic can deliver through its uncached HTTP path.
         try:
-            if self.room_id in client.rooms:
-                if await bot.has_initial_room_state(self.room_id):
-                    return True
-            elif not sliding:
-                return True  # Classic can deliver through its uncached HTTP path.
+            if cached and await bot.has_initial_room_state(self.room_id):
+                return True
             if sliding:
                 await bot.ensure_sliding_room_subscription(self.room_id)
         except (TimeoutError, ClientError, nio.LocalProtocolError, OperationalError):
