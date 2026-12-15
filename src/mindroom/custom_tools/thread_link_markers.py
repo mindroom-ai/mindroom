@@ -12,7 +12,7 @@ from nio.api import RelationshipType
 
 from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, parse_link_marker
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, LinkMarker, is_event_id, parse_link_marker
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 
 if TYPE_CHECKING:
@@ -29,6 +29,7 @@ class LinkRecord:
     """One parsed marker bound to its local endpoint and audience visibility."""
 
     endpoint: Endpoint
+    event_id: str
     sender: str
     marker: LinkMarker
     timestamp: int
@@ -42,12 +43,13 @@ def _marker(room_id: str, source: dict[str, Any] | None) -> LinkRecord | None:
     if (
         not isinstance(content, dict)
         or (marker := parse_link_marker(content)) is None
+        or not is_event_id(event_id := source.get("event_id"))
         or not isinstance(sender := source.get("sender"), str)
         or not is_concrete_matrix_user_id(sender)
         or not is_valid_history_timestamp(timestamp := source.get("origin_server_ts"))
     ):
         return None
-    return LinkRecord(Endpoint(room_id, marker.root_id), sender, marker, timestamp)
+    return LinkRecord(Endpoint(room_id, marker.root_id), event_id, sender, marker, timestamp)
 
 
 async def read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[set[LinkRecord], bool]:

@@ -33,9 +33,15 @@ __all__ = [
 LINK_EVENT_TYPE = "io.mindroom.thread.link"
 ORIGIN_KEY = "io.mindroom.origin"
 _ID = re.compile("[0-9a-f]{64}")
-_URL = re.compile(r"(?<![\w@/])https://[^\s<>\[\]()\"']+")
+_URL = re.compile(r"(?:(?<![\w@/])https://|(?<![^\s(<])matrix:(?:roomid|r)/)[^\s<>\[\]()\"']+")
 _REPLY_PREFIX = re.compile(r"\A(?:>[^\n]*\n)+\n")
 _CHAT_SECTIONS = frozenset({"home", "direct", "activity", "threads"})
+_HIDDEN_HTML = frozenset(
+    ["code", "pre", "mx-reply", "style", "script", "textarea", "option", "noscript", "iframe", "template"],
+)
+_VOID_HTML = frozenset(
+    ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"],
+)
 
 
 def _matrix_id(value: object, prefix: str) -> TypeIs[str]:
@@ -150,20 +156,37 @@ class _Anchors(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.urls: list[str] = []
-        self._reply_depth = 0
+        self._hidden: list[str] = []
+        self._href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "mx-reply":
-            self._reply_depth += 1
-        if tag == "a" and not self._reply_depth and (href := dict(attrs).get("href")):
-            self.urls.append(href)
+        attributes = dict(attrs)
+        spoiled = "data-mx-spoiler" in attributes
+        if spoiled and self._href is not None:
+            self._href = ""  # Chat also hides the target of an anchor with a spoiled label.
+        if (
+            spoiled
+            or tag in _HIDDEN_HTML
+            or (self._hidden and tag == self._hidden[-1])
+            or (tag == "details" and "open" not in attributes)
+            or (tag in ("div", "span") and "data-mx-maths" in attributes)
+        ):
+            if tag not in _VOID_HTML:
+                self._hidden.append(tag)
+        elif not self._hidden and tag == "a" and (href := attributes.get("href")):
+            self._href = href.strip()
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "mx-reply" and self._reply_depth:
-            self._reply_depth -= 1
+        if self._hidden:
+            if tag == self._hidden[-1]:
+                self._hidden.pop()
+        elif tag == "a":
+            if self._href:
+                self.urls.append(self._href)
+            self._href = None
 
     def handle_data(self, data: str) -> None:
-        if not self._reply_depth:
+        if not self._hidden and self._href is None:
             self.urls.extend(_URL.findall(data))
 
 
@@ -177,10 +200,15 @@ def _permalink(url: str) -> tuple[str, str, str | None] | None:
         parts = urlsplit(url.rstrip(".,;"))
     except ValueError:
         return None
-    if parts.scheme != "https":
-        return None
     hint = None
-    if parts.netloc == "matrix.to" and parts.path in ("", "/") and parts.fragment.startswith("/"):
+    if parts.scheme == "matrix" and not (parts.netloc or parts.fragment):
+        kind, *path = (unquote(part) for part in parts.path.split("/"))
+        if kind not in ("roomid", "r") or len(path) != 3 or path[1] != "e":
+            return None
+        segments = [("!" if kind == "roomid" else "#") + path[0], "$" + path[2]]
+    elif parts.scheme != "https":
+        return None
+    elif parts.netloc == "matrix.to" and parts.path in ("", "/") and parts.fragment.startswith("/"):
         segments = [unquote(part) for part in parts.fragment[1:].split("?", 1)[0].split("/")]
     elif parts.netloc == "chat.mindroom.chat" and not parts.fragment and parts.path.startswith("/"):
         segments = [unquote(part) for part in parts.path[1:].removesuffix("/").split("/")]
@@ -200,13 +228,20 @@ def _permalink(url: str) -> tuple[str, str, str | None] | None:
 
 def linked_permalinks(content: Mapping[str, object]) -> tuple[tuple[str, str, str | None], ...]:
     """Read visible URL or anchor targets without following quote fallback or arbitrary URLs."""
-    body = content.get("body")
-    urls = _URL.findall(_REPLY_PREFIX.sub("", body)) if isinstance(body, str) else []
-    if content.get("format") == "org.matrix.custom.html" and isinstance(html := content.get("formatted_body"), str):
+    urls = None
+    if (
+        content.get("format") == "org.matrix.custom.html"
+        and isinstance(html := content.get("formatted_body"), str)
+        and html
+    ):
         parser = _Anchors()
         # Malformed HTML (such as an oversized numeric character reference) must not lose the plain-text links.
         with suppress(ValueError):
             parser.feed(html)
-            urls.extend(parser.urls)
+            parser.close()
+            urls = parser.urls
+    if urls is None:
+        body = content.get("body")
+        urls = _URL.findall(_REPLY_PREFIX.sub("", body)) if isinstance(body, str) else []
     # Bound work and point lookups even for a message full of links.
     return tuple(dict.fromkeys(parsed for url in urls[:32] if (parsed := _permalink(url)) is not None))

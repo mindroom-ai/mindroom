@@ -201,6 +201,7 @@ def _collect_authorized_destination_audience(
     parent_room_id: str,
     parent_state: RoomAudience,
     destination_states: Mapping[str, RoomAudience | None],
+    include_managed: bool = False,
 ) -> set[frozenset[str]] | None:
     """Validate encryption, visibility, and audience for every destination room."""
     parent_joined = parent_state.history.joined_members.keys()
@@ -213,7 +214,7 @@ def _collect_authorized_destination_audience(
         ):
             return None
         for user_id in destination.members:
-            if not is_persisted_managed_entity_id(user_id, config, runtime_paths):
+            if include_managed or not is_persisted_managed_entity_id(user_id, config, runtime_paths):
                 parent_ids = frozenset(parent_joined & equivalent_requester_ids(user_id, config, runtime_paths))
                 if not parent_ids:
                     return None
@@ -253,6 +254,7 @@ async def room_audience_has_history(
             parent_room_id=source_room_id,
             parent_state=source_state,
             destination_states={output_room_id: output_state},
+            include_managed=True,
         )
     if groups is None:
         return False

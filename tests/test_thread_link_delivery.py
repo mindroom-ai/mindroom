@@ -17,6 +17,7 @@ from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.matrix import large_messages
+from mindroom.matrix.client_delivery import send_frozen_outcome
 from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
@@ -27,6 +28,8 @@ from tests.test_matrix_agent_discovery import context as context  # noqa: PLC041
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.matrix.client_delivery import MatrixSendOutcome
+    from mindroom.matrix.provenance import FrozenContent
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
@@ -480,6 +483,47 @@ async def test_retry_delivers_the_pending_payload_without_origin(server: ThreadL
         hydrated = json.loads(decrypt_attachment(encrypted, file["key"]["k"], file["hashes"]["sha256"], file["iv"]))
         assert hydrated["body"] == body
         assert ORIGIN_KEY not in hydrated
+
+
+async def test_keyed_origin_is_dropped_if_encryption_changes_after_freezing(server: ThreadLinksMatrix) -> None:
+    """Delivery still succeeds using its reserved transaction, without sending an encrypted origin."""
+    work = server.context.room_id
+    await server.message(work, "$planning")
+    await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
+
+    async def enable_encryption(
+        client: nio.AsyncClient,
+        room_id: str,
+        frozen: FrozenContent,
+        *,
+        transaction_id: str,
+    ) -> MatrixSendOutcome:
+        assert ORIGIN_KEY in frozen
+        server.rooms[work].encrypted = True
+        client.olm = Mock()
+        return await send_frozen_outcome(client, room_id, frozen, transaction_id=transaction_id)
+
+    with (
+        patch.object(durable, "send_frozen_outcome", side_effect=enable_encryption),
+        tool_runtime_context(server.context),
+    ):
+        first = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                room_id=work,
+                new_thread=True,
+                message="memo",
+                idempotency_key="encryption-race",
+            ),
+        )
+        retry = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", room_id=work, idempotency_key="encryption-race"),
+        )
+    assert first["status"] == "ok"
+    assert retry == first
+    [(_, _, content)] = server.attempts
+    assert list(server.transactions.values()) == [first["event_id"]]
+    assert ORIGIN_KEY not in content
 
 
 def _make_destination_root_invisible(server: ThreadLinksMatrix, late_member: str) -> None:

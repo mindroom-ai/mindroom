@@ -26,6 +26,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_links import LINK_EVENT_TYPE, ORIGIN_KEY, LinkMarker, link_content, new_link_id
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import is_persisted_managed_entity_id
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
 from tests.matrix_state_helpers import room_state_from_room
@@ -202,6 +203,22 @@ async def test_pair_hidden_without_both_history_and_audience_proofs(server: Thre
     rejected = await server.tool("link", room_id=notes, thread_id="$notes")
     assert rejected["status"] == "error"
     assert "$notes" not in json.dumps(rejected)
+
+
+async def test_targeted_read_checks_managed_output_audience(server: ThreadLinksMatrix) -> None:
+    """A managed bot in the output room must be able to read the counterpart, too."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    for event in server.fixture["manualHalves"]:
+        await server.ingest(event)
+    ctx = server.context
+    other_bot = "@actual_code:localhost"
+    assert is_persisted_managed_entity_id(other_bot, ctx.current_config, ctx.runtime_paths)
+    server.rooms[work].add_member(other_bot, "Code", None)
+    assert not (await server.tool(room_id=notes, thread_id="$notes")).get("links")
+    server.rooms[notes].add_member(other_bot, "Code", None)
+    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"]
 
 
 @pytest.mark.parametrize("encrypted_rooms", ["counterpart", "both"])

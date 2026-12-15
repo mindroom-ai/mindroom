@@ -171,19 +171,20 @@ async def _remote_edges(
     records: set[LinkRecord],
     opaque: dict[tuple[str, str], set[tuple[Endpoint, str]]],
 ) -> set[_Evidence]:
-    markers: dict[tuple[str, str], set[LinkRecord]] = defaultdict(set)
+    markers: dict[tuple[str, str], dict[str, LinkRecord]] = defaultdict(dict)
     for record in records:
-        if record.marker.op == "origin" and record.visible:
-            markers[(record.sender, record.marker.id)].add(record)
+        if record.marker.op == "origin":
+            markers[(record.sender, record.marker.id)][record.event_id] = record
     edges = set()
     for key, destinations in opaque.items():
-        sources = markers.get(key, set())
+        sources = markers.get(key, {})
         if len(sources) != 1 or len(destinations) != 1:
             continue
-        (source,) = sources
+        (source,) = sources.values()
         ((dest, dest_anchor),) = destinations
         if (
-            (anchor := source.marker.anchor_id) is not None
+            source.visible
+            and (anchor := source.marker.anchor_id) is not None
             and source.endpoint.room_id != dest.room_id
             and _concerns(focus, other, source.endpoint, dest)
             and await _has_anchor(access, source.endpoint, anchor)

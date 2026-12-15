@@ -7839,6 +7839,7 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.matrix.state_failures",
+    "mindroom.matrix.thread_links",
     "mindroom.matrix.large_messages",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",

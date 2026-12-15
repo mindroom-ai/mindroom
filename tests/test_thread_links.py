@@ -157,6 +157,20 @@ async def test_fixture_evidence_edits_redaction_and_original_metadata(server: Th
     assert (await server.tool())["links"] == []
 
 
+async def test_distinct_same_millisecond_origin_markers_are_ambiguous(server: ThreadLinksMatrix) -> None:
+    """Relations and history can replay one marker, but two Matrix events are ambiguous."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
+    await server.message(notes, "$notes")
+    await server.ingest(server.fixture["crossRoomOrigin"])
+    marker = {**server.fixture["crossRoomMarker"], "origin_server_ts": 120}
+    await server.ingest(marker)
+    assert (await server.tool())["links"]
+    await server.ingest({**marker, "event_id": "$duplicate"})
+    assert (await server.tool())["links"] == []
+
+
 @pytest.mark.parametrize("indexed", ["original", "edit", "wrong-sender", "encrypted-bundle"])
 async def test_bundled_replacement_hides_stale_references_before_sync(server: ThreadLinksMatrix, indexed: str) -> None:
     """A fresh bundle can invalidate projected URLs without reading history or changing other evidence."""
@@ -367,6 +381,39 @@ async def test_malformed_html_does_not_hide_references(server: ThreadLinksMatrix
     result = await server.tool(room_id=notes, thread_id="$notes") if targeted else await server.tool()
     [link] = result["links"]
     assert {evidence["here_event_id"] for evidence in link["evidence"]} == {"$older", "$newer"}
+
+
+async def test_visible_html_references_use_links_not_hidden_fallback(server: ThreadLinksMatrix) -> None:
+    """Match Chat's visible destinations, including links with spoiled labels."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    await server.message(notes, "$hidden")
+    hidden = f"https://matrix.to/#/{notes}/$hidden"
+    await server.message(
+        work,
+        "$citation",
+        hidden,
+        format="org.matrix.custom.html",
+        formatted_body=(
+            f'<span data-mx-spoiler><em><a href="{hidden}">{hidden}</a></em></span>'
+            f'<a href="{hidden}"><em><span data-mx-spoiler>Secret</span></em></a>'
+            f"<details><summary>Hidden</summary>{hidden}</details>"
+            f"<code>{hidden}</code>"
+            f'<a href="matrix:roomid/{notes[1:]}/e/notes?via=example.org">{hidden}</a>'
+        ),
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
+    )
+    assert [row["thread_id"] for row in (await server.tool())["links"]] == ["$notes"]
+
+
+async def test_matrix_uri_in_plain_text_is_reference(server: ThreadLinksMatrix) -> None:
+    """A native Matrix citation uses the same point and audience checks as matrix.to."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    await server.message(notes, "$citation", f"See matrix:roomid/{work[1:]}/e/planning.")
+    assert [row["thread_id"] for row in (await server.tool())["links"]] == ["$citation"]
 
 
 async def test_a_focused_counterpart_reveals_historical_projected_evidence(server: ThreadLinksMatrix) -> None:

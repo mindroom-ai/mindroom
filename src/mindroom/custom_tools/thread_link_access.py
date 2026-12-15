@@ -27,7 +27,7 @@ from mindroom.matrix.thread_membership import (
     resolve_event_thread_membership,
 )
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
-from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
+from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -55,10 +55,7 @@ class LinkAccess:
         if output is None or output[0].history.visibility == "world_readable":
             return []
         config, paths = ctx.current_config, ctx.runtime_paths
-        audience = {ctx.requester_id}
-        audience.update(
-            member for member in output[0].members if not is_persisted_managed_entity_id(member, config, paths)
-        )
+        audience = output[0].members | {ctx.requester_id}
         required = [equivalent_requester_ids(member, config, paths) for member in audience]
         excluded = {ctx.room_id, *ctx.client.encrypted_rooms}
         excluded.update(record.room_id for record in read_contacts(paths).contacts if record.room_id is not None)

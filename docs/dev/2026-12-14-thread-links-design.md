@@ -44,6 +44,8 @@ Within a turn, prioritize the last successful manual pair as a discovery hint; i
 No second persistent index or private-derived E2EE plaintext store.
 
 Origin is best-effort and must not change keyed-send admission, v1 receipts, or retry authorization.
+The 60-second keyed-send budget covers the ordinary claim and delivery, including its durable receipt.
+Origin verification before delivery and marker publication after acknowledgement each have a separate, optional window of up to three seconds outside that budget.
 Freeze the ordinary prepared payload for keyed sends, so optional link metadata neither consumes receipt capacity nor breaks strict v1 readers.
 Use the origin-bearing envelope only on the first attempt, with the same Matrix transaction ID as any retry.
 If the first send is unacknowledged, a retry can deliver or confirm the ordinary message without creating a link or repairing an unpaired origin.
