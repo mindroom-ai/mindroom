@@ -1262,10 +1262,12 @@ async def test_team_member_loop_compacts_run_locally(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_member_recalls_its_folded_output_after_its_own_delegation(
+@pytest.mark.parametrize("folded", [False, True], ids=["live", "folded"])
+async def test_member_recalls_its_output_after_its_own_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    folded: bool,
 ) -> None:
     team = squad_turn(
         tmp_path,
@@ -1273,7 +1275,7 @@ async def test_member_recalls_its_folded_output_after_its_own_delegation(
         leader=[_delegation("call-team", "writer", "Research it"), answer("All done.")],
         writer=[
             calls(tool_call("touch", "original", label="unique marker")),
-            *(calls(tool_call("dig", f"dig-{i}")) for i in range(4)),
+            *(calls(tool_call("dig", f"dig-{i}")) for i in range(4 if folded else 0)),
             calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Double-check")),
             calls(
                 tool_call("read_tool_output", "exact", tool_call_id="original"),
@@ -1282,17 +1284,17 @@ async def test_member_recalls_its_folded_output_after_its_own_delegation(
             answer("Verified."),
         ],
         helper=[answer("Confirmed.")],
-        context_window=4000,
+        context_window=4000 if folded else None,
     )
 
     chunks = await team.stream()
 
     assert chunks[-1].content.endswith("All done.")
-    assert any("touched unique marker" in summary for summary in summary_calls.inputs)
     model = team.models["writer-model"]
-    before_delegation = model.requests[5]
-    assert _summaries(before_delegation.messages)
-    assert not any(m.tool_call_id == "original" for m in before_delegation.messages)
+    before_delegation = model.requests[5 if folded else 1]
+    assert any("touched unique marker" in summary for summary in summary_calls.inputs) is folded
+    assert bool(_summaries(before_delegation.messages)) is folded
+    assert any(m.tool_call_id == "original" for m in before_delegation.messages) is not folded
     results = {m.tool_call_id: m.get_content_string() for m in model.requests[-1].messages if m.role == "tool"}
     assert "touched unique marker" in results["exact"]
     assert "touched unique marker" in results["search"]

@@ -203,7 +203,6 @@ class PlannedCall:
     index: int = 0
     stage: int = 0
     answer: Message | None = None
-    live_recall: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -543,12 +542,14 @@ async def _run_call(
         execution.stop_after_call = outcome.stop_after_call
         call.answer = tool_result_message(execution, media=outcome)
         # Media cease to be marked on the answer after the batch settles.
-        call.live_recall = (
-            not outcome.is_error
+        if (
+            (reader := run.tool_output_reader) is not None
+            and not outcome.is_error
             and outcome.saved_output is None
             and not isinstance(outcome.content, ToolReceiptText)
             and not any(outcome.media())
-        )
+        ):
+            reader.remember_direct_output(call.answer)
     emit((call, call.answer))
 
 

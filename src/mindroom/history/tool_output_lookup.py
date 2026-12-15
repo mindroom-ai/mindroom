@@ -42,11 +42,22 @@ class ToolOutputReader:
     include_folded: bool
     _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
     _live: tuple[Message, ...] = field(default=(), init=False, repr=False, compare=False)
+    _direct_output_ids: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def remember_direct_output(self, message: Message) -> None:
+        """Record provenance without keeping the payload; a rewrite can retain its message ID."""
+        self._direct_output_ids[message.id] = id(message.content)
 
     @contextmanager
     def expose_live(self, messages: Iterable[Message]) -> Iterator[None]:
         """Expose the accepted request's direct results only while dispatching its batch."""
-        self._live = tuple(messages)
+        if self._direct_output_ids:
+            self._live = tuple(
+                message
+                for message in messages
+                if not (message.ephemeral or message.from_history)
+                and self._direct_output_ids.get(message.id) == id(message.content)
+            )
         try:
             yield
         finally:
@@ -60,6 +71,7 @@ class ToolOutputReader:
         """Drop the private buffer when the attempt ends, even if its CLI catalog stays alive."""
         self._live = ()
         self._run_local.clear()
+        self._direct_output_ids.clear()
 
     def remember_folded(self, messages: Iterable[Message]) -> None:
         """Keep just the original inline tool text from a committed fold of this run."""

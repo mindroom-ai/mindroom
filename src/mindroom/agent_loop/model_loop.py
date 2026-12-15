@@ -385,30 +385,18 @@ class _Progress:
     """What one loop accumulates across its iterations."""
 
     text_parts: list[str] = field(default_factory=list)
-    # Track provenance, not payloads: a rewrite can retain a message ID while replacing its text.
-    _direct_output_ids: dict[str, int] = field(default_factory=dict)
     paused: bool = False
     stopped: bool = False
 
-    def remember_direct_output(self, call: PlannedCall, result: Message) -> None:
-        if call.live_recall:
-            self._direct_output_ids[result.id] = id(result.content)
 
-    def delivered_outputs(self, request: ModelRequest, answer: Message, reset_scope: str | None) -> Iterator[Message]:
-        if not self._direct_output_ids:
-            return
-        messages = request.messages
-        # Fallback and encrypted replay recovery send the full history instead of the checkpoint.
-        if (native := request.native_compaction) is not None and not (
-            request.strip_encrypted_replay or answer.meta.encrypted_replay_reset or answer.meta.fallback_model
-        ):
-            messages = native_replay(messages, native.route, reset_scope=reset_scope).messages
-        yield from (
-            message
-            for message in messages
-            if not (message.ephemeral or message.from_history)
-            and self._direct_output_ids.get(message.id) == id(message.content)
-        )
+def _delivered_messages(request: ModelRequest, answer: Message, reset_scope: str | None) -> Iterator[Message]:
+    # Fallback and encrypted replay recovery send the full history instead of the checkpoint.
+    if (native := request.native_compaction) is not None and not (
+        request.strip_encrypted_replay or answer.meta.encrypted_replay_reset or answer.meta.fallback_model
+    ):
+        yield from native_replay(request.messages, native.route, reset_scope=reset_scope).messages
+    else:
+        yield from request.messages
 
 
 async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
@@ -877,11 +865,11 @@ async def _run_tool_batch(
     executed: list[Message] = []
     reader = state.run.tool_output_reader
     live = (
-        reader.expose_live(progress.delivered_outputs(request, message, reset_scope))
+        reader.expose_live(_delivered_messages(request, message, reset_scope))
         if reader is not None and planned
         else nullcontext()
     )
-    waves = _dispatch_waves(planned, state, hooks, executed, progress)
+    waves = _dispatch_waves(planned, state, hooks, executed)
     with live:
         async with closing_async_stream(waves):
             async for event in waves:
@@ -942,7 +930,6 @@ async def _dispatch_waves(
     state: LoopState,
     hooks: LoopHooks,
     executed: list[Message],
-    progress: _Progress,
 ) -> AsyncIterator[ToolProgress | ToolCompleted]:
     """Run waves serially, dispatching peers together and stopping at a wave that leaves a decision."""
     waves: dict[int, list[PlannedCall]] = {}
@@ -963,7 +950,6 @@ async def _dispatch_waves(
                         continue
                     call, result = item
                     executed.append(result)
-                    progress.remember_direct_output(call, result)
                     yield ToolCompleted(call.execution.call)
             if any(call.execution.is_paused for call in wave) or any(
                 id(req.tool_execution) not in native_gates and not req.is_resolved()
@@ -1055,9 +1041,7 @@ async def _answer_resumed(
                     if isinstance(item, ToolProgress):
                         yield item
                     else:
-                        call, result = item
-                        results.append(result)
-                        progress.remember_direct_output(call, result)
+                        results.append(item[1])
             yield ToolCompleted(execution.call)
             answered.append(execution)
         elif execution.confirmed is False:

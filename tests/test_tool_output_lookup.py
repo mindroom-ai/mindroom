@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from threading import current_thread
 from typing import TYPE_CHECKING
@@ -22,7 +23,6 @@ from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.request_messages import build_resume_request
 from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
@@ -658,7 +658,7 @@ async def test_live_lookup_follows_the_answering_replay(reset: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_lookup_does_not_adopt_paused_input() -> None:
+async def test_live_lookup_does_not_adopt_paused_input(tmp_path: Path, store: ConversationStore) -> None:
     """An approved call's newly dispatched result qualifies; pre-pause inline text does not."""
 
     def before_pause() -> str:
@@ -697,15 +697,25 @@ async def test_live_lookup_does_not_adopt_paused_input() -> None:
         arguments_digest=approval_arguments_digest(execution.tool_args),
         expires_at_ns=0,
     )
+    config, _paths = _make_config(tmp_path)
+    request, recovery_context = resume_inputs(
+        deepcopy(paused),
+        RunStorage(store, _seed(store, paused, marks={}), _SCOPE),
+        config.resolve_scope("test_agent").history_settings,
+        None,
+        user_id=None,
+        model_name="default",
+        history_scope=_SCOPE,
+    )
     _, finished = await collect(
         resume_agent(
             agent,
             paused,
-            build_resume_request(paused=paused.messages, summary=None, history=[]),
+            request,
             approved=[approval],
             denied={},
             external_results={},
-            context=lambda run_id: replace(ctx, run_id=run_id),
+            context=recovery_context,
             hooks=LoopHooks(),
             persist=None,
             request_template=EMPTY_REQUEST,
@@ -728,7 +738,8 @@ async def test_live_lookup_prefers_live_then_folds_and_refuses_ambiguous_call_id
     folded = _result("folded", "folded copper marker")
     reader.remember_folded([live, folded])
 
-    with reader.expose_live([live]):
+    reader.remember_direct_output(live)
+    with reader.expose_live([deepcopy(live)]):
         matches = await reader.search(re.compile("copper marker"), 0, None, 4)
         assert [message.id for message, _span in matches] == [live.id, folded.id, stored.id]
         assert (await reader("call-stored", None)).status == "ambiguous"

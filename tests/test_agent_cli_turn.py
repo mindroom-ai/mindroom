@@ -78,7 +78,7 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.tool_access import ToolKey
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy, pause_final_progress
 from tests.history_helpers import seed_folded_tool_output
@@ -1300,11 +1300,12 @@ async def test_write_failure_prevents_shell_and_inner_effects(
     ("failure", "limit", "text", "failed"),
     [
         (None, None, "work", False),
+        (None, None, ToolReceiptText("[Checked]\nStill running"), False),
         (RuntimeError("worker unavailable"), None, "worker unavailable", True),
         (TimeoutError(), None, "TimeoutError", True),
         (None, 0, "Tool call limit reached", True),
     ],
-    ids=["succeeded", "raised", "raised_without_text", "over_the_call_limit"],
+    ids=["succeeded", "rewritten_handoff", "raised", "raised_without_text", "over_the_call_limit"],
 )
 async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     tmp_path: Path,
@@ -1321,7 +1322,7 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     async def run_shell_command(args: str, tail: int = 100) -> str:
         if failure is not None:
             raise failure
-        return args
+        return text if isinstance(text, ToolReceiptText) else args
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)], max_tool_calls_per_turn=limit)
     catalog.store = create_agent_state_storage("helper", tmp_path)
@@ -1339,6 +1340,7 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
         assert (bash.tool_name, bash.result, bash.is_error) == ("bash", text, failed)
         [result] = [message for message in record.messages if message.role == "tool"]
         assert (result.content, result.tool_call_error) == (text, failed)
+        assert type(result.content) is type(text)
         await owner.checkpoint.persist("bash-0", refresh=True)
         assert catalog.store is not None
         saved = catalog.store.get_run("run")
