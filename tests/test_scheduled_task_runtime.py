@@ -704,6 +704,42 @@ async def test_restore_moves_pending_legacy_task_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_setup_does_not_upgrade_from_an_inherited_join(tmp_path: Path) -> None:
+    """A still-running child of failed setup restores native work, but must leave legacy authority alone."""
+    config, paths, ids = _config_and_ids(tmp_path)
+    room = _SharedRoom({ids["general"]: 100})
+    bot = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    runtime = _runtime(paths, config, {"general": bot})
+    workflow = _workflow(due=False)
+    await _save_task(runtime, bot.client, workflow)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, _LEGACY_ID, {"workflow": workflow.model_dump_json()}, ids["general"])
+    after_failure = asyncio.Event()
+
+    async def finish_join() -> int:
+        await after_failure.wait()
+        return await runtime.restore_room(bot, ROOM_ID)
+
+    joins: list[asyncio.Task[int]] = []
+
+    def fail_setup(group: asyncio.TaskGroup) -> None:
+        with runtime.defer_legacy_upgrades():
+            joins.append(group.create_task(finish_join()))
+            msg = "setup failed"
+            raise RuntimeError(msg)
+
+    try:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            with pytest.raises(RuntimeError, match="setup failed"):
+                fail_setup(group)
+            after_failure.set()
+        assert joins[0].result() == 1
+        assert set(runtime._runners) == {TASK_ID}
+        assert await runtime.restore_room(bot, ROOM_ID) == 1
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_legacy_recovery_with_stale_snapshots_publishes_and_starts_once(tmp_path: Path) -> None:
     """Two bots may nominate the same source before either sees the slot; only one writes and starts it."""
     config, paths, ids = _config_and_ids(tmp_path, "general", "helper")

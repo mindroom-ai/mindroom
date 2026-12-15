@@ -73,10 +73,13 @@ _nominate: ContextVar[Callable[[ScheduledTaskRuntime, AgentBot, nio.MatrixRoom],
 def defer_upgrades(runtime: ScheduledTaskRuntime) -> Iterator[None]:
     """Hand off only rooms known to have pending legacy state, once per setup pass."""
     pending: dict[str, tuple[bool, AgentBot]] | None = {}
+    completed = False
 
     def nominate(candidate_runtime: ScheduledTaskRuntime, bot: AgentBot, room: nio.MatrixRoom) -> bool:
-        if pending is None or candidate_runtime is not runtime or bot.client is None:
+        if candidate_runtime is not runtime or bot.client is None:
             return False
+        if pending is None:
+            return not completed  # An inherited join from failed setup cannot establish legacy authority.
         user_id = bot.client.user_id
         can_write = _joined(room, user_id) and room.power_levels.can_user_send_state(user_id, SCHEDULED_SLOT_EVENT_TYPE)
         existing = pending.get(room.room_id)
@@ -87,6 +90,7 @@ def defer_upgrades(runtime: ScheduledTaskRuntime) -> Iterator[None]:
     token = _nominate.set(nominate)
     try:
         yield
+        completed = True
     finally:
         rooms, pending = pending, None  # A child task can outlive its inherited scope.
         _nominate.reset(token)
