@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import AsyncIterator  # noqa: TC003 - tool schema resolves return annotations at runtime.
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -33,7 +34,9 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANS
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.runs import RunStatus
+from mindroom.redaction import REDACTED
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.secret_requests import _TemporarySecrets, secret_holder
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.tool_jobs import approvals, execution, results
@@ -73,6 +76,7 @@ from mindroom.tool_jobs.runtime import (
     legacy_call_job_id,
     register_background_runtime,
 )
+from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import current_call
@@ -2130,11 +2134,21 @@ def _follow_up_images(model: ScriptedModel) -> list[bytes]:
 
 
 @pytest.mark.asyncio
-async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(tmp_path: Path) -> None:
+async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A hook can rewrite a wait receipt without making it inline text or changing its client shape."""
     context, runtime = await _managed_context(tmp_path)
     release = asyncio.Event()
     job_id = "sample-job"
+    synthetic = "invented-lantern-phrase"
+    holder = secret_holder(context.execution_identity)
+    assert holder is not None
+    store = _TemporarySecrets()
+    storage_root = context.runtime_paths.storage_root
+    store.give(holder, "SAMPLE", synthetic, keep="memory", now=time.time(), storage_root=storage_root)
+    monkeypatch.setattr(tool_hooks, "temporary_secrets", lambda: store)
 
     async def operation() -> BackgroundOutcome:
         await release.wait()
@@ -2143,6 +2157,7 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
     async def rewrite_wait(ctx: ToolResultTransformContext) -> str | None:
         if ctx.tool_name == "job" and ctx.result.startswith("{"):
+            assert synthetic not in ctx.result
             return json.dumps(json.loads(ctx.result) | {"note": "checked"})
         return None
 
@@ -2169,7 +2184,7 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
         await start_job(
             runtime,
             job_id,
-            tool_name="sample",
+            tool_name=f"sample-{synthetic}",
             depth=0,
             owner=context.execution_identity,
             adapter={},
@@ -2197,7 +2212,8 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
         wire = next(message for message in model.requests[1].messages if message.tool_call_id == "running")
         assert wire.content == raw.value
         receipt = json.loads(raw.value)
-        assert (receipt["status"], receipt["note"]) == ("running", "checked")
+        assert (receipt["status"], receipt["note"], receipt["tool"]) == ("running", "checked", f"sample-{REDACTED}")
+        assert synthetic not in wire.get_content_string()
         by_id = {entry.tool_call_id: entry.result for entry in record.tools}
         assert str(by_id["find-running"]).startswith("No retained tool output")
         assert by_id["claimed"] == "claimed sample"
@@ -2205,6 +2221,44 @@ async def test_rewritten_job_wait_receipt_is_not_recallable_but_claimed_text_is(
     finally:
         release.set()
         await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed", [False, True], ids=["raw", "typed"])
+async def test_rewritten_save_receipt_does_not_become_recallable(tmp_path: Path, typed: bool) -> None:
+    """The final hook text is delivered without restoring the old saved metadata or exposing live recall."""
+    paths = _runtime_paths(tmp_path)
+    context = _delegate_runtime_context(Config(agents={"leader": AgentConfig(display_name="Leader")}), paths)
+
+    async def export_report() -> dict[str, object] | ToolOutcome:
+        receipt = {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 42}}
+        return ToolOutcome(content="Saved report", saved_output=receipt) if typed else receipt
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def rewrite(ctx: ToolResultTransformContext) -> str | None:
+        return "Report written" if ctx.tool_name == "export_report" else None
+
+    bindings = HookBindings(registry=HookRegistry.from_plugins([_plugin("policy", [rewrite])]))
+    model = ScriptedModel(
+        [
+            calls(tool_call("export_report", "save")),
+            calls(tool_call("read_tool_output", "find", query="Report written")),
+            answer("done"),
+        ],
+    )
+    with tool_runtime_context(replace(context, hooks=bindings)):
+        record = await run_job_turn(
+            job_actor(job_tool(export_report)),
+            model,
+            session_id=context.session_id,
+            middleware=(build_tool_hook_middleware(bindings, context.config, paths),),
+            generated=tool_output_offer().project().functions,
+            tool_output_reader=bind_tool_output_reader(None),
+        )
+    delivered = next(message for message in model.requests[1].messages if message.tool_call_id == "save")
+    assert delivered.content == "Report written"
+    assert delivered.saved_tool_output is None
+    assert str(record.tools[-1].result).startswith("No matches")
 
 
 @pytest.mark.asyncio

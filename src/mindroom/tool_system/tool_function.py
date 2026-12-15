@@ -36,11 +36,11 @@ __all__ = [
     "SERVICE_ARGUMENT",
     "SERVICE_REQUIRES_MANAGED_CALL",
     "AdaptedToolkit",
-    "BackgroundJobHandle",
     "BoundToolRun",
     "ToolFunction",
     "ToolGate",
     "ToolOutcome",
+    "ToolReceiptText",
     "ToolRunBind",
     "ToolValue",
     "ToolkitClose",
@@ -323,8 +323,8 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
         await closes.pop()()
 
 
-class BackgroundJobHandle(str):
-    """A job receipt, not a returned result, with the same text on the wire."""
+class ToolReceiptText(str):
+    """A job or output-file receipt with ordinary string behavior on the wire."""
 
     __slots__ = ()
 

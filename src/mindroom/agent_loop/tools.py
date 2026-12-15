@@ -27,8 +27,8 @@ from mindroom.tool_system.tool_access import InvalidToolArgumentsError, validate
 from mindroom.tool_system.tool_function import (
     SERVICE_ARGUMENT,
     SERVICE_REQUIRES_MANAGED_CALL,
-    BackgroundJobHandle,
     ToolOutcome,
+    ToolReceiptText,
     check_turn_restrictions,
     read_service,
     turn_restrictions_refusal,
@@ -546,7 +546,7 @@ async def _run_call(
         call.live_recall = (
             not outcome.is_error
             and outcome.saved_output is None
-            and not isinstance(outcome.content, BackgroundJobHandle)
+            and not isinstance(outcome.content, ToolReceiptText)
             and not any(outcome.media())
         )
     emit((call, call.answer))
