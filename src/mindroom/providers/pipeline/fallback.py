@@ -95,6 +95,13 @@ def _primary_request(request: ModelRequest) -> ModelRequest:
 
 def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
     """Return ``request`` without the state only the first model's route can replay."""
+    # A lazy fallback may require strict continuation. Durable peer input still follows the normal fit rules.
+    if (
+        request.optional_tail_id is not None
+        and not request.requires_optional_tail
+        and any(message.id == request.optional_tail_id and message.ephemeral for message in reversed(request.messages))
+    ):
+        request = request.without_optional_tail()
     return replace(
         request,
         native_compaction=None,
