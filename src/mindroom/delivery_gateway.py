@@ -272,7 +272,7 @@ def _stream_answer(
         # A bare candidate is the raw team no-report decision, not a heading or a stream edit.
         return candidate, bool(prose) and not content_keys.is_standalone_no_reply(candidate)
     if not prose:
-        return candidate or text, streamed and not candidate
+        return candidate or text, has_base and not candidate
     return text, not content_keys.is_no_reply_prefix(prose)
 
 

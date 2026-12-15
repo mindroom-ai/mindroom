@@ -1768,6 +1768,54 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation( 
     assert not await turn.pending()
 
 
+@pytest.mark.parametrize("veto", [False, True], ids=["keep", "veto"])
+async def test_visible_automation_runs_before_response_for_a_tool_only_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    veto: bool,
+) -> None:
+    """Tool progress is not prior answer text: a before-response veto can still retire the reply."""
+    running, release = asyncio.Event(), asyncio.Event()
+    check = calls(tool_call("calculate", "check", action="multiply", a=6, b=7))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["calculator"],
+        scripts={"default": [check, [_blocks(running, release), *answer("")]]},
+    )
+    turn.hooks.suppress = veto
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    response = asyncio.create_task(turn.runner.generate_response(request))
+    marker = "🔧 `calculate` [1]"
+    try:
+        await asyncio.wait_for(running.wait(), timeout=10)
+        await _wait_shown(turn, marker)
+        prior = await turn.reply()
+        assert prior.event_id is not None
+        assert prior.stop_button_event_id is not None
+    finally:
+        release.set()
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+
+    if veto:
+        assert turn.hooks.names == ["before", "cancelled"]
+        assert turn.hooks.payload("before")["text"] == marker
+        assert "completed" not in turn.homeserver.statuses
+    else:
+        assert turn.homeserver.bodies[-1] == marker
+    reply = await turn.reply()
+    assert reply.state is (rl.ReplyState.GONE if veto else rl.ReplyState.COMPLETED)
+    assert (reply.event_id, reply.stop_button_event_id) == (None if veto else prior.event_id, None)
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert prior.stop_button_event_id in redacted
+    assert (prior.event_id in redacted) is veto
+    assert len(turn.models["default"].requests) == 2  # Tool request and post-tool answer, with no empty retry.
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+
+
 async def test_visible_automation_runs_before_response_for_a_withheld_prefix(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3096,11 +3144,20 @@ async def test_a_visible_team_keeps_only_real_findings_around_tools(
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("report", ["Disk full.", "NO_REPLY is not appropriate here: disk full.", "NO_REPLY"])
+@pytest.mark.parametrize(
+    ("report", "visible"),
+    [
+        pytest.param("Disk full.", True, id="finding"),
+        pytest.param("NO_REPLY is not appropriate here: disk full.", True, id="literal-prefix"),
+        pytest.param("NO_REPLY", True, id="mixed-marker"),
+        pytest.param("Disk full.", False, id="quiet-finding"),
+    ],
+)
 async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     report: str,
+    visible: bool,
 ) -> None:
     """A prefix hidden at a pause is still part of the answer if approval leads to a report."""
     turn = await _turn(
@@ -3112,7 +3169,7 @@ async def test_visible_automation_approval_preserves_a_withheld_prefix_in_a_repo
         scripts={"default": [calls(tool_call("echo", "first", text="sample"), content="No"), answer(report)]},
     )
 
-    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=True))
+    await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target()), visible=visible))
 
     assert turn.hooks.payload("before")["text"].split() == ["No", *report.split()]
     assert "No" not in turn.homeserver.bodies[:-1]
