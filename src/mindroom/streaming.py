@@ -592,33 +592,38 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
+        # Team snapshots already hold prefixes in each member's and the leader's text.
         return project_answer(
             span,
-            hold_no_reply="prefix" if self.hold_no_reply and self._failed_reply is None else None,
+            hold_no_reply="prefix"
+            if self.hold_no_reply and not self.replaces_text and self._failed_reply is None
+            else None,
         )
 
     def _terminal_answer(self, span: Segment) -> TerminalStreamAnswer | None:
         """Use the projection before formatting: an unfinished interactive block still streams its transform."""
         candidate = self._presentation.final_candidate
         has_base = bool(self.base_presentation.segments)
+        visible_check = self.hold_no_reply and self._failed_reply is None
+        hold_prefix = visible_check and not self.replaces_text
+        _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply="prefix" if hold_prefix else None)
         if isinstance(candidate, StructuredStreamChunk):
             if self._failed_reply is None:
                 # A settled team document owns the candidate; the live document decides the hook scope.
-                _, kind = project_reply_text(span.text, span.tool_trace)
                 scope = "streamed" if kind == "answer" and not is_standalone_no_reply(candidate.content) else "whole"
                 return TerminalStreamAnswer(candidate.content, scope)
             candidate = candidate.content
-        text = span.text if span.text.strip() else candidate
-        if not self.hold_no_reply or self._failed_reply is not None:
+        text = span.text or candidate
+        if has_base and visible_check and kind == "progress" and not candidate:
+            # On replay, the durable display distinguishes earlier findings from tools and restart notes.
+            return TerminalStreamAnswer(text, "retained")
+        if not hold_prefix:
             if has_base:
                 return TerminalStreamAnswer(text, "streamed")
-            return TerminalStreamAnswer(candidate) if not span.text.strip() and candidate is not None else None
-        _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply="prefix")
+            return TerminalStreamAnswer(candidate) if not span.text and candidate is not None else None
         if kind == "answer":
             return None  # The unheld span already owns the terminal answer.
-        if kind == "held":
-            return TerminalStreamAnswer(text)
-        return TerminalStreamAnswer(candidate or text, "retained" if has_base and not candidate else "whole")
+        return TerminalStreamAnswer(text if kind == "held" else candidate or text)
 
     def _visible_trace(self, presentation: Presentation) -> tuple[ToolTraceEntry, ...]:
         if not self.show_tool_calls:

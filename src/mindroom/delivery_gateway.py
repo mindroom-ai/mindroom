@@ -2763,7 +2763,7 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply=request.identity.silent_schedule is not None and request.identity.response_kind != "team",
+            hold_no_reply=request.identity.silent_schedule is not None,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.

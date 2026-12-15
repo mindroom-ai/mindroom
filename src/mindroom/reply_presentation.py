@@ -342,7 +342,7 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
             work.append(segment)
             continue
         text = segment.text.rstrip()
-        if text == possibly_shown.placeholder or not any(char.isalnum() for char in text):
+        if text == possibly_shown.placeholder:
             text = ""
         if text or segment.tool_trace:
             work.append(_cut_short(replace(segment, text=text)))

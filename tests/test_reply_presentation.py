@@ -187,6 +187,13 @@ def test_restart_of_a_placeholder_replaces_it() -> None:
     assert after_restart(Presentation(segments=(_answer(AGENT_PLACEHOLDER),))).segments == ()
 
 
+def test_restart_retains_an_emoji_only_finding() -> None:
+    """A shown finding survives the checkpoint even when it contains no letters or digits."""
+    shown = Presentation(segments=(project_answer(_answer("✅")),))
+    recovered = after_restart(decode_presentation(encode_presentation(shown)))
+    assert render_body(recovered)[0] == f"✅\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}"
+
+
 def test_approval_wait_note_shows_only_without_an_answer() -> None:
     """A paused reply keeps its answer visible; the wait text replaces only the placeholder."""
     wait = note_segment(NoteKind.APPROVAL_WAIT, "Waiting for approval: `shell`")

@@ -2195,6 +2195,50 @@ async def test_a_visible_team_wake_applies_whole_answer_hooks_to_a_held_prefix(
         assert turn.homeserver.bodies[-1] == expected
 
 
+@pytest.mark.parametrize("earlier", [None, "Earlier finding."], ids=["progress", "finding"])
+async def test_a_visible_team_replay_ending_at_the_model_limit_uses_the_display_hook_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    earlier: str | None,
+) -> None:
+    """Only committed findings, not the presence of a restart note and tools, require the streamed transform."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={
+            "default": [
+                calls(tool_call("delegate_task_to_members", "first", task="Check"), content=earlier),
+                [_blocks(running)],
+            ],
+            "writer-model": [answer("NO_REPLY")],
+            "checker-model": [answer("NO_REPLY")],
+        },
+    )
+    turn.bot.config.defaults.max_model_calls_per_turn = 2
+    request = _auditable_schedule(_plain_request(_target()), visible=True)
+    response = asyncio.create_task(_team_reply(turn, request))
+    try:
+        await asyncio.wait_for(running.wait(), timeout=10)
+        await _wait_shown(turn, earlier or "🔧 `delegate_task_to_members` [1]")
+    finally:
+        request_task_cancel(response, process_shutdown=True)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(response, timeout=10)
+    parent = (await turn.reply()).event_id
+    assert parent is not None
+    await _restart_reply_runtime(turn)
+
+    assert await _team_reply(turn, request) == Owned()
+
+    assert turn.hooks.names == ["transform" if earlier else "before", "after"]
+    assert (await turn.reply()).event_id == parent
+    body = turn.homeserver.bodies[-1]
+    assert (earlier or "Stopped after reaching the model-call limit.") in body
+    assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == 1
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])
 async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
@@ -3776,21 +3820,28 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
 ) -> None:
     """The plugin sees the combined body; its output is frozen without rewriting the replay segments."""
     running = asyncio.Event()
+    earlier = "Earlier work.\n\n🔧 `example` [1]"
     final_only = [TurnCompleted(message=Message(role="assistant", content="New answer."), stop_reason="end")]
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Earlier work.", running), final_only]},
+        scripts={"default": [_streams_then_blocks(earlier, running), final_only]},
     )
-    await _shut_down_after_showing(turn, running, "Earlier work.")
+    await _shut_down_after_showing(turn, running, earlier)
     await _restart_reply_runtime(turn)
     turn.hooks.transform_suffix = " (checked)"
 
     assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
 
+    [_, replay] = turn.models["default"].requests
+    assert any(
+        earlier in text
+        for message in replay.messages
+        if '<item key="interrupted_attempt"' in (text := message.get_content_string())
+    )
     reply = await turn.reply()
-    segments = [("answer", "Earlier work."), ("note", _RESTART_INTERRUPTED_RESPONSE_NOTE), ("answer", "New answer.")]
+    segments = [("answer", earlier), ("note", _RESTART_INTERRUPTED_RESPONSE_NOTE), ("answer", "New answer.")]
     assert [(segment.kind, segment.text) for segment in (await turn.presentation()).segments] == segments
     combined = "\n\n".join(text for _, text in segments)
     assert turn.hooks.names == ["transform", "after"]

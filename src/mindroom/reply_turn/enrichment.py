@@ -20,7 +20,7 @@ from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.teams.presentation import strip_team_display
-from mindroom.tool_system.events import strip_visible_tool_markers
+from mindroom.tool_system.events import strip_matching_visible_tool_markers
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
@@ -351,12 +351,9 @@ def interrupted_attempt_model_prompt(
     """
     completed_tools, interrupted_tools = _split_recorded_calls(recorded)
     if stopped_work:
+        prose = (strip_matching_visible_tool_markers(segment.text, segment.tool_trace) for segment in stopped_work)
         attempt = render_stopped_attempt(
-            partial_text="\n\n".join(
-                text
-                for segment in stopped_work
-                if (text := strip_team_display(strip_visible_tool_markers(segment.text).strip()))
-            ),
+            partial_text="\n\n".join(text for part in prose if (text := strip_team_display(part.strip()))),
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
         )
