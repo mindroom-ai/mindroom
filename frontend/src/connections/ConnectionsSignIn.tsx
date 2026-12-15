@@ -10,8 +10,9 @@ const OPENID_MESSAGE = "mindroom:connections-openid";
 const ANSWER_TIMEOUT_MS = 5000;
 const SENT_TO_CHAT = "mindroom-connections-sent-to-chat";
 const OPEN_FROM_CHAT =
-  "Open Connections from MindRoom Chat (Settings, General) to sign in.";
-const SIGN_IN_TO_CHAT = "Sign in to MindRoom Chat to use Connections.";
+  "Sign in to MindRoom Chat in your browser, then go to Settings → Agents & servers → Open Connections.";
+const SIGN_IN_TO_CHAT =
+  "Sign in to MindRoom Chat in your browser to use Connections.";
 const NOT_AVAILABLE = "Connections are not available for this account.";
 const REJECTED = "MindRoom did not accept the sign-in from MindRoom Chat.";
 const RELOAD = "Could not sign in. Reload this page to try again.";
