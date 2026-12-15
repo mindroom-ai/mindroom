@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.cancellation import task_is_process_shutdown
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.constants import subprocess_path_with_prepends
@@ -81,12 +81,7 @@ from mindroom.tool_system.worker_routing import (
     durable_conversation_scope,
     serialize_tool_execution_identity,
 )
-from mindroom.workers.backend import (
-    RetiringWorkerBackend,
-    WorkerAllocationUncertainError,
-    WorkerBackendError,
-    worker_readiness_cancellation,
-)
+from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import ScriptResourceProfileName, ScriptResourceProfiles, WorkerHandle, WorkerSpec
@@ -265,6 +260,11 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _launch_cleanup_handed_off(run: ScriptRunRecord) -> bool:
+    """Only script-check launches are explicitly handed from the poller to script runtime shutdown."""
+    return run.run_kind == "script_check" and current_task_is_process_shutdown()
+
+
 @dataclass(slots=True)
 class ScriptRunManager:
     """Own durable script intent while existing supervisors own process signals."""
@@ -310,10 +310,6 @@ class ScriptRunManager:
             if self._launches_in_progress == 0:
                 self._launches_drained.set()
         await self._launches_drained.wait()
-
-    def _launch_cleanup_handed_off(self, run: ScriptRunRecord, launch: asyncio.Task[object] | None) -> bool:
-        """Script runtime shutdown owns admitted launches once fenced, or when their workflow or tick hands them off."""
-        return self._launch_admission_closed or (run.run_kind != "script" and task_is_process_shutdown(launch))
 
     async def begin_startup_reconciliation(self) -> None:
         """Acquire a launch fence and drain admitted launches, undoing acquisition on failure."""
@@ -598,20 +594,11 @@ class ScriptRunManager:
             except _AmbiguousLaunchError as exc:
                 raise exc.cause from None
             except BaseException as exc:
-                handed_off = self._launch_cleanup_handed_off(run, asyncio.current_task())
-                ambiguous = isinstance(exc, WorkerAllocationUncertainError) or isinstance(
-                    exc.__cause__,
-                    WorkerAllocationUncertainError,
-                )
-                if handed_off or ambiguous:
-                    # Keep the durable worker key until reconciliation has checked the allocation and cleaned it up.
+                if _launch_cleanup_handed_off(run):
+                    # Keep the run nonterminal until bounded runtime reconciliation confirms exit and cleanup.
                     with suppress(ScriptRunNotFoundError):
                         await run_coroutine_until_complete(
-                            asyncio.to_thread(
-                                self.request_revocation,
-                                run.run_id,
-                                reason=RUNTIME_SHUTDOWN if handed_off else AMBIGUOUS_LAUNCH,
-                            ),
+                            asyncio.to_thread(self.request_revocation, run.run_id, reason=RUNTIME_SHUTDOWN),
                         )
                 else:
                     await run_coroutine_until_complete(self._finalize_failed_launch(run, exc))
@@ -849,15 +836,7 @@ class ScriptRunManager:
         if backend is None:
             msg = "Background script worker backend is unavailable."
             raise ScriptRunManagerError(msg)
-        # Backends can stop waiting for non-allocating probes; still join worker creation before handing off the key.
-        launch = asyncio.current_task()
-        with worker_readiness_cancellation(
-            is_process_shutdown=lambda: self._launch_cleanup_handed_off(run, launch),
-        ) as stop_readiness:
-            worker = await run_coroutine_until_complete(
-                asyncio.to_thread(backend.ensure_worker, worker_spec),
-                on_cancelled=stop_readiness,
-            )
+        worker = await asyncio.to_thread(backend.ensure_worker, worker_spec)
         await asyncio.to_thread(
             self.store.transition_run,
             run.run_id,
@@ -897,7 +876,7 @@ class ScriptRunManager:
                 config_snapshot=config_snapshot,
             )
         except BaseException as exc:
-            if self._launch_cleanup_handed_off(run, launch):
+            if _launch_cleanup_handed_off(run):
                 raise
             await self._preserve_ambiguous_launch(run.run_id)
             raise _AmbiguousLaunchError(exc) from exc
@@ -916,7 +895,7 @@ class ScriptRunManager:
                 state=ScriptRunState.RUNNING,
             )
         except asyncio.CancelledError as exc:
-            if self._launch_cleanup_handed_off(run, asyncio.current_task()):
+            if _launch_cleanup_handed_off(run):
                 raise
             with suppress(_AmbiguousLaunchError):
                 await run_coroutine_until_complete(self._resolve_ambiguous_launch_failure(run, exc))
@@ -926,7 +905,7 @@ class ScriptRunManager:
             return await self._resolve_ambiguous_launch_failure(run, exc)
 
     async def _resolve_ambiguous_launch_failure(self, run: ScriptRunRecord, failure: BaseException) -> ScriptRunRecord:
-        if self._launch_cleanup_handed_off(run, asyncio.current_task()):
+        if _launch_cleanup_handed_off(run):
             raise failure
         run_id = run.run_id
         durable: ScriptRunRecord | None = None

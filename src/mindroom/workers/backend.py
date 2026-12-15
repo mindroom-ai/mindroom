@@ -3,36 +3,23 @@
 from __future__ import annotations
 
 import math
-from concurrent.futures import Future, wait
-from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
-from dataclasses import dataclass, field
-from threading import Event, Thread
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mindroom.workers.models import WorkerMaintenanceResult
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
 __all__ = [
-    "DeadlineWorkerShutdown",
     "RetiringWorkerBackend",
-    "WorkerAllocationUncertainError",
     "WorkerBackend",
     "WorkerBackendDefaults",
     "WorkerBackendError",
-    "WorkerReadinessCancelledError",
     "WorkerStartTimeoutError",
-    "check_worker_readiness_cancelled",
     "effective_idle_status",
     "filter_and_sort_worker_handles",
     "maintain_workers",
     "mirrored_credential_services",
-    "run_cancellable_worker_probe",
-    "worker_readiness_cancellation",
     "worker_startup_timeout_seconds",
 ]
 
@@ -43,73 +30,6 @@ class WorkerBackendError(RuntimeError):
 
 class WorkerStartTimeoutError(WorkerBackendError):
     """Raised when a starting worker does not become ready within its backend's ready timeout."""
-
-
-class WorkerAllocationUncertainError(WorkerBackendError):
-    """The backend lost the allocation response; the worker key still needs reconciliation."""
-
-
-class WorkerReadinessCancelledError(WorkerBackendError):
-    """A launch owner cancelled readiness and still owns retirement of the allocated worker."""
-
-
-@dataclass(frozen=True, slots=True)
-class _ReadinessCancellation:
-    is_process_shutdown: Callable[[], bool]
-    stop: Event = field(default_factory=Event)
-
-
-_readiness_cancel: ContextVar[_ReadinessCancellation | None] = ContextVar("worker_readiness_cancel", default=None)
-
-
-@contextmanager
-def worker_readiness_cancellation(
-    *,
-    is_process_shutdown: Callable[[], bool] = lambda: False,
-) -> Iterator[Callable[[], None]]:
-    """Yield a cancellation signal for readiness polling in this launch's worker thread."""
-    cancellation = _ReadinessCancellation(is_process_shutdown)
-    token = _readiness_cancel.set(cancellation)
-    try:
-        yield cancellation.stop.set
-    finally:
-        _readiness_cancel.reset(token)
-
-
-def check_worker_readiness_cancelled() -> None:
-    """Stop retrying worker readiness without retiring resources the caller owns."""
-    cancellation = _readiness_cancel.get()
-    if cancellation is not None and (cancellation.stop.is_set() or cancellation.is_process_shutdown()):
-        msg = "Worker readiness was cancelled."
-        raise WorkerReadinessCancelledError(msg)
-
-
-def run_cancellable_worker_probe[Result](probe: Callable[[], Result]) -> Result:
-    """Wait for a read or image-cache operation, or stop waiting on process shutdown without aborting the request.
-
-    Only use this for operations that cannot allocate a worker. The daemon thread may finish after the worker key's
-    lock is released, and must not hold up the interpreter's executor shutdown if the SDK never returns.
-    """
-    if (cancellation := _readiness_cancel.get()) is None:
-        return probe()
-    check_worker_readiness_cancelled()
-    result: Future[Result] = Future()
-
-    def run_probe() -> None:
-        try:
-            value = probe()
-        except BaseException as exc:
-            result.set_exception(exc)
-        else:
-            result.set_result(value)
-
-    Thread(target=copy_context().run, args=(run_probe,), name="worker-readiness-probe", daemon=True).start()
-    while not wait((result,), timeout=0.1).done:
-        # Ordinary cancellations still join outstanding requests so retries cannot accumulate detached threads.
-        if cancellation.is_process_shutdown():
-            check_worker_readiness_cancelled()
-    check_worker_readiness_cancelled()
-    return result.result()
 
 
 def mirrored_credential_services(spec: WorkerSpec, launch: WorkerLaunchConfig) -> frozenset[str]:
@@ -150,14 +70,6 @@ class WorkerBackendDefaults(Protocol):
     def named_worker_keys(self) -> frozenset[str]:
         """List existing named workers, running or stopped, that are not being removed."""
         return frozenset()
-
-
-@runtime_checkable
-class DeadlineWorkerShutdown(Protocol):
-    """A worker backend that tears down remote resources within a shared deadline."""
-
-    def shutdown_before(self, deadline: float) -> None:
-        """Tear down remote resources before a monotonic deadline."""
 
 
 @runtime_checkable

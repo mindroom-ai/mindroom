@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, Never, cast
 
 from mindroom.config.worker_projection import worker_config_data
 from mindroom.tool_system.placement import sandbox_proxy_config
-from mindroom.workers.backend import DeadlineWorkerShutdown, WorkerBackendError
+from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker import configure_docker_worker_backend
 from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
@@ -336,13 +336,10 @@ def _configure_static_runner(*, proxy_url: str | None, proxy_token: str | None) 
     )
 
 
-def _shutdown_worker_manager_now(manager: WorkerBackend, *, deadline: float | None = None) -> str | None:
+def _shutdown_worker_manager_now(manager: WorkerBackend) -> str | None:
     """Shut down one manager, returning its failure message."""
     try:
-        if deadline is not None and isinstance(manager, DeadlineWorkerShutdown):
-            manager.shutdown_before(deadline)
-        else:
-            manager.shutdown()
+        manager.shutdown()
     except WorkerBackendError as exc:
         return str(exc)
     return None
@@ -531,8 +528,6 @@ def shutdown_primary_worker_manager(
     global _PRIMARY_WORKER_MANAGER_EPOCH
 
     deadline = time.monotonic() + max(timeout_seconds, 0.0)
-    # A zero lease wait (used by reset) still gives unleased managers one bounded teardown window.
-    teardown_deadline = deadline if timeout_seconds > 0 else deadline + _DEFAULT_PRIMARY_WORKER_SHUTDOWN_TIMEOUT_SECONDS
     failures: list[str] = []
 
     with _PRIMARY_WORKER_MANAGER_CONDITION:
@@ -567,7 +562,7 @@ def shutdown_primary_worker_manager(
         failures.extend(
             failure
             for manager in managers_to_shutdown
-            if (failure := _shutdown_worker_manager_now(manager, deadline=teardown_deadline)) is not None
+            if (failure := _shutdown_worker_manager_now(manager)) is not None
         )
 
     if failures:

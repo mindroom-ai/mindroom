@@ -52,7 +52,6 @@ from mindroom.script_runs.reasons import (
     WORKFLOW_AUTO_RESUME_REASONS,
     WORKFLOW_TOOL_REMOVED,
 )
-from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_jobs import runtime as job_runtime_module
 from mindroom.tool_jobs.consumption import consume_tool_job
@@ -73,8 +72,6 @@ from tests.access_schema_support import with_responder_access
 from tests.journal_helpers import sqlite_plan_database
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.postgres import postgres_schema_target
-from tests.support.turn_inputs import bound_worker_launch_config
-from tests.test_docker_worker_backend import _backend as _docker_backend
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import (
     NodeFailed,
@@ -99,7 +96,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.limits import WorkflowLimits
     from mindroom.workflow_runs.models import WorkflowRun
-    from tests.test_docker_worker_backend import _FakeImage
 
 _A = tool_args("counter", "append", line="a")
 _B = tool_args("counter", "append", line="b")
@@ -683,76 +679,6 @@ def test_automatic_resume_follows_infrastructure_interruptions_only() -> None:
     assert PLUGIN_TOOLS_CHANGED in WORKFLOW_AUTO_RESUME_REASONS
     assert {RUNTIME_RESTARTED, RUNTIME_SHUTDOWN, MAX_RUNTIME_EXCEEDED} <= WORKFLOW_AUTO_RESUME_REASONS
     assert WORKFLOW_TOOL_REMOVED not in WORKFLOW_AUTO_RESUME_REASONS
-
-
-@pytest.mark.asyncio
-async def test_workflow_shutdown_does_not_wait_for_a_cold_docker_image_pull(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Leave a reserved workflow for the next primary while a cache-only Docker pull is still outstanding."""
-    with (
-        workflow_stack(tmp_path, extra_tools=("workflow",), process_env={"MINDROOM_WORKER_BACKEND": "docker"}) as stack,
-        bound_worker_launch_config(stack.context.config),
-    ):
-        backend, docker, _ = _docker_backend(
-            monkeypatch,
-            tmp_path / "docker",
-            storage_root=stack.script_store.storage_root,
-        )
-        backend.cleanup_locator = "docker:test"
-        docker.images.by_name.pop(backend.config.image)
-        docker.images.pull_image_id = "sha256:cold"
-        pull = docker.images.pull
-        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-
-        def blocked_pull(image: str) -> _FakeImage:
-            entered.set()
-            release.wait()
-            try:
-                return pull(image)
-            finally:
-                finished.set()
-
-        monkeypatch.setattr(docker.images, "pull", blocked_pull)
-        manager = manager_module.ScriptRunManager(
-            store=stack.script_store,
-            broker=stack.broker,
-            worker_client=ScriptWorkerClient(),
-            worker_backend=backend,
-            gateway_url="http://gateway.test/api/script-gateway",
-        )
-        engine = stack.engine
-        engine.scripts = manager
-        run = stack.reserve(SCRIPT)
-        launching = asyncio.create_task(engine.launch(run.run_id, stack.context))
-        closing: asyncio.Task[None] | None = None
-        try:
-            assert await asyncio.to_thread(entered.wait, 5.0), stack.store.get_run(run.run_id).error
-            closing = asyncio.create_task(engine.close())
-            await asyncio.wait_for(asyncio.shield(closing), timeout=2.0)
-            saved = await launching
-            assert (saved.state, saved.attempt, saved.script_run_id) == (WorkflowRunState.STARTING, 0, None)
-            [pending] = manager.store.list_runs(include_finished=False)
-            assert pending.cancellation_reason == RUNTIME_SHUTDOWN
-            assert pending.worker_id is None
-
-            await manager.begin_shutdown()
-            await manager.reconcile_durable(run_id=pending.run_id)
-            await stack.restart()
-            assert await stack.recover() == [run.run_id]
-            resumed = stack.store.get_run(run.run_id)
-            assert (resumed.state, resumed.attempt) == (WorkflowRunState.RUNNING, 1)
-            assert not finished.is_set()
-        finally:
-            release.set()
-            if closing is not None:
-                await asyncio.gather(closing, return_exceptions=True)
-            await asyncio.gather(launching, return_exceptions=True)
-            await stack.engine.close()
-
-        assert await asyncio.to_thread(finished.wait, SETTLE_TIMEOUT_SECONDS)
-        assert not docker.containers.created_containers
 
 
 @pytest.mark.asyncio

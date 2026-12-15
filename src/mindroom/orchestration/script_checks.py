@@ -94,7 +94,8 @@ def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         run_id = task.get_name().removeprefix("script_check_launch_")
-        logger.warning("script_check detached launch failed", run_id=run_id, exc_info=exc)
+        log = logger.debug if isinstance(exc, (ScriptRunManagerError, ScriptRunStoreError)) else logger.warning
+        log("script_check detached launch failed", run_id=run_id, exc_info=exc)
 
 
 async def _retire_and_prune(

@@ -1608,9 +1608,12 @@ async def test_process_shutdown_interrupts_script_check_launch_post(tmp_path: Pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drain_cleanup", [True, False], ids=["standalone", "process-shutdown"])
+@pytest.mark.parametrize(("error_type", "level"), [(ScriptRunManagerError, "debug"), (RuntimeError, "warning")])
 async def test_script_check_detached_launch_exception_is_retrieved(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
+    level: str,
     *,
     drain_cleanup: bool,
 ) -> None:
@@ -1625,7 +1628,7 @@ async def test_script_check_detached_launch_exception_is_retrieved(
             with contextlib.suppress(asyncio.CancelledError):
                 await release.wait()
         msg = "Late worker launch failure"
-        raise ScriptRunManagerError(msg)
+        raise error_type(msg)
 
     monkeypatch.setattr(sc_mod, "_LAUNCH_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(sc_mod, "_CLEANUP_TASK_TIMEOUT_SECONDS", 0.01)
@@ -1650,7 +1653,7 @@ async def test_script_check_detached_launch_exception_is_retrieved(
             gc.collect()
             assert reported == []
             assert any(
-                log["event"] == "script_check detached launch failed" and log["log_level"] == "warning" for log in logs
+                log["event"] == "script_check detached launch failed" and log["log_level"] == level for log in logs
             )
         finally:
             loop.set_exception_handler(previous_handler)

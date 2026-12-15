@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, cast
@@ -43,15 +42,11 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
 )
 from mindroom.workers.backend import (
-    WorkerAllocationUncertainError,
     WorkerBackendDefaults,
     WorkerBackendError,
-    WorkerReadinessCancelledError,
     WorkerStartTimeoutError,
-    check_worker_readiness_cancelled,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
-    run_cancellable_worker_probe,
 )
 from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
@@ -129,7 +124,7 @@ from mindroom.workers.worker_retirement import open_worker_state_root
 
 if TYPE_CHECKING:
     import ssl
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.workers.backends._dedicated_worker_common import ScopedWorkspaceMount, SharedDirectoryMount
     from mindroom.workers.models import (
@@ -160,7 +155,7 @@ if TYPE_CHECKING:
 
         def list(self, **kwargs: object) -> Sequence[_DockerContainer]: ...
 
-        def create(self, image: str, **kwargs: object) -> _DockerContainer: ...
+        def run(self, image: str, **kwargs: object) -> _DockerContainer: ...
 
     class _DockerImage(Protocol):
         id: str
@@ -197,8 +192,6 @@ if TYPE_CHECKING:
         networks: _DockerNetworksApi
         api: _DockerApiClient
 
-        def close(self) -> None: ...
-
     class _DockerErrors(Protocol):
         DockerException: type[Exception]
         NotFound: type[Exception]
@@ -207,8 +200,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _READY_POLL_INTERVAL_SECONDS = 1.0
-_DOCKER_REQUEST_TIMEOUT_SECONDS = 3.0
-_DOCKER_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _READY_WORKER_REVALIDATE_SECONDS = 300.0
 _CONTAINER_LOG_EXCERPT_MAX_CHARS = 4096
 _REAL_HTTPX_CLIENT = httpx.Client
@@ -451,22 +442,6 @@ def _set_docker_request_timeout(client: _DockerClient, timeout_seconds: float) -
         raise WorkerBackendError(msg) from exc
 
 
-@functools.cache
-def _docker_transport_errors() -> tuple[type[Exception], ...]:
-    # The optional SDK uses requests for transport, and does not wrap these failures in DockerException.
-    from requests import exceptions  # noqa: PLC0415
-
-    return exceptions.ConnectionError, exceptions.Timeout
-
-
-def _shutdown_time_left(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        msg = "Docker worker shutdown deadline expired before removal was confirmed."
-        raise WorkerBackendError(msg)
-    return remaining
-
-
 def check_docker_workers_absent_for_storage_upgrade(
     runtime_paths: RuntimePaths,
     *,
@@ -637,10 +612,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         self._control_root = self._workers_root / _WORKER_CONTROL_DIRNAME
         self._runtime_paths = docker_primary_runtime_paths(runtime_paths, config, storage_root=self._storage_root)
         config.validate_runtime_security(self._runtime_paths)
-        self._client, self._docker_errors = _load_docker_client_and_errors(
-            runtime_paths=self._runtime_paths,
-            timeout_seconds=_DOCKER_REQUEST_TIMEOUT_SECONDS,
-        )
+        self._client, self._docker_errors = _load_docker_client_and_errors(runtime_paths=self._runtime_paths)
         self._worker_locks = WorkerLocks()
         self._network_lock = threading.Lock()
         self._metadata_lock = threading.Lock()
@@ -663,79 +635,46 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
 
     def shutdown(self) -> None:
         """Remove backend-owned containers, then their network, before discarding this Docker manager."""
-        self.shutdown_before(time.monotonic() + _DOCKER_SHUTDOWN_TIMEOUT_SECONDS)
-
-    def shutdown_before(self, deadline: float) -> None:
-        """Join removals using one deadline, retaining ownership metadata for unconfirmed removals."""
         with self._ready_workers_lock:
             self._ready_workers.clear()
         failures: list[str] = []
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="docker-worker-shutdown") as pool:
-            removals = {pool.submit(self._shutdown_worker, paths, deadline): paths for paths in self._metadata_paths()}
-            for removal, paths in removals.items():
+            removals = [pool.submit(self._shutdown_worker, paths) for paths in self._metadata_paths()]
+            for removal in removals:
                 try:
                     removal.result()
                 except Exception as exc:
-                    failures.append(f"{paths.root.name}: {str(exc) or type(exc).__name__}")
+                    failures.append(str(exc))
         if not failures:
             name = self._worker_network_name()
             try:
-                with self._shutdown_client(self._network_lock, deadline) as client:
-                    network = client.networks.get(name)
-                    if self._owns_worker_network(network):
-                        _set_docker_request_timeout(client, _shutdown_time_left(deadline))
+                with self._network_lock:
+                    network = self._read_worker_network(name)
+                    if network is not None and self._owns_worker_network(network):
                         network.remove()
             except self._docker_errors.NotFound:
                 pass
-            except (self._docker_errors.DockerException, WorkerBackendError, *_docker_transport_errors()) as exc:
+            except self._docker_errors.DockerException as exc:
                 failures.append(f"Failed to remove Docker worker network '{name}': {exc}")
         if failures:
             failure_text = "; ".join(failures)
             msg = f"Failed to shut down Docker workers: {failure_text}"
             raise WorkerBackendError(msg)
 
-    @contextmanager
-    def _shutdown_client(self, lock: threading.Lock, deadline: float) -> Iterator[_DockerClient]:
-        """Use a private SDK session so concurrent workers never overwrite each other's timeouts."""
-        if not lock.acquire(timeout=_shutdown_time_left(deadline)):
-            msg = "Docker worker shutdown deadline expired waiting for the worker lock."
-            raise WorkerBackendError(msg)
-        try:
-            client, _ = _load_docker_client_and_errors(
-                runtime_paths=self._runtime_paths,
-                timeout_seconds=_shutdown_time_left(deadline),
-                ensure_dependencies=False,
-            )
-            try:
-                _set_docker_request_timeout(client, _shutdown_time_left(deadline))
-                yield client
-            finally:
-                client.close()
-        finally:
-            lock.release()
-
-    def _shutdown_worker(self, paths: _DockerWorkerPaths, deadline: float) -> None:
+    def _shutdown_worker(self, paths: _DockerWorkerPaths) -> None:
         metadata = self._load_metadata(paths)
         if metadata is None:
             return
-        with self._shutdown_client(self._worker_locks.for_key(metadata.worker_key), deadline) as client:
+        with self._worker_locks.for_key(metadata.worker_key):
             self._invalidate_ready_worker(metadata.worker_key)
             metadata = self._load_metadata(paths)
             if metadata is None:
                 return
-            name = self._container_name_for_worker(metadata.worker_key)
-            container = self._read_container(name, client=client)
-            if container is not None and self._container_ownership_matches(
-                container,
-                container_name=name,
-                worker_key=metadata.worker_key,
-            ):
-                _set_docker_request_timeout(client, _shutdown_time_left(deadline))
-                self._remove_container(container)
+            self._remove_container(self._read_owned_container(metadata.worker_key))
             metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
             self._save_metadata(paths, metadata)
 
-    def ensure_worker(  # noqa: C901, PLR0915 - one startup attempt and its recovery under the worker lock
+    def ensure_worker(
         self,
         spec: WorkerSpec,
         *,
@@ -807,9 +746,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 failure_reason = str(exc)
                 if reporter is not None:
                     reporter.finish(exc)
-                if isinstance(exc, WorkerReadinessCancelledError | WorkerAllocationUncertainError):
-                    raise
-                check_worker_readiness_cancelled()
                 self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
                 if isinstance(exc, WorkerBackendError):
                     raise
@@ -1058,9 +994,9 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             lock=self._metadata_lock,
         )
 
-    def _read_container(self, container_name: str, *, client: _DockerClient | None = None) -> _DockerContainer | None:
+    def _read_container(self, container_name: str) -> _DockerContainer | None:
         try:
-            return (self._client if client is None else client).containers.get(container_name)
+            return self._client.containers.get(container_name)
         except self._docker_errors.NotFound:
             return None
         except self._docker_errors.DockerException as exc:
@@ -1159,7 +1095,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             _WORKER_NETWORK_BRIDGE_NAME_OPTION: f"mr-{hashlib.sha256(name.encode()).hexdigest()[:12]}",
         }
         with self._network_lock:
-            check_worker_readiness_cancelled()
             try:
                 network = self._read_worker_network(name)
                 if network is None:
@@ -1172,7 +1107,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                         )
                     except self._docker_errors.DockerException:
                         # Another manager may have created it since the initial lookup.
-                        check_worker_readiness_cancelled()
                         network = self._read_worker_network(name)
                         if network is None:
                             raise
@@ -1309,7 +1243,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
             try:
-                self._start_container(container)
+                container.start()
             except self._docker_errors.DockerException as exc:
                 msg = f"Failed to start Docker worker '{worker_log_id(spec.worker_key)}': {exc}"
                 raise WorkerBackendError(msg) from exc
@@ -1338,24 +1272,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
-        check_worker_readiness_cancelled()
-        try:
-            # run() silently retries ImageNotFound with an unbounded pull. The image was resolved above.
-            container = self._client.containers.create(rendered.image, **rendered.arguments)
-        except _docker_transport_errors() as exc:
-            msg = "Docker did not confirm worker container creation."
-            raise WorkerAllocationUncertainError(msg) from exc
-        self._start_container(container)
+        container = self._client.containers.run(rendered.image, **rendered.arguments)
         return self._published_container(container, worker_key=spec.worker_key)
-
-    @staticmethod
-    def _start_container(container: _DockerContainer) -> None:
-        check_worker_readiness_cancelled()
-        try:
-            container.start()
-        except _docker_transport_errors() as exc:
-            msg = "Docker did not confirm worker container start."
-            raise WorkerAllocationUncertainError(msg) from exc
 
     def _published_container(self, container: _DockerContainer, *, worker_key: str) -> _DockerContainer:
         self._reload_container(container)
@@ -1367,15 +1285,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _configured_image_id(self) -> str | None:
         """Return the local ID of the configured image, or None when the daemon has no such image."""
         try:
-            image_id = run_cancellable_worker_probe(lambda: self._client.images.get(self.config.image).id)
+            image_id = self._client.images.get(self.config.image).id
         except self._docker_errors.DockerException:
             return None
         return image_id if isinstance(image_id, str) and image_id.strip() else None
 
     def _pull_configured_image(self) -> str:
         try:
-            # The SDK pull has no request timeout. A late result only populates the Docker image cache.
-            return run_cancellable_worker_probe(lambda: self._client.images.pull(self.config.image).id)
+            return self._client.images.pull(self.config.image).id
         except self._docker_errors.DockerException as exc:
             msg = f"Pulling '{self.config.image}' failed: {exc}"
             raise WorkerBackendError(msg) from exc
@@ -1398,8 +1315,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         if not mismatch.worker_is_newer:
             try:
                 image_id = self._pull_configured_image()
-            except WorkerReadinessCancelledError:
-                raise
             except WorkerBackendError as exc:
                 msg = f"{mismatch.error} {exc}"
                 raise WorkerBackendError(msg) from exc
@@ -1410,7 +1325,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
 
     def _reload_container(self, container: _DockerContainer) -> None:
         try:
-            run_cancellable_worker_probe(container.reload)
+            container.reload()
         except self._docker_errors.DockerException as exc:
             msg = f"Failed to refresh Docker worker state: {exc}"
             raise WorkerBackendError(msg) from exc
@@ -1430,7 +1345,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         deadline = time.time() + self.config.ready_timeout_seconds
         with _open_health_http_client(timeout=min(5.0, self.config.ready_timeout_seconds)) as client:
             while True:
-                check_worker_readiness_cancelled()
                 self._reload_container(container)
                 if not self._container_is_running(container):
                     msg = "Docker worker stopped before it became ready." + self._container_logs_excerpt(container)
