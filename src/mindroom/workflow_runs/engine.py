@@ -23,7 +23,7 @@ from mindroom.background_tasks import (
     wait_for_future_until_complete,
 )
 from mindroom.budgets.limits import limit_reached
-from mindroom.cancellation import current_task_is_process_shutdown, task_is_process_shutdown
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.delegation.lifecycle import DelegationPendingError
 from mindroom.delegation.personas import persona_allows
 from mindroom.logging_config import get_logger
@@ -1634,7 +1634,7 @@ class WorkflowEngine:
         self._admissions.clear()
         for task in tasks:
             if task not in self._finishing:
-                task.cancel()
+                request_task_cancel(task, process_shutdown=True)
         # Preserve stop intents and resources while any in-flight stop or settlement is still saving its outcome.
         await asyncio.gather(*tasks, return_exceptions=True)
         holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]

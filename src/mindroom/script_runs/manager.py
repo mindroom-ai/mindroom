@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
-from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.cancellation import task_is_process_shutdown
 from mindroom.config.resolution import agent_policy
 from mindroom.config.tool_aliases import TOOL_ALIASES
 from mindroom.constants import subprocess_path_with_prepends
@@ -306,9 +306,11 @@ class ScriptRunManager:
                 self._launches_drained.set()
         await self._launches_drained.wait()
 
-    def _launch_cleanup_handed_off(self, run: ScriptRunRecord) -> bool:
-        """Script runtime shutdown owns script-check launches, including those already cancelled by a tick."""
-        return run.run_kind == "script_check" and (self._launch_admission_closed or current_task_is_process_shutdown())
+    def _launch_cleanup_handed_off(self, run: ScriptRunRecord, launch: asyncio.Task[object] | None) -> bool:
+        """Script runtime shutdown owns managed launches handed off by their workflow or tick."""
+        return run.run_kind != "script" and (
+            task_is_process_shutdown(launch) or (run.run_kind == "script_check" and self._launch_admission_closed)
+        )
 
     async def begin_startup_reconciliation(self) -> None:
         """Acquire a launch fence and drain admitted launches, undoing acquisition on failure."""
@@ -593,7 +595,7 @@ class ScriptRunManager:
             except _AmbiguousLaunchError as exc:
                 raise exc.cause from None
             except BaseException as exc:
-                if self._launch_cleanup_handed_off(run):
+                if self._launch_cleanup_handed_off(run, asyncio.current_task()):
                     # Keep the run nonterminal until bounded runtime reconciliation confirms exit and cleanup.
                     with suppress(ScriptRunNotFoundError):
                         await run_coroutine_until_complete(
@@ -836,8 +838,9 @@ class ScriptRunManager:
             msg = "Background script worker backend is unavailable."
             raise ScriptRunManagerError(msg)
         # Backends can stop waiting for non-allocating probes; still join worker creation before handing off the key.
+        launch = asyncio.current_task()
         with worker_readiness_cancellation(
-            is_process_shutdown=lambda: run.run_kind == "script_check" and self._launch_admission_closed,
+            is_process_shutdown=lambda: self._launch_cleanup_handed_off(run, launch),
         ) as stop_readiness:
             worker = await run_coroutine_until_complete(
                 asyncio.to_thread(backend.ensure_worker, worker_spec),
@@ -882,7 +885,7 @@ class ScriptRunManager:
                 config_snapshot=config_snapshot,
             )
         except BaseException as exc:
-            if self._launch_cleanup_handed_off(run):
+            if self._launch_cleanup_handed_off(run, launch):
                 raise
             await self._preserve_ambiguous_launch(run.run_id)
             raise _AmbiguousLaunchError(exc) from exc
@@ -901,7 +904,7 @@ class ScriptRunManager:
                 state=ScriptRunState.RUNNING,
             )
         except asyncio.CancelledError as exc:
-            if self._launch_cleanup_handed_off(run):
+            if self._launch_cleanup_handed_off(run, asyncio.current_task()):
                 raise
             with suppress(_AmbiguousLaunchError):
                 await run_coroutine_until_complete(self._resolve_ambiguous_launch_failure(run, exc))
@@ -911,7 +914,7 @@ class ScriptRunManager:
             return await self._resolve_ambiguous_launch_failure(run, exc)
 
     async def _resolve_ambiguous_launch_failure(self, run: ScriptRunRecord, failure: BaseException) -> ScriptRunRecord:
-        if self._launch_cleanup_handed_off(run):
+        if self._launch_cleanup_handed_off(run, asyncio.current_task()):
             raise failure
         run_id = run.run_id
         durable: ScriptRunRecord | None = None

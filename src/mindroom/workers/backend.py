@@ -79,7 +79,7 @@ def check_worker_readiness_cancelled() -> None:
 
 
 def run_cancellable_worker_probe[Result](probe: Callable[[], Result]) -> Result:
-    """Wait for a read or image-cache operation, unless process shutdown cancels its SDK request.
+    """Wait for a read or image-cache operation, or stop waiting on process shutdown without aborting the request.
 
     Only use this for operations that cannot allocate a worker. The daemon thread may finish after the worker key's
     lock is released, and must not hold up the interpreter's executor shutdown if the SDK never returns.
