@@ -169,12 +169,7 @@ class _Anchors(HTMLParser):
         if tag == "summary" and self._scopes and self._scopes[-1][2]:
             self._scopes[-1] = ("details", True, False)
             hidden = False
-        hidden = (
-            hidden
-            or spoiled
-            or tag in _HIDDEN_HTML
-            or (tag in ("div", "span") and "data-mx-maths" in attributes)
-        )
+        hidden = hidden or spoiled or tag in _HIDDEN_HTML or (tag in ("div", "span") and "data-mx-maths" in attributes)
         closed = tag == "details" and "open" not in attributes
         if tag not in _VOID_HTML and (self._scopes or hidden or closed):
             self._scopes.append((tag, hidden or closed, closed and not hidden))
