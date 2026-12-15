@@ -464,6 +464,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(decision, EndRun):
                     stop_reason = decision.reason
                     break
+                # Only the reply step may overflow, not the requests hooks build from state.
                 request = replace(state.request(), paid_overflow_history=send_history)
                 requires_input = continuation is not None and continuation.requires_optional_input
                 if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:

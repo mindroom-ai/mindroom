@@ -16,8 +16,8 @@ Direct OpenAI may advance only on a matching HTTP 402/429 quota or rate-limit re
 A timeout or an uncertain gateway/server failure, including HTTP 500/502/504, cannot authorize OpenRouter.
 Record this at the SDK send boundary, not in SSE decoders: once a stream opens, even a statusless error as the first frame does not prove no work or usage.
 One request-owned send history keeps an opened stream or an uncertain send disqualifying across same-route retries, reconnects and corrective reissues, without changing the ordinary retry rules.
-Only full chat-purpose pipelines can opt in, so helpers such as skill compaction cannot incur separate API charges that are not attributed to the requester.
-This excludes all non-chat purposes, including memory, summaries, routing, judgments, and knowledge tasks.
+A chat-purpose pipeline alone is not permission to incur API charges: only the reply step supplies send history.
+Standalone requests and helpers that reuse the reply provider, such as the participation gate, cannot overflow.
 Composer uses an explicit chain, and pinned requests such as conversation history compaction and warm-cache calls cannot overflow.
 Deferred transient handling cannot overflow.
 A fresh model step, including a tool follow-up, starts with the selected subscription again.

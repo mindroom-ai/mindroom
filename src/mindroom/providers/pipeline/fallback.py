@@ -118,7 +118,7 @@ def _follows_fallback(messages: Sequence[Message]) -> bool:
     return False
 
 
-def _primary_request(request: ModelRequest, *, paid_overflow: bool = False) -> ModelRequest:
+def _primary_request(request: ModelRequest) -> ModelRequest:
     """Return ``request`` for the primary model, making continuation portable when following a fallback turn.
 
     Keeps the primary's own ``native_compaction`` checkpoint intact: foreign Responses IDs and encrypted items are
@@ -126,7 +126,7 @@ def _primary_request(request: ModelRequest, *, paid_overflow: bool = False) -> M
     """
     if _follows_fallback(request.messages):
         return replace(request, portable_replay=True, refused_routes=None)
-    return replace(request, refused_routes=None) if paid_overflow or request.refused_routes is not None else request
+    return replace(request, refused_routes=None) if request.refused_routes is not None else request
 
 
 def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest:
@@ -352,7 +352,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     cannot be omitted. Paid overflow is ordered and never skips a candidate or uses cooldowns or refusal memory.
     """
     if not request.overrides.allow_fallbacks:
-        events = inner.stream(_primary_request(request, paid_overflow=paid_overflow))
+        events = inner.stream(_primary_request(request))
         async with closing_async_stream(events):
             async for event in events:
                 yield event
@@ -383,7 +383,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
             if is_fallback
-            else (inner, _primary_request(request, paid_overflow=paid_overflow))
+            else (inner, _primary_request(request))
         )
         if target is None or target == "context_window":
             excluded_by_size |= target == "context_window"

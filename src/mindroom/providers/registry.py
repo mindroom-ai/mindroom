@@ -8,7 +8,6 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -27,7 +26,6 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import PaidOverflowHistory
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -377,17 +375,6 @@ async def abuild_composer_model_provider(
     )
 
 
-def _paid_connectivity_stream(
-    inner: ModelProvider,
-    request: ModelRequest,
-    *,
-    runtime_paths: RuntimePaths,
-) -> AsyncIterator[StreamEvent]:
-    if request.paid_overflow_history is None:
-        request = replace(request, paid_overflow_history=PaidOverflowHistory())
-    return connectivity_retry_stream(inner, request, runtime_paths=runtime_paths)
-
-
 def _build_model_provider(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -442,8 +429,7 @@ def _build_model_provider(
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
         policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
         provider = WrappedProvider(WrappedProvider(provider, stage), policy_guard)
-    connect = _paid_connectivity_stream if paid_refs else connectivity_retry_stream
-    return WrappedProvider(provider, partial(connect, runtime_paths=runtime_paths))
+    return WrappedProvider(provider, partial(connectivity_retry_stream, runtime_paths=runtime_paths))
 
 
 def fallback_eligibility(
