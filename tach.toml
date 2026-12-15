@@ -21919,6 +21919,7 @@ depends_on = [
     "mindroom.agent_cli_launchers",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.config.resolution",
     "mindroom.config.tool_aliases",
     "mindroom.constants",

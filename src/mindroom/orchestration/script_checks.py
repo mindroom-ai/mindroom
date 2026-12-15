@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.cancellation import current_task_is_process_shutdown
+from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
 from mindroom.reactive_triggers.monty_check import (
@@ -249,7 +249,9 @@ class _ScriptCheckRunner:
         if launch_task is not None:
             launch_task.add_done_callback(_consume_detached_launch_exception)
         if current_task_is_process_shutdown():
-            # ScriptRuntimeLifecycle joins admitted launches before durably revoking and reconciling these runs.
+            # Interrupt the launch request, but leave process and broker cleanup to ScriptRuntimeLifecycle.
+            if launch_task is not None:
+                request_task_cancel(launch_task, process_shutdown=True)
             return
         with contextlib.suppress(ScriptRunNotFoundError, ScriptRunStoreError):
             await asyncio.to_thread(manager.request_revocation, run_id, reason=reason)

@@ -33,6 +33,7 @@ from mindroom.api.listener import serve_listener
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths
@@ -95,6 +96,7 @@ from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import SCRIPT_CHECK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workers.backend import WorkerStartTimeoutError
+from mindroom.workers.models import WorkerHandle
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
@@ -1517,6 +1519,91 @@ async def test_process_shutdown_hands_active_script_check_to_script_runtime(
             assert h.script_store.get_run(run.run_id).cancellation_reason == RUNTIME_SHUTDOWN
         finally:
             release_cleanup.set()
+
+
+@pytest.mark.asyncio
+async def test_process_shutdown_interrupts_script_check_launch_post(tmp_path: Path) -> None:
+    """An admitted launch with no POST response must not hold the runtime's shutdown fence."""
+    ctx = _script_ctx(tmp_path, tools=["triggers", "script"], worker_backend="docker")
+    worker = WorkerHandle(
+        worker_id="worker-1",
+        worker_key="unused",
+        endpoint="http://worker.test/api/sandbox-runner/execute",
+        auth_token="",
+        status="ready",
+        backend_name="docker",
+        last_used_at=0,
+        created_at=0,
+        debug_metadata={"state_root": str(ctx.runtime_paths.storage_root / "worker")},
+    )
+    backend = SimpleNamespace(
+        cleanup_locator="test-worker-backend",
+        ensure_worker=lambda spec: replace(worker, worker_key=spec.worker_key),
+        get_worker=lambda key: replace(worker, worker_key=key),
+        retire_worker=lambda _key: None,
+    )
+    lease = SimpleNamespace(manager=backend, release=lambda: None)
+    lifecycle = build_script_runtime(
+        ctx.runtime_paths,
+        config_provider=lambda: ctx.config,
+        bot_provider=lambda _name: None,
+        worker_lease_provider=lambda _locator: lease,
+        api_enabled=True,
+    )
+    manager = lifecycle.manager
+    manager.worker_backend = cast("WorkerBackend", backend)
+    lifecycle.bind_api("http://primary.test/api/script-gateway")
+    launch_entered, launch_cancelled, cleanup_entered, release = (asyncio.Event() for _ in range(4))
+
+    async def post(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/scripts/run"):
+            launch_entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                launch_cancelled.set()
+                raise
+        else:
+            assert request.url.path.endswith("/cancel")
+            cleanup_entered.set()
+            await release.wait()
+        return httpx.Response(200, json={"ok": True})
+
+    manager.worker_client = ScriptWorkerClient(transport=httpx.MockTransport(post))
+    runner = sc_mod._ScriptCheckRunner(
+        ctx.runtime_paths,
+        dict,
+        AgentReplyMembershipIndex(),
+        lambda: manager,
+        lifecycle.broker,
+    )
+    harness = SimpleNamespace(ctx=ctx, trig_store=ReactiveTriggerStore(ctx.runtime_paths))
+    rule = _create_live_rule(harness, "sc_shutdown_launch", _SRC)
+    run_id = f"script-{'1' * 32}"
+    with bound_worker_launch_config(ctx.config):
+        tick = asyncio.create_task(runner._launch_tick(manager, ctx, rule, run_id, timeout_seconds=30))
+        try:
+            await asyncio.wait_for(launch_entered.wait(), timeout=5.0)
+            request_task_cancel(tick, process_shutdown=True)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(tick, timeout=2.0)
+
+            await asyncio.wait_for(manager.begin_shutdown(), timeout=2.0)
+            assert launch_cancelled.is_set()
+            assert not cleanup_entered.is_set()
+            revoked = manager.store.get_run(run_id)
+            assert (revoked.state, revoked.cancellation_reason) == (ScriptRunState.STARTING, RUNTIME_SHUTDOWN)
+            assert revoked.cancel_requested_at is not None
+            assert revoked.worker_id == worker.worker_id
+            assert revoked.snapshot_locator is not None
+
+            await asyncio.wait_for(lifecycle.shutdown(timeout_seconds=1.0), timeout=4.0)
+            assert cleanup_entered.is_set()
+            assert manager.store.get_run(run_id).state is ScriptRunState.STARTING
+        finally:
+            release.set()
+            await asyncio.gather(tick, return_exceptions=True)
+            await asyncio.wait_for(manager.begin_shutdown(), timeout=5.0)
 
 
 @pytest.mark.asyncio
