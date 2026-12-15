@@ -54,19 +54,10 @@ jobs:
           lfs: true
           persist-credentials: false
 
-      - name: Experimental Smoke COPY cache diagnostic (unproven)
-        if: >-
-          github.event_name == 'pull_request' && github.head_ref == 'ci/smoke-copy-cache'
-          && github.event.pull_request.head.repo.full_name == 'mindroom-ai/mindroom' && runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          modes() { stat -c '%a %n' pyproject.toml README.md uv.lock local/instances/deploy/browser-mcp/package{,-lock}.json src run-sandbox-runner.sh; }
-          printf 'umask: %s\nBefore normalization:\n' "$(umask)"; modes
-          docker buildx version
-          docker buildx inspect default | grep -E '^[[:space:]]*(Driver|BuildKit( version)?):'
-          docker version --format 'Docker server version: {{.Server.Version}}'
-          find . -path ./.git -prune -o \( -type f -o -type d \) -perm -0020 -exec chmod g-w -- {} +
-          printf 'After normalization:\n'; modes
+      # AWS uses umask 0002 vs. release 0022; BuildKit COPY cache keys include file modes.
+      - name: Normalize checkout modes for BuildKit cache
+        if: runner.environment == 'self-hosted'
+        run: find . -mindepth 1 -path ./.git -prune -o \( -type f -o -type d \) -perm -0020 -exec chmod g-w -- {} +
 
       - name: Checkout mindroom-stack
         uses: actions/checkout@v5
