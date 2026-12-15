@@ -3443,6 +3443,28 @@ async def test_an_authored_block_breakpoint_keeps_the_generated_tool_marker_at_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_count", [2, 4])
+async def test_sdk_tool_markers_share_the_ladder_budget(tmp_path: Path, tool_count: int) -> None:
+    """Reserve space for authored tools before adding system and message breakpoints."""
+    marker = {"type": "ephemeral", "ttl": "1h"}
+    tools = [
+        {"name": f"tool_{index}", "input_schema": {"type": "object"}, "cache_control": marker}
+        for index in range(tool_count)
+    ]
+    wire = Wire(sse_reply([{"type": "text", "text": "Hello."}]))
+    settings = {"request_params": {"extra_body": {"tools": tools}}}
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=settings)
+    messages = [*_user(), Message(role="assistant", content="Hi."), Message(role="user", content="Follow-up.")]
+    await claude_turn(provider, ModelRequest(messages=messages))
+
+    body = wire.body()
+    assert body["tools"] == tools
+    assert len(_markers(body)) == 4
+    assert ("cache_control" in body["system"][0]) is (tool_count == 2)
+    assert ("cache_control" in body["messages"][-1]["content"][-1]) is (tool_count == 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route", sorted(ROUTE_CONFIGS))
 @pytest.mark.parametrize("cache", ["extended", "short", "disabled"])
 async def test_the_stable_prompt_stays_cacheable_when_the_turn_context_changes(

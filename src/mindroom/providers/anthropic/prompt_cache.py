@@ -35,6 +35,7 @@ from mindroom.providers.claude_wire_blocks import (
     TOOL_SEARCH_TOOL_TYPE,
     as_dict,
 )
+from mindroom.providers.extra_kwargs import sdk_request_body
 from mindroom.providers.model_families import parse_claude_model
 from mindroom.providers.tool_policy import disable_tool_selection
 
@@ -86,9 +87,10 @@ def claude_loaded_tool_names(messages: Sequence[Message]) -> frozenset[str]:
 
 
 def _count_cache_markers(body: dict[str, Any]) -> int:
-    """Count the ``cache_control`` markers the body already carries."""
+    """Count the explicit breakpoints after the SDK overlays ``extra_body``."""
+    wire = sdk_request_body(body, ("extra_body",))
     return sum(
-        1 for _ in cache_breakpoints(messages=body["messages"], tools=body.get("tools"), system=body.get("system"))
+        1 for _ in cache_breakpoints(messages=wire["messages"], tools=wire.get("tools"), system=wire.get("system"))
     )
 
 
@@ -119,21 +121,21 @@ def _with_system_prompt(
     body: dict[str, Any],
     system: Sequence[str],
     cache_control: dict[str, str] | None,
+    *,
+    max_markers: int,
 ) -> dict[str, Any]:
-    """Send each of the conversation's system texts as its own block, the first marked when the model caches its prompt.
+    """Send each of the conversation's system texts as its own block, the first marked if the cache budget allows.
 
     The first system text is the stable prefix (``agent_loop.prompt``), so the turn's context that follows can change
     without invalidating it. Without system text, a ``system`` the raw request overrides set goes as authored.
     """
     if not system:
         return body
-    marker = {} if cache_control is None else {"cache_control": dict(cache_control)}
-    return {
-        **body,
-        "system": [
-            {"text": text, "type": "text", **(marker if index == 0 else {})} for index, text in enumerate(system)
-        ],
-    }
+    blocks: list[dict[str, Any]] = [{"text": text, "type": "text"} for text in system]
+    prepared = {**body, "system": blocks}
+    if cache_control is not None and _count_cache_markers(prepared) < max_markers:
+        blocks[0]["cache_control"] = dict(cache_control)
+    return prepared
 
 
 def _with_deferred_tool_search(body: dict[str, Any], deferred_tool_names: frozenset[str]) -> dict[str, Any]:
@@ -200,11 +202,8 @@ def prepare_request_body(
         tool_fields=("tools", "mcp_servers"),
     )
     cache_control = prompt_cache_control(extended_cache_time=extended_cache_time) if cache_system_prompt else None
-    prepared = _with_system_prompt(prepared, system, cache_control)
+    max_markers = MAX_CACHE_MARKERS - int(automatic_breakpoint)
+    prepared = _with_system_prompt(prepared, system, cache_control, max_markers=max_markers)
     if cache_control is not None:
-        prepared = _with_prompt_cache_ladder(
-            prepared,
-            cache_control,
-            max_markers=MAX_CACHE_MARKERS - int(automatic_breakpoint),
-        )
+        prepared = _with_prompt_cache_ladder(prepared, cache_control, max_markers=max_markers)
     return prepared
