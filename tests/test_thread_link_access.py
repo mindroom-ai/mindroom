@@ -63,6 +63,38 @@ async def test_unavailable_point_read_is_not_link_evidence(
     assert await LinkAccess(ctx).event(ctx.room_id, "$planning") is None
 
 
+@pytest.mark.parametrize("late_joiner", ["requester", "audience"])
+async def test_plain_reply_requires_a_native_child_visible_to_requester_and_audience(
+    server: ThreadLinksMatrix,
+    late_joiner: str,
+) -> None:
+    """Visible root and reply point reads do not authorize evidence from an older native child."""
+    work, notes = server.rooms
+    await server.message(notes, "$notes", echo=False)
+    await server.message(
+        notes,
+        "$native",
+        echo=False,
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"}},
+    )
+    # Cross-server origin timestamps need not follow event arrival order.
+    server.events[notes, "$native"]["origin_server_ts"] = 50
+    await server.message(notes, "$plain", echo=False, **{"m.relates_to": {"m.in_reply_to": {"event_id": "$notes"}}})
+    user_id = server.context.requester_id
+    if late_joiner == "audience":
+        user_id = "@late:example.org"
+        for room_id in (work, notes):
+            server.rooms[room_id].add_member(user_id, "Late", None)
+    server.rooms[notes].history_visibility = "joined"
+    state = room_state_from_room(server.rooms[notes])
+    next(event for event in state.events if event.get("state_key") == user_id)["origin_server_ts"] = 75
+    server.state_overrides[notes] = state
+    access = LinkAccess(server.context)
+    assert await access.endpoint(notes, "$notes") is not None
+    assert await access.visible(notes, server.events[notes, "$plain"]["origin_server_ts"])
+    assert await access.endpoint(notes, "$plain") is None
+
+
 @pytest.mark.parametrize("scenario", ["same-room", "cross-room", "different-sender"])
 async def test_regenerated_edit_send_anchors_to_its_original_reply(server: ThreadLinksMatrix, scenario: str) -> None:
     """The regenerated turn names the replacement; the link must jump to the same-sender original."""

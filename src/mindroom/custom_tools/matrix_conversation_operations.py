@@ -132,9 +132,11 @@ class MatrixMessageOperations:
         *,
         tool_output_workspace_root: Path | None = None,
         file_access: FileAccess = "workspace",
+        link_send_origins: bool = False,
     ) -> None:
         self._tool_output_workspace_root = tool_output_workspace_root
         self._file_access = file_access
+        self._link_send_origins = link_send_origins
 
     @staticmethod
     def _result(status: Literal["ok", "error"], **kwargs: object) -> MatrixMessageOperationResult:
@@ -225,7 +227,7 @@ class MatrixMessageOperations:
         if recipient_user_id is not None and state.resolved_attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = state.resolved_attachment_ids
         remote_origin = None
-        if attach_origin:
+        if self._link_send_origins and attach_origin:
             with send_claim.pause_deadline() if send_claim is not None else nullcontext():
                 origin_content, remote_origin = await prepare_origin(
                     context,
@@ -276,7 +278,7 @@ class MatrixMessageOperations:
     ) -> str | None:
         origin_content, remote_origin = (
             await prepare_origin(context, state.room_id, state.thread_id, starts_thread=starts_thread)
-            if attach_origin
+            if self._link_send_origins and attach_origin
             else ({}, None)
         )
         batches = (attachments[:1], attachments[1:]) if starts_thread else (attachments,)
@@ -470,8 +472,8 @@ class MatrixMessageOperations:
         media_first = recipient_user_id is not None and bool(resolved)
         implicit_thread = recipient_user_id is not None or len(resolved) > 1 or (sent_text and bool(resolved))
         starts_thread = thread_id is None and (new_thread or (not room_mode and implicit_thread))
-        # A recipient sees files before dispatch, so the first file can own the new root.
-        media_starts_thread = starts_thread and (media_first or not sent_text)
+        # On the room timeline, only the task text can start a thread for a thread-mode recipient.
+        media_starts_thread = starts_thread and not room_mode and (media_first or not sent_text)
         origin_on_media = media_starts_thread or not sent_text
         if media_first:
             error = await self._send_message_attachments(

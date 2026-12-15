@@ -16,9 +16,11 @@ from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.custom_tools.matrix_voice_message import MatrixVoiceMessageTools
 from mindroom.matrix import large_messages
 from mindroom.matrix.client_delivery import send_frozen_outcome
 from mindroom.matrix.thread_links import ORIGIN_KEY, LocalOrigin
+from mindroom.matrix.voice_message import PreparedVoiceAudio
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
@@ -42,6 +44,50 @@ def _ledger_path(server: ThreadLinksMatrix) -> Path:
     assert root is not None
     (ledger,) = (root / "matrix_message_sends").glob("*.json")
     return ledger
+
+
+@pytest.mark.parametrize("speech_fails", [False, True])
+async def test_cross_thread_voice_companion_does_not_create_an_origin(
+    server: ThreadLinksMatrix,
+    speech_fails: bool,
+) -> None:
+    """The voice sibling sends its companion normally and never links it to the originating thread."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(work, "$suggestion", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}})
+    await server.message(notes, "$notes")
+    tool = MatrixVoiceMessageTools(base_url="http://localhost", response_format="opus")
+    audio = PreparedVoiceAudio(b"voice", "audio/ogg", None, None)
+    with (
+        tool_runtime_context(server.context),
+        patch.object(
+            tool,
+            "_speech_audio",
+            new=AsyncMock(return_value=audio.audio_bytes, side_effect=RuntimeError if speech_fails else None),
+        ),
+        patch(
+            "mindroom.custom_tools.matrix_voice_message.prepare_voice_audio_bytes",
+            new=AsyncMock(return_value=audio),
+        ),
+    ):
+        result = json.loads(
+            await tool.matrix_voice_message(
+                "Spoken",
+                room_id=notes,
+                thread_id="$notes",
+                companion_message="Transcript",
+            ),
+        )
+    assert result["status"] == ("error" if speech_fails else "ok"), result
+    msgtypes = ["m.text"] if speech_fails else ["m.text", "m.audio"]
+    assert [(room_id, event_type, content.get("msgtype")) for room_id, event_type, content in server.attempts] == [
+        (notes, "m.room.message", msgtype) for msgtype in msgtypes
+    ]
+    for _, _, content in server.attempts:
+        assert ORIGIN_KEY not in content
+        assert content["m.relates_to"]["event_id"] == "$notes"
+    if not speech_fails:
+        assert server.attempts[-1][2]["m.relates_to"]["m.in_reply_to"]["event_id"] == result["companion_event_id"]
 
 
 @pytest.mark.parametrize("remote", [False, True])

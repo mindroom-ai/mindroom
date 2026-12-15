@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import nio
 from aiohttp import ClientError
+from nio.api import RelationshipType
 
 from mindroom.contacts.store import is_contact_room, read_contacts
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
@@ -160,20 +162,26 @@ class LinkAccess:
             event = await raw_room_event(self.context.client, room_id, event_id)
         except (RoomThreadsPageError, *LINK_READ_ERRORS):
             return None
+        source = self._message_source(room_id, event)
+        if (
+            source is not None
+            and source.get("event_id") == event_id
+            and await room[1].allows_timestamp(source.get("origin_server_ts"))
+        ):
+            return source
+        return None
+
+    def _message_source(self, room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
         source = self.event_source(room_id, event)
         if (
-            source is None
-            or source.get("event_id") != event_id
-            or source.get("type") not in VISIBLE_MESSAGE_EVENT_TYPES
-            or not isinstance(content := source.get("content"), dict)
-            or not await room[1].allows_timestamp(source.get("origin_server_ts"))
+            source is not None
+            and source.get("type") in VISIBLE_MESSAGE_EVENT_TYPES
+            and isinstance(content := source.get("content"), dict)
+            # Derived summaries can require a full (potentially encrypted) history walk.
+            and not is_thread_summary_content(content)
         ):
-            return None
-        # Derived summaries can require a full (potentially encrypted) history walk.
-        # Replacements and reply ancestors are verified individually on the same raw path.
-        if is_thread_summary_content(content):
-            return None
-        return source
+            return source
+        return None
 
     async def anchor(
         self,
@@ -256,13 +264,8 @@ class LinkAccess:
             return None  # A journal shortcut may cross inaccessible ancestors.
 
         async def prove(root_room: str, root_id: str) -> ThreadResolution:
-            # Inspect the indexed window only. Legacy ancestry never starts a hydration.
-            page = await self.context.conversation_reader.read(room_id=root_room, thread_id=root_id, limit=8)
-            for message in page.messages:
-                if message.logical_event_id != root_id:
-                    child = await fetch(root_room, message.logical_event_id)
-                    if child is not None and child.thread_id == root_id:
-                        return ThreadResolution(ThreadResolutionState.THREADED, root_id)
+            if await self._has_visible_thread_child(root_room, root_id, output_room_id):
+                return ThreadResolution(ThreadResolutionState.THREADED, root_id)
             return ThreadResolution(ThreadResolutionState.INDETERMINATE)
 
         resolution = await resolve_event_thread_membership(
@@ -271,3 +274,34 @@ class LinkAccess:
             access=ThreadMembershipAccess(no_lookup, fetch, prove),
         )
         return resolution.thread_id
+
+    async def _has_visible_thread_child(self, room_id: str, root_id: str, output_room_id: str | None) -> bool:
+        """Prove a native child without depending on the local index or triggering hydration."""
+        limit = 8
+        with suppress(*LINK_READ_ERRORS, TimeoutError):
+            async with (
+                asyncio.timeout(3),
+                aclosing(
+                    self.context.client.room_get_event_relations(
+                        room_id,
+                        root_id,
+                        rel_type=RelationshipType.thread,
+                        limit=limit,
+                    ),
+                ) as children,
+            ):
+                # The SDK limit is per page, not a cap on its iterator.
+                for _ in range(limit):
+                    event = await anext(children, None)
+                    if event is None:
+                        break
+                    source = self._message_source(room_id, event)
+                    if (
+                        source is not None
+                        and is_event_id(child_id := source.get("event_id"))
+                        and child_id != root_id
+                        and EventInfo.from_event(source).thread_id == root_id
+                        and await self.visible(room_id, source.get("origin_server_ts"), output_room_id=output_room_id)
+                    ):
+                        return True
+        return False

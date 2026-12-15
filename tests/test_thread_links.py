@@ -95,6 +95,44 @@ async def test_manual_pairing_writes_two_local_halves_and_no_duplicate(server: T
     assert (await server.tool())["links"] == []
 
 
+async def test_plain_reply_to_unindexed_root_supports_links_and_permalinks(server: ThreadLinksMatrix) -> None:
+    """A readable native child proves the root even before the bot has indexed the thread."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes", echo=False)
+    await server.message(
+        notes,
+        "$native",
+        echo=False,
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"}},
+    )
+    await server.message(notes, "$plain", echo=False, **{"m.relates_to": {"m.in_reply_to": {"event_id": "$notes"}}})
+    await server.message(
+        work,
+        "$reference",
+        f"https://matrix.to/#/{notes}/$plain",
+        **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$planning"}},
+    )
+    target = {"room_id": notes, "thread_id": "$plain"}
+    linked = await server.tool("link", **target)
+    assert linked["status"] == "ok", linked
+    assert linked["changed"]
+    [pair] = (await server.tool("list", **target))["links"]
+    assert pair == {
+        "room_id": notes,
+        "thread_id": "$notes",
+        "evidence": [
+            {"kind": "manual", "direction": "both", "here_event_id": "$planning", "there_event_id": "$notes"},
+            {"kind": "reference", "direction": "out", "here_event_id": "$reference", "there_event_id": "$plain"},
+        ],
+    }
+    assert (await server.tool("unlink", **target))["changed"]
+    [remaining] = (await server.tool())["links"]
+    assert remaining == {**pair, "evidence": pair["evidence"][1:]}
+    history = await server.context.conversation_reader.read(room_id=notes, thread_id="$notes", limit=8)
+    assert not history.messages
+
+
 @pytest.mark.parametrize("complete_envelope", [True, False])
 async def test_malformed_relation_event_does_not_hide_a_valid_manual_pair(
     server: ThreadLinksMatrix,

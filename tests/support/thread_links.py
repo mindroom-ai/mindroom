@@ -202,7 +202,15 @@ class ThreadLinksMatrix:
         ):
             await self.store.admit(*views)
 
-    async def message(self, room: str, event_id: str, body: str = "sample", **extra: object) -> None:
+    async def message(
+        self,
+        room: str,
+        event_id: str,
+        body: str = "sample",
+        *,
+        echo: bool = True,
+        **extra: object,
+    ) -> None:
         """Insert a human message with optional v1 metadata or Matrix relations."""
         await self.ingest(
             {
@@ -212,6 +220,7 @@ class ThreadLinksMatrix:
                 "sender": "@casey:example.org",
                 "content": {"msgtype": "m.text", "body": body, **extra},
             },
+            echo=echo,
         )
 
     async def tool(
