@@ -86,6 +86,7 @@ _NOT_MEDIA_RELATED_CODES = frozenset(
 )
 # Rejections naming one input's size or type prove only that this input failed, not the whole media kind.
 _INPUT_SPECIFIC_ERROR_MARKERS = ("exceed", "too large", "size", "format", "media_type", "media type", "mime", "webp")
+_MIME_TYPE = re.compile(r"\b[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*")
 _MEDIA_KIND_NAMES: dict[MediaKind, str] = {
     "audio": r"audio",
     "image": r"(?:images?|vision)",
@@ -246,12 +247,11 @@ def _without_media(
     return stripped
 
 
-def _named_capability_gaps(error: ProviderError) -> frozenset[MediaKind]:
+def _named_capability_gaps(text: str) -> frozenset[MediaKind]:
     """Return kinds explicitly described as unsupported, ignoring unrelated media mentions."""
-    text = str(error).lower()[: webp.MAX_SCANNED_ERROR_CHARS]
     return frozenset(
         kind
-        for clause in _CAPABILITY_GAP_ERRORS.finditer(text)
+        for clause in _CAPABILITY_GAP_ERRORS.finditer(text[: webp.MAX_SCANNED_ERROR_CHARS])
         for kind, name in _MEDIA_KIND_NAMES.items()
         if re.search(rf"\b{name}\b", clause.group())
     )
@@ -260,19 +260,27 @@ def _named_capability_gaps(error: ProviderError) -> frozenset[MediaKind]:
 def _named_media_kinds(error: ProviderError) -> frozenset[MediaKind]:
     """Prefer explicit unsupported kinds, otherwise narrow even input-specific failures to the kinds they name."""
     text = str(error).lower()
-    return _named_capability_gaps(error) or frozenset(
+    return _named_capability_gaps(text) or frozenset(
         kind for kind, name in _MEDIA_KIND_NAMES.items() if re.search(rf"\b{name}\b", text)
     )
 
 
-def _names_capability_gap(error: ProviderError, removed: frozenset[MediaKind]) -> frozenset[MediaKind]:
+def _names_capability_gap(
+    error: ProviderError,
+    removed: frozenset[MediaKind],
+    *,
+    ignore_mime_types: bool = False,
+) -> frozenset[MediaKind]:
     """Return explicitly unsupported kinds fully removed by a successful retry, excluding input-specific errors."""
     if isinstance(error, ContextWindowExceeded) or error.status_code == webp.PAYLOAD_TOO_LARGE_STATUS:
         return frozenset()
     text = str(error).lower()
     if any(marker in text for marker in _INPUT_SPECIFIC_ERROR_MARKERS):
         return frozenset()
-    return _named_capability_gaps(error) & removed
+    if ignore_mime_types:
+        # Either half of a MIME type can look like a whole kind at a word boundary.
+        text = _MIME_TYPE.sub("_", text[: webp.MAX_SCANNED_ERROR_CHARS])
+    return _named_capability_gaps(text) & removed
 
 
 def _selective_removal(
@@ -406,7 +414,7 @@ def _remember_successful_omissions(
     ):
         webp.LEARNED_WEBP_UNSUPPORTED.add(route)
     # Successful removal of a whole named kind can teach the route; partial item removal cannot.
-    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds)):
+    if failure is not None and (learned := _names_capability_gap(failure, state.removed_kinds, ignore_mime_types=True)):
         _LEARNED_UNSUPPORTED.setdefault(route, set()).update(learned)
 
 

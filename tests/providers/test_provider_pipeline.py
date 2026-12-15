@@ -932,6 +932,41 @@ async def test_unsupported_payload_retries_only_named_kind_without_learning(erro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "removed"),
+    [
+        ("This model does not support image/jpeg", "image"),
+        ("This model does not support image/jpeg; audio is supported", "image"),
+        ("This model does not support audio/mpeg", "audio"),
+        ("application/pdf is not supported", "file"),
+    ],
+)
+async def test_mime_subtype_retries_only_named_kind_without_learning(error: str, removed: str) -> None:
+    inner = _ScriptedProvider([[_rejection(message=error)], [_turn()], [_turn()]])
+    provider = _fallback_stage(inner)
+    original = _user(
+        images=[Image(content=b"\xff\xd8\xff", mime_type="image/jpeg")],
+        audio=[Audio(content=b"ID3", mime_type="audio/mpeg")],
+        files=[_REPORT],
+    )
+    new = _user(
+        images=[_image("att_new_png")],
+        audio=[replace(_CLIP, id="att_new_wav")],
+        files=[File(id="att_new_text", content="notes", filename="notes.txt", mime_type="text/plain")],
+    )
+
+    await drain(provider, ModelRequest(messages=[original]))
+    await drain(provider, ModelRequest(messages=[new]))
+
+    first, retry, subsequent = inner.requests
+    assert first.messages == [original]
+    assert retry.messages[0].images == (None if removed == "image" else original.images)
+    assert retry.messages[0].audio == (None if removed == "audio" else original.audio)
+    assert retry.messages[0].files == (None if removed == "file" else original.files)
+    assert subsequent.messages == [new]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["failed", "visible", "closed", "cancelled"])
 async def test_unsuccessful_kind_retry_does_not_teach_capabilities(end: str) -> None:
     rejection = _rejection(message="This model does not support audio input")
