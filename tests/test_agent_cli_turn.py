@@ -2717,7 +2717,12 @@ async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
             else:
                 with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
                     await owner.operation(window=window, operation=selector)
-    assert checked == (["read_index"] if failure == "denied" else [])
+                if failure == "empty":
+                    with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                        await owner.operation(window=window, operation=selector)
+                    assert not checked
+                    assert (await owner.operation(window=window, operation=qualified))["function"] == name
+    assert checked == {"denied": ["read_index"], "empty": [name]}.get(failure, [])
     assert loaded == [name]
 
 

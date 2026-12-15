@@ -1122,8 +1122,8 @@ class LiveTurnTools(TurnToolBridge):
         # This is an explicitly named namespace: let its authorized binding decide cardinality first.
         try:
             described = await self._describe_toolkit(toolkit, require_single=True)
-        except AmbiguousToolkitError:
-            if (key := self.catalog.exact_key(name)) is not None:
+        except AmbiguousToolkitError as exc:
+            if (key := self.catalog.exact_key(name, resolved=exc.keys)) is not None:
                 return await self._describe_function(key)
             raise
         # An opaque deferred namespace cannot displace established shorthand, but a concrete owner can.
@@ -1136,21 +1136,20 @@ class LiveTurnTools(TurnToolBridge):
         named = bool(self.catalog.prepared_keys(toolkit)) or self.catalog.has_deferred_toolkit(toolkit)
         if named and not operation.require_single:
             return await self._describe_toolkit(toolkit, require_single=False)
-        prior = None
+        key = None
         try:
             if named:
                 return await self._describe_named_call(toolkit, operation.toolkit)
             if (key := self.catalog.exact_key(operation.toolkit)) is not None:
-                # A failed inferred lookup must not add its just-materialized owner to typo suggestions.
-                if self.catalog.has_deferred_toolkit(key.toolkit):
-                    prior = self.catalog.bindings()
                 return await self._describe_function(key)
         except (AmbiguousToolkitError, CliOperationError, _StaleAttemptError):
             raise
         except (PermissionError, ValueError, RuntimeError):
             if named:
                 raise PermissionError from None
-        candidates = self.catalog.bindings() if prior is None else prior
+        candidates = tuple(
+            binding for binding in self.catalog.bindings() if key is None or binding.key.toolkit != key.toolkit
+        )
         suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
         raise UnknownToolkitError(toolkit, suggestion=suggestion)
 

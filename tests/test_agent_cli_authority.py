@@ -15,7 +15,14 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.agent_cli.lifetime import response_cli_lifetime
-from mindroom.agent_cli.protocol import ToolCallOperation, ToolCallReceipt, ToolDescribeOperation, parse_operation
+from mindroom.agent_cli.protocol import (
+    ToolCallOperation,
+    ToolCallReceipt,
+    ToolDescribeOperation,
+    ToolListOperation,
+    ToolSearchOperation,
+    parse_operation,
+)
 from mindroom.agent_cli.response_owner import bind_response_owner
 from mindroom.agent_cli.session import (
     CONFIG_RELOAD_CALL,
@@ -612,15 +619,23 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path, h
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
+@pytest.mark.parametrize("failure", ["filter", "membership", "absent"])
+async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(tmp_path: Path, failure: str) -> None:
     runtime = _runtime_context(tmp_path)
+    config = with_responder_access(runtime.config, "helper", current_room_members=True)
     runtime = replace(
         runtime,
-        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
-        tool_function_filter=lambda function: function.name != "gazette",
+        orchestrator=ready_runtime(config, runtime.runtime_paths),
+        tool_function_filter=lambda function: failure != "filter" or function.name != "gazette",
     )
+    memberships = runtime.require_agent_reply_memberships()
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[runtime.room_id])
+    client.joined_members.return_value = joined_members_response(runtime.room_id, runtime.requester_id)
+    await refresh_memberships(memberships, config, runtime.runtime_paths, client)
     catalog = _catalog(runtime)
+    factory_calls = 0
 
     def gazette() -> str:
         pytest.fail("a denied tool must never run")
@@ -629,7 +644,10 @@ async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(t
         return "index"
 
     async def materialize() -> AdaptedToolkit:
-        return adapt_toolkit(Toolkit(name="mcp_gazette", tools=[gazette, read_index]), key="mcp_gazette")
+        nonlocal factory_calls
+        factory_calls += 1
+        tools = [read_index] if failure == "absent" else [gazette, read_index]
+        return adapt_toolkit(Toolkit(name="mcp_gazette", tools=tools), key="mcp_gazette")
 
     catalog.add_deferred(
         DeferredAgentToolkit("mcp_gazette", "Gazette", materialize, frozenset({"gazette", "read_index"})),
@@ -637,11 +655,36 @@ async def test_bare_denied_lazy_function_does_not_suggest_its_just_bound_owner(t
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path)
         async with owner._window("bash") as window:
+            discovery = (
+                ToolListOperation(operation="tools.list"),
+                ToolSearchOperation(operation="tools.search", query="gazette"),
+            )
+            before = [await owner.operation(window=window, operation=op) for op in discovery]
+            if failure == "membership":
+                assert memberships.apply_member_event(
+                    config,
+                    runtime.room_id,
+                    member_event(runtime.requester_id, "leave", previous="join"),
+                    control_user_id=OBSERVER_USER_ID,
+                )
             describe = ToolDescribeOperation(operation="tools.describe", toolkit="gazette", require_single=True)
-            with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
-                await owner.operation(window=window, operation=describe)
+            for _ in range(2):
+                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
+                    await owner.operation(window=window, operation=describe)
+            assert [await owner.operation(window=window, operation=op) for op in discovery] == before
+            if failure == "membership":
+                assert memberships.apply_member_event(
+                    config,
+                    runtime.room_id,
+                    member_event(runtime.requester_id, "join", previous="leave"),
+                    control_user_id=OBSERVER_USER_ID,
+                )
             qualified = describe.model_copy(update={"toolkit": "mcp_gazette", "function": "read_index"})
             assert (await owner.operation(window=window, operation=qualified))["function"] == "read_index"
+            if failure == "filter":
+                with pytest.raises(CliOperationError, match=r"^No toolkit 'gazette'$"):
+                    await owner.operation(window=window, operation=describe)
+    assert factory_calls == 1
 
 
 @pytest.mark.asyncio

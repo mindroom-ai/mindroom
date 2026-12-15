@@ -359,6 +359,7 @@ def _configured_name_bound(
     target: ResolvedWorkerTarget | None,
     names: tuple[str, ...] | None,
 ) -> frozenset[str] | None:
+    # Keep provider and runtime imports out of the slim config path.
     if metadata.mcp_server_id is not None:
         from mindroom.mcp.registry import published_mcp_function_names  # noqa: PLC0415
 

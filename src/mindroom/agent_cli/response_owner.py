@@ -104,8 +104,6 @@ def _build_cli_authorizer(
     *,
     reload_ends_run: bool,
 ) -> Callable[[LiveTurnTools, ToolKey | str, dict[str, object]], Awaitable[None]]:
-    bindings: dict[tuple[int, ToolKey], PreparedAgentToolBinding] = {}
-
     async def authorize(owner: LiveTurnTools, key: ToolKey | str, _arguments: dict[str, object]) -> None:
         current = owner.catalog
 
@@ -120,24 +118,21 @@ def _build_cli_authorizer(
                     owner.end_run_for_reload()
                 raise CliCatalogReloadedError(_RELOADED) from exc
 
-        # Before binding, so a refused catalog builds no deferred toolkit.
+        async def authorize_binding(binding: PreparedAgentToolBinding) -> None:
+            check_authority(binding.key)
+            await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+
         check_authority(key)
-        binding = None if isinstance(key, str) else bindings.get((id(current), key))
-        if binding is None:
-            deferred_shorthand = isinstance(key, str) and current.has_deferred_toolkit(key)
-            try:
-                binding = await current.bind(key, check_current=lambda: check_authority(key))
-            except UnknownToolkitError as exc:
-                # An empty materialization isn't a typo; don't look at other owners to resolve it.
-                if not deferred_shorthand and (
-                    suggestion := await _toolkit_suggestion(current.bindings(), exc.toolkit, expected_target)
-                ):
-                    raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
-                raise
-            bindings[(id(current), binding.key)] = binding
-        # Again after the bind's awaits, so the same check in the call below, which runs first, never refuses.
-        check_authority(binding.key)
-        await authorize_prepared_tool_call(binding, expected_worker_target=expected_target)
+        deferred_shorthand = isinstance(key, str) and current.has_deferred_toolkit(key)
+        try:
+            await current.bind(key, check_current=lambda: check_authority(key), authorize=authorize_binding)
+        except UnknownToolkitError as exc:
+            # An empty materialization isn't a typo; don't look at other owners to resolve it.
+            if not deferred_shorthand and (
+                suggestion := await _toolkit_suggestion(current.bindings(), exc.toolkit, expected_target)
+            ):
+                raise UnknownToolkitError(exc.toolkit, suggestion=suggestion) from None
+            raise
 
     return authorize
 
