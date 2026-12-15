@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
-    from mindroom.llm.errors import ProviderError
-
 __all__ = [
     "REQUEST_ATTRIBUTION_FIELDS",
     "JSONValue",
@@ -25,11 +23,9 @@ __all__ = [
     "apply_request_headers",
     "bind_llm_request_log_context",
     "bind_request_headers",
-    "capture_idle_timeout_error",
     "current_llm_request_log_context",
     "has_bound_request_headers",
     "json_safe",
-    "record_idle_timeout_error",
 ]
 
 type _JSONScalar = str | int | float | bool | None
@@ -40,31 +36,6 @@ _REQUEST_HEADERS: ContextVar[Callable[[], Mapping[str, str]] | None] = ContextVa
     "mindroom_llm_request_headers",
     default=None,
 )
-
-
-@dataclass(slots=True)
-class _IdleTimeoutError:
-    error: ProviderError | None = None
-
-
-_IDLE_TIMEOUT_ERROR = ContextVar[_IdleTimeoutError | None]("mindroom_idle_timeout_error", default=None)
-
-
-@contextmanager
-def capture_idle_timeout_error() -> Iterator[_IdleTimeoutError]:
-    """Capture an adapter's failure for the owner of this single stream read deadline."""
-    read = _IdleTimeoutError()
-    token = _IDLE_TIMEOUT_ERROR.set(read)
-    try:
-        yield read
-    finally:
-        _IDLE_TIMEOUT_ERROR.reset(token)
-
-
-def record_idle_timeout_error(error: ProviderError) -> None:
-    """Offer an error to the deadline owner without changing cancellation propagation."""
-    if (read := _IDLE_TIMEOUT_ERROR.get()) is not None:
-        read.error = error
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

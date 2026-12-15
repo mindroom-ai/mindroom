@@ -19,6 +19,8 @@ from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.summarizer import summarize_chunk
+from mindroom.history.summary_call import generate_compaction_summary
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, AuthenticationFailed, ProviderError
 from mindroom.llm.media import Image
@@ -29,6 +31,7 @@ from mindroom.providers.openai import codex_usage
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
+from tests.history_helpers import _completed_run, _summarizer
 from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
@@ -316,36 +319,76 @@ async def test_transient_usage_failure_rechecks_same_login_before_one_send(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["idle", "compaction"])
 @pytest.mark.parametrize(
-    ("idle_seconds", "first_stalls", "checks"),
+    ("deadline_seconds", "first_stalls", "checks"),
     [(0.6, True, 2), (0.2, False, 2), (0.2, True, 1)],
     ids=["two-stalled-reads", "fast-503-then-stall", "first-stalled-read"],
 )
-async def test_model_idle_deadline_does_not_restart_allowance_check(
+async def test_model_deadline_does_not_restart_allowance_check(
     tmp_path: Path,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
-    idle_seconds: float,
+    deadline_seconds: float,
     first_stalls: bool,
     checks: int,
+    owner: Literal["idle", "compaction"],
 ) -> None:
     monkeypatch.setattr(codex_usage, "_USAGE_TIMEOUT_SECONDS", 0.4)
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
-    model = _model(_EXTRA, stream_idle_timeout_seconds=idle_seconds)
+    model = _model(_EXTRA, stream_idle_timeout_seconds=deadline_seconds)
     provider = registry.build_model_provider(Config(models={"default": model}), paths, execution_identity=identity)
     for _ in range(2):  # Expose an unintended restart instead of falling off the transport script.
         traffic.usage.extend((asyncio.Event() if first_stalls else httpx.Response(503), asyncio.Event()))
 
-    with pytest.raises(ProviderError) as error:
-        await complete(provider, _REQUEST)
+    if owner == "idle":
+        operation = complete(provider, _REQUEST)
+    else:
+        # Enough input to shrink and retry if this is mistaken for an ordinary compaction timeout.
+        runs = [
+            _completed_run("small"),
+            _completed_run("large", messages=[Message(role="user", content="word " * 5000)]),
+        ]
+        operation = summarize_chunk(_summarizer(provider, timeout_seconds=deadline_seconds), None, runs)
 
-    assert (len(traffic.checks), len(traffic.sends), error.value.code) == (checks, 0, CODEX_INCLUDED_USAGE_BLOCKED)
+    with pytest.raises((ProviderError, TimeoutError)) as error:
+        await operation
+
+    code = error.value.code if isinstance(error.value, ProviderError) else type(error.value).__name__
+    assert (len(traffic.checks), len(traffic.sends), code) == (checks, 0, CODEX_INCLUDED_USAGE_BLOCKED)
 
 
 @pytest.mark.asyncio
-async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, traffic: _Traffic) -> None:
+async def test_compaction_deadline_after_grant_is_an_ordinary_timeout(tmp_path: Path, traffic: _Traffic) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _login(paths, "work")
+    identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+    model = _model(_EXTRA)
+    provider = registry.build_model_provider(Config(models={"default": model}), paths, execution_identity=identity)
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD))
+    traffic.replies.append(
+        httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=PacedBytes((b"data: {}\n\n",), pause_seconds=2),
+        ),
+    )
+    with pytest.raises(TimeoutError, match="compaction summary timed out"):
+        await generate_compaction_summary(
+            model=provider,
+            summary_input="input",
+            summary_prompt="Summarize",
+            timeout_seconds=0.2,
+            on_usage=None,
+        )
+    assert (len(traffic.checks), len(traffic.sends)) == (1, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["idle", "compaction"])
+async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, traffic: _Traffic, owner: str) -> None:
     paths = _encrypted_paths(tmp_path)
     _login(paths, "work")
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
@@ -356,8 +399,19 @@ async def test_cancellation_during_usage_check_does_not_retry(tmp_path: Path, tr
     )
     started = asyncio.Event()
     traffic.usage.extend((started, httpx.Response(200, json=_PAYLOAD)))
+    operation = (
+        complete(provider, _REQUEST)
+        if owner == "idle"
+        else generate_compaction_summary(
+            model=provider,
+            summary_input="input",
+            summary_prompt="Summarize",
+            timeout_seconds=2,
+            on_usage=None,
+        )
+    )
     async with asyncio.TaskGroup() as tasks:
-        checking = tasks.create_task(complete(provider, _REQUEST))
+        checking = tasks.create_task(operation)
         await asyncio.wait_for(started.wait(), timeout=2)
         checking.cancel()
         with pytest.raises(asyncio.CancelledError):

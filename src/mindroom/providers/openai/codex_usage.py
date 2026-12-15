@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
 from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, ProviderError
-from mindroom.llm.request_context import record_idle_timeout_error
+
+if TYPE_CHECKING:
+    from mindroom.llm.provider import AttemptDeadlineError
 
 __all__ = ["fetch_codex_usage", "fetch_usage_json", "require_included_usage"]
 
@@ -153,16 +155,27 @@ def _included_usage_block(payload: object, account_id: str | None) -> str | None
     return None
 
 
-async def require_included_usage(token: str, account_id: str | None, *, provider: str) -> None:
+async def require_included_usage(
+    token: str,
+    account_id: str | None,
+    *,
+    provider: str,
+    deadline_error: AttemptDeadlineError | None,
+) -> None:
     """Require fresh allowance for this send, retrying only a transient read failure once."""
     headers = _codex_headers(token, account_id)
+    if deadline_error is not None:
+        deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
         if payload == "transient":
             payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
-        record_idle_timeout_error(ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED))
+        deadline_error = None  # Leave the slot armed for the deadline owner without swallowing cancellation.
         raise
+    finally:
+        if deadline_error is not None:
+            deadline_error.error = None
     message = (
         "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
         "This attempt was not sent."

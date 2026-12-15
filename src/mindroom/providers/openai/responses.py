@@ -474,7 +474,12 @@ class ResponsesAdapter:
         if self.settings.require_included_usage:
             if auth is None or auth.manager is None:
                 raise login_required_error()
-            await require_included_usage(client.api_key, auth.account_id, provider=self.identity.provider)
+            await require_included_usage(
+                client.api_key,
+                auth.account_id,
+                provider=self.identity.provider,
+                deadline_error=request.deadline_error,
+            )
         await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
 
     async def _streamed(
