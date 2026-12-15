@@ -167,11 +167,7 @@ else:
     mark_on_term(name)
     (state / f"{name}.started").touch()
     # A barrier, not a timing threshold: no job can finish until all five have started.
-    deadline = time.monotonic() + 5
-    while len(list(state.glob("*.started"))) < 5:
-        if time.monotonic() > deadline:
-            sys.exit("image jobs did not start in parallel")
-        time.sleep(0.01)
+    await_started(*image_names)
     if mode == "cancel-build":
         if name == "mindroom-tuwunel":
             os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
@@ -197,6 +193,16 @@ def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> P
     monkeypatch.setenv("TMPDIR", str(scratch))
     monkeypatch.setenv("SMOKE_TEST_STATE", str(tmp_path))
     monkeypatch.setenv("SMOKE_TEST_MODE", mode)
+    monkeypatch.setenv("TUWUNEL_IMAGE", _IMAGES["mindroom-tuwunel"])
+    for flag in ("BUILD_PLATFORM_IMAGES", "BUILD_MINDROOM_IMAGES"):
+        monkeypatch.setenv(flag, "0" if mode == "pull" else "1")
+    monkeypatch.delenv("USE_DOCKER_BUILDX", raising=False)
+    if mode in {"buildx", "cache", "buildx-cache", "cancel-build"}:
+        monkeypatch.setenv("USE_DOCKER_BUILDX", "0" if mode == "cache" else "1")
+    if mode in {"cache", "buildx-cache"}:
+        monkeypatch.setenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", "buildcache-test")
+    else:
+        monkeypatch.delenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", raising=False)
     return scratch
 
 
@@ -266,16 +272,6 @@ def test_build_load_images(
 ) -> None:
     """Start each image job together, then import one archive only on success."""
     scratch = _fake_tools(tmp_path, monkeypatch, mode)
-    monkeypatch.setenv("TUWUNEL_IMAGE", _IMAGES["mindroom-tuwunel"])
-    monkeypatch.setenv("BUILD_PLATFORM_IMAGES", "0" if mode == "pull" else "1")
-    monkeypatch.setenv("BUILD_MINDROOM_IMAGES", "0" if mode == "pull" else "1")
-    monkeypatch.delenv("USE_DOCKER_BUILDX", raising=False)
-    if mode in {"buildx", "cache", "buildx-cache", "cancel-build"}:
-        monkeypatch.setenv("USE_DOCKER_BUILDX", "0" if mode == "cache" else "1")
-    if mode in {"cache", "buildx-cache"}:
-        monkeypatch.setenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", "buildcache-test")
-    else:
-        monkeypatch.delenv("DOCKER_BUILD_CACHE_REGISTRY_TAG", raising=False)
     expected_status = 17 if mode == "failure" else 0
     if cancel_signal is not None:
         monkeypatch.setenv("SMOKE_TEST_SIGNAL", str(int(cancel_signal)))

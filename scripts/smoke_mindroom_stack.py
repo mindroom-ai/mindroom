@@ -26,63 +26,6 @@ from scripts.smoke_helpers import (
 )
 
 
-def dump_compose_diagnostics(stack_dir: Path, project_name: str, env_file: Path, compose_file: Path) -> None:
-    """Best-effort docker compose diagnostics."""
-    commands = [
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(stack_dir),
-            "--project-name",
-            project_name,
-            "--env-file",
-            str(env_file),
-            "-f",
-            str(compose_file),
-            "ps",
-        ],
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(stack_dir),
-            "--project-name",
-            project_name,
-            "--env-file",
-            str(env_file),
-            "-f",
-            str(compose_file),
-            "logs",
-        ],
-    ]
-    for command in commands:
-        error(f"[diagnostics] $ {' '.join(command)}")
-        run_command(command, check=False)
-
-
-def cleanup(stack_dir: Path, project_name: str, env_file: Path, compose_file: Path) -> None:
-    """Tear down the compose project and remove temporary files."""
-    run_command(
-        [
-            "docker",
-            "compose",
-            "--project-directory",
-            str(stack_dir),
-            "--project-name",
-            project_name,
-            "--env-file",
-            str(env_file),
-            "-f",
-            str(compose_file),
-            *COMPOSE_DOWN_ARGS,
-        ],
-        check=False,
-        capture_output=True,
-    )
-    env_file.unlink(missing_ok=True)
-
-
 def room_alias_url(homeserver_port: int, matrix_server_name: str, room_name: str) -> str:
     """Return the room-alias directory lookup URL for a managed room."""
     room_alias = quote(f"#{room_name}:{matrix_server_name}", safe="")
@@ -119,15 +62,14 @@ def main() -> int:
     validate_port("STACK_MINDROOM_PORT", stack_mindroom_port)
     validate_port("STACK_CLIENT_PORT", stack_client_port)
 
-    compose_source = stack_dir / "compose.yaml"
-    if not compose_source.is_file():
+    compose_file = stack_dir / "compose.yaml"
+    if not compose_file.is_file():
         error(f"[error] compose.yaml not found in {stack_dir}")
         return 1
 
     with tempfile.TemporaryDirectory() as tmp_dir_name:
         tmp_dir = Path(tmp_dir_name)
         env_file = tmp_dir / "mindroom-stack-smoke.env"
-        compose_file = compose_source
 
         env_file.write_text(
             "\n".join(
@@ -152,28 +94,24 @@ def main() -> int:
             encoding="utf-8",
         )
 
+        compose = [
+            "docker",
+            "compose",
+            "--project-directory",
+            str(stack_dir),
+            "--project-name",
+            project_name,
+            "--env-file",
+            str(env_file),
+            "-f",
+            str(compose_file),
+        ]
         exit_code = 0
 
         try:
             migrate_stack_config(stack_dir)
             log(f"[smoke] Starting mindroom-stack from {stack_dir}")
-            run_command(
-                [
-                    "docker",
-                    "compose",
-                    "--project-directory",
-                    str(stack_dir),
-                    "--project-name",
-                    project_name,
-                    "--env-file",
-                    str(env_file),
-                    "-f",
-                    str(compose_file),
-                    "up",
-                    "-d",
-                ],
-                capture_output=True,
-            )
+            run_command([*compose, "up", "-d"], capture_output=True)
 
             wait_for_http_match(
                 f"http://127.0.0.1:{stack_synapse_port}/_matrix/client/versions",
@@ -214,10 +152,14 @@ def main() -> int:
             log("[smoke] mindroom-stack checks passed")
         except Exception as exc:
             error(str(exc))
-            dump_compose_diagnostics(stack_dir, project_name, env_file, compose_file)
+            for subcommand in ("ps", "logs"):
+                command = [*compose, subcommand]
+                error(f"[diagnostics] $ {' '.join(command)}")
+                run_command(command, check=False)
             exit_code = 1
         finally:
-            cleanup(stack_dir, project_name, env_file, compose_file)
+            run_command([*compose, *COMPOSE_DOWN_ARGS], check=False, capture_output=True)
+            env_file.unlink(missing_ok=True)
         return exit_code
 
 

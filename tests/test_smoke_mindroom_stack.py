@@ -11,6 +11,7 @@ from scripts import smoke_mindroom_stack
 
 if TYPE_CHECKING:
     import pytest
+    from pytest_mock import MockerFixture
 
 
 def test_migrate_stack_config_persists_legacy_access_before_compose(tmp_path: Path) -> None:
@@ -119,7 +120,7 @@ def test_smoke_mindroom_stack_uses_env_port_overrides(  # noqa: PLR0915
 
     up_command = next(command for command in commands if "up" in command)
     assert up_command[up_command.index("-f") + 1] == str(compose_file)
-    assert commands[-1][-4:] == ["down", "-v", "--timeout", "2"]
+    assert commands[-1] == [*up_command[:-2], "down", "-v", "--timeout", "2"]
 
     wait_match_urls = [url for url, _, _ in wait_match_calls]
     assert "http://127.0.0.1:18008/_matrix/client/versions" in wait_match_urls
@@ -131,4 +132,26 @@ def test_smoke_mindroom_stack_uses_env_port_overrides(  # noqa: PLR0915
 
     assert wait_status_calls == [
         ("http://127.0.0.1:18080/", 200, "MindRoom client"),
+    ]
+
+
+def test_compose_failure_reports_and_tears_down_the_same_project(tmp_path: Path, mocker: MockerFixture) -> None:
+    """Diagnostics and teardown reuse the failed startup's project and config."""
+    (tmp_path / "compose.yaml").touch()
+    mocker.patch.object(sys, "argv", ["smoke_mindroom_stack.py", str(tmp_path)])
+    mocker.patch.object(smoke_mindroom_stack, "migrate_stack_config")
+    run = mocker.patch.object(
+        smoke_mindroom_stack,
+        "run_command",
+        side_effect=[subprocess.CalledProcessError(1, "docker compose up"), None, None, None],
+    )
+
+    assert smoke_mindroom_stack.main() == 1
+
+    prefix = run.call_args_list[0].args[0][:-2]
+    assert run.call_args_list == [
+        mocker.call([*prefix, "up", "-d"], capture_output=True),
+        mocker.call([*prefix, "ps"], check=False),
+        mocker.call([*prefix, "logs"], check=False),
+        mocker.call([*prefix, "down", "-v", "--timeout", "2"], check=False, capture_output=True),
     ]
