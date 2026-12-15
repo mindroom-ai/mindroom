@@ -96,15 +96,16 @@ def connections_api_cors_origins(request: Request, paths: RuntimePaths) -> tuple
 def _request_origins(request: Request, paths: RuntimePaths) -> tuple[str, str]:
     public = require_connections_public_origin(request, paths)
     origins = request.headers.getlist("origin")
+    fetch_sites = request.headers.getlist("sec-fetch-site")
     if len(origins) == 1:
         origin = origins[0]
     elif (
         not origins
         and request.method in {"GET", "HEAD"}
-        and request.headers.get("sec-fetch-site") in {"same-origin", None}
-        and normalized_origin(str(request.base_url)) == public
+        and (fetch_sites == ["same-origin"] or (not fetch_sites and normalized_origin(str(request.base_url)) == public))
     ):
-        # Same-origin fetches may omit Origin. The bearer still has to match both origins below.
+        # Same-origin fetches may omit Origin even when a TLS proxy gives us a different internal URL.
+        # The bearer still has to match both origins below.
         origin = public
     else:
         raise HTTPException(403, SIGN_IN_NOT_ALLOWED, headers=CONNECTIONS_HEADERS)

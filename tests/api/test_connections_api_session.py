@@ -499,19 +499,30 @@ def test_android_http_origin_can_be_listed_but_policy_changes_apply_to_live_toke
     assert _exchange(client, _NATIVE).status_code == 403
 
 
-def test_same_origin_get_without_origin_header(signin: dict[str, Any], binding_homeserver: ComputerPeer) -> None:
-    """An omitted Origin works only for a read with a token bound to the deployment origin."""
+@pytest.mark.parametrize("base_url", [PORTAL_ORIGIN, "http://backend.example.test"], ids=["direct", "tls-proxy"])
+def test_same_origin_get_without_origin_header(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    base_url: str,
+) -> None:
+    """A same-origin read uses the public deployment even behind a TLS-terminating proxy."""
     _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=json.dumps([PORTAL_ORIGIN, CHAT_ORIGIN]))
-    client = signin["client"]
+    client = TestClient(main.app, base_url=base_url)
     same = _bearer(client, binding_homeserver, PORTAL_ORIGIN)
     del same["Origin"]
-    assert client.get(_ME, headers={**same, "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    fetch_site = {**same, "Sec-Fetch-Site": "same-origin"}
+    response = client.get(_ME, headers=fetch_site)
+    assert response.status_code == 200, response.text
+    assert client.get(_ME, headers=same).status_code == (200 if base_url == PORTAL_ORIGIN else 403)
     assert client.get(_ME, headers={**same, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    duplicate = [*fetch_site.items(), ("Sec-Fetch-Site", "cross-site")]
+    assert client.get(_ME, headers=duplicate).status_code == 403
     cross = _bearer(client, binding_homeserver)
     assert client.get(_ME, headers={**cross, "Origin": PORTAL_ORIGIN}).status_code == 403
     del cross["Origin"]
     assert client.get(_ME, headers=cross).status_code == 403
-    assert client.delete(_TOKEN, headers=same).status_code == 403
+    assert client.get(_ME, headers={**cross, "Sec-Fetch-Site": "same-origin"}).status_code == 403
+    assert client.delete(_TOKEN, headers=fetch_site).status_code == 403
 
 
 def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
