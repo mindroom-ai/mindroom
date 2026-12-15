@@ -86,12 +86,18 @@ class Capabilities:
 
     def compacts_reply_automatically(self, request: ModelRequest) -> bool:
         """Whether the ordinary request enables server-side automatic compaction on this route."""
-        replay = request.native_compaction
-        if replay is None or request.compact_on_demand:
+        if request.compact_on_demand:
             return False
-        if replay.threshold is None:
-            return self.native_compaction_authored
-        return self.native_compaction and not self.native_compaction_client_triggered
+        # The provider sends its authored edit even when the request does not replay checkpoints.
+        if self.native_compaction_authored:
+            return True
+        replay = request.native_compaction
+        return (
+            self.native_compaction
+            and not self.native_compaction_client_triggered
+            and replay is not None
+            and replay.threshold is not None
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

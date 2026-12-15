@@ -725,12 +725,14 @@ async def test_run_local_handoffs_fit_the_replay_target_when_the_retained_stem_f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("over_hard", [False, True], ids=["fits-hard-limit", "over-hard-limit"])
+@pytest.mark.parametrize("case", ["fits-hard-limit", "over-hard-limit", "strict-prefix"])
 async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_handoff(
     tmp_path: Path,
     summary_calls: SummaryCalls,
-    over_hard: bool,
+    case: str,
 ) -> None:
+    over_hard = case == "over-hard-limit"
+    strict = case == "strict-prefix"
     config, paths = _config(tmp_path, context_window=8_000, replay_window_tokens=4_000)
 
     def report(label: str) -> str:
@@ -744,6 +746,8 @@ async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_h
             answer("Done"),
         ],
     )
+    if strict:
+        model.capabilities = replace(model.capabilities, strict_thinking_prefix=lambda _request: True)
     pending: list[ModelRequest] = []
     agent = _Agent(
         model,
@@ -753,7 +757,7 @@ async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_h
         before_request=(_before_each_request(lambda state: pending.append(state.request())),),
     )
 
-    if over_hard:
+    if over_hard or strict:
         with pytest.raises(SummaryBudgetExceededError, match="7,500 available"):
             await _run(agent, "p" * 16_000)
         assert len(model.requests) == 2
@@ -769,7 +773,7 @@ async def test_run_local_oversized_stem_checks_fit_after_removing_the_consumed_h
     without_handoff = replace(last, messages=tuple(message for message in last.messages if not message.ephemeral))
     assert model.request_tokens(last) > 7_500
     assert (model.request_tokens(without_handoff) > 7_500) is over_hard
-    if not over_hard:
+    if not over_hard and not strict:
         assert model.requests[-1].messages == without_handoff.messages
     assert len(summary_calls.inputs) == 1
 
@@ -3616,12 +3620,13 @@ async def test_oversized_native_request_in_a_stored_conversation_covers_the_turn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("authored", [False, True], ids=["managed", "authored"])
+@pytest.mark.parametrize("mode", ["managed", "authored-replay", "authored-no-replay"])
 async def test_failed_text_fallback_keeps_native_compaction(
     tmp_path: Path,
     summary_calls: SummaryCalls,
-    authored: bool,
+    mode: str,
 ) -> None:
+    authored = mode != "managed"
     config, paths = _config(tmp_path)
     summary_calls.fail = True
     model = ToolLoopModel(tool_rounds=5)
@@ -3630,8 +3635,10 @@ async def test_failed_text_fallback_keeps_native_compaction(
         native_compaction=not authored,
         native_compaction_authored=authored,
     )
-    replay = _native(2000)
-    if authored:
+    replay: NativeCompactionReplay | None = _native(2000)
+    if mode == "authored-no-replay":
+        replay = None
+    elif authored:
         replay = replace(replay, threshold=None)
 
     await _run(_Agent(model, config, paths, native_compaction=replay), "Do the task")

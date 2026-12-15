@@ -489,13 +489,19 @@ async def _admit_dispatch(
     *,
     limit: int,
 ) -> ModelRequest:
-    if compaction.model.capabilities.compacts_reply_automatically(request):
+    capabilities = compaction.model.capabilities
+    if capabilities.compacts_reply_automatically(request):
         return request
     size = await asyncio.to_thread(compaction._sizer.size, request)
     if size.tokens <= limit:
         return request
-    if (packet := tool_results_handoff(request.messages, consumed=True)) is not None:
-        # Keep the warm prefix if it fits, but never reject it on account of already-seen data.
+    # A strict prefix needs a full fold to replace the signed exchange. Admission cannot commit a fold.
+    strict_prefix = capabilities.strict_thinking_prefix
+    if (
+        (packet := tool_results_handoff(request.messages, consumed=True)) is not None
+        and not has_in_turn_fallback(request.messages)
+        and (strict_prefix is None or not strict_prefix(request))
+    ):
         request = replace(request, messages=tuple(without_handoff(request.messages, packet)))
         size = await asyncio.to_thread(compaction._sizer.size, request)
         if size.tokens <= limit:
