@@ -421,10 +421,21 @@ it("shows matching tools without sign-in alongside services in the selected scop
   expect(
     screen.queryByRole("button", { name: "Expand Notes" }),
   ).not.toBeInTheDocument();
-  search("Calculate totals");
-  expect(results.getByText("Calculate totals")).toBeVisible();
+  for (const query of ["Calculate totals", "pilot", "Scribe"]) {
+    search(query);
+    const matching = within(
+      screen.getByRole("region", { name: "No sign-in needed" }),
+    );
+    expect(matching.getByText("Calculate totals")).toBeVisible();
+    expect(matching.queryByText("Shared calculator")).not.toBeInTheDocument();
+    if (query === "Calculate totals") {
+      expect(matching.queryByText("Clock")).not.toBeInTheDocument();
+    } else {
+      expect(matching.getByText("Clock")).toBeVisible();
+    }
+    expect(matching.queryByRole("button")).not.toBeInTheDocument();
+  }
   expect(byService()).toBeChecked();
-  expect(results.queryByRole("button")).not.toBeInTheDocument();
   expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
   expect(starts).toEqual([]);
   expect(connect).not.toHaveBeenCalled();

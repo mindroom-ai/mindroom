@@ -9,19 +9,17 @@ import type { AgentConnections, ConnectionService } from "./types";
 const includes = (query: string, ...names: string[]) =>
   names.some((name) => name.toLowerCase().includes(query));
 
+const matchesAgent = (agent: AgentConnections, query: string) =>
+  includes(query, agent.agent_name, agent.agent_display_name);
+
 export function serviceSearchMatches(
   agent: AgentConnections,
   service: ConnectionService,
   query: string,
 ): boolean {
   return (
-    includes(
-      query,
-      agent.agent_name,
-      agent.agent_display_name,
-      service.provider,
-      service.display_name,
-    ) ||
+    matchesAgent(agent, query) ||
+    includes(query, service.provider, service.display_name) ||
     agent.tools.some(
       (tool) =>
         tool.provider === service.provider &&
@@ -34,7 +32,7 @@ export function agentSearchMatch(
   agent: AgentConnections,
   query: string,
 ): { hint?: string } | null {
-  if (includes(query, agent.agent_name, agent.agent_display_name)) return {};
+  if (matchesAgent(agent, query)) return {};
   const hint =
     agent.services.find((service) =>
       includes(query, service.provider, service.display_name),
@@ -177,7 +175,8 @@ export function ServiceDirectory({
           .filter(
             (tool) =>
               tool.provider === null &&
-              includes(query, tool.name, tool.display_name),
+              (matchesAgent(agent, query) ||
+                includes(query, tool.name, tool.display_name)),
           )
           .map((tool) => ({ agent, tool })),
       )
