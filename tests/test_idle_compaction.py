@@ -721,8 +721,14 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
     stored_run = TeamRunRecord.from_dict({**run.to_dict(), "team_id": scope.scope_id}) if scope.kind == "team" else run
     assert context.storage.save_run(context.first_session(), stored_run, record_usage=False) == "written"
 
+    async def check_execution_identity() -> None:
+        assert require_tool_runtime_context().execution_identity.requester_id == _REQUESTER
+
     reply = summary_turn("Short summary", usage=usage(input_tokens=2500, output_tokens=15, cache_read_tokens=2400))
     case.model.turns[:] = [summary_steps(reply)]
+    if case_kind == "under-cap":
+        case.model.turns[0].insert(0, Await(check_execution_identity))
+
     probe = Mock(wraps=scope_session_storage_identity)
     load = Mock(wraps=load_scope_session)
     monkeypatch.setattr(idle_compaction_runtime, "scope_session_storage_identity", probe)
