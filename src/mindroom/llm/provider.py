@@ -386,6 +386,7 @@ class ModelSelected:
     capabilities: Capabilities
     # The provider that required sign-in, when this attempt is its fallback.
     login_required_provider: str | None = None
+    login_required_connection: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

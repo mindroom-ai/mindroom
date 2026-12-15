@@ -2,23 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
+from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
+from mindroom.usage.codex_connections import CodexConnectionUsage, read_codex_connection_usage
 
 if TYPE_CHECKING:
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ModelAccountEntry", "ModelAccountsResponse", "cancel", "connect", "disconnect", "model_accounts", "router"]
+__all__ = [
+    "ModelAccountEntry",
+    "ModelAccountsResponse",
+    "cancel",
+    "connect",
+    "disconnect",
+    "model_account_usage",
+    "model_accounts",
+    "router",
+]
+
+_CODEX_DISPLAY_NAME = "Codex (ChatGPT)"
 
 router = APIRouter(prefix="/api/connections/model-accounts", tags=["connections"])
 
@@ -27,12 +43,13 @@ class ModelAccountEntry(BaseModel):
     """Configured models using this account and the owner's read-only login status."""
 
     provider: Literal["codex"] = "codex"
-    display_name: str = "Codex (ChatGPT)"
+    display_name: str = _CODEX_DISPLAY_NAME
     models: list[str]
     connected: bool
     has_credentials: bool
     plan_type: str | None
     challenge: CodexLoginChallenge | None
+    connection: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ModelAccountsResponse(BaseModel):
@@ -44,8 +61,17 @@ class ModelAccountsResponse(BaseModel):
 @dataclass(frozen=True, slots=True)
 class _Owner:
     user_id: str
+    authenticated_id: str
     paths: RuntimePaths
-    models: list[str]
+    config: Config
+
+
+def _models(config: Config) -> dict[str | None, list[str]]:
+    grouped: dict[str | None, list[str]] = {}
+    for name, model in config.models.items():
+        if is_user_scoped_codex_model(model):
+            grouped.setdefault(model.codex_connection, []).append(model.display_name or name)
+    return grouped
 
 
 async def _owner(request: Request, response: Response) -> _Owner:
@@ -64,8 +90,7 @@ async def _owner(request: Request, response: Response) -> _Owner:
     user_id = canonical_human_requester_id(auth_user.matrix_user_id, config, paths)
     if user_id is None:
         raise HTTPException(403, "Model accounts require a human requester", headers=CONNECTIONS_HEADERS)
-    models = [model.display_name or name for name, model in config.models.items() if is_user_scoped_codex_model(model)]
-    return _Owner(user_id, paths, models)
+    return _Owner(user_id, auth_user.matrix_user_id, paths, config)
 
 
 _CurrentOwner = Annotated[_Owner, Depends(_owner)]
@@ -73,49 +98,102 @@ _CurrentOwner = Annotated[_Owner, Depends(_owner)]
 
 @router.get("")
 async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
-    """List configured and existing model accounts without borrowing or refreshing their OAuth tokens."""
-    status, challenge = await CODEX_LOGINS.snapshot(owner.paths, owner.user_id)
-    if not owner.models and not status.has_credentials and challenge is None:
-        return ModelAccountsResponse(accounts=[])
-    return ModelAccountsResponse(
-        accounts=[
-            ModelAccountEntry(
-                models=owner.models,
-                connected=status.signed_in,
-                has_credentials=status.has_credentials,
-                plan_type=status.plan_type,
-                challenge=challenge,
-            ),
-        ],
+    """List configured and existing personal slots without borrowing or refreshing OAuth tokens."""
+    models = _models(owner.config)
+    known = await CODEX_LOGINS.known_connections(owner.paths, owner.user_id)
+    entries = []
+    named = sorted(slot for slot in models.keys() | known if slot is not None)
+    for connection in (None, *named):
+        status, challenge = await CODEX_LOGINS.snapshot(owner.paths, owner.user_id, connection)
+        if connection in models or status.has_credentials or challenge is not None:
+            entries.append(
+                ModelAccountEntry(
+                    models=models.get(connection, []),
+                    display_name=_CODEX_DISPLAY_NAME if connection is None else f"{_CODEX_DISPLAY_NAME} · {connection}",
+                    connected=status.signed_in,
+                    has_credentials=status.has_credentials,
+                    plan_type=status.plan_type,
+                    challenge=challenge,
+                    connection=connection,
+                ),
+            )
+    return ModelAccountsResponse(accounts=entries)
+
+
+@router.get("/codex/usage")
+async def model_account_usage(owner: _CurrentOwner) -> list[CodexConnectionUsage]:
+    """List private consumption for configured slots without probing the provider."""
+    slots = _models(owner.config)
+    return await asyncio.to_thread(read_codex_connection_usage, owner.config, owner.paths, owner.user_id, slots)
+
+
+def _configured(request: Request, owner: _Owner, connection: str | None) -> bool:
+    snapshot = config_lifecycle.require_api_state(request.app).snapshot
+    config = snapshot.runtime_config
+    return (
+        snapshot.runtime_paths == owner.paths
+        and config is not None
+        and canonical_human_requester_id(owner.authenticated_id, config, owner.paths) == owner.user_id
+        and connection in _models(config)
     )
 
 
-@router.post("/codex/connect")
-async def connect(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> CodexLoginChallenge:
-    """Start or reuse the owner's device sign-in, without changing their saved login yet."""
+def _check_slot(request: Request, owner: _Owner, connection: str | None) -> None:
     require_connections_same_origin(request, owner.paths)
-    if not owner.models:
+    if connection is not None and not valid_codex_connection(connection):
+        raise HTTPException(404, "Unknown Codex connection", headers=CONNECTIONS_HEADERS)
+
+
+@router.post("/codex/connect")
+@router.post("/codex/{connection}/connect")
+async def connect(
+    request: Request,
+    owner: _CurrentOwner,
+    _body: EmptyMutation | None = None,
+    connection: str | None = None,
+) -> CodexLoginChallenge:
+    """Start or reuse the owner's device sign-in, without changing their saved login yet."""
+    _check_slot(request, owner, connection)
+    can_publish = partial(_configured, request, owner, connection)
+    if not can_publish():
         raise HTTPException(404, "No user-scoped Codex models are configured", headers=CONNECTIONS_HEADERS)
     try:
-        return await CODEX_LOGINS.start_login(owner.paths, owner.user_id)
+        return await CODEX_LOGINS.start_login(
+            owner.paths,
+            owner.user_id,
+            connection,
+            can_publish=can_publish if connection is not None else None,
+        )
     except CodexLoginUnavailableError as error:
         raise HTTPException(503, str(error), headers=CONNECTIONS_HEADERS) from None
 
 
 @router.post("/codex/cancel", status_code=204)
-async def cancel(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> Response:
+@router.post("/codex/{connection}/cancel", status_code=204)
+async def cancel(
+    request: Request,
+    owner: _CurrentOwner,
+    _body: EmptyMutation | None = None,
+    connection: str | None = None,
+) -> Response:
     """Cancel this user's in-flight login, leaving previously saved credentials alone."""
-    require_connections_same_origin(request, owner.paths)
-    await CODEX_LOGINS.cancel_login(owner.paths, owner.user_id)
+    _check_slot(request, owner, connection)
+    await CODEX_LOGINS.cancel_login(owner.paths, owner.user_id, connection)
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)
 
 
 @router.post("/codex/disconnect", status_code=204)
-async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> Response:
+@router.post("/codex/{connection}/disconnect", status_code=204)
+async def disconnect(
+    request: Request,
+    owner: _CurrentOwner,
+    _body: EmptyMutation | None = None,
+    connection: str | None = None,
+) -> Response:
     """Forget the signed-in account and allow a new disconnected notice on the next eligible turn."""
-    require_connections_same_origin(request, owner.paths)
+    _check_slot(request, owner, connection)
     try:
-        await CODEX_LOGINS.disconnect(owner.paths, owner.user_id)
+        await CODEX_LOGINS.disconnect(owner.paths, owner.user_id, connection)
     except OSError:
         raise HTTPException(503, "Could not disconnect Codex.", headers=CONNECTIONS_HEADERS) from None
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)

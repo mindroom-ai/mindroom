@@ -20,8 +20,8 @@ from mindroom.ai_policy import AIPolicyError, is_model_allowed
 from mindroom.api.app_state import app_state
 from mindroom.api.composer_access import authorize_composer_user
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.budgets.monitor import budget_model, is_priced_model
-from mindroom.budgets.pricing import model_prices
+from mindroom.budgets.monitor import budget_model
+from mindroom.budgets.pricing import is_priced_model, model_prices
 from mindroom.config.models import fallback_references
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.helper_usage import record_system_usage
@@ -257,7 +257,7 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
     try:
         model = registry.configured_model(config, paths, model_name)
         if is_user_scoped_codex_model(model):
-            return await _codex_signed_in(editor)
+            return await _codex_signed_in(editor, model.codex_connection)
         if is_shared_codex_model(model):
             extra = model.extra_kwargs or {}
             resolved = resolve_shared_codex_home(
@@ -279,9 +279,9 @@ async def _locally_ready(editor: _Editor, model_name: str) -> bool:
         return False
 
 
-async def _codex_signed_in(editor: _Editor) -> bool:
+async def _codex_signed_in(editor: _Editor, connection: str | None) -> bool:
     try:
-        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id)
+        status, _ = await CODEX_LOGINS.snapshot(editor.paths, editor.requester_id, connection)
     except (OSError, ValueError) as error:
         logger.warning("composer_codex_login_read_failed", error_type=type(error).__name__)
         return False

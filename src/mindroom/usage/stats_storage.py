@@ -65,6 +65,7 @@ __all__ = [
     "UsageStorageSource",
     "discover_admin_usage_sources",
     "discover_private_usage_sources",
+    "discover_requester_usage_sources",
     "discover_self_usage_sources",
     "iter_usage_storage_rows",
     "retained_evidence",
@@ -295,6 +296,28 @@ def discover_admin_usage_sources(
     runtime_paths: RuntimePaths,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Find configured shared agents plus existing private and team databases."""
+    return _discover_usage_sources(config, runtime_paths, include_private=True)
+
+
+def discover_requester_usage_sources(
+    *,
+    requester_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
+    """Find shared, team and system databases plus only this requester's private stores and aliases."""
+    return (
+        *_discover_usage_sources(config, runtime_paths, include_private=False),
+        *discover_private_usage_sources(requester_id=requester_id, config=config, runtime_paths=runtime_paths),
+    )
+
+
+def _discover_usage_sources(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    include_private: bool,
+) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     root = _session_root(runtime_paths)
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
@@ -302,16 +325,16 @@ def discover_admin_usage_sources(
 
         try:
             backend = get_postgres_backend(settings, initialize=False)
-            return (
-                ()
-                if backend is None
-                else tuple(sorted(_postgres_sources(backend, root, config), key=lambda item: item.path_label))
-            )
+            if backend is None:
+                return ()
+            postgres_sources = _postgres_sources(backend, root, config, include_private=include_private)
+            return tuple(sorted(postgres_sources, key=lambda item: item.path_label))
         except (Error, OSError):
             return (_discovery_unavailable("admin"),)
     namespace = agent_session_namespace(runtime_paths).relative_to(root)
     sources = _shared_agent_sources(root, namespace, config)
-    sources.extend(_private_agent_sources(root, namespace, config, runtime_paths.storage_root))
+    if include_private:
+        sources.extend(_private_agent_sources(root, namespace, config, runtime_paths.storage_root))
     sources.extend(_team_sources(root, config))
     system_path = _safe_candidate(
         root,
@@ -330,9 +353,15 @@ def discover_admin_usage_sources(
     return tuple(sorted(sources, key=lambda item: item.path_label))
 
 
-def _postgres_sources(backend: PostgresBackend, root: Path, config: Config) -> Iterator[UsageStorageSource]:
+def _postgres_sources(
+    backend: PostgresBackend,
+    root: Path,
+    config: Config,
+    *,
+    include_private: bool,
+) -> Iterator[UsageStorageSource]:
     """Use catalog ownership, with the same configured-agent filter as SQLite discovery."""
-    for key in backend.stores():
+    for key in backend.stores(include_private=include_private):
         scope, name = key.source_class, key.storage_name
         if not _IDENTIFIER.fullmatch(name):
             continue

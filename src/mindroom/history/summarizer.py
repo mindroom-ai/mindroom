@@ -223,6 +223,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         raise SummaryBudgetExceededError(_FOCUS_BUDGET_ERROR)
     primary = plan.compaction_model_name
     active_config = active_config or config
+    active_route = active_config.models.get(plan.active_model_name)
+    active_slot = active_route.codex_connection if active_route is not None else None
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
@@ -239,8 +241,12 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
             bound = active_model if use_bound_active_route else None
             route_config = active_config if bound is not None else config
             route_name = plan.active_model_name if bound is not None else name
+            cfg = route_config.models.get(route_name)
             eligibility = None
             if name != primary:
+                # If a bound provider is unavailable, never load a live replacement on a different connection.
+                if use_bound_active_route and bound is None and cfg is not None and cfg.codex_connection != active_slot:
+                    continue
                 eligibility = partial(
                     provider_registry.fallback_eligibility(
                         route_config,
@@ -251,7 +257,6 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                 )
                 if not models and not eligibility():
                     continue
-            cfg = route_config.models.get(route_name)
             keeps = bool(cfg and cfg.reasoning and cfg.reasoning.default == "off")
             loader = (
                 None
@@ -281,6 +286,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         assert primary_error is not None
         raise primary_error
     first, *fallbacks = models
+    # A warm fork sends on the turn's provider; two Codex slots can have identical upstream identities.
     return Summarizer(
         first,
         config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,
@@ -293,7 +299,9 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
-        allow_warm_fork=primary_error is None or first.model is active_model,
+        allow_warm_fork=(
+            plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
+        ),
     )
 
 
@@ -371,7 +379,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             fork_only=state.fork_only,
             clock=summarizer.clock,
         )
-        if state.fork_only or summarizer.allow_warm_fork
+        if summarizer.allow_warm_fork
         else (None, "different_provider_binding")
     )
     fields = {"session_id": summarizer.session_id, "scope": summarizer.scope.key, "mid_turn": fork.mid_turn}
