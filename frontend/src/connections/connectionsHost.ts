@@ -20,7 +20,10 @@ export interface ConnectionConsentLabel {
 
 /** Share the standalone popup's contract, with optional display context for Chat. */
 export type ConnectAccount = (
-  ...args: [...Parameters<typeof connectWithPopup>, label?: ConnectionConsentLabel]
+  ...args: [
+    ...Parameters<typeof connectWithPopup>,
+    label?: ConnectionConsentLabel,
+  ]
 ) => ReturnType<typeof connectWithPopup>;
 
 interface ConnectionsHost {

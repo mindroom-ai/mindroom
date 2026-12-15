@@ -81,7 +81,9 @@ export function useConnectionsConsent(
   ) => {
     if (signal.aborted) throw new Error(CANCELLED);
     if (cancelActive.current)
-      throw new Error("Resume or cancel the sign-in already in progress first.");
+      throw new Error(
+        "Resume or cancel the sign-in already in progress first.",
+      );
     setLabel(displayLabel);
     setHidden(false);
     return new Promise<void>((resolve, reject) => {
@@ -205,7 +207,11 @@ export function useConnectionsConsent(
                   flow_id,
                   submit,
                 );
-              setPanel({ ...ready, launched, automatic: Boolean(stopListening) });
+              setPanel({
+                ...ready,
+                launched,
+                automatic: Boolean(stopListening),
+              });
             },
           };
           setPanel(ready);
@@ -272,7 +278,9 @@ export function useConnectionsConsent(
       >
         <DialogHeader>
           <DialogTitle>
-            {panel?.kind === "result" ? "Connection results" : "Connect an account"}
+            {panel?.kind === "result"
+              ? "Connection results"
+              : "Connect an account"}
           </DialogTitle>
           <DialogDescription className="wrap-anywhere">
             {panel?.kind === "result"

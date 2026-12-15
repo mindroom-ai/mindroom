@@ -108,7 +108,8 @@ it.each(["different origin", "missing channel", "external browser"])(
   "keeps manual entry with %s",
   async (fallback) => {
     const user = userEvent.setup();
-    const authorization = fallback === "different origin" ? auth : sameOriginAuth;
+    const authorization =
+      fallback === "different origin" ? auth : sameOriginAuth;
     vi.stubGlobal(
       "BroadcastChannel",
       fallback === "missing channel" ? undefined : ReturnChannel,
@@ -118,7 +119,9 @@ it.each(["different origin", "missing channel", "external browser"])(
       systemBrowser: fallback === "external browser",
     });
     start();
-    const link = await screen.findByRole("link", { name: "Continue in browser" });
+    const link = await screen.findByRole("link", {
+      name: "Continue in browser",
+    });
     expect(link).toHaveAttribute("href", auth.auth_url);
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
     expect(document.body.innerHTML).not.toContain(auth.completion_secret);
@@ -127,8 +130,12 @@ it.each(["different origin", "missing channel", "external browser"])(
     await user.click(link);
     expect(external).toHaveBeenCalledWith(expect.anything(), auth.auth_url);
     expect(ReturnChannel.opened).toHaveLength(0);
-    expect(screen.getByText(/copy the return code from the browser/i)).toBeVisible();
-    expect(screen.getByText(/never paste it into a conversation/i)).toBeVisible();
+    expect(
+      screen.getByText(/copy the return code from the browser/i),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/never paste it into a conversation/i),
+    ).toBeVisible();
     await user.click(code());
     await user.paste(" example-receipt ");
     await user.keyboard("{Enter}");
@@ -173,7 +180,9 @@ it("hides on Escape and resumes the same sign-in without abandoning the code or 
   await user.click(screen.getByRole("button", { name: "Connect service" }));
   expect(authorize).toHaveBeenCalledTimes(1);
   expect(rejected).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ message: expect.stringContaining("already in progress") }),
+    expect.objectContaining({
+      message: expect.stringContaining("already in progress"),
+    }),
   );
   await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
   expect(code()).toHaveValue("example-receipt");
@@ -191,7 +200,9 @@ it("checks a same-flow receipt once while hidden and only finishes after the aut
   );
   fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
   const [channel] = ReturnChannel.opened;
-  expect(channel.name).toBe(`mindroom-connections-oauth:${sameOriginAuth.flow_id}`);
+  expect(channel.name).toBe(
+    `mindroom-connections-oauth:${sameOriginAuth.flow_id}`,
+  );
   act(() => {
     channel.receive({ ...returned, flow_id: "another-flow" });
     channel.receive(returned, auth.completion_origin);
@@ -205,13 +216,19 @@ it("checks a same-flow receipt once while hidden and only finishes after the aut
     "/api/connections/oauth/complete",
     expect.any(AbortSignal),
     "POST",
-    { ...returned, provider: auth.provider, completion_secret: auth.completion_secret },
+    {
+      ...returned,
+      provider: auth.provider,
+      completion_secret: auth.completion_secret,
+    },
     expect.anything(),
   );
   expect(accepted).not.toHaveBeenCalled();
   await act(async () => finish(response));
   expect(accepted).toHaveBeenCalledTimes(1);
-  expect(screen.queryByRole("button", { name: "Resume sign-in" })).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Resume sign-in" }),
+  ).not.toBeInTheDocument();
 });
 
 it.each(["Cancel sign-in", "request switch", "initiator leaves"])(
@@ -227,7 +244,9 @@ it.each(["Cancel sign-in", "request switch", "initiator leaves"])(
     act(() => channel.receive(returned));
     expect(complete).not.toHaveBeenCalled();
     await waitFor(() => expect(rejected).toHaveBeenCalledTimes(1));
-    expect(screen.queryByRole("button", { name: "Resume sign-in" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Resume sign-in" }),
+    ).not.toBeInTheDocument();
   },
 );
 
