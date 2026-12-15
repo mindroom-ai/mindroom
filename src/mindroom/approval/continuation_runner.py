@@ -117,6 +117,7 @@ from mindroom.reply_presentation import (
     current_answer,
     decode_presentation,
     note_segment,
+    project_active_answer,
     render_body,
     with_display_body,
 )
@@ -233,7 +234,7 @@ def _paused_answer() -> PausedAnswer:
     segment = current_answer(handle.base, handle.span_id)
     if segment is None:
         return PausedAnswer()
-    # The resume completes these entries in place; the span's base keeps what the pause showed.
+    # The resume completes these entries in place; the span's base keeps the canonical paused answer.
     return PausedAnswer(text=segment.text, tool_trace=deepcopy(segment.tool_trace), team_state=segment.team_state)
 
 
@@ -247,15 +248,22 @@ class _PauseDisplay:
     frozen_display: Presentation | None
 
 
-def _pause_display(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: str | None) -> _PauseDisplay:
+def _pause_display(
+    handle: SpanHandle,
+    paused: PausedAttempt,
+    *,
+    waiting_text: str | None,
+    hold_no_reply: Literal["prefix", "marker"] | None,
+) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
-    # The resume restores this trace even when the pause's Matrix payload hides tools.
-    shown = handle.presentation(
+    # The resume restores this answer and trace even when the pause's Matrix payload hides them.
+    canonical = handle.presentation(
         paused.response_text or "",
         tuple(paused.tool_trace),
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
+    shown = project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
     raw_body, trace = render_body(shown)
     body = paused.acknowledged_response_text
     if body is None:
@@ -263,10 +271,10 @@ def _pause_display(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: s
         formatted = interactive.parse_and_format_interactive(text, warn_unparsed=False).formatted_text
         body = interactive.hide_unfinished_interactive(formatted) or waiting_text or AGENT_PLACEHOLDER
     return _PauseDisplay(
-        canonical=shown,
+        canonical=canonical,
         body=body,
         trace=trace if shown.show_tool_calls else (),
-        frozen_display=None if body == raw_body else with_display_body(shown, body, trace),
+        frozen_display=None if body == raw_body and shown is canonical else with_display_body(shown, body, trace),
     )
 
 
@@ -328,7 +336,7 @@ def _read_continuation_run(continuation: ApprovalContinuation, store: Conversati
     if record is None or record.session_id != continuation.session_id or record.parent_run_id is not None:
         return None
     if isinstance(record, TeamRunRecord) and continuation.entity_kind == "team":
-        return hydrate_team_member_runs(record, store.list_runs(continuation.session_id))[0]
+        return hydrate_team_member_runs(record, store.list_runs(continuation.session_id))
     return record if isinstance(record, RunRecord) and continuation.entity_kind == "agent" else None
 
 
@@ -459,6 +467,9 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
+                hold_no_reply=("marker" if request.response_envelope.origin.silent else "prefix")
+                if request.silent_schedule is not None
+                else None,
                 target=target,
                 stream_status=stream_status,
             )
@@ -591,6 +602,7 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
+        hold_no_reply: Literal["prefix", "marker"] | None,
         target: MessageTarget,
         stream_status: str,
     ) -> _ShownPause:
@@ -599,11 +611,11 @@ class ApprovalContinuationRunner:
         assert handle is not None, "a pause runs in its reply's span"
         shows_text = waiting_text is not None or bool(paused.response_text)
         # The reply's records show the pause; its row is written with the continuation.
-        display = _pause_display(handle, paused, waiting_text=waiting_text)
+        display = _pause_display(handle, paused, waiting_text=waiting_text, hold_no_reply=hold_no_reply)
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None, "a span's reply exists while it pauses"
         if reply.event_id is None:
-            # The pause is the reply's first visible message, so its create shows it.
+            # A fresh create can show the pause directly.
             created = await self.deps.delivery_gateway.send_text(
                 SendTextRequest(
                     provenance=TurnOutput(handle.base.turn_restrictions),
@@ -622,7 +634,10 @@ class ApprovalContinuationRunner:
                     ),
                 ),
             )
-            return _ShownPause(created, "sent", handle, display)
+            # Retrying INITIAL can bind the placeholder without showing the pause.
+            if created is None or not handle.reply.placeholder_only:
+                return _ShownPause(created, "sent", handle, display)
+            reply = handle.reply
         if not shows_text:
             return _ShownPause(reply.event_id, None, handle, display)
         return _ShownPause(reply.event_id, "edited", handle, display)
@@ -831,7 +846,14 @@ class ApprovalContinuationRunner:
         approval_pending = plan.waiting_text is not None
         handle = current_span()
         assert handle is not None, "a chained pause runs in its reply's span"
-        display = _pause_display(handle, paused, waiting_text=plan.waiting_text)
+        display = _pause_display(
+            handle,
+            paused,
+            waiting_text=plan.waiting_text,
+            hold_no_reply=("marker" if current.origin.silent else "prefix")
+            if current.silent_schedule is not None
+            else None,
+        )
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
             approval_id=current.approval_id,
@@ -993,11 +1015,11 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.collect_reply
+            if not request.quiet
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
-                requester_user_id=claimed.requester_id,
+                requester_user_id=request.progress_requester_id,
                 enable_streaming=self.deps.runtime.config.defaults.enable_streaming,
             )
             else nullcontext()

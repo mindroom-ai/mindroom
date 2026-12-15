@@ -90,7 +90,7 @@ from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from mindroom.streaming import StreamCompletion
+from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
@@ -1032,7 +1032,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                                 event_id=None,
                                 acknowledged_body=None,
                                 acknowledged_visible_state="none",
-                                canonical_final_body_candidate="the answer",
+                                terminal=TerminalStreamAnswer("the answer"),
                             ),
                             identity=request.identity,
                             tool_trace=None,

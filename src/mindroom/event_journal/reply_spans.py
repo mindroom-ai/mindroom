@@ -154,12 +154,7 @@ def newest_reply_id_for_sources(transaction: Transaction, principal_id: str, eve
 
 
 def save(transaction: Transaction, principal_id: str, span: Span) -> None:
-    """Insert a new span with its sources, or write the outcome of an existing one.
-
-    Everything but the outcome is fixed at claim; an update that tried to
-    change it would be a lifecycle bug, so the update touches only the
-    write-once columns and only while they are still empty.
-    """
+    """Insert a span and its sources, or fill its write-once outcome or in-place approval."""
     existing = transaction.fetchone(
         "SELECT outcome FROM reply_spans WHERE principal_id = ? AND span_id = ?",
         (principal_id, span.span_id),
@@ -202,6 +197,15 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
                 )
         return
     if span.outcome is None:
+        if span.approval_id is not None:
+            # An in-place resume records the first approval without ending the span.
+            transaction.execute(
+                """
+                UPDATE reply_spans SET approval_id = ?
+                WHERE principal_id = ? AND span_id = ? AND outcome IS NULL AND approval_id IS NULL
+                """,
+                (span.approval_id, principal_id, span.span_id),
+            )
         return
     if existing["outcome"] is not None:
         if str(existing["outcome"]) != span.outcome.value:

@@ -130,12 +130,14 @@ def metrics_context_tokens(
     configured_provider: str | None,
     model_id: str | None,
 ) -> ContextTokens | None:
-    """Return the request context one request's usage reports, or None when it reported no usage.
+    """Return the request context one request's usage reports, or None without usable context counters.
 
     A reported ``context`` describes it, such as a Claude response's final iteration: after a native compaction that
     iteration alone describes the active context, while the billed counters can include the transcript the checkpoint
     replaced.
     """
+    if metrics.context_unavailable:
+        return None
     if (context := metrics.context) is not None:
         input_tokens = context.input_tokens
         cache_read_tokens = context.cache_read_tokens

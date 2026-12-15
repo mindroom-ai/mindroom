@@ -46,6 +46,7 @@ from mindroom.providers.openai.chat_wire import (
     wraps_openrouter_gemini_tool_results,
 )
 from mindroom.providers.openai.errors import (
+    attribute_openrouter_file_rejection,
     provider_error,
     rejected_download_media,
     rejected_media,
@@ -63,6 +64,7 @@ from mindroom.token_counting.requests import RequestParts, route_request_tokens
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
 
+    from mindroom.llm.errors import ProviderError
     from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, StopReason, StreamEvent, TokenCounter
     from mindroom.providers.openai.chat_wire import ChatTurnParts
     from mindroom.providers.openai.settings import ChatSettings
@@ -262,7 +264,7 @@ class ChatAdapter:
             extended_cache_time=self.settings.extended_cache_time if ttl is None else ttl == "1h",
         )
 
-    def _chat_kwargs(self, request: ModelRequest) -> dict[str, Any]:
+    def _chat_kwargs(self, request: ModelRequest, inline_file_ids: dict[int, str] | None = None) -> dict[str, Any]:
         return chat_request_kwargs(
             model_id=self.identity.id,
             messages=request.messages,
@@ -275,10 +277,17 @@ class ChatAdapter:
             provider=self.identity.provider,
             fallback_model=request.fallback_model,
             plain_text=request.overrides.plain_text,
+            inline_file_ids=inline_file_ids,
         )
 
-    def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:
-        kwargs = self._chat_kwargs(request)
+    def _request_kwargs(
+        self,
+        request: ModelRequest,
+        *,
+        for_dispatch: bool = False,
+        inline_file_ids: dict[int, str] | None = None,
+    ) -> dict[str, Any]:
+        kwargs = self._chat_kwargs(request, inline_file_ids)
         # The cache ladder runs on the final body.
         if (cache_control := self._cache_control(request)) is None:
             return kwargs
@@ -287,31 +296,64 @@ class ChatAdapter:
             raise WarmCacheUnavailableError(reason)
         return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
+    def _attribute_rejected_media(
+        self,
+        failure: ProviderError,
+        error: Exception,
+        kwargs: Mapping[str, Any],
+        request: ModelRequest,
+        inline_file_ids: Mapping[int, str] | None,
+        dispatched: str | None,
+    ) -> None:
+        if inline_file_ids is not None and attribute_openrouter_file_rejection(
+            failure,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            inline_file_ids,
+            identity=self.identity,
+            learning_route=dispatched if request.rejected_inline_files is not None else None,
+        ):
+            return
+        if self.wire.route != "openrouter":
+            failure.rejected_media = rejected_media(
+                error,
+                kwargs,
+                request.messages,
+                chat=True,
+                provider=self.identity.provider,
+                endpoint=self.identity.endpoint,
+            )
+        else:
+            # A download code can still name a kind, even though the upstream path was rewritten.
+            failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
+
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
         timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
+        openrouter = is_openrouter_endpoint(self.wire.route, self.wire.endpoint)
+        inline_file_ids: dict[int, str] | None = {} if openrouter else None
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
-            await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
+            await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True, inline_file_ids=inline_file_ids),
         )
         native = native_tool_kind(
             kwargs,
             self.identity.id,
             chat_completions=True,
-            openrouter=is_openrouter_endpoint(self.wire.route, self.wire.endpoint),
+            openrouter=openrouter,
         )
         reject_native_tools(request.tool_choice, native, provider=self.identity.provider)
         timer.decode_unreliable = native is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
+        track_route = bool(inline_file_ids) and request.rejected_inline_files is not None
+        static = self.cache_route_key if dynamic or track_route or request.stamp_inline_retry_route else None
+        dispatched = self._cache_route_key(dynamic) if dynamic else static
         cache_routing = (
-            cache_route_stamp(
-                self.cache_route_key,
-                self._cache_route_key(dynamic),
-                warm_only=request.overrides.warm_cache_only,
-            )
-            if dynamic
+            cache_route_stamp(static, dispatched, warm_only=request.overrides.warm_cache_only)
+            if static is not None and dispatched is not None
             else None
         )
+        if request.stamp_inline_retry_route:
+            cache_routing = dispatched
         try:
             client = await self.clients.client()
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
@@ -340,18 +382,7 @@ class ChatAdapter:
                 return
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
-            # OpenRouter's upstream paths refer to its rewritten request; a download code or type can still name a kind.
-            if self.wire.route == "openrouter":
-                failure.rejected_media = rejected_download_media(failure, request.messages, openrouter_error=error)
-            else:
-                failure.rejected_media = rejected_media(
-                    error,
-                    kwargs,
-                    request.messages,
-                    chat=True,
-                    provider=self.identity.provider,
-                    endpoint=self.identity.endpoint,
-                )
+            self._attribute_rejected_media(failure, error, kwargs, request, inline_file_ids, dispatched)
             raise failure from error
         parts = accumulator.parts
         final_deltas = accumulator.finish()

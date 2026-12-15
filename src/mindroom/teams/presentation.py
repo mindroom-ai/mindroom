@@ -4,38 +4,38 @@
 ``TeamStreamPresentation`` is the structured document a streamed or collected team run renders from and the durable
 ``team_stream`` snapshot an approval continuation restores. A slot is named by its member's config name, its member id,
 and the consensus slot by None, in the document and in each tool call's ``ToolTraceEntry.member_id``.
-``publish_team_presentation`` shows a resumed run's document live in the reply it continues.
 """
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
 from mindroom.delegation.state import member_slot_id
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
+from mindroom.matrix_content_keys import is_standalone_no_reply
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
     StreamingToolTracker,
-    StructuredStreamChunk,
     ToolTraceEntry,
     append_stream_text,
     complete_pending_tool_block,
     is_visible_tool_marker_line,
+    project_reply_text,
     remap_visible_tool_marker_indices,
     strip_visible_tool_markers,
+    tool_markers_match_trace,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.llm.events import ReportedCall
-    from mindroom.streaming import ProgressPublisher
     from mindroom.teams.runtime import TeamRunEvent
 
 
@@ -112,6 +112,15 @@ def _is_snapshot_member(member: object) -> bool:
     return all(isinstance(fields.get(key), str) for key in ("id", "display_name", "content"))
 
 
+@dataclass(eq=False, slots=True)
+class DeferredTeamText:
+    """A reserved paragraph and the slot text that preceded it."""
+
+    before: str
+    text: str = ""
+    visibility: Literal["held", "decided", "visible"] = "held"
+
+
 @dataclass
 class TeamStreamPresentation:
     """Structured team document that survives an approval continuation; its member ids are the members' config names."""
@@ -128,6 +137,7 @@ class TeamStreamPresentation:
     separate_next_slots: set[str | None] = field(default_factory=set, init=False, repr=False)
     # The member run whose deltas last gave each member slot text.
     _last_text_run: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _deferred: dict[str | None, list[DeferredTeamText]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Restore pending tool identity from the durable trace; the snapshot restores which slots a call separates."""
@@ -286,6 +296,75 @@ class TeamStreamPresentation:
         else:
             self.per_member[member_id] = text
 
+    def reserve_text(self, slot: str | None) -> DeferredTeamText:
+        """Leave a position for delayed prose; tools and subsequent deltas still append to the slot."""
+        part = DeferredTeamText(self._slot_text(slot))
+        self._deferred.setdefault(slot, []).append(part)
+        self._set_slot_text(slot, "")
+        return part
+
+    def resolve_prefix(self, slot: str | None, part: DeferredTeamText, *, discard: bool = False) -> bool:
+        """Drop a marker, or let prose rejoin its next delta if nothing came between them."""
+        parts = self._deferred[slot]
+        if parts[-1] is part and not self._slot_text(slot):
+            self._set_slot_text(slot, parts.pop().before)
+            if not parts:
+                del self._deferred[slot]
+            return True
+        if discard:
+            part.text = ""
+        else:
+            part.visibility = "visible"
+        return False
+
+    def show_decided_text(self, slot: str | None) -> None:
+        """A new finding can show prior short findings in its slot; a tool event alone cannot."""
+        for part in self._deferred.get(slot, ()):
+            if part.visibility == "decided":
+                part.visibility = "visible"
+
+    def _render_slot(self, slot: str | None, *, progress: bool) -> str:
+        text = ""
+        for part in self._deferred.get(slot, ()):
+            text = append_stream_text(text, part.before, separate=True)
+            if part.visibility == "visible" or (not progress and part.visibility == "decided"):
+                text = append_stream_text(text, part.text, separate=True)
+        return append_stream_text(text, self._slot_text(slot), separate=True)
+
+    def _map_slot(self, slot: str | None, transform: Callable[[str], str]) -> None:
+        # A tool changes spelling (index/hourglass), not the prose reservation on either side of it.
+        for part in self._deferred.get(slot, ()):
+            part.before = transform(part.before)
+        self._set_slot_text(slot, transform(self._slot_text(slot)))
+
+    def normalize_restored_markers(self) -> None:
+        """Apply the old visible approval's standalone-slot rule to its raw v3 snapshot."""
+        # LEGACY_COMPAT: the v3 writer before per-run projection froze raw slots but displayed filtered copies.
+        # Last legacy writer: the pre-projection v3 format (unchanged schema); remove only standalone slot markers.
+        # Coverage: test_a_visible_team_approval_restores_the_shown_document_not_its_raw_no_report_slot.
+        slots = (*self.member_ids, None)
+        document = "\n\n".join(self._slot_text(slot) for slot in slots)
+        verified = self.show_tool_calls and tool_markers_match_trace(document, self.tool_trace)
+        for slot in slots:
+            text = self._slot_text(slot)
+            prose = strip_visible_tool_markers(text) if verified else text
+            if is_standalone_no_reply(prose):
+                markers = "\n\n".join(line for line in text.splitlines() if is_visible_tool_marker_line(line))
+                self._set_slot_text(slot, markers)
+                if not markers:
+                    self.separate_next_slots.discard(slot)
+
+    def document(self, *, progress: bool) -> TeamStreamPresentation:
+        """Materialize decided paragraphs for display, without exposing undecided ones in a snapshot."""
+        if not self._deferred:
+            return self
+        shown = copy(self)
+        shown.per_member = {slot: self._render_slot(slot, progress=progress) for slot in self.member_ids}
+        shown.consensus = self._render_slot(None, progress=progress)
+        shown.separate_next_slots = {slot for slot in self.separate_next_slots if shown._slot_text(slot)}
+        shown._deferred = {}
+        return shown
+
     def _align_tool_trace_with_document(self) -> None:
         """Keep trace slots and visible indices in rendered document order."""
         slot_order: dict[str | None, int] = {member_id: index for index, member_id in enumerate(self.member_ids)}
@@ -296,11 +375,8 @@ class TeamStreamPresentation:
             old_indices[id(trace_entry)]: new_index for new_index, trace_entry in enumerate(self.tool_trace, start=1)
         }
         if self.show_tool_calls:
-            self.per_member = {
-                member_id: remap_visible_tool_marker_indices(member_text, index_map)
-                for member_id, member_text in self.per_member.items()
-            }
-            self.consensus = remap_visible_tool_marker_indices(self.consensus, index_map)
+            for slot in (*self.member_ids, None):
+                self._map_slot(slot, lambda text: remap_visible_tool_marker_indices(text, index_map))
         self.tool_tracker.sync_visible_indices(self.tool_trace)
 
     def start_tool(self, call: ReportedCall, *, member_id: str | None = None) -> None:
@@ -322,12 +398,8 @@ class TeamStreamPresentation:
         if pending_tool is None or pending_tool.visible_tool_index is None:
             return
         if self.show_tool_calls:
-            updated_text = complete_pending_tool_block(
-                self._slot_text(member_id),
-                call.tool_name,
-                tool_index=pending_tool.visible_tool_index,
-            )
-            self._set_slot_text(member_id, updated_text)
+            tool_index = pending_tool.visible_tool_index
+            self._map_slot(member_id, lambda text: complete_pending_tool_block(text, call.tool_name, tool_index))
         self.tool_tracker.update_visible_trace_entry(self.tool_trace, pending_tool, completed_trace)
 
     def text_without_tool_markers(self, *, finished: bool) -> str:
@@ -351,11 +423,17 @@ class TeamStreamPresentation:
             ),
         )
 
-    def render_body(self, *, finished: bool) -> str:
+    def render_body(self, *, finished: bool, provisional_tools: bool = False) -> str:
         """Render the current structured document: a ``finished`` reply's, or one still running or waiting.
 
         Only a finished reply whose leader said nothing ends with the no-consensus note.
         """
+        if provisional_tools and self.tool_trace:
+            # The trace indexes are aligned to this same slot order, not tool start time.
+            slots = "\n\n".join(filter(None, (*(self.per_member[slot] for slot in self.member_ids), self.consensus)))
+            if project_reply_text(slots, self.tool_trace)[1] == "progress":
+                # Headers and member labels alone don't turn tool progress into a finding.
+                return slots
         parts = _render_team_member_slots(
             self.member_ids,
             display_names_by_id=self.display_names_by_id,
@@ -386,22 +464,11 @@ def apply_team_event(presentation: TeamStreamPresentation, event: TeamRunEvent) 
         presentation.complete_tool(event.call)
 
 
-async def publish_team_presentation(
-    progress: ProgressPublisher | None,
-    presentation: TeamStreamPresentation,
-) -> None:
-    """Show the team continuation's current document, still running, in the reply it resumes."""
-    if progress is not None:
-        await progress(
-            StructuredStreamChunk(content=presentation.render_body(finished=False), tool_trace=presentation.tool_trace),
-        )
-
-
 __all__ = [
     "NO_TEAM_RESPONSE",
+    "DeferredTeamText",
     "TeamStreamPresentation",
     "apply_team_event",
     "format_team_header",
-    "publish_team_presentation",
     "strip_team_display",
 ]

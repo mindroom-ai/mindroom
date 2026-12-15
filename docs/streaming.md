@@ -75,14 +75,20 @@ Even when streaming is enabled, MindRoom streams a response only when the user w
 Everyone in the room sees the same edits.
 If the presence check fails, for example because the homeserver has presence disabled, MindRoom does not stream.
 A reply that continues after a restart keeps the part it already showed.
-The rest streams even when streaming is off or the requester is offline, except for the automation replies described below.
+The rest of an ordinary human reply streams even when streaming is off or the requester is offline.
 When no requester can be identified and streaming is enabled, MindRoom streams replies that aren't collected.
 
 ### Automation Replies
 
-[Silent wakes](scheduling.md#silent-delivery) and eligible visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wakes collect their replies instead of streaming, including after a restart.
-A visible wake is eligible when sent directly to a single agent or team, not as a relay or batched with other messages; it need not mention the responder.
-Visible wakes can still show typing and tool approvals, but there is no initial `Thinking...` message or reply Stop button, and no live foreground progress while generating the reply.
+A visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+It shows the usual placeholder and Stop control. This rule does not apply to relayed wakes.
+
+When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
+Only provisional progress gives way to a collapsed audit.
+A reply that already showed findings keeps them across restarts or [tool approval](tool-approval.md) and finishes in place.
+An approval with no findings also finishes in place.
+
+[Explicitly silent wakes](scheduling.md#silent-delivery) do not stream and use their own no-report rule.
 See [Silent Delivery](scheduling.md#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence

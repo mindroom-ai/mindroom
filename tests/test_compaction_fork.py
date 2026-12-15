@@ -670,10 +670,13 @@ def test_summary_fork_can_reuse_warm_cache_even_with_aggregate_usage() -> None:
     assert _gate(fork, identity=model.identity) == (None, "cache_cold")
 
 
-def test_idle_fork_skips_when_provider_explicitly_cached_nothing() -> None:
+@pytest.mark.parametrize("context_unavailable", [False, True])
+def test_idle_fork_skips_when_provider_explicitly_cached_nothing(*, context_unavailable: bool) -> None:
     model = ScriptedModel([], capabilities=Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE))
     _, fork = _warm_fork(model)
-    fork.request.messages[-1].metrics.context = TokenCounts(input_tokens=500)
+    metrics = fork.request.messages[-1].metrics
+    metrics.context_unavailable = context_unavailable
+    metrics.context = None if context_unavailable else TokenCounts(input_tokens=500)
     assert prepare_fork_request(
         fork,
         summary_prompt="Summarize",
