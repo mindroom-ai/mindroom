@@ -227,7 +227,13 @@ class MatrixMessageOperations:
         if attachment_ids:
             extra_content[ATTACHMENT_IDS_KEY] = attachment_ids
         origin_content, remote_origin = (
-            await prepare_origin(context, room_id, thread_id, starts_thread=starts_thread)
+            await prepare_origin(
+                context,
+                room_id,
+                thread_id,
+                starts_thread=starts_thread,
+                keyed=send_claim is not None,
+            )
             if attach_origin
             else ({}, None)
         )
@@ -256,12 +262,17 @@ class MatrixMessageOperations:
             )
             event_id, _ = await send_claim.deliver()
             assert send_claim.intent is not None
-            await publish_origin(context, remote_origin, transaction_id=f"{send_claim.intent.transaction_id}-origin")
+            await publish_origin(
+                context,
+                remote_origin,
+                room_id,
+                transaction_id=f"{send_claim.intent.transaction_id}-origin",
+            )
             return event_id
         delivered = await send_message_result(context.client, room_id, content, provenance=provenance)
         if delivered is None:
             return None
-        await publish_origin(context, remote_origin)
+        await publish_origin(context, remote_origin, room_id)
         return delivered.event_id
 
     async def _send_message_attachments(
@@ -295,7 +306,7 @@ class MatrixMessageOperations:
                     first_message_content=origin_content or None,
                 )
                 if first_ids:
-                    await publish_origin(context, remote_origin)
+                    await publish_origin(context, remote_origin, state.room_id)
                 origin_content, remote_origin = {}, None
                 state.attachment_event_ids.extend(first_ids)
                 if error is not None or not first_ids:
@@ -316,7 +327,7 @@ class MatrixMessageOperations:
                 first_message_content=origin_content or None,
             )
             if sent_ids:
-                await publish_origin(context, remote_origin)
+                await publish_origin(context, remote_origin, state.room_id)
             state.attachment_event_ids.extend(sent_ids)
             return error
         return None
@@ -426,11 +437,14 @@ class MatrixMessageOperations:
     ) -> MatrixMessageOperationResult:
         if send_claim is not None and send_claim.intent is not None:
             event_id, resolved_thread_id = await send_claim.deliver()
-            await publish_origin(
-                context,
-                send_claim.intent.remote_origin,
-                transaction_id=f"{send_claim.intent.transaction_id}-origin",
-            )
+            if resolved_thread_id is not None:
+                await publish_origin(
+                    context,
+                    send_claim.intent.remote_origin,
+                    room_id,
+                    transaction_id=f"{send_claim.intent.transaction_id}-origin",
+                    replay_receipt=(event_id, resolved_thread_id),
+                )
             return await self._complete_send(
                 context,
                 _MessageSendState(room_id=room_id, thread_id=resolved_thread_id, event_id=event_id),

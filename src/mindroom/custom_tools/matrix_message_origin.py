@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.contacts.store import is_contact_room
 from mindroom.custom_tools.thread_link_access import LinkAccess
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
@@ -20,8 +18,10 @@ from mindroom.matrix.thread_links import (
     is_event_id,
     link_content,
     new_link_id,
+    parse_origin,
 )
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.turn_restrictions import TurnRestrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -43,12 +43,24 @@ class RemoteOrigin:
     id: str
 
 
+async def _visible_source(
+    access: LinkAccess,
+    source: Endpoint,
+    anchor: str,
+    output_room_id: str,
+) -> bool:
+    if not await access.anchor(source, anchor, output_room_id=source.room_id):
+        return False
+    return output_room_id == source.room_id or bool(await access.anchor(source, anchor, output_room_id=output_room_id))
+
+
 async def prepare_origin(
     context: ToolRuntimeContext,
     room_id: str,
     thread_id: str | None,
     *,
     starts_thread: bool,
+    keyed: bool = False,
 ) -> tuple[dict[str, object], RemoteOrigin | None]:
     """Associate a real outgoing message with the turn which caused it, when permitted."""
     root = context.resolved_thread_id
@@ -59,59 +71,73 @@ async def prepare_origin(
     ):
         return {}, None
     try:
-        if any(is_contact_room(context.runtime_paths, rid) for rid in {context.room_id, room_id}):
-            return {}, None
-        endpoint = Endpoint(context.room_id, root)
-        trigger = context.reply_to_event_id
-        if room_id == context.room_id:
-            anchor = root
-            if is_event_id(trigger) and trigger != root:
-                with suppress(Exception):
-                    async with asyncio.timeout(_ORIGIN_TIMEOUT):
-                        info = await context.relations.event_info(context.room_id, trigger)
-                        if (
-                            info is not None
-                            and not info.is_edit
-                            and (
-                                info.thread_id == root
-                                or (
-                                    info.thread_id is None
-                                    and info.has_relations
-                                    and await context.relations.admitted_thread_id(context.room_id, trigger) == root
-                                )
-                            )
-                        ):
-                            anchor = trigger
-            return {ORIGIN_KEY: {"v": 1, "thread_id": root, "event_id": anchor}}, None
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
             access = LinkAccess(context)
-            if not await access.anchor(endpoint, root, output_room_id=room_id):
+            source = Endpoint(context.room_id, root)
+            if not await _visible_source(access, source, root, room_id):
                 return {}, None
+            if keyed and not await _clear_pair(access, source.room_id, room_id):
+                # Neither a pending payload nor its plaintext receipt can safely hold the pair.
+                return {}, None
+            trigger = context.membership_turn_id  # The envelope's source; not necessarily the reply target.
             anchor = (
-                trigger
-                if is_event_id(trigger) and await access.anchor(endpoint, trigger, output_room_id=room_id)
-                else root
+                trigger if is_event_id(trigger) and await _visible_source(access, source, trigger, room_id) else root
             )
-            remote = RemoteOrigin(context.room_id, root, anchor, new_link_id())
+            if room_id == source.room_id:
+                return {ORIGIN_KEY: {"v": 1, "thread_id": root, "event_id": anchor}}, None
+            remote = RemoteOrigin(source.room_id, root, anchor, new_link_id())
             return {ORIGIN_KEY: {"v": 1, "id": remote.id}}, remote
     except Exception:
         logger.warning("Thread origin could not be prepared", exc_info=True)
         return {}, None
 
 
+async def _clear_pair(access: LinkAccess, source_room_id: str, destination_room_id: str) -> bool:
+    for room_id in (source_room_id, destination_room_id):
+        snapshot = await access.room(room_id)
+        cached = access.context.client.rooms.get(room_id)
+        if snapshot is None or snapshot[0].encrypted or (cached is not None and cached.encrypted):
+            return False
+    return True
+
+
 async def publish_origin(
     context: ToolRuntimeContext,
     origin: RemoteOrigin | None,
+    room_id: str,
     *,
     transaction_id: str | None = None,
+    replay_receipt: tuple[str, str] | None = None,
 ) -> None:
-    """Try the local source marker after the underlying message has a receipt."""
+    """Try the local marker after delivery; a replay must prove the unchanged pair again."""
     if origin is None:
         return
     try:
         async with asyncio.timeout(_ORIGIN_TIMEOUT):
-            if await LinkAccess(context).room(origin.room_id) is None:
+            access = LinkAccess(context)
+            source = Endpoint(origin.room_id, origin.thread_id)
+            if not await _visible_source(access, source, source.thread_id, room_id) or not await _visible_source(
+                access,
+                source,
+                origin.event_id,
+                room_id,
+            ):
                 return
+            restrictions = context.turn_restrictions
+            if replay_receipt is not None:
+                if not await _clear_pair(access, source.room_id, room_id):
+                    return
+                event_id, root_id = replay_receipt
+                destination = Endpoint(room_id, root_id)
+                if not await access.anchor(destination, root_id, output_room_id=room_id):
+                    return
+                event = await access.anchor(destination, event_id, output_room_id=room_id)
+                if event is None or event.get("sender") != context.client.user_id:
+                    return
+                content = event["content"]
+                if parse_origin(content) != origin.id:
+                    return
+                restrictions = TurnRestrictions.combine((restrictions, turn_restrictions_from_trusted_content(content)))
             await send_message_result(
                 context.client,
                 origin.room_id,
@@ -119,7 +145,7 @@ async def publish_origin(
                     **link_content(LinkMarker("origin", origin.id, origin.thread_id, origin.event_id)),
                     SUPPRESS_PUSH_KEY: True,
                 },
-                provenance=TurnOutput(context.turn_restrictions),
+                provenance=TurnOutput(restrictions),
                 message_type=LINK_EVENT_TYPE,
                 transaction_id=transaction_id,
             )

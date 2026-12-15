@@ -65,6 +65,7 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, up
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps, MessageContext
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.custom_tools.matrix_message_origin import prepare_origin
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -192,6 +193,7 @@ from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
+from tests.matrix_state_helpers import room_state_from_room
 from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot
@@ -611,6 +613,7 @@ class _Harness:
     journal_store: EventJournalStore
     journal_principal: PrincipalStore
     turn_store: TurnStore
+    tool_runtime: ToolRuntimeSupport
     gate: CoalescingGate
     gate_batches: list[PreparedTurn]
     ignored_dispatch_sources: list[tuple[str, ...]]
@@ -1003,6 +1006,7 @@ def _build_harness(
         journal_store=journal_store,
         journal_principal=journal_principal,
         turn_store=turn_store,
+        tool_runtime=tool_runtime,
         gate=gate,
         gate_batches=gate_batches,
         ignored_dispatch_sources=ignored_dispatch_sources,
@@ -7707,10 +7711,8 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     )
     event = _text_event("1", event_id="$selection:localhost", thread_id=selection.thread_id)
 
-    outcome = await harness.ingress.handle_text_event(
-        _room_with_members(config, "general"),
-        event,
-    )
+    room = _joined_room(config, "general", requester=_SENDER)
+    outcome = await harness.ingress.handle_text_event(room, event)
     # The queue and the runner-owned task own the answer, so a retry of its source is not refused as claimed.
     assert harness.turn_store.has_live_turn_claim(event.event_id) is False
     await harness.gate.drain_all()
@@ -7720,6 +7722,27 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     assert len(harness.runner.requests) == 1
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
+
+    # Tool sends from this text selection must anchor to the digit, not to the question they answer.
+    envelope = harness.runner.requests[0].response_envelope
+    assert envelope.target.reply_to_event_id == selection.question_event_id
+    context = harness.tool_runtime.build_context(envelope.target, user_id=_SENDER, source_envelope=envelope)
+    assert context is not None
+    root = _text_event("Root", event_id="$thread-root:localhost")
+    question = _text_event("Question", event_id=selection.question_event_id, thread_id=selection.thread_id)
+    originals = {original.event_id: original.source for original in (root, question, event)}
+    with (
+        patch.object(context.client, "room_get_state", AsyncMock(return_value=room_state_from_room(room))),
+        patch.object(
+            context.client,
+            "room_get_event",
+            AsyncMock(
+                side_effect=lambda _room_id, event_id: nio.RoomGetEventResponse.from_dict(originals[event_id]),
+            ),
+        ),
+    ):
+        content, _ = await prepare_origin(context, room.room_id, None, starts_thread=True)
+    assert content["io.mindroom.origin"] == {"v": 1, "thread_id": root.event_id, "event_id": event.event_id}
 
 
 @pytest.mark.asyncio

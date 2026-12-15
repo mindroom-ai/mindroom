@@ -93,8 +93,6 @@ class LinkAccess:
         for ts in timestamps:
             if not is_valid_history_timestamp(ts) or not await source[1].allows_timestamp(ts):
                 return False
-            if room_id == output_room_id:
-                continue
             key = (room_id, output_room_id, ts)
             if key not in self._audience:
                 ctx = self.context

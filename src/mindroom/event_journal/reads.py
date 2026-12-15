@@ -237,13 +237,13 @@ def read_room_after(
     clock runs ahead; ``None`` reads up to the room's newest. ``more`` says
     whether messages follow the page's rows, past its limit or its budgets.
     Excluded event types do not count toward ``limit`` or ``more``.
-    ``newest_first`` selects a bounded recent head and is not used with ``after``.
+    ``newest_first`` samples the recent head, skipping pending rows without an ascending cursor.
     The page is bounded by ``limit`` and by the same content budgets as
     ``read_conversation``, so a caller continues from ``last_cursor``. A thread
     root has no thread relation of its own and is stored at the room level, so
     it appears once.
 
-    The page stops at the first message whose visible revision awaits a
+    An ascending page stops at the first message whose visible revision awaits a
     refetch, so ``last_cursor`` never passes a message that is not in
     ``messages``; once the refetch resolves, a read from the same cursor
     returns it. ``refresh_pending`` names the refetches the page's rows owe.
@@ -280,6 +280,14 @@ def read_room_after(
     rows = _load_rows(transaction, principal_id, room_id=room_id, sized=sizes[:kept])
     rows = rows[: _rows_within_decoded_budget(rows)]
     pending = tuple(_refresh_request(transaction, principal_id, row) for row in rows if row["content_json"] is None)
+    if newest_first:
+        return RoomPage(
+            messages=tuple(_visible_message(row) for row in rows if row["content_json"] is not None),
+            refresh_pending=pending,
+            more=len(rows) < len(sizes),
+            last_cursor=None,
+            stopped_at=None,
+        )
     first_pending = next((index for index, row in enumerate(rows) if row["content_json"] is None), len(rows))
     messages = tuple(_visible_message(row) for row in rows[:first_pending])
     return RoomPage(

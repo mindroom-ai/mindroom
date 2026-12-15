@@ -33,10 +33,14 @@ Custom events use normal Matrix delivery, with no state power-level requirement 
 Follow `thread_tags` for runtime scope and catalog integration, and the history-window and fork-audience owners for authorization.
 A friendlier error is not worth leaking whether a hidden counterpart exists.
 Read bounded Matrix pages and relations, validate the requester and output audience before returning an endpoint or an anchor, and mark partial results instead of assuming complete room history.
+Scan a bounded batch of rooms per list call, with continuation for additional rooms and targeted verification of requested endpoints.
+Within a turn, prioritize the last successful manual pair as a discovery hint; its evidence still comes from live Matrix reads.
 No second persistent index or private-derived E2EE plaintext store.
 
 Prepare outbound origin together with the existing Matrix message send intent, after normal send checks.
 Let the existing transport choose the actual message (including attachments-only); reuse the intent and transaction identity on replay.
 A source metadata write is best-effort and cannot take precedence over the original delivery or receipt.
+Keyed sends omit origin evidence involving encrypted rooms instead of saving it in the plaintext send ledger.
+Before retrying a clear-room marker, recheck the original receipt and the exact source anchor with current history and audience policy, and inherit denials from the delivered message as well as the current turn.
 
 Verify all wire variants through the parsers, tool registration and operator approval, both ends of pairing and unlink, edit and redaction, denied room/audience/history cases, bounded coverage, and actual Matrix send/replay orchestration.

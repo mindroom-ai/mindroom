@@ -240,15 +240,20 @@ async def room_audience_can_read(
     source_room_id, source_state = source
     output_room_id, output_state = output
     if source_room_id == output_room_id:
-        return True
-    groups = _collect_authorized_destination_audience(
-        client,
-        config,
-        runtime_paths,
-        parent_room_id=source_room_id,
-        parent_state=source_state,
-        destination_states={output_room_id: output_state},
-    )
+        if source_state.history.visibility == "world_readable":
+            # A public output can be read by people outside the membership snapshot.
+            policy = source_state.history.visibility_event
+            return policy is not None and policy["origin_server_ts"] < timestamp
+        groups = {frozenset({member}) for member in output_state.members}
+    else:
+        groups = _collect_authorized_destination_audience(
+            client,
+            config,
+            runtime_paths,
+            parent_room_id=source_room_id,
+            parent_state=source_state,
+            destination_states={output_room_id: output_state},
+        )
     if groups is None:
         return False
     if source_state.history.has_initial_visibility and source_state.history.visibility in ("shared", "world_readable"):
