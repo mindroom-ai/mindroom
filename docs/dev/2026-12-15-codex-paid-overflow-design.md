@@ -21,6 +21,7 @@ A fresh model step, including a tool follow-up, starts with the selected subscri
 
 Recheck policy and budget eligibility before each paid dispatch, including same-route retries, without the ordinary budget fallback exemption.
 The actual paid route's usage identity must be priced by every applicable USD cap: monthly caps use the live price table, and run caps use the retained table that prices the run's usage.
-Under either cap, a paid Chat Completions dispatch must request streaming usage in the final body, after SDK extra-body overrides.
+Any bound run or session ledger must still have headroom at dispatch, including after a retry wait.
+Under either cap, the final body must keep streaming enabled after SDK extra-body overrides, and Chat Completions must also request a usage chunk.
 OpenRouter is an additional trust boundary: an `openai/` model name does not restrict which upstream provider receives the request.
 Prove ordering and non-dispatch with mocked transports and exercise the separate audit/refresh reachability without changing ordinary fallback references.

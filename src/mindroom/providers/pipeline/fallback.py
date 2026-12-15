@@ -98,10 +98,10 @@ def _guard_paid_dispatch(
     allowed: FallbackEligibility,
 ) -> ModelRequest:
     async def on_send(body: Mapping[str, Any]) -> None:
-        # Unlike Responses, Chat Completions uses `messages` and needs an explicit streaming usage request.
+        # Both APIs need to stream; Chat Completions (`messages`) must also ask for the usage chunk.
         options = body.get("stream_options")
-        usage_requested = "messages" not in body or (
-            body.get("stream") is True and isinstance(options, Mapping) and options.get("include_usage") is True
+        usage_requested = body.get("stream") is True and (
+            "messages" not in body or (isinstance(options, Mapping) and options.get("include_usage") is True)
         )
         if not allowed(model_name, usage_requested=usage_requested):
             raise _PaidDispatchDeniedError

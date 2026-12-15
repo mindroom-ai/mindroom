@@ -406,32 +406,61 @@ async def test_paid_chat_requires_wire_usage_under_a_cap(
 
 
 @pytest.mark.asyncio
-async def test_paid_route_rechecks_monthly_cap_after_retry_wait(
+async def test_paid_responses_requires_streaming_under_a_cap(paths: RuntimePaths, traffic: _Traffic) -> None:
+    models = _models()
+    models["direct"].update(pricing={"input": 1, "output": 1}, extra_kwargs={"extra_body": {"stream": False}})
+    config = Config.model_validate({"models": models})
+    provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
+
+    with run_cost_budget_scope(RunCostBudget(10)), pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(provider, _REQUEST)
+    assert traffic.order == ["usage"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap", ["monthly", "run", "session"])
+async def test_paid_route_rechecks_cap_after_retry_wait(
     paths: RuntimePaths,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
+    cap: str,
 ) -> None:
-    config = Config.model_validate({"models": _models()})
+    models = _models()
+    if cap != "monthly":
+        models["direct"]["pricing"] = {"input": 1, "output": 1}
+    ledger = RunCostBudget(10) if cap != "monthly" else None
+    budget = ledger.for_send(5, 1) if cap == "session" and ledger is not None else ledger
+    config = Config.model_validate({"models": models})
     capped = Config.model_validate(
         {"models": _models(), "budgets": {"monthly_limit_usd": 10, "fallback_model": "direct"}},
     )
     live = config
 
-    def apply_reload() -> None:
+    def spend_or_reload() -> None:
         nonlocal live
-        live = capped
+        if ledger is None:
+            live = capped
+        else:
+            ledger.record_spend("parallel-work", 10, is_child=True)
 
     def reload_on_retry(_error: ProviderError, *, delay_seconds: float, **_details: object) -> None:
         assert delay_seconds == 0.001
-        asyncio.get_running_loop().call_soon(apply_reload)
+        asyncio.get_running_loop().call_soon(spend_or_reload)
 
     monkeypatch.setattr(retry, "_log_retry", reload_on_retry)
     provider = registry.build_model_provider(config, paths, execution_identity=_identity(paths))
     traffic.replies.append(_reject(429))
 
-    with live_config_context(lambda: live), pytest.raises(ProviderError, match="included usage is exhausted"):
+    with (
+        live_config_context(lambda: live),
+        run_cost_budget_scope(budget),
+        pytest.raises(ProviderError, match="included usage is exhausted"),
+    ):
         await complete(provider, _REQUEST)
-    assert live is capped
+    if budget is None:
+        assert live is capped
+    else:
+        assert budget.remaining_run_usd == 0
     assert traffic.order == ["usage", "api.openai.com"]
 
 

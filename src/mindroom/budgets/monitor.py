@@ -187,18 +187,17 @@ def budget_allows_model_fallback(
 ) -> bool:
     """Check applicable caps against the configured route actually serving the fallback."""
     # Run ledgers price usage against their retained configuration, independent of monthly budgets.
-    run_metered = (
-        not paid_overflow
-        or current_run_cost_budget() is None
-        or (usage_requested and is_priced_model(config, model_name))
+    run_budget = current_run_cost_budget() if paid_overflow else None
+    run_allowed = run_budget is None or (
+        usage_requested and run_budget.exhausted_run_limit() is None and is_priced_model(config, model_name)
     )
     if (
-        not run_metered
+        not run_allowed
         or live.budgets is None
         or requester_id is None
         or (cap := _capped_user_spend(live, runtime_paths, monitor, requester_id)) is None
     ):
-        return run_metered
+        return run_allowed
     _, spend, limit = cap
     reached = limit_reached(spend, limit)
     pinned = config.models.get(model_name)
