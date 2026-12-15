@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
+_SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool | None] = ContextVar("matrix_single_attempt_transport", default=None)
 _SCOPED_TO_DEVICE_PREFIX = "mindroom-scoped-"
 
 
@@ -240,9 +240,9 @@ def _validate_strict_filtered_state(
 
 
 @contextmanager
-def single_attempt_transport() -> Iterator[None]:
-    """Disable nio retries in this task without changing request timeouts or the shared config."""
-    token = _SINGLE_ATTEMPT_TRANSPORT.set(True)
+def single_attempt_transport(*, retry_rate_limits: bool = False) -> Iterator[None]:
+    """Disable nio retries in this task, optionally keeping configured retries of rate-limit refusals."""
+    token = _SINGLE_ATTEMPT_TRANSPORT.set(retry_rate_limits)
     try:
         yield
     finally:
@@ -345,8 +345,12 @@ class MindRoomAsyncClient(nio.AsyncClient):
     @property
     def config(self) -> nio.AsyncClientConfig:
         """Return nio's config with task-local retry limits during single-attempt requests."""
-        if _SINGLE_ATTEMPT_TRANSPORT.get():
-            return replace(self._config, max_limit_exceeded=0, max_timeouts=0)
+        if (retry_rate_limits := _SINGLE_ATTEMPT_TRANSPORT.get()) is not None:
+            return replace(
+                self._config,
+                max_limit_exceeded=self._config.max_limit_exceeded if retry_rate_limits else 0,
+                max_timeouts=0,
+            )
         return self._config
 
     @config.setter

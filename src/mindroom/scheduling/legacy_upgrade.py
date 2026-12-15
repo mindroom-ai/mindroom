@@ -192,7 +192,7 @@ async def _publish_legacy_slot(
                 "revision": revision if revision and revision.strip() else candidate["event_id"],
             }
             try:
-                with single_attempt_transport():
+                with single_attempt_transport(retry_rate_limits=True):
                     await _write(client, room, destination, content, authors, runtime)
             except ScheduledTaskStateRefusedError:
                 raise

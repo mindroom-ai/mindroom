@@ -329,12 +329,12 @@ async def test_stop_refuses_room_restore_before_or_after_the_snapshot(tmp_path: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lose_write_response", [False, True])
+@pytest.mark.parametrize("failure", ["verification-delay", "lost-ack", "rate-limit"])
 async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     sole_owner: _SoleOwner,
-    lose_write_response: bool,
+    failure: str,
 ) -> None:
-    """A committed slot is verified and restored without another publication or another room restore."""
+    """Verify committed writes without repeating ambiguous PUTs, but honor a definite rate limit."""
     room, bot, client, runtime = sole_owner
     slot_id = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
     room._put(
@@ -348,20 +348,32 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     transport = MindRoomAsyncClient(
         client.homeserver,
         client.user_id,
-        config=nio.AsyncClientConfig(max_timeouts=1, backoff_factor=0),
+        config=nio.AsyncClientConfig(max_limit_exceeded=1, max_timeouts=1, backoff_factor=0),
     )
     transport.access_token = "test-token"  # noqa: S105
     response = Mock(spec=ClientResponse, status=200, content_type="application/json", content_disposition=None)
     response.json = AsyncMock(return_value={"event_id": "$published"})
-    wire = AsyncMock(side_effect=[TimeoutError, response] if lose_write_response else [response])
+    limited = Mock(spec=ClientResponse, status=429, content_type="application/json", content_disposition=None)
+    limited.json = AsyncMock(return_value={"errcode": "M_LIMIT_EXCEEDED", "error": "Rate limited", "retry_after_ms": 1})
+    attempts = {
+        "verification-delay": [response],
+        "lost-ack": [TimeoutError, response],
+        "rate-limit": [limited, response],
+    }
+    wire = AsyncMock(side_effect=attempts[failure])
 
     async def publish(**kwargs: Any) -> object:  # noqa: ANN401
         nonlocal unavailable
-        result = await write(**kwargs)
-        if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE:
-            if not lose_write_response:
-                unavailable = 2
-            return await transport.room_put_state(**kwargs)
+        if kwargs["event_type"] != SCHEDULED_SLOT_EVENT_TYPE:
+            return await write(**kwargs)
+        try:
+            result = await transport.room_put_state(**kwargs)
+        except TimeoutError:
+            await write(**kwargs)  # The server committed, but the response was lost.
+            raise
+        if isinstance(result, nio.RoomPutStateResponse):
+            await write(**kwargs)
+            unavailable = 2 if failure == "verification-delay" else 0
         return result
 
     async def verify(**kwargs: Any) -> object:  # noqa: ANN401
@@ -375,7 +387,7 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
     client.room_get_state_event.side_effect = verify
     with patch.object(transport, "send", new=wire):
         assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-    wire.assert_awaited_once()
+    assert wire.await_count == (2 if failure == "rate-limit" else 1)
     assert list(runtime._runners) == [slot_id]
     assert [call.kwargs["event_type"] for call in client.room_put_state.await_args_list] == [
         SCHEDULED_SLOT_EVENT_TYPE,
