@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -175,7 +174,8 @@ function WorkspaceLayout({
       (active === "apps" && mcp.selection?.enabled === true),
   );
   const lastView = useRef(view);
-  useEffect(() => {
+  // Reset before panels scroll to an explicit link target.
+  useLayoutEffect(() => {
     if (lastView.current === view) return;
     lastView.current = view;
     if (pane.current) pane.current.scrollTop = 0;
