@@ -530,7 +530,8 @@ async def test_send_to_inaccessible_old_destination_root_has_no_origin(
 
 
 @pytest.mark.parametrize(
-    "changed", ["destination-root", "destination-encrypted", "message-redacted", "source-redacted"]
+    "changed",
+    ["destination-root", "destination-encrypted", "message-redacted", "source-redacted"],
 )
 async def test_first_marker_rechecks_delivery_and_audiences_after_ack(server: ThreadLinksMatrix, changed: str) -> None:
     """Delivery succeeds even if live evidence or audience permission is lost before the marker send."""
