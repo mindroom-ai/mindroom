@@ -12,13 +12,14 @@ Item-specific rejections (``ProviderError.rejected_media``) remove only those it
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
 successful retry sends no items of those kinds, and WebP incompatibility is remembered only after a transcoded
-retry succeeds without stripping images. A Codex file-data rejection traced to rendered inline files remembers just
+retry succeeds without stripping images. A Codex MIME rejection traced to rendered inline files remembers just
 their IDs in the current model loop after a successful targeted retry on the same route. Input size/type errors never
 teach route media-kind capabilities, nor do failed, cancelled, or partially visible attempts.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass, replace
@@ -169,7 +170,7 @@ def _prepared_messages(
 
 def _known_rejected_files(inner: ModelProvider, request: ModelRequest) -> frozenset[str]:
     # Bound headers can change the route at every send; the configured key cannot identify it.
-    if request.rejected_inline_files and not has_bound_request_headers():
+    if request.rejected_inline_files and not has_bound_request_headers() and any(msg.files for msg in request.messages):
         return request.rejected_inline_files.get(inner.cache_route_key, frozenset())
     return frozenset()
 
@@ -309,9 +310,7 @@ def _first_attempt(inner: ModelProvider, request: ModelRequest, *, fallback_prom
 def _first_attempt_inputs(inner: ModelProvider, request: ModelRequest, *, fallback_prompt: str) -> object:
     """Include route media policy and loop-local omissions in the context fingerprint."""
     ids = _known_rejected_files(inner, request)
-    omitted = (
-        {file.id for message in request.messages for file in message.files or () if file.id in ids} if ids else set()
-    )
+    omitted = ids.intersection(file.id for message in request.messages for file in message.files or ()) if ids else ids
     return [
         sorted(_unsupported_kinds(inner)),
         webp.media_route(inner) in webp.LEARNED_WEBP_UNSUPPORTED,
@@ -344,8 +343,8 @@ def _narrowed_removal(
     named = error.rejected_media if isinstance(error, InvalidRequest) else frozenset()
     if isinstance(error, InvalidRequest):
         # Only a rejected request body can name its parts; a request too large for the window shrinks as a whole.
-        # An exact file attribution can also give the media-free retry a stable, named note.
-        exact = error.rejected_inline_files & sent.keys()
+        # An explicit MIME attribution can also give the media-free retry a stable, named note.
+        exact = named & sent.keys() if error.rejected_inline_route is not None else frozenset()
         if (selective := (known, exact) if exact else _selective_removal(named, sent, known)) is not None:
             removed, ids = selective
             log("Retrying model request without the inline media its failure names", rejected_media=len(ids))
@@ -396,7 +395,7 @@ def _remember_successful_omissions(
         and (files := request.rejected_inline_files) is not None
         and not has_bound_request_headers()
     ):
-        files[answered_route] = files.get(answered_route, frozenset()) | failure.rejected_inline_files
+        files[answered_route] = files.get(answered_route, frozenset()) | failure.rejected_media
     if (
         state.transcoded_webp
         and not state.stripped_image
@@ -418,7 +417,10 @@ async def media_fallback_stream(
     """Stream ``request`` with unsupported media replaced, transcoding WebP on format rejection, then stripping."""
     identity = inner.identity
     route = webp.media_route(inner)
-    ids = _known_rejected_files(inner, request)
+    # Resolving the configured Codex route can read login metadata from disk.
+    ids = (
+        await asyncio.to_thread(_known_rejected_files, inner, request) if request.rejected_inline_files else frozenset()
+    )
     base, present, known = _prepared_messages(inner, request.messages, ids)
     remaining = present - known
     checked_webp = route in webp.LEARNED_WEBP_UNSUPPORTED and "image" in remaining

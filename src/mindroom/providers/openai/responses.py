@@ -466,7 +466,7 @@ class ResponsesAdapter:
                 )
             )
         ):
-            failure.rejected_inline_files = failure.rejected_media = ids
+            failure.rejected_media = ids
             failure.rejected_inline_route = dispatched
         else:
             failure.rejected_media = rejected_media(

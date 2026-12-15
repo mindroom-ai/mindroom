@@ -1005,20 +1005,16 @@ async def test_responses_rejecting_a_file_part_retries_without_the_files_sent_as
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["sole-file", "selective", "invalid-data", "bound-headers"])
+@pytest.mark.parametrize("case", ["sole-file", "selective", "bound-headers"])
 async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
     shared_codex_runtime: RuntimePaths,
     case: str,
 ) -> None:
     """Later steps keep supported files, including the rejected file itself if the backend changes."""
-    with_sibling = case in {"selective", "invalid-data"}
+    with_sibling = case == "selective"
     bound = case == "bound-headers"
     blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
-    sibling = replace(_REPORT, filename="data.bin", mime_type="application/pdf")
-    rejection = _RESPONSES_BINARY_FILE
-    if case == "invalid-data":
-        blob = replace(blob, mime_type="application/pdf")
-        rejection = {"message": "Invalid file data: 'input[0].content[1].file_data'.", "type": "invalid_request_error"}
+    sibling = replace(_REPORT, filename="data.bin")
     message = Message(role="user", content=_PROMPT, files=[blob, sibling] if with_sibling else [blob])
     accepted: list[str] = []
     routes = iter(("A", "A", "B"))
@@ -1036,7 +1032,7 @@ async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
                 continue
             for index, part in enumerate(content):
                 if part.get("file_data", "").endswith(encoded_blob) and request.headers.get("x-portkey-config") != "B":
-                    return _rejected({**rejection, "param": f"input[{at}].content[{index}].file_data"})
+                    return _rejected({**_RESPONSES_BINARY_FILE, "param": f"input[{at}].content[{index}].file_data"})
         accepted.append(request.content.decode())
         if len(accepted) != 1:
             return FAMILIES["openai_responses"].reply()
@@ -1085,6 +1081,41 @@ async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
     await run_loop(agent, [message])
     assert encoded_blob.encode() in wire.requests[3].content
     assert len(wire.requests) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_files", [1, 2], ids=["one-pdf", "two-pdfs"])
+async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
+    shared_codex_runtime: RuntimePaths,
+    bad_files: int,
+) -> None:
+    """Removing just the first bad PDF when there are two would force the backstop to discard an unaffected PNG."""
+    files = [
+        replace(_REPORT, id=f"att_bad_{i}", filename=f"bad-{i}.pdf", content=f"bad PDF {i}".encode())
+        for i in range(bad_files)
+    ]
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    def respond(request: SentRequest) -> httpx.Response:
+        for index, part in enumerate(user_parts(json.loads(request.content))):
+            if part.get("filename", "").startswith("bad-"):
+                param = f"input[0].content[{index}].file_data"
+                return _rejected({"message": f"Invalid file data: '{param}'.", "param": param})
+        return FAMILIES["openai_responses"].reply()
+
+    wire = Wire(respond)
+    provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
+    request = ModelRequest(
+        messages=[
+            Message(role="user", content=_PROMPT, images=[replace(_PHOTO, content=base64.b64decode(png))], files=files),
+        ],
+        rejected_inline_files={},
+    )
+
+    assert (await complete(provider, request)).content == "ok"
+    assert png in json.dumps(user_parts(wire.body()))
+    assert len(wire.requests) == 2
+    assert not request.rejected_inline_files  # The per-request MIME grouping does not prove every file was invalid.
 
 
 @pytest.mark.asyncio
