@@ -186,9 +186,9 @@ async def _publish_legacy_slot(
     slot_id = migrated_slot_id(room_id, old_id)
     source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
     async with schedule_state_address_lock(client, room_id, destination):
+        event = await read_schedule_event(client, room_id, destination)
         current = await read_schedule_event(client, room_id, source)
         source_current = _same_trusted_source(room_id, candidate, current, authors)
-        event = await read_schedule_event(client, room_id, destination)
         if event is None:
             if not source_current:
                 return None

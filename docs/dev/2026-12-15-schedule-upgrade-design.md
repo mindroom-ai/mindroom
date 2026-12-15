@@ -27,7 +27,9 @@ Publication uses the Matrix client’s configured retries for explicit rate-limi
 After an ambiguous outcome, the same recovery does not issue another application-level PUT; it verifies the destination with bounded reads even if the acknowledgement was lost.
 A later restore can publish if the destination is still provably missing.
 Release the destination lock before runner admission.
-Best-effort retirement uses the old key’s lock and a fresh trusted read, without transport retries.
+Best-effort retirement uses the old key’s lock and a fresh trusted read, without nio retries.
+For a disconnected pooled connection, aiohttp can reconnect and retry the identical state request while the operation still holds its address lock.
+That is not an exactly-once guarantee on the wire.
 It must not delay the committed runner or other candidates in the room.
 Do not clear an unrelated or changed event.
 

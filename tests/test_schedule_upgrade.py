@@ -465,7 +465,10 @@ async def test_a_sole_uncached_owner_can_settle_an_ancient_migrated_schedule(sol
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("readiness", ["still_waiting", "returns_late", "retry_after_send"])
+@pytest.mark.parametrize(
+    "readiness",
+    ["still_waiting", "returns_late", "retry_after_send", "ready_before_slow_read"],
+)
 async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_state(
     sole_owner: _SoleOwner,
     readiness: str,
@@ -478,13 +481,22 @@ async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_stat
     clock = Mock(wraps=datetime)
     clock.now.return_value = now
     retry = readiness == "retry_after_send"
+    slow_read = readiness == "ready_before_slow_read"
 
     async def awaits_state(_room_id: str) -> bool:
-        if retry and bot.awaiting_room_state.await_count == 1:
+        if slow_read or (retry and bot.awaiting_room_state.await_count == 1):
             return False
         await asyncio.sleep(0)
         clock.now.return_value = now + timedelta(hours=2)
         return readiness == "still_waiting"
+
+    read = scheduling_runtime._get_pending_task_record
+
+    async def read_pending(*args: Any, **kwargs: Any) -> ScheduledTaskRecord | None:  # noqa: ANN401
+        record = await read(*args, **kwargs)
+        if slow_read and bot.awaiting_room_state.await_count:
+            clock.now.return_value = now + timedelta(hours=2)
+        return record
 
     bot.awaiting_room_state.side_effect = awaits_state
     execute = delivered_workflow()
@@ -492,6 +504,7 @@ async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_stat
         execute.side_effect = [scheduling_executor.ScheduledWorkflowOutcome(status="retry"), execute.return_value]
     with (
         patch.object(scheduling_runtime, "datetime", clock),
+        patch.object(scheduling_runtime, "_get_pending_task_record", side_effect=read_pending),
         patch.object(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.01),
         patch.object(scheduling_runtime, "_arm_scheduled_call", new=AsyncMock(return_value="armed")) as arm,
         patch.object(scheduling_executor, "execute_scheduled_workflow", new=execute),
@@ -499,8 +512,8 @@ async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_stat
         assert await restore_schedules(runtime, bot, ROOM_ID) == 1
         if runner := runtime._runners.get(TASK_ID):
             await asyncio.wait_for(runner[1], timeout=2)
-    if retry:
-        assert arm.await_count == execute.await_count == 2
+    if retry or slow_read:
+        assert arm.await_count == execute.await_count == (2 if retry else 1)
         assert room.task()["content"]["status"] == "completed"
     else:
         arm.assert_not_awaited()
@@ -725,36 +738,50 @@ async def test_cancelled_migration_cannot_reanimate_from_a_pending_source_after_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "damage",
-    ["changed", "redacted", "foreign source", "other room", "foreign slot", "unknown slot"],
+    [
+        "changed",
+        "redacted",
+        "redacted during lookup",
+        "foreign source",
+        "other room",
+        "foreign slot",
+        "unknown slot",
+        "blank owner",
+    ],
 )
 async def test_unverified_handoff_never_becomes_pending_work(sole_owner: _SoleOwner, damage: str) -> None:
     """Neither a stale snapshot nor a foreign, missing-proof or redacted event authorizes publication."""
     room, bot, client, runtime = sole_owner
     source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     payload = {"workflow": make_workflow(due=False).model_dump_json(), "status": "pending"}
+    if damage == "blank owner":
+        payload["owner"] = " \t "
     room._put(*source, payload, client.user_id)
     snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     client.room_get_state.side_effect = None
     client.room_get_state.return_value = snapshot
+    redaction = {"redacted_because": {"event_id": "$redact"}}
     if damage in {"changed", "foreign source"}:
         room._put(*source, payload, client.user_id if damage == "changed" else "@other:localhost")
     elif damage == "redacted":
-        room.events[source] = {**room.events[source], "unsigned": {"redacted_because": {"event_id": "$redact"}}}
+        room.events[source] = {**room.events[source], "unsigned": redaction}
     elif damage == "other room":
         room.events[source] = {**room.events[source], "room_id": "!different:localhost"}
     elif damage == "foreign slot":
         slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
         content = slot_content(slot, {**payload, "legacy_id": LEGACY_TASK_ID}, owner=client.user_id)
         room._put(*schedule_address(slot), content, "@other:localhost")
-    else:
+    elif damage in {"unknown slot", "redacted during lookup"}:
         read = client.room_get_state_event.side_effect
 
-        async def unknown(**kwargs: Any) -> nio.Response:  # noqa: ANN401
+        async def read_destination(**kwargs: Any) -> nio.Response:  # noqa: ANN401
             if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE:
-                return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", http_status=503)
+                if damage == "unknown slot":
+                    return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", http_status=503)
+                room.events[source] = {**room.events[source], "unsigned": redaction}
             return await read(**kwargs)
 
-        client.room_get_state_event.side_effect = unknown
+        client.room_get_state_event.side_effect = read_destination
 
     assert await restore_schedules(runtime, bot, ROOM_ID) == 0
     client.room_put_state.assert_not_awaited()

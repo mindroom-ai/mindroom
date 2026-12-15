@@ -818,7 +818,7 @@ def _pending_legacy_candidate(
     ):
         return None
     task = _parse_scheduled_task_record(room_id, *legacy)
-    if task is not None and task.workflow.room_id == room_id:
+    if task is not None and task.workflow.room_id == room_id and (task.owner_id or "").strip():
         workflow = task.workflow
         if workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule:
             return *legacy, task
