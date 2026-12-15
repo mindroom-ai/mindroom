@@ -546,9 +546,10 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     signin: dict[str, Any],
     binding_homeserver: ComputerPeer,
 ) -> None:
-    """Presented bearer credentials cannot borrow the browser cookie or stale user grants."""
+    """An authenticated bearer can revoke itself, but cannot borrow a browser login or stale grants."""
     client = signin["client"]
     headers = _bearer(client, binding_homeserver)
+    sibling = _bearer(client, binding_homeserver)
     binding_homeserver.openid_subject = "@bob:example.org"
     assert sign_in(client, "openid-secret").status_code == 200
     binding_homeserver.openid_subject = "@alice:example.org"
@@ -560,7 +561,17 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     personal = {**signin["payload"]["agents"]["personal"], "access": {"users": ["@bob:example.org"]}}
     _serve(signin, {**signin["payload"], "agents": {"personal": personal}})
     assert client.get(_ME, headers=headers).status_code == 403
+    assert client.post(_COMPLETE, headers=headers, json={}).status_code == 403
     assert _exchange(client).status_code == 403
+    assert client.delete(_TOKEN, headers={"Origin": CHAT_ORIGIN}).status_code == 401
+    assert client.delete(_TOKEN, headers={**headers, _USER: "@bob:example.org"}).status_code == 401
+    assert client.delete(_TOKEN, headers={**headers, "Origin": _NATIVE}).status_code == 403
+    assert client.delete(_TOKEN, headers=headers).status_code == 204
+
+    _serve(signin)
+    assert client.get(_ME, headers=headers).status_code == 401
+    assert client.get(_ME, headers=sibling).status_code == 200
+    assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
 
 
 @pytest.mark.parametrize("authorization", ["Basic ZXhhbXBsZTp0ZXN0", 'Digest username="demo, Bearer example"'])

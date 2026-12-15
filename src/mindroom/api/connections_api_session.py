@@ -134,7 +134,6 @@ def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession
         paths,
     ):
         raise HTTPException(401, "Connections session does not match this account", headers=CONNECTIONS_HEADERS)
-    require_visible_connections_user(request, session.user_id)
     return store, session
 
 
@@ -153,6 +152,7 @@ async def require_connections_api_user(request: Request) -> SignedMatrixUser:
 def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
     """Authenticate a bearer-only data operation without consulting a browser login."""
     _, session = _require_bearer(request)
+    require_visible_connections_user(request, session.user_id)
     return bind_request_auth_user(
         request,
         SignedMatrixUser(session.user_id, None, AuthSource.CONNECTIONS_BEARER, session.user_id),
