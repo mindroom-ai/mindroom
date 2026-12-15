@@ -82,9 +82,14 @@ from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import make_matrix_client_mock, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import (
     joined_member_state,
+    persist_schedule_writer,
     run_once_task,
+    schedule_runtime_paths,
     scheduled_task_runtime,
+    scheduled_task_state_event,
     scheduling_bot,
+    serve_room_schedule_state,
+    serve_stored_task,
 )
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import (
@@ -1133,7 +1138,8 @@ def _responders(
 def _persisted_workflows(context: ToolRuntimeContext) -> list[ScheduledTaskRecord]:
     records = []
     for put in context.client.room_put_state.await_args_list:
-        record = _parse_scheduled_task_record(put.kwargs["room_id"], put.kwargs["state_key"], put.kwargs["content"])
+        content = put.kwargs["content"]
+        record = _parse_scheduled_task_record(put.kwargs["room_id"], content["task_id"], content)
         assert record is not None
         records.append(record)
     return records
@@ -1324,6 +1330,46 @@ async def test_schedule_tool_call_stores_the_call_and_keeps_its_arguments_out_of
     assert start.call_args.kwargs["owner_id"] == context.client.user_id
     assert record.task_id in result
     assert "approve" in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_reused_slot_gets_a_new_scheduled_call_binding() -> None:
+    """The old approval is withdrawn on cancellation and the reused address gets a different binding."""
+    context = _tool_context(_gated_config())
+    room_id, paths, client = context.room_id, context.runtime_paths, context.client
+    persist_schedule_writer(paths, client.user_id)
+    request, withdraw = AsyncMock(return_value=True), AsyncMock()
+
+    with (
+        scheduled_call_approvals(request_scheduled_call_approval=request, withdraw_scheduled_call_approval=withdraw),
+        tool_runtime_context(context),
+        _responders(context.config, "general"),
+    ):
+        await _schedule_from_tool()
+        old = request.await_args.args[0]
+        put = client.room_put_state.await_args.kwargs
+        address = put["state_key"]
+        serve_room_schedule_state(
+            client,
+            room_id,
+            [scheduled_task_state_event(old.task_id, put["content"], room_id=room_id, sender=client.user_id)],
+            sender=client.user_id,
+        )
+        await cancel_scheduled_task(client, room_id, old.task_id, paths)
+        cancelled = client.room_put_state.await_args.kwargs["content"]
+        serve_room_schedule_state(
+            client,
+            room_id,
+            [scheduled_task_state_event(old.task_id, cancelled, room_id=room_id, sender=client.user_id)],
+            sender=client.user_id,
+        )
+        await _schedule_from_tool()
+
+    new = request.await_args.args[0]
+    assert new.task_id != old.task_id
+    assert new.workflow_digest != old.workflow_digest
+    assert client.room_put_state.await_args.kwargs["state_key"] == address
+    withdraw.assert_awaited_once_with(old.task_id, reason="Schedule cancelled.")
 
 
 @pytest.mark.asyncio
@@ -1806,12 +1852,12 @@ async def test_a_trigger_that_never_went_out_leaves_no_armed_approval(
     assert fired.status == ("completed" if outcome == "delivered" else "failed")
 
 
-async def _cancel(client: AsyncMock) -> str:
+async def _cancel(client: AsyncMock, tmp_path: Path) -> str:
     return await cancel_scheduled_task(
         client=client,
         room_id="!test:server",
         task_id="task1234",
-        runtime_paths=resolve_runtime_paths(config_path=Path("config.yaml"), process_env={}),
+        runtime_paths=schedule_runtime_paths(tmp_path),
     )
 
 
@@ -1843,15 +1889,9 @@ async def test_cancelling_fails_closed_while_the_approval_cannot_be_withdrawn(
     else:
         initialize_approval_store_for_test(test_runtime_paths(tmp_path))
 
-    with (
-        approvals,
-        patch(
-            "mindroom.scheduling.tasks._read_scheduled_task_state",
-            new=AsyncMock(return_value={"status": "pending", "workflow": "{}"}),
-        ),
-        pytest.raises(SchedulingError) as exc_info,
-    ):
-        await _cancel(client)
+    serve_stored_task(client, "!test:server", "task1234", {"status": "pending", "workflow": "{}"})
+    with approvals, pytest.raises(SchedulingError) as exc_info:
+        await _cancel(client, tmp_path)
 
     assert str(exc_info.value) == (
         f"Failed to cancel task `task1234`: could not withdraw the approval for its scheduled call ({reason})"
@@ -1919,7 +1959,7 @@ async def test_tasks_fire_without_an_armed_approval(
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_task_settles_its_scheduled_call_card() -> None:
+async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path) -> None:
     """Cancelling withdraws the approval before the cancellation is published, so a crash between them fails closed."""
     client = AsyncMock()
     existing = {"status": "pending", "workflow": "{}"}
@@ -1929,11 +1969,9 @@ async def test_cancelling_a_task_settles_its_scheduled_call_card() -> None:
         order.append("state") or nio.RoomPutStateResponse.from_dict({"event_id": "$state"}, room_id="!test:server")
     )
 
-    with (
-        patch("mindroom.scheduling.tasks._read_scheduled_task_state", new=AsyncMock(return_value=existing)),
-        scheduled_call_approvals(withdraw_scheduled_call_approval=cancel),
-    ):
-        result = await _cancel(client)
+    serve_stored_task(client, "!test:server", "task1234", existing)
+    with scheduled_call_approvals(withdraw_scheduled_call_approval=cancel):
+        result = await _cancel(client, tmp_path)
 
     assert result == "✅ Cancelled task `task1234`"
     cancel.assert_awaited_once_with("task1234", reason="Schedule cancelled.")
@@ -1941,7 +1979,7 @@ async def test_cancelling_a_task_settles_its_scheduled_call_card() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_pre_approved_task_says_its_approval_is_withdrawn() -> None:
+async def test_cancelling_a_pre_approved_task_says_its_approval_is_withdrawn(tmp_path: Path) -> None:
     """The requester learns that an approval they already gave no longer applies."""
     client = AsyncMock()
     client.room_put_state = AsyncMock(
@@ -1959,11 +1997,9 @@ async def test_cancelling_a_pre_approved_task_says_its_approval_is_withdrawn() -
     )
     existing = {"status": "pending", "workflow": workflow.model_dump_json()}
 
-    with (
-        patch("mindroom.scheduling.tasks._read_scheduled_task_state", new=AsyncMock(return_value=existing)),
-        scheduled_call_approvals(withdraw_scheduled_call_approval=AsyncMock()),
-    ):
-        result = await _cancel(client)
+    serve_stored_task(client, "!test:server", "task1234", existing)
+    with scheduled_call_approvals(withdraw_scheduled_call_approval=AsyncMock()):
+        result = await _cancel(client, tmp_path)
 
     assert result == "✅ Cancelled task `task1234`; any approval given for its scheduled call is withdrawn."
 
@@ -2082,7 +2118,7 @@ def test_workflow_without_flag_loads_as_ordinary_task() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelling_a_plain_reminder_leaves_call_approvals_alone() -> None:
+async def test_cancelling_a_plain_reminder_leaves_call_approvals_alone(tmp_path: Path) -> None:
     """Ordinary tasks cancel without touching the approval journal."""
     client = AsyncMock()
     client.room_put_state = AsyncMock(
@@ -2098,14 +2134,9 @@ async def test_cancelling_a_plain_reminder_leaves_call_approvals_alone() -> None
     )
     withdraw = AsyncMock()
 
-    with (
-        patch(
-            "mindroom.scheduling.tasks._read_scheduled_task_state",
-            new=AsyncMock(return_value={"status": "pending", "workflow": plain.model_dump_json()}),
-        ),
-        scheduled_call_approvals(withdraw_scheduled_call_approval=withdraw),
-    ):
-        result = await _cancel(client)
+    serve_stored_task(client, "!test:server", "task1234", {"status": "pending", "workflow": plain.model_dump_json()})
+    with scheduled_call_approvals(withdraw_scheduled_call_approval=withdraw):
+        result = await _cancel(client, tmp_path)
 
     assert result == "✅ Cancelled task `task1234`"
     withdraw.assert_not_awaited()
