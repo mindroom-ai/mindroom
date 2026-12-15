@@ -437,10 +437,9 @@ async def _matrix_display_name(app: FastAPI, user_id: str, runtime_paths: Runtim
 
 @router.get("/me")
 async def me(request: Request, response: Response) -> ConnectionsIdentity:
-    """Return the signed-in identity for the Connections pages' header.
+    """Return the signed-in identity and available sections for the Connections header.
 
-    Any signed user gets an answer, with or without agents, so every page can show "Signed in as", link the dashboard
-    to administrators, link the Agent Keys page while the broker is on, and link the Contacts page to contact owners.
+    Browser users can have no visible agents; Chat bearer sessions require at least one.
     """
     response.headers.update(CONNECTIONS_HEADERS)
     auth_user = await require_connections_api_user(request)

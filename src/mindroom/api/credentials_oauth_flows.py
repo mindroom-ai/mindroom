@@ -41,7 +41,7 @@ _PENDING_OAUTH_STATE_TTL_SECONDS = 600
 _PENDING_OAUTH_STATE_KIND = "dashboard_oauth_state"
 _CONNECTIONS_PENDING_OAUTH_STATE_KIND = "connections_api_oauth_state"
 _CONNECTIONS_OAUTH_RECEIPT_KIND = "connections_api_oauth_receipt"
-# The hosted Google relay's sealed code lives at most five minutes; a return code must not extend that window.
+# The receipt expires independently; the hosted Google relay still checks its sealed code's expiry at exchange.
 _CONNECTIONS_OAUTH_RECEIPT_TTL_SECONDS = 180
 
 
@@ -205,14 +205,13 @@ def consume_connections_oauth_receipt(
     ):
         raise HTTPException(403, "OAuth return code is not for this Connections session", headers=CONNECTIONS_HEADERS)
     digest = data.get("secret_digest")
-    code = data.get("code")
+    code = _nonempty_string(data.get("code"))
     if (
         data.get("service") != provider
         or data.get("flow_id") != flow_id
         or not isinstance(digest, str)
         or not secrets.compare_digest(digest, _completion_secret_digest(completion_secret))
-        or not isinstance(code, str)
-        or not code
+        or code is None
     ):
         raise _invalid_receipt()
     try:
@@ -293,24 +292,23 @@ def consume_pending_oauth_request(request: Request, service: str, state: str) ->
     return _parse_pending_oauth_state(data)
 
 
+def _nonempty_string(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _parse_pending_oauth_state(data: dict[str, object]) -> PendingOAuthState:
     execution_scope_raw = data.get("execution_scope_override")
     execution_scope_override = execution_scope_raw if execution_scope_raw in {"shared", "user", "user_agent"} else None
-    agent_name = data.get("agent_name")
-    code_verifier = data.get("code_verifier")
-    token_url = data.get("token_url")
-    credential_service = data.get("credential_service")
-    egress_service = data.get("egress_service")
     return PendingOAuthState(
-        agent_name=agent_name if isinstance(agent_name, str) and agent_name else None,
+        agent_name=_nonempty_string(data.get("agent_name")),
         execution_scope_override_provided=data.get("execution_scope_override_provided") is True,
         execution_scope_override=cast("WorkerScope | None", execution_scope_override),
         payload=_string_mapping(data.get("payload")),
-        code_verifier=code_verifier if isinstance(code_verifier, str) and code_verifier else None,
-        token_url=token_url if isinstance(token_url, str) and token_url else None,
-        credential_service=credential_service if isinstance(credential_service, str) and credential_service else None,
+        code_verifier=_nonempty_string(data.get("code_verifier")),
+        token_url=_nonempty_string(data.get("token_url")),
+        credential_service=_nonempty_string(data.get("credential_service")),
         group_members=_group_members(data.get("group_members")),
         include_optional_scopes=data.get("include_optional_scopes") is True,
         egress_flow=data.get("egress_flow") is True,
-        egress_service=egress_service if isinstance(egress_service, str) and egress_service else None,
+        egress_service=_nonempty_string(data.get("egress_service")),
     )

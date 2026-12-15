@@ -1550,14 +1550,11 @@ async def _complete_oauth_callback(
     runtime_paths: RuntimePaths,
     *,
     code: str,
-    state: str | None = None,
-    pending: PendingOAuthState | None = None,
+    state: str | PendingOAuthState,
 ) -> _SingleCallbackOutcome | _GroupCallbackOutcome:
     """Store callback credentials and map failures to the public OAuth boundary."""
     try:
-        if pending is None:
-            assert state is not None  # Standalone callbacks consume their own state here.
-            pending = consume_pending_oauth_request(request, provider.id, state)
+        pending = consume_pending_oauth_request(request, provider.id, state) if isinstance(state, str) else state
         return await _store_callback_credentials(
             request,
             provider,
@@ -1600,7 +1597,7 @@ async def complete_connections_oauth(
     """Publish an authorized Chat return using the same credential lifecycle as a standalone callback."""
     try:
         provider, paths = _load_provider(request, provider_id)
-        outcome = await _complete_oauth_callback(request, provider, paths, code=code, pending=pending)
+        outcome = await _complete_oauth_callback(request, provider, paths, code=code, state=pending)
     except OAuthCredentialConflictError as exc:
         raise HTTPException(
             409,
@@ -1623,7 +1620,8 @@ async def complete_connections_oauth(
 
 def _connections_oauth_browser_return(request: Request, provider_id: str) -> HTMLResponse | None:
     """Handle Chat's callback without browser authentication, credential exchange or opener notification."""
-    state = request.query_params.get("state")
+    params = request.query_params
+    state = params.get("state")
     if not state:
         return None
     try:
@@ -1635,7 +1633,6 @@ def _connections_oauth_browser_return(request: Request, provider_id: str) -> HTM
         return _oauth_flow_error_response(exc, notice=None)
     if pending is None:
         return None
-    params = request.query_params
     if params.get("error") == "access_denied":
         return _oauth_provider_error_response("access_denied", notice=None)
     code = params.get("code")
