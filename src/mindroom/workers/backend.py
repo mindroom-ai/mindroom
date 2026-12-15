@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
-from contextvars import ContextVar
-from threading import Event
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mindroom.workers.models import WorkerMaintenanceResult
@@ -27,6 +29,7 @@ __all__ = [
     "filter_and_sort_worker_handles",
     "maintain_workers",
     "mirrored_credential_services",
+    "run_cancellable_worker_probe",
     "worker_readiness_cancellation",
     "worker_startup_timeout_seconds",
 ]
@@ -44,25 +47,63 @@ class WorkerReadinessCancelledError(WorkerBackendError):
     """A launch owner cancelled readiness and still owns retirement of the allocated worker."""
 
 
-_readiness_cancel: ContextVar[Event | None] = ContextVar("worker_readiness_cancel", default=None)
+@dataclass(frozen=True, slots=True)
+class _ReadinessCancellation:
+    is_process_shutdown: Callable[[], bool]
+    stop: Event = field(default_factory=Event)
+
+
+_readiness_cancel: ContextVar[_ReadinessCancellation | None] = ContextVar("worker_readiness_cancel", default=None)
 
 
 @contextmanager
-def worker_readiness_cancellation() -> Iterator[Callable[[], None]]:
+def worker_readiness_cancellation(
+    *,
+    is_process_shutdown: Callable[[], bool] = lambda: False,
+) -> Iterator[Callable[[], None]]:
     """Yield a cancellation signal for readiness polling in this launch's worker thread."""
-    stop = Event()
-    token = _readiness_cancel.set(stop)
+    cancellation = _ReadinessCancellation(is_process_shutdown)
+    token = _readiness_cancel.set(cancellation)
     try:
-        yield stop.set
+        yield cancellation.stop.set
     finally:
         _readiness_cancel.reset(token)
 
 
 def check_worker_readiness_cancelled() -> None:
     """Stop retrying worker readiness without retiring resources the caller owns."""
-    if (stop := _readiness_cancel.get()) is not None and stop.is_set():
+    cancellation = _readiness_cancel.get()
+    if cancellation is not None and (cancellation.stop.is_set() or cancellation.is_process_shutdown()):
         msg = "Worker readiness was cancelled."
         raise WorkerReadinessCancelledError(msg)
+
+
+def run_cancellable_worker_probe[Result](probe: Callable[[], Result]) -> Result:
+    """Wait for a read or image-cache operation, unless process shutdown cancels its SDK request.
+
+    Only use this for operations that cannot allocate a worker. The daemon thread may finish after the worker key's
+    lock is released, and must not hold up the interpreter's executor shutdown if the SDK never returns.
+    """
+    if (cancellation := _readiness_cancel.get()) is None:
+        return probe()
+    check_worker_readiness_cancelled()
+    result: Future[Result] = Future()
+
+    def run_probe() -> None:
+        try:
+            value = probe()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+
+    Thread(target=copy_context().run, args=(run_probe,), name="worker-readiness-probe", daemon=True).start()
+    while not wait((result,), timeout=0.1).done:
+        # Ordinary cancellations still join outstanding requests so retries cannot accumulate detached threads.
+        if cancellation.is_process_shutdown():
+            check_worker_readiness_cancelled()
+    check_worker_readiness_cancelled()
+    return result.result()
 
 
 def mirrored_credential_services(spec: WorkerSpec, launch: WorkerLaunchConfig) -> frozenset[str]:

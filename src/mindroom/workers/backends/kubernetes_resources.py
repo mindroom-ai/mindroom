@@ -49,7 +49,12 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError, check_worker_readiness_cancelled
+from mindroom.workers.backend import (
+    WorkerBackendError,
+    WorkerStartTimeoutError,
+    check_worker_readiness_cancelled,
+    run_cancellable_worker_probe,
+)
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
@@ -121,6 +126,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 _READY_POLL_INTERVAL_SECONDS = 1.0
+_DEPLOYMENT_READ_TIMEOUT_SECONDS = 5.0
 _HEALTHZ_TIMEOUT_SECONDS = 5.0
 _HEALTHZ_FIRST_CONNECT_TIMEOUT_SECONDS = 0.5
 _HEALTHZ_RETRY_INTERVAL_SECONDS = 0.2
@@ -796,10 +802,18 @@ class KubernetesResourceManager:
             raise WorkerBackendError(msg)
         return [_deployment_snapshot(item) for item in payload["items"]]
 
-    def read_deployment(self, name: str, *, request_timeout: float | None = None) -> KubernetesDeployment | None:
+    def read_deployment(
+        self,
+        name: str,
+        *,
+        request_timeout: float | None = _DEPLOYMENT_READ_TIMEOUT_SECONDS,
+    ) -> KubernetesDeployment | None:
         """Read one Deployment, returning ``None`` for 404s."""
+        apps = self._apps
         try:
-            return self._apps.read_namespaced_deployment(name, self.config.namespace, _request_timeout=request_timeout)
+            return run_cancellable_worker_probe(
+                lambda: apps.read_namespaced_deployment(name, self.config.namespace, _request_timeout=request_timeout),
+            )
         except self.api_exception as exc:
             if exc.status == 404:
                 return None
@@ -1073,6 +1087,7 @@ class KubernetesResourceManager:
         self.delete_deployment(deployment_name, timeout_seconds=timeout_seconds)
         deadline = time.time() + timeout_seconds
         while True:
+            check_worker_readiness_cancelled()
             try:
                 self._apps.create_namespaced_deployment(self.config.namespace, manifest)
             except self.api_exception as exc:

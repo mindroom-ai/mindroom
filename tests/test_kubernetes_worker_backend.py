@@ -6533,23 +6533,46 @@ def test_kubernetes_worker_health_read_times_out_or_is_cancelled(
         )
 
 
-def test_kubernetes_worker_deployment_wait_can_be_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Do not wait for another deployment status probe after the launch owner cancels."""
-    backend, _apps_api, _core_api = _backend()
-    monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
-    read_deployment = MagicMock(return_value=object())
-    monkeypatch.setattr(kubernetes_resources_module.KubernetesResourceManager, "read_deployment", read_deployment)
+@pytest.mark.asyncio
+async def test_kubernetes_worker_deployment_wait_can_be_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single stalled deployment status request must not hold launch admission."""
+    backend, apps_api, _core_api = _backend()
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    shutting_down = threading.Event()
+    timeouts: list[float | None] = []
 
-    with worker_readiness_cancellation() as stop:
+    def blocked_read(_name: str, _namespace: str, *, _request_timeout: float | None = None) -> object:
+        timeouts.append(_request_timeout)
+        entered.set()
+        try:
+            release.wait()
+            return object()
+        finally:
+            finished.set()
 
-        def not_ready(_deployment: object) -> bool:
-            stop()
-            return False
-
-        with pytest.raises(WorkerReadinessCancelledError):
-            backend._resources.wait_for_ready("mindroom-worker-abc", timeout_seconds=1.0, deployment_ready_fn=not_ready)
-
-    read_deployment.assert_called_once_with("mindroom-worker-abc")
+    monkeypatch.setattr(apps_api, "read_namespaced_deployment", blocked_read)
+    with worker_readiness_cancellation(is_process_shutdown=shutting_down.is_set):
+        waiting = asyncio.create_task(
+            asyncio.to_thread(
+                backend._resources.wait_for_ready,
+                "mindroom-worker-abc",
+                timeout_seconds=60.0,
+                deployment_ready_fn=lambda _deployment: True,
+            ),
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            shutting_down.set()
+            with pytest.raises(WorkerReadinessCancelledError):
+                await asyncio.wait_for(asyncio.shield(waiting), timeout=2.0)
+            assert not finished.is_set()
+            [timeout] = timeouts
+            assert timeout is not None
+            assert 0 < timeout <= 5.0
+        finally:
+            release.set()
+            await asyncio.gather(waiting, return_exceptions=True)
+            assert await asyncio.to_thread(finished.wait, 5.0)
 
 
 def test_kubernetes_worker_health_read_allows_a_slower_handshake_on_each_retry(

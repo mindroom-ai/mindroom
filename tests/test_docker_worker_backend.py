@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import hashlib
@@ -2394,6 +2395,56 @@ def test_docker_worker_cancels_readiness_without_stopping_the_owned_container(
 
     [container] = fake_client.containers.created_containers
     assert container.status == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("process_shutdown", [True, False], ids=["process-shutdown", "standalone"])
+async def test_docker_worker_cancels_start_while_image_pull_is_outstanding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    process_shutdown: bool,
+) -> None:
+    """A late SDK image pull can fill the cache but cannot create a worker after handoff."""
+    backend, fake_client, _ = _backend(monkeypatch, tmp_path)
+    fake_client.images.by_name.pop(backend.config.image)
+    fake_client.images.pull_image_id = "sha256:pulled"
+    pull = fake_client.images.pull
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    shutting_down = threading.Event()
+
+    def blocked_pull(image: str) -> _FakeImage:
+        entered.set()
+        try:
+            release.wait()
+            return pull(image)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(fake_client.images, "pull", blocked_pull)
+    with worker_readiness_cancellation(is_process_shutdown=shutting_down.is_set) as stop:
+        waiting = asyncio.create_task(
+            asyncio.to_thread(backend.ensure_worker, _spec(backend, _TEST_UNSCOPED_WORKER_KEY)),
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            stop()
+            if process_shutdown:
+                shutting_down.set()
+            else:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(waiting), timeout=0.2)
+                release.set()
+            with pytest.raises(WorkerReadinessCancelledError):
+                await asyncio.wait_for(asyncio.shield(waiting), timeout=2.0)
+            assert finished.is_set() is not process_shutdown
+        finally:
+            release.set()
+            await asyncio.gather(waiting, return_exceptions=True)
+            assert await asyncio.to_thread(finished.wait, 5.0)
+
+    assert backend.config.image in fake_client.images.by_name
+    assert fake_client.containers.created_containers == []
 
 
 def test_docker_backend_reports_no_progress_when_a_running_worker_fails_its_health_check(

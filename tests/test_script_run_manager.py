@@ -56,7 +56,7 @@ from mindroom.shell.supervisor import ShellSupervisorStartupError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, worker_root_path
-from mindroom.workers.backend import WorkerBackendError, check_worker_readiness_cancelled
+from mindroom.workers.backend import WorkerBackendError, run_cancellable_worker_probe
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import (
@@ -864,31 +864,43 @@ async def test_shutdown_fence_drains_admitted_launch_and_rejects_racing_launch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("already_cancelled", [False, True], ids=["active-launch", "already-cancelled-launch"])
 async def test_shutdown_interrupts_script_check_worker_readiness_and_retires_by_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    already_cancelled: bool,
 ) -> None:
     """An allocated worker that never becomes ready must not hold script launch admission."""
     manager, backend, client = _manager(tmp_path, mode=None, backend="docker")
     context = _context(tmp_path, mode=None, backend="docker")
-    waiting, release = threading.Event(), threading.Event()
+    waiting, release, probe_finished = threading.Event(), threading.Event(), threading.Event()
     ensure_worker = backend.ensure_worker
+
+    def blocked_probe() -> None:
+        waiting.set()
+        release.wait()
+        probe_finished.set()
 
     def await_readiness(spec: WorkerSpec) -> WorkerHandle:
         worker = ensure_worker(spec)
-        waiting.set()
-        while not release.wait(0.01):
-            check_worker_readiness_cancelled()
+        run_cancellable_worker_probe(blocked_probe)
         return worker
 
     monkeypatch.setattr(backend, "ensure_worker", await_readiness)
     launch = asyncio.create_task(manager.run(context, source="print('ok')\n", script_check_rule_uid="test-check"))
     try:
         assert await asyncio.to_thread(waiting.wait, SETTLE_TIMEOUT_SECONDS)
-        request_task_cancel(launch, process_shutdown=True)
+        if already_cancelled:
+            launch.cancel()
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(launch), timeout=0.2)
+        else:
+            request_task_cancel(launch, process_shutdown=True)
         await asyncio.wait_for(manager.begin_shutdown(), timeout=2.0)
         with pytest.raises(asyncio.CancelledError):
             await launch
+        assert not probe_finished.is_set()
 
         [pending] = manager.store.list_runs(include_finished=False)
         assert pending.cancellation_reason == RUNTIME_SHUTDOWN
@@ -904,6 +916,7 @@ async def test_shutdown_interrupts_script_check_worker_readiness_and_retires_by_
     finally:
         release.set()
         await asyncio.gather(launch, return_exceptions=True)
+        assert await asyncio.to_thread(probe_finished.wait, SETTLE_TIMEOUT_SECONDS)
 
 
 @pytest.mark.asyncio

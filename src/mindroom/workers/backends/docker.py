@@ -49,6 +49,7 @@ from mindroom.workers.backend import (
     check_worker_readiness_cancelled,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
+    run_cancellable_worker_probe,
 )
 from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
@@ -1276,6 +1277,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
+        check_worker_readiness_cancelled()
         container = self._client.containers.run(rendered.image, **rendered.arguments)
         return self._published_container(container, worker_key=spec.worker_key)
 
@@ -1289,14 +1291,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _configured_image_id(self) -> str | None:
         """Return the local ID of the configured image, or None when the daemon has no such image."""
         try:
-            image_id = self._client.images.get(self.config.image).id
+            image_id = run_cancellable_worker_probe(lambda: self._client.images.get(self.config.image).id)
         except self._docker_errors.DockerException:
             return None
         return image_id if isinstance(image_id, str) and image_id.strip() else None
 
     def _pull_configured_image(self) -> str:
         try:
-            return self._client.images.pull(self.config.image).id
+            # The SDK pull has no request timeout. A late result only populates the Docker image cache.
+            return run_cancellable_worker_probe(lambda: self._client.images.pull(self.config.image).id)
         except self._docker_errors.DockerException as exc:
             msg = f"Pulling '{self.config.image}' failed: {exc}"
             raise WorkerBackendError(msg) from exc
@@ -1319,6 +1322,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         if not mismatch.worker_is_newer:
             try:
                 image_id = self._pull_configured_image()
+            except WorkerReadinessCancelledError:
+                raise
             except WorkerBackendError as exc:
                 msg = f"{mismatch.error} {exc}"
                 raise WorkerBackendError(msg) from exc
@@ -1329,7 +1334,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
 
     def _reload_container(self, container: _DockerContainer) -> None:
         try:
-            container.reload()
+            run_cancellable_worker_probe(container.reload)
         except self._docker_errors.DockerException as exc:
             msg = f"Failed to refresh Docker worker state: {exc}"
             raise WorkerBackendError(msg) from exc
