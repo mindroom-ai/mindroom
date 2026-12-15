@@ -90,6 +90,13 @@ def _empty_daily_usage(
     return daily, dict(by_entity or {})
 
 
+def _mock_usage_scan(monkeypatch: pytest.MonkeyPatch, collect: Callable[..., _DailyScan]) -> None:
+    async def scan(**kwargs: object) -> _DailyScan:
+        return await asyncio.to_thread(collect, **kwargs)
+
+    monkeypatch.setattr(provider_limits, "scan_provider_usage", scan)
+
+
 def _mock_httpx(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:  # noqa: ANN401
     transport = httpx.MockTransport(handler)
     real_client = httpx.AsyncClient
@@ -109,7 +116,7 @@ def _record_openrouter_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.R
         return httpx.Response(200, json={"data": {"limit": None}})
 
     _mock_httpx(monkeypatch, handle)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     return sent
 
 
@@ -612,7 +619,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
     _mock_httpx(monkeypatch, _handler)
     monkeypatch.setattr(provider_probes, "borrow_codex_key", lambda **_kw: ("codex-tok", "acct-42"))
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
 
     secret_home = str(tmp_path / "super-secret-codex-dir")
     config = Config(
@@ -829,11 +836,7 @@ async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attribute
         run_count=1,
         model_breakdown=(UsageModelBreakdownRow("OpenRouter", "test-model", totals, 1),),
     )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage((row,)),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage((row,)))
     calls: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -933,7 +936,7 @@ for line in sys.stdin:
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-be-scrubbed")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-must-be-scrubbed")
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
 
     config = Config(
         models={
@@ -1101,11 +1104,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
             ),
         ),
     )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage(daily),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage(daily))
 
     now_mono = [100.0]
     monkeypatch.setattr(provider_limits, "_monotonic", lambda: now_mono[0])
@@ -1266,7 +1265,7 @@ async def test_openrouter_auth_header_override_and_zero_limit(
         return httpx.Response(500)
 
     _mock_httpx(monkeypatch, _handler)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -1329,7 +1328,7 @@ async def test_claude_get_usage_low_percent_display_name_null_limits_and_unrelat
     assert provider_probes._parse_claude_usage({"rate_limits_available": False, "rate_limits": None}) == "unsupported"
 
     # Probe succeeds once, then unrelated model edit invalidates cache; next probe returns null rate_limits -> stale preserved.
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     mode = ["ok"]
 
     async def _fake_claude(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
@@ -1379,7 +1378,7 @@ async def test_openrouter_request_params_authorization_and_x_api_key_overrides(
         return httpx.Response(500)
 
     _mock_httpx(monkeypatch, _handler)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     paths = resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -1464,11 +1463,7 @@ async def test_payg_models_group_by_provider_route_without_leaking_secrets(
             ),
         ),
     )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage(daily),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage(daily))
     config = Config(
         models={
             "haiku_a": ModelConfig(
@@ -1548,7 +1543,7 @@ async def test_snapshot_bounds_usage_scan_since_and_shields_single_flight_from_c
             succeeded=True,
         )
 
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", _fake_collect)
+    _mock_usage_scan(monkeypatch, _fake_collect)
     monkeypatch.setattr(provider_limits, "probe_claude_code", _slow_probe)
     config = Config(models={"opus": ModelConfig(provider="claude_code", id="claude-opus-4-6")})
     paths = test_runtime_paths(tmp_path)
@@ -1596,7 +1591,7 @@ async def test_openrouter_anthropic_custom_headers_and_env_auth_token_never_leak
         return httpx.Response(500)
 
     _mock_httpx(monkeypatch, _handler)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     config = Config(
         models={
             "or_claude": ModelConfig(
@@ -1680,7 +1675,7 @@ async def test_openrouter_anthropic_sdk_env_overrides_ignore_dotenv_and_secret_f
         return httpx.Response(500)
 
     _mock_httpx(monkeypatch, _handler)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     config = Config(
         models={
             "or_claude": ModelConfig(
@@ -1857,7 +1852,7 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
     _mock_httpx(monkeypatch, _handler)
     monkeypatch.setattr(provider_probes, "borrow_codex_key", _borrow)
     monkeypatch.setattr(provider_limits, "_monotonic", lambda: clock[0])
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_kw: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     config = Config(models={"astra": ModelConfig(provider="codex", id="gpt-5.4")})
     paths = test_runtime_paths(tmp_path)
 
@@ -1926,7 +1921,7 @@ async def test_dashboard_codex_changes_invalidate_usage_without_reusing_other_lo
 
     _mock_httpx(monkeypatch, handler)
     monkeypatch.setattr(provider_limits, "_monotonic", lambda: 100.0)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+    _mock_usage_scan(monkeypatch, lambda **_: _empty_daily_usage())
 
     async def snapshot() -> ProviderLimitAccount:
         result = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
@@ -1987,7 +1982,7 @@ def _setup_async_usage_env(
 
     monkeypatch.setattr(provider_limits, "_monotonic", lambda: clock[0])
     monkeypatch.setattr(provider_limits, "probe_claude_code", _fast_probe)
-    monkeypatch.setattr(provider_limits, "collect_admin_daily_usage_with_entities", collect_fn)
+    _mock_usage_scan(monkeypatch, collect_fn)
     config = Config(
         models={
             "opus": ModelConfig(provider="claude_code", id="claude-opus-4-6"),
@@ -2443,11 +2438,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
             ),
         ),
     )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage(net_positive),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage(net_positive))
     pos_snap = await get_provider_usage_snapshot(config=haiku_cfg, runtime_paths=paths, now=FIXED_NOW)
     assert pos_snap.cache_savings_usd_7d == pytest.approx(0.62)
 
@@ -2481,11 +2472,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
             ),
         ),
     )
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage(net_negative),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage(net_negative))
     neg_snap = await get_provider_usage_snapshot(config=haiku_cfg, runtime_paths=paths, now=FIXED_NOW)
     assert neg_snap.cache_savings_usd_7d is None
     assert "cache_savings_usd_7d" not in neg_snap.to_dict()
@@ -2550,11 +2537,7 @@ async def test_rich_analytics_omission_rules_vertexai_and_top_12_cap(
             for i in range(15)
         },
     }
-    monkeypatch.setattr(
-        provider_limits,
-        "collect_admin_daily_usage_with_entities",
-        lambda **_kw: _empty_daily_usage(daily, by_entity),
-    )
+    _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage(daily, by_entity))
     config = Config(
         models={
             "v_claude": ModelConfig(provider="vertexai_claude", id="custom-endpoint"),
@@ -2841,7 +2824,7 @@ def _panel_setup(
     paths = resolve_primary_runtime_paths(storage_path=tmp_path, process_env={"CODEX_HOME": str(host)})
     home = shared_codex_home(paths.storage_root) if managed else host
     _panel_login(paths, home, managed=managed)
-    mp.setattr(provider_limits, "collect_admin_daily_usage_with_entities", lambda **_: _empty_daily_usage())
+    _mock_usage_scan(mp, lambda **_: _empty_daily_usage())
     config = Config(models={"default": ModelConfig(provider="codex", id="gpt-6.2-sol")})
     [spec] = discover_accounts(config, paths)
     return config, paths, spec

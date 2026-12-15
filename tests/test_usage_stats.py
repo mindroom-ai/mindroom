@@ -1745,7 +1745,11 @@ def test_collect_admin_daily_usage_with_entities_matches_admin_usage_and_partiti
     config = _config()
     paths = _paths(tmp_path)
     report = collect_admin_usage(config=config, runtime_paths=paths, include_daily=True, since=day1)
-    daily, by_entity = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths, since=day1)
+    daily, by_entity = collect_admin_daily_usage_with_entities(
+        sources=(code_source, other_source, team_source, diagnostic),
+        prices={},
+        since=day1,
+    )
 
     assert daily == report.daily_breakdown
     assert set(by_entity) == {"code", "engineering"}
