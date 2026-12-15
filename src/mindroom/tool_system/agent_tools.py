@@ -12,10 +12,12 @@ from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.declarations import is_ai_service_tool
+from mindroom.tool_system.filters import tool_name_allowed
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import (
     offered_functions,
+    pop_implicit_toolkit_filters,
     resolve_tool_settings,
     validate_authored_tool_entry_overrides,
 )
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.resolution import AgentToolFacts
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.authoring import Toolkit
+    from mindroom.tool_system.declarations import ToolMetadata
     from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -262,42 +265,52 @@ class AgentTools:
         target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
-        published_mcp: bool = False,
+        name_bound: bool = False,
+        requested_name: str | None = None,
     ) -> tuple[frozenset[str] | None, bool]:
-        """Return configured functions without building; live selectors can include published MCP names."""
-        allowed = (
-            self.config.get_worker_grantable_credentials()
-            if target is not None and target.worker_scope is not None
-            else None
-        )
-        settings = resolve_tool_settings(
-            entry.name,
-            paths,
-            tools=self.tools,
-            worker_target=target,
-            allowed_shared_services=allowed,
-            tool_config_overrides=entry.tool_config_overrides,
-        )
-        runs_in_worker = entry.name == "shell" and (
-            paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
-            or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
-        )
-        metadata = self.tools.entries[entry.name]
-        if published_mcp and metadata.mcp_server_id is not None:
-            # MCP filters remote names, not the exposed function names used by generic tool settings.
-            from mindroom.mcp.registry import published_mcp_function_names  # noqa: PLC0415
+        """Preview configured functions and writes, or bound possible names for a lazy selector.
 
-            return published_mcp_function_names(metadata, settings.values, target), metadata.executes_code
-        available_functions = None
+        Unlike a preview, a bound only excludes names the toolkit cannot publish; None retains uncertainty.
+        """
+        metadata = self.tools.entries[entry.name]
+        available = None
         if (toolkit := self.local_toolkits.get(entry.name)) is not None:
             # Keep schema adaptation off the config-validation import path.
             from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
 
-            available_functions = toolkit_function_names(toolkit)
+            available = toolkit_function_names(toolkit)
+        declared = available
+        if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
+            declared = metadata.function_names or None
+        if name_bound and requested_name is not None and declared is not None and requested_name not in declared:
+            return frozenset(), metadata.executes_code
+        try:
+            settings = resolve_tool_settings(
+                entry.name,
+                paths,
+                tools=self.tools,
+                worker_target=target,
+                allowed_shared_services=(
+                    self.config.get_worker_grantable_credentials()
+                    if target is not None and target.worker_scope is not None
+                    else None
+                ),
+                tool_config_overrides=entry.tool_config_overrides,
+            ).values
+        except (OSError, ValueError, TypeError):
+            if not name_bound:
+                raise
+            return None if declared is None else frozenset(declared), metadata.executes_code
+        if name_bound:
+            return _configured_name_bound(metadata, settings, target, declared), metadata.executes_code
+        runs_in_worker = entry.name == "shell" and (
+            paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+            or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
+        )
         return offered_functions(
             metadata,
-            settings.values,
-            available_functions=available_functions,
+            settings,
+            available_functions=available,
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,
         )
@@ -338,6 +351,34 @@ class AgentTools:
     def _needs_room(self, tool_name: str) -> bool:
         metadata = self.tools.get(tool_name)
         return metadata is not None and metadata.requires_room_context and tool_name not in _ROOMLESS_FUNCTIONS
+
+
+def _configured_name_bound(
+    metadata: ToolMetadata,
+    settings: dict[str, object],
+    target: ResolvedWorkerTarget | None,
+    names: tuple[str, ...] | None,
+) -> frozenset[str] | None:
+    if metadata.mcp_server_id is not None:
+        from mindroom.mcp.registry import published_mcp_function_names  # noqa: PLC0415
+
+        return published_mcp_function_names(metadata, settings, target)
+    if metadata.name == "apify":
+        from mindroom.tools.apify import apify_actor_names  # noqa: PLC0415
+
+        names = apify_actor_names(settings.get("actors"))
+    elif metadata.name == "composio":
+        from mindroom.tools.composio import composio_action_names  # noqa: PLC0415
+
+        names = composio_action_names(settings.get("actions"))
+    # Only enforced filters can remove possible names, not predictions of constructor switches.
+    include, exclude = pop_implicit_toolkit_filters(metadata, settings)
+    candidates = include if names is None else names
+    return (
+        None
+        if candidates is None
+        else frozenset(name for name in candidates if tool_name_allowed(name, include=include, exclude=exclude))
+    )
 
 
 def offered_without_room(tool_name: str, function_name: str) -> bool:

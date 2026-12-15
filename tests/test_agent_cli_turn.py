@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_cli.turn import LiveTurnTools
-    from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
 # Scripted shells call the owner directly; only the real `mindroom-agent` test dials this URL.
 _SHELL_ENV = AgentCliShellEnv("http://127.0.0.1:9", "test-grant")
@@ -2627,6 +2627,43 @@ async def test_exact_function_collision_uses_bound_toolkit_cardinality(
 
 
 @pytest.mark.asyncio
+async def test_named_singletons_bind_before_considering_exact_owners(tmp_path: Path) -> None:
+    """The named toolkit's first bound surface overrides previews, but not a known competing owner."""
+    loaded: list[str] = []
+    catalog = await _catalog(tmp_path, [_toolkit("other", _named_tool("press"), _named_tool("inspect"))])
+    for name, actual in (("capture", "screenshot"), ("sleep", "sleep"), ("press", "press_copy")):
+        catalog.add_deferred(
+            _deferred_toolkit(name, [_named_tool(actual)], loaded, functions=frozenset({name, actual})),
+        )
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.runtime_context.execution_identity, "turn", "run"),
+        catalog=catalog,
+        authorize=_allow,
+        output_file_policy=ToolOutputFilePolicy(tmp_path / "workspace"),
+    )
+    try:
+        async with owner._window("bash") as window:
+            for name, actual in (("capture", "screenshot"), ("sleep", "sleep")):
+                if name == "sleep":
+                    catalog.add_deferred(_deferred_toolkit("opaque", [_named_tool("read_other")], loaded))
+                selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+                described = await owner.operation(window=window, operation=selector)
+                qualified = selector.model_copy(update={"function": actual})
+                assert described == await owner.operation(window=window, operation=qualified)
+            for name, message in (
+                ("press", "Tool is unavailable"),
+                ("inspect", "No toolkit 'inspect'"),
+                ("absent", "No toolkit 'absent'"),
+            ):
+                selector = ToolDescribeOperation(operation="tools.describe", toolkit=name, require_single=True)
+                with pytest.raises(CliOperationError, match=f"^{message}$"):
+                    await owner.operation(window=window, operation=selector)
+    finally:
+        await owner.close()
+    assert loaded == ["capture", "sleep", "press"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("failure", ["denied", "empty", "duplicate", "reload"])
 async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
@@ -2655,7 +2692,18 @@ async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
     tools = [] if failure == "empty" else [_named_tool("read_index")]
     if failure == "duplicate":
         tools.append(_named_tool(name))
-    catalog.add_deferred(_deferred_toolkit(name, tools, loaded, functions=frozenset({"read_index", "read_entry"})))
+    if failure == "reload":
+        tools.append(_named_tool("read_entry"))
+    declared = _deferred_toolkit(name, tools, loaded, functions=frozenset({"read_index", "read_entry"}))
+
+    async def materialize() -> AdaptedToolkit:
+        nonlocal current
+        if failure == "reload":
+            current = runtime.config.model_copy(deep=True)
+            current.tool_approval.rules = [ApprovalRuleConfig(match="read_index", action="require_approval")]
+        return await declared.materialize()
+
+    catalog.add_deferred(replace(declared, materialize=materialize))
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
         async with owner._window("bash") as window:
@@ -2664,15 +2712,13 @@ async def test_exact_function_collision_cannot_skip_authorized_deferred_binding(
             assert (await owner.operation(window=window, operation=qualified))["function"] == name
             checked.clear()
             if failure == "reload":
-                current = runtime.config.model_copy(deep=True)
-                current.tool_approval.rules = [ApprovalRuleConfig(match="read_index", action="require_approval")]
                 with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
                     await owner.operation(window=window, operation=selector)
             else:
                 with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
                     await owner.operation(window=window, operation=selector)
     assert checked == (["read_index"] if failure == "denied" else [])
-    assert loaded == ([] if failure == "reload" else [name])
+    assert loaded == [name]
 
 
 @pytest.mark.asyncio
@@ -2738,7 +2784,7 @@ async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_to
                 ("multi", r"^Toolkit 'multi' has multiple functions: alpha, beta; specify TOOLKIT\.FUNCTION$"),
                 ("collision", r"^Tool is unavailable$"),
                 ("file", r"^Tool is unavailable$"),
-                ("press_copy", r"^Tool is unavailable$"),
+                ("press_copy", r"^No toolkit 'press_copy'$"),
                 ("missing", r"^No toolkit 'missing'$"),
                 ("empty", r"^No toolkit 'empty'$"),
                 ("empty", r"^No toolkit 'empty'$"),

@@ -21,13 +21,20 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-__all__ = ["composio_tools"]
+__all__ = ["composio_action_names", "composio_tools"]
 
 _MAX_ACTION_NAME_LENGTH = 64
 
 
 def _published_action_name(action_name: str) -> str:
     return action_name.lower()[:_MAX_ACTION_NAME_LENGTH]
+
+
+def composio_action_names(actions: object) -> tuple[str, ...]:
+    """Bound the names a configured Composio action list can publish, without loading the SDK."""
+    if not isinstance(actions, list):
+        return ()
+    return tuple(_published_action_name(action) for action in actions if isinstance(action, str))
 
 
 def _wrap_composio_action(

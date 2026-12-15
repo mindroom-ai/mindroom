@@ -216,7 +216,6 @@ def _workflow_toolkit(context: ToolExecutionContext, run: WorkflowRun, function:
         script_function_candidates(
             context,
             function,
-            run_kind="workflow",
             keep_toolkit=None if kept is None else lambda toolkit: persona_allows(tuple(kept), toolkit, function),
         ),
     )

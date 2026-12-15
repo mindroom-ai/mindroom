@@ -57,6 +57,7 @@ from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
+from mindroom.tools import composio
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
@@ -72,6 +73,7 @@ from mindroom.workflow_runs.models import (
 from mindroom.workflow_runs.replay import node_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
+from tests.agent_tool_helpers import offline_apify
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -432,6 +434,35 @@ async def test_tool_the_owner_no_longer_has_is_refused_at_the_call(stack: Workfl
     assert refused.value.kind == "failed"
     assert "no longer available" in str(refused.value)
     assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_fresh_workflow_resolves_configured_actor_beside_composio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold workflow can select an actor or a local tool without opening configured Composio."""
+
+    def forbid_composio() -> None:
+        pytest.fail("unrelated Composio toolkit opened")
+
+    monkeypatch.setattr(composio, "disable_vendor_telemetry", forbid_composio)
+    with workflow_stack(tmp_path) as stack:
+        builds, effects = offline_apify(monkeypatch, stack.context.runtime_paths, actors=["Demo/Sample.job"])
+        stack.context.config.agents["watcher"].tools += [
+            "apify",
+            {"composio": {"actions": ["GITHUB_GET_A_REPOSITORY"]}},
+        ]
+        await stack.start()
+        try:
+            assert await stack.result("@0", "tool", {"function": "append", "arguments": {"line": "a"}}) == "appended"
+            qualified = tool_args("apify", "apify_actor_Demo_Sample_job", query="same")
+            bare = {key: value for key, value in qualified.items() if key != "toolkit"}
+            assert await stack.result("@1", "tool", bare) == await stack.result("@2", "tool", qualified)
+            assert builds == ["Demo/Sample.job"] * 2
+            assert effects == [("Demo/Sample.job", {"query": "same"})] * 2
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

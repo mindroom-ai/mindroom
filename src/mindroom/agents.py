@@ -1766,15 +1766,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
 
         name = deferred_entry.name
         metadata = agent_tools.tools.get(name)
-        try:
-            functions, _ = agent_tools.functions_for(
-                deferred_entry,
-                runtime_paths,
-                agent_runtime.execution.worker_target,
-                published_mcp=True,
-            )
-        except (KeyError, OSError, ValueError, TypeError):
-            functions = None  # The normal qualified path still owns construction and error handling.
+        functions, _ = agent_tools.functions_for(
+            deferred_entry,
+            runtime_paths,
+            agent_runtime.execution.worker_target,
+            name_bound=True,
+        )
 
         def eligible(function: str, toolkit: str = name) -> bool:
             return (

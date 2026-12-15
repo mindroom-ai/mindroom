@@ -6,7 +6,7 @@ import asyncio
 import hmac
 import inspect
 import json
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -40,7 +40,7 @@ from mindroom.script_runs.models import (
     script_worker_key_for_run,
     utc_timestamp,
 )
-from mindroom.script_runs.policy import resolve_current_script_tool, script_function_candidates
+from mindroom.script_runs.policy import resolve_current_script_tool
 from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import (
     ScriptCallConflictError,
@@ -85,6 +85,7 @@ from mindroom.tool_system.tool_function import (
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkit_connections import (
     RetainedToolkitCleanups,
+    close_connected_toolkit,
     run_toolkit_lifecycle,
     toolkit_call_lifetime,
 )
@@ -316,6 +317,20 @@ def _background_origin(run: ScriptRunRecord, call: ScriptCallRecord) -> Backgrou
     )
 
 
+def _correlation_id(run_id: str, call_id: str) -> str:
+    return f"background-script:{run_id}:{call_id}"
+
+
+def _exact_launch_grant(run: ScriptRunRecord, name: str) -> ScriptToolGrant:
+    try:
+        key = exact_function_key(name, (ToolKey(g.toolkit_name, g.function_name) for g in run.grants))
+    except ValueError:
+        key = None
+    if key is None:
+        raise ScriptCapabilityError(_CALL_UNAVAILABLE)
+    return ScriptToolGrant(key.toolkit, key.function)
+
+
 @dataclass(slots=True)
 class ScriptToolBroker:
     """Execute stable script calls through the ordinary registered-tool path."""
@@ -357,43 +372,37 @@ class ScriptToolBroker:
         request: ScriptToolCallRequest,
         authorization: str | None,
         authenticated: bool,
-    ) -> ScriptCallClaim:
+    ) -> tuple[ScriptCallClaim, _PreparedExecution | None]:
         run = None if authenticated else self._authenticate_plain(request.run_id, authorization)
         self._require_call_admission()
         grant = request.grant
+        prepared = None
         if not grant.toolkit_name:
             if run is None or run.run_kind != "script":
                 raise ScriptBrokerAuthenticationError(_CALL_UNAVAILABLE)
-            grant = self._exact_launch_grant(run, request)
-        return self.store.claim_call(
-            run_id=request.run_id,
-            call_id=request.call_id,
-            grant=grant,
-            arguments_digest=request.arguments_digest,
-        )
-
-    def _exact_launch_grant(self, run: ScriptRunRecord, request: ScriptToolCallRequest) -> ScriptToolGrant:
-        name = request.grant.function_name
-        try:
-            key = exact_function_key(name, (ToolKey(g.toolkit_name, g.function_name) for g in run.grants))
-            if key is not None:
-                # A retry of an accepted claim must still reach its receipt after the live surface changes.
+            grant = _exact_launch_grant(run, grant.function_name)
+            # Receipt authority is separate: a retry does not need to build or reauthorize the function.
+            try:
+                self.store.get_call(run.run_id, request.call_id)
+            except ScriptCallNotFoundError:
                 try:
-                    self.store.get_call(run.run_id, request.call_id)
-                except ScriptCallNotFoundError:
-                    context = self.runtime_resolver.resolve(
-                        run,
-                        correlation_id=f"background-script:{run.run_id}:{request.call_id}",
-                    )
-                    if (
-                        next(script_function_candidates(context, name, run_kind="script", owner=key.toolkit), None)
-                        is None
-                    ):
-                        raise ScriptCapabilityError(_CALL_UNAVAILABLE) from None
-                return ScriptToolGrant(key.toolkit, key.function)
-        except ValueError as exc:
-            raise ScriptCapabilityError(_CALL_UNAVAILABLE) from exc
-        raise ScriptCapabilityError(_CALL_UNAVAILABLE)
+                    prepared = self._prepare_execution(run, grant, _correlation_id(request.run_id, request.call_id))
+                except ScriptRuntimeUnavailableError:
+                    raise
+                except Exception:
+                    raise ScriptCapabilityError(_CALL_UNAVAILABLE) from None
+        with ExitStack() as discard:
+            if prepared is not None:
+                discard.callback(self._close_rejected_toolkit, prepared.toolkit)
+            claim = self.store.claim_call(
+                run_id=request.run_id,
+                call_id=request.call_id,
+                grant=grant,
+                arguments_digest=request.arguments_digest,
+            )
+            if claim.created:
+                discard.pop_all()
+        return claim, prepared if claim.created else None
 
     async def _accept_prepared_call(
         self,
@@ -407,9 +416,15 @@ class ScriptToolBroker:
         preparation_finished = False
         resource_ref: ExecutionResourceReference | None = None
         handed_off = False
+        prepared = None
         try:
             resource_ref = _acquire_response_resource_ref()
-            claim = await asyncio.to_thread(self._claim_authenticated_call, request, authorization, authenticated)
+            claim, prepared = await asyncio.to_thread(
+                self._claim_authenticated_call,
+                request,
+                authorization,
+                authenticated,
+            )
             call = claim.call
 
             if claim.created and not self._call_admission_open.is_set():
@@ -433,29 +448,48 @@ class ScriptToolBroker:
                     )
                 return call
 
-            task = asyncio.create_task(
-                self._execute_claimed_call(call, request, resource_ref=resource_ref),
-                name=f"script-tool:{call.run_id}:{call.call_id}",
-            )
+            self._start_claimed_call(call, request, prepared, resource_ref)
             handed_off = True
-            self._tasks[key] = task
             self._finish_preparation(key)
             preparation_finished = True
-
-            def forget_completed_task(completed: asyncio.Task[ScriptCallRecord]) -> None:
-                if self._tasks.get(key) is completed:
-                    self._tasks.pop(key, None)
-                if not any(active_key[0] == call.run_id for active_key in self._tasks):
-                    self._run_locks.pop(call.run_id, None)
-                _release_detached_resource_ref(resource_ref, call)
-
-            task.add_done_callback(forget_completed_task)
             return call
         finally:
-            if not handed_off and resource_ref is not None:
-                await run_coroutine_until_complete(resource_ref.release())
-            if not preparation_finished:
-                self._finish_preparation(key)
+            try:
+                if not handed_off and prepared is not None:
+                    await close_connected_toolkit(prepared.toolkit)
+            finally:
+                if not handed_off and resource_ref is not None:
+                    await run_coroutine_until_complete(resource_ref.release())
+                if not preparation_finished:
+                    self._finish_preparation(key)
+
+    def _start_claimed_call(
+        self,
+        call: ScriptCallRecord,
+        request: ScriptToolCallRequest,
+        prepared: _PreparedExecution | None,
+        resource_ref: ExecutionResourceReference | None,
+    ) -> None:
+        key = (call.run_id, call.call_id)
+
+        async def execute() -> ScriptCallRecord:
+            nonlocal prepared
+            bound, prepared = prepared, None
+            return await self._execute_claimed_call(call, request, resource_ref=resource_ref, prepared=bound)
+
+        task = asyncio.create_task(execute(), name=f"script-tool:{call.run_id}:{call.call_id}")
+        self._tasks[key] = task
+
+        def forget_completed_task(completed: asyncio.Task[ScriptCallRecord]) -> None:
+            if self._tasks.get(key) is completed:
+                self._tasks.pop(key, None)
+            if not any(active_key[0] == call.run_id for active_key in self._tasks):
+                self._run_locks.pop(call.run_id, None)
+            if prepared is not None:  # Cancelled before the task took ownership.
+                self._cleanups.retain(asyncio.create_task(close_connected_toolkit(prepared.toolkit)))
+            _release_detached_resource_ref(resource_ref, call)
+
+        task.add_done_callback(forget_completed_task)
 
     def _finish_preparation(self, key: tuple[str, str]) -> None:
         remaining = self._preparing.get(key, 0) - 1
@@ -780,6 +814,7 @@ class ScriptToolBroker:
         request: ScriptToolCallRequest,
         *,
         resource_ref: ExecutionResourceReference | None = None,
+        prepared: _PreparedExecution | None = None,
     ) -> ScriptCallRecord:
         try:
             # Plain script calls run one at a time; workflow attempts enforce concurrency in WorkflowEngine.
@@ -794,34 +829,43 @@ class ScriptToolBroker:
                         state=ScriptCallState.FAILED,
                         error=_REVOKED_GRANT_ERROR,
                     )
-                return await self._execute_claimed_call_serialized(durable_run, call, request)
+                bound, prepared = prepared, None
+                return await self._execute_claimed_call_serialized(durable_run, call, request, bound)
         finally:
-            if resource_ref is not None:
-                await run_coroutine_until_complete(resource_ref.release())
+            try:
+                if prepared is not None:
+                    await close_connected_toolkit(prepared.toolkit)
+            finally:
+                if resource_ref is not None:
+                    await run_coroutine_until_complete(resource_ref.release())
 
     async def _execute_claimed_call_serialized(  # noqa: PLR0911
         self,
         run: ScriptRunRecord,
         call: ScriptCallRecord,
         request: ScriptToolCallRequest,
+        prepared: _PreparedExecution | None,
     ) -> ScriptCallRecord:
         origin = _background_origin(run, call)
         workflow = run.run_kind == "workflow"
         structured_shell = (
             request.structured_shell and run.run_kind in {"script", "script_check"} and call.grant == _SHELL_COMMAND
         )
-        correlation_id = f"background-script:{run.run_id}:{call.call_id}"
         execution_started = False
         metadata: dict[str, object] | None = None
         try:
-            prepared = await asyncio.to_thread(
+            prepared = prepared or await asyncio.to_thread(
                 self._prepare_execution,
                 run,
-                call,
-                correlation_id,
+                call.grant,
+                _correlation_id(run.run_id, call.call_id),
             )
             # The broker runs calls inline, and authored approval can happen before run_tool_call.
-            read_service(prepared.function, request.arguments, allow=False)
+            try:
+                read_service(prepared.function, request.arguments, allow=False)
+            except ValueError:
+                await close_connected_toolkit(prepared.toolkit)
+                raise
             with agent_ai_policy_scope(prepared.context.current_config, run.agent_name):
                 # A failed connect raises before the call starts; the close finishes before its receipt is published.
                 async with toolkit_call_lifetime(prepared.toolkit, self._cleanups):
@@ -1053,17 +1097,17 @@ class ScriptToolBroker:
     def _prepare_execution(
         self,
         run: ScriptRunRecord,
-        call: ScriptCallRecord,
+        grant: ScriptToolGrant,
         correlation_id: str,
     ) -> _PreparedExecution:
         context = self.runtime_resolver.resolve(run, correlation_id=correlation_id)
         source_config = context.current_config
-        if not self._live_authorization(run, config=source_config) or not run.launch_allows(call.grant):
+        if not self._live_authorization(run, config=source_config) or not run.launch_allows(grant):
             raise _CurrentGrantRevokedError
         with agent_ai_policy_scope(source_config, run.agent_name):
             resolved = resolve_current_script_tool(
                 context,
-                call.grant,
+                grant,
                 run_kind=run.run_kind,
                 rejected_toolkit_cleanup=self._close_rejected_toolkit,
             )

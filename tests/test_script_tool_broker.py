@@ -80,6 +80,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from tests.agent_activity.helpers import recording
+from tests.agent_tool_helpers import offline_apify
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -2703,6 +2704,34 @@ async def test_exact_script_function_claims_one_grant_and_does_not_rebind_after_
 
 
 @pytest.mark.asyncio
+async def test_exact_actor_grant_checks_live_function_before_publishing_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A saved launch grant does not admit a revoked operation, but its prior receipt is stable."""
+    grant = ScriptToolGrant("apify", "apify_actor_Demo_Sample_job")
+    broker, token = _broker(tmp_path, events=[], grant=grant)
+    resolver = cast("_RuntimeResolver", broker.runtime_resolver)
+    builds, effects = offline_apify(monkeypatch, resolver.context.runtime_paths)
+    resolver.context.config.agents["watcher"].tools = [{"apify": {"actors": " Demo/Sample.job "}}]
+    assert resolve_script_launch_grants(resolver.context) == (grant,)
+    request = replace(_request(), grant=ScriptToolGrant("", grant.function_name), arguments={"query": "same"})
+    result = await _call_through_gateway(broker, request, token)
+    assert result.state is ScriptCallState.COMPLETED
+    assert result == await _call_through_gateway(broker, replace(request, grant=grant), token)
+
+    resolver.context = replace(resolver.context, tool_function_filter=lambda _function: False)
+    assert result == await _call_through_gateway(broker, request, token)
+    assert builds == ["Demo/Sample.job"] * 2  # Launch and one live build; neither spelling rebuilds a receipt.
+    new = replace(request, call_id="after-revocation")
+    with pytest.raises(ScriptCapabilityError, match=r"^Background script call is unavailable\.$"):
+        await broker.accept_authenticated(new, f"Bearer {token}")
+    with pytest.raises(ScriptCallNotFoundError):
+        broker.store.get_call(new.run_id, new.call_id)
+    assert effects == [("Demo/Sample.job", {"query": "same"})]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["missing", "ambiguous"])
 async def test_exact_script_name_not_unambiguous_in_launch_grants_is_unavailable(
     tmp_path: Path,
@@ -2773,7 +2802,7 @@ def test_script_broker_refuses_a_call_outside_its_launch_grants(tmp_path: Path) 
     forged = replace(call, grant=ScriptToolGrant("calculator", "other"))
 
     with pytest.raises(broker_module._CurrentGrantRevokedError):
-        broker._prepare_execution(run, forged, "background-script:forged")
+        broker._prepare_execution(run, forged.grant, "background-script:forged")
 
 
 @pytest.mark.asyncio

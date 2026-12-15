@@ -90,7 +90,7 @@ class DeferredAgentToolkit:
     """Metadata and the owning turn's normal factory; listing never calls it.
 
     Factory includes normal configuration, filtering, approval policy, and adaptation to the tools the loop runs.
-    None means the toolkit's eligible functions cannot be enumerated without building it.
+    Functions bound the toolkit's possible names; None means its names cannot be bounded without building it.
     """
 
     name: str
@@ -402,13 +402,13 @@ class PreparedAgentToolCatalog:
         )
         return records
 
-    def exact_key(self, name: str) -> ToolKey | None:
+    def exact_key(self, name: str, *, known_only: bool = False) -> ToolKey | None:
         """Find an exact function without building toolkits; deferred hits still need binding and authorization."""
         self._check_open()
         deferred = (
             None if item.functions is None else ToolKey(item.name, name)
             for item in self._deferred.values()
-            if (item.functions is None or name in item.functions) and item.eligible(name)
+            if (not known_only if item.functions is None else name in item.functions) and item.eligible(name)
         )
         return exact_function_key(name, (*self._bindings, *deferred))
 
@@ -464,6 +464,9 @@ class PreparedAgentToolCatalog:
                     toolkit = await deferred.materialize()
                 with rebind_ai_policy_scope(self._ai_policy_scope):
                     await connect_toolkits((toolkit,), self._closes)
+                # Recheck the still-deferred namespace before publishing any binding or cardinality.
+                if check_current is not None:
+                    check_current()
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
                 self._prepare(toolkit, toolkit.functions, deferred.name)

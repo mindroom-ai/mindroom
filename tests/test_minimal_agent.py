@@ -56,7 +56,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system import agent_tools, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -813,18 +813,29 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             "shell",
             {"calculator": {"defer": True}},
             {"duckduckgo": {"defer": True}},
+            {"composio": {"defer": True, "actions": ["CONFIGURED_" + "A" * 60]}},
+            {"apify": {"defer": True, "actors": " Demo/Sample.job , Demo/Another "}},
             {"code_mode": {"defer": defer_code_mode}},
         ],
     )
     original = toolkit_builder.build_agent_toolkit
 
     def build(name, **kwargs):
-        if name == "duckduckgo":
+        if name in {"duckduckgo", "composio", "apify"}:
             msg = "unrelated integration opened"
             raise AssertionError(msg)
         return original(name, **kwargs)
 
+    resolve = agent_tools.resolve_tool_settings
+
+    def resolve_settings(name, *args, **kwargs):
+        if name == "duckduckgo":
+            msg = "unavailable settings"
+            raise OSError(msg)
+        return resolve(name, *args, **kwargs)
+
     monkeypatch.setattr(toolkit_builder, "build_agent_toolkit", build)
+    monkeypatch.setattr(agent_tools, "resolve_tool_settings", resolve_settings)
     minimal = agents.create_agent(
         "helper",
         runtime.config,
@@ -853,6 +864,11 @@ async def test_deferred_catalog_uses_normal_builder_without_opening_unrelated_to
             assert any(item["toolkit"] == "calculator" and item.get("deferred") for item in metadata)
             key = catalog.exact_key("calculate")
             assert key == ToolKey("calculator", "calculate")
+            action = "configured_" + "a" * 53
+            assert catalog.exact_key(action) == ToolKey("composio", action)
+            actor = "apify_actor_Demo_Sample_job"
+            assert catalog.exact_key(actor) == ToolKey("apify", actor)
+            assert catalog.exact_key("duckduckgo_search") == ToolKey("duckduckgo", "duckduckgo_search")
             binding = await catalog.bind(key)
             assert binding.catalog.runtime_context.agent_name == "helper"
             assert binding.function.name == "calculate"
@@ -946,7 +962,7 @@ async def test_minimal_bare_call_needs_a_unique_owner_without_opening_opaque_plu
                         assert await call("estimate_tide") == "almanac"
                         assert built == ["almanac"]
                     else:
-                        with pytest.raises(CliOperationError, match=r"^Tool is unavailable$"):
+                        with pytest.raises(CliOperationError, match=r"^No toolkit 'estimate_tide'$"):
                             await call("estimate_tide")
                         assert built == effects == []
                         assert await call("observatory", "estimate_tide") == "observatory"

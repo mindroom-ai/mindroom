@@ -10319,6 +10319,7 @@ visibility = [
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.tool_jobs.authorization",
+    "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.settings",
 ]
 
@@ -11155,6 +11156,9 @@ depends_on = [
     "mindroom.tool_system.settings",
     "mindroom.tool_system.toolkits",
     "mindroom.mcp.registry",
+    "mindroom.tool_system.filters",
+    "mindroom.tools.apify",
+    "mindroom.tools.composio",
 ]
 
 [[modules]]

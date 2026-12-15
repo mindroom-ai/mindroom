@@ -125,40 +125,29 @@ def script_function_candidates(
     context: ToolExecutionContext,
     name: str,
     *,
-    run_kind: RunKind,
-    owner: str | None = None,
     keep_toolkit: Callable[[str], bool] | None = None,
 ) -> Iterator[ToolKey | None]:
-    """Read configured candidates without building, retaining uncertainty for an unqualified selector."""
+    """Bound fresh workflow candidates without opening unrelated toolkits."""
     # Keep script-run state imports independent of runtime resolution, as in toolkit construction below.
     from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
 
-    agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind=run_kind)
+    agent_tools, entries = _resolve_script_tools(context, context.current_config, run_kind="workflow")
     room_tools = turn_keeps_room_tools(context.execution_identity)
     target = resolve_agent_execution(
         agent_tools.agent_name,
         agent_tools.config,
         context.runtime_paths,
-        context.execution_identity,
+        execution_identity=context.execution_identity,
     ).worker_target
     for entry in entries:
-        if (owner is not None and entry.name != owner) or (keep_toolkit is not None and not keep_toolkit(entry.name)):
+        if (keep_toolkit is not None and not keep_toolkit(entry.name)) or (
+            not room_tools and not offered_without_room(entry.name, name)
+        ):
             continue
-        metadata = agent_tools.tools.entries[entry.name]
-        if metadata.mcp_server_id is None and metadata.function_names and name not in metadata.function_names:
-            continue
-        if not room_tools and not offered_without_room(entry.name, name):
-            continue
-        try:
-            names, _ = agent_tools.functions_for(entry, context.runtime_paths, target, published_mcp=True)
-        except (OSError, ValueError, TypeError):
-            if owner is not None:
-                continue
-            names = None
-        # A plain run already has an exact launch grant even if this owner supplies no static names.
-        if names is None and owner is None:
+        names, _ = agent_tools.functions_for(entry, context.runtime_paths, target, name_bound=True, requested_name=name)
+        if names is None:
             yield None
-        elif names is None or name in names:
+        elif name in names:
             yield ToolKey(entry.name, name)
 
 

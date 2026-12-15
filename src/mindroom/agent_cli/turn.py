@@ -1118,36 +1118,41 @@ class LiveTurnTools(TurnToolBridge):
             raise CliOperationError(msg)
         return {"toolkit": toolkit, "functions": functions}
 
+    async def _describe_named_call(self, toolkit: str, name: str) -> dict[str, object]:
+        # This is an explicitly named namespace: let its authorized binding decide cardinality first.
+        try:
+            described = await self._describe_toolkit(toolkit, require_single=True)
+        except AmbiguousToolkitError:
+            if (key := self.catalog.exact_key(name)) is not None:
+                return await self._describe_function(key)
+            raise
+        # An opaque deferred namespace cannot displace established shorthand, but a concrete owner can.
+        if (key := self.catalog.exact_key(name, known_only=True)) is not None and key.toolkit != toolkit:
+            raise PermissionError
+        return described
+
     async def _describe_unqualified(self, operation: ToolDescribeOperation, toolkit: str) -> dict[str, object]:
         self._check_dispatch()
-        keys = self.catalog.prepared_keys(toolkit)
-        deferred = self.catalog.has_deferred_toolkit(toolkit)
-        if (operation.require_single or not (keys or deferred)) and (
-            key := self.catalog.exact_key(operation.toolkit)
-        ) is not None:
-            # Don't hint at a toolkit that this inferred lookup itself had to materialize.
-            prior = self.catalog.bindings() if self.catalog.has_deferred_toolkit(key.toolkit) else None
-            try:
-                if (keys and key not in keys) or (deferred and key.toolkit != toolkit):
-                    # Only the named toolkit can compete with the exact name as a singleton shorthand.
-                    try:
-                        await self._describe_toolkit(toolkit, require_single=True)
-                    except AmbiguousToolkitError as exc:
-                        if any(local.function == key.function for local in exc.keys):
-                            raise PermissionError from exc
-                    else:
-                        raise PermissionError
+        named = bool(self.catalog.prepared_keys(toolkit)) or self.catalog.has_deferred_toolkit(toolkit)
+        if named and not operation.require_single:
+            return await self._describe_toolkit(toolkit, require_single=False)
+        prior = None
+        try:
+            if named:
+                return await self._describe_named_call(toolkit, operation.toolkit)
+            if (key := self.catalog.exact_key(operation.toolkit)) is not None:
+                # A failed inferred lookup must not add its just-materialized owner to typo suggestions.
+                if self.catalog.has_deferred_toolkit(key.toolkit):
+                    prior = self.catalog.bindings()
                 return await self._describe_function(key)
-            except (CliOperationError, _StaleAttemptError):
-                raise
-            except (PermissionError, ValueError, RuntimeError) as exc:
-                if not (keys or deferred):
-                    candidates = self.catalog.bindings() if prior is None else prior
-                    suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
-                    raise UnknownToolkitError(toolkit, suggestion=suggestion) from None
-                msg = "Tool is unavailable"
-                raise CliOperationError(msg) from exc
-        return await self._describe_toolkit(toolkit, require_single=operation.require_single)
+        except (AmbiguousToolkitError, CliOperationError, _StaleAttemptError):
+            raise
+        except (PermissionError, ValueError, RuntimeError):
+            if named:
+                raise PermissionError from None
+        candidates = self.catalog.bindings() if prior is None else prior
+        suggestion = await self._suggest_toolkit(candidates, toolkit) if self._suggest_toolkit else None
+        raise UnknownToolkitError(toolkit, suggestion=suggestion)
 
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
         toolkit = canonical_tool_name(operation.toolkit)

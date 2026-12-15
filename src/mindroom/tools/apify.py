@@ -15,7 +15,7 @@ from mindroom.tool_system.tool_function import ToolOutcome
 if TYPE_CHECKING:
     from apify_client import ApifyClient
 
-__all__ = ["apify_tools"]
+__all__ = ["apify_actor_names", "apify_tools"]
 
 logger = get_logger(__name__)
 
@@ -230,6 +230,17 @@ def _actor_id_to_tool_name(actor_id: str) -> str:
     return "apify_actor_" + "".join(char if char in valid_chars else "_" for char in actor_id)
 
 
+def _actor_ids(actors: object) -> list[str]:
+    if isinstance(actors, str):
+        return [part.strip() for part in actors.split(",") if part.strip()]
+    return [actor for actor in actors if isinstance(actor, str)] if isinstance(actors, list) else []
+
+
+def apify_actor_names(actors: object) -> tuple[str, ...]:
+    """Bound the names the configured actors can publish, without loading the SDK."""
+    return tuple(_actor_id_to_tool_name(actor) for actor in _actor_ids(actors))
+
+
 def _get_actor_latest_build(apify_client: ApifyClient, actor_id: str) -> dict[str, Any]:
     """Fetch the default build metadata for an Apify Actor through the authenticated client."""
     actor_client = apify_client.actor(actor_id)
@@ -276,12 +287,8 @@ class _ApifyTools(Toolkit):
         self.client = _create_apify_client(self.apify_api_token)
         super().__init__(name="ApifyTools", tools=[])
 
-        if actors:
-            actor_list = (
-                [part.strip() for part in actors.split(",") if part.strip()] if isinstance(actors, str) else actors
-            )
-            for actor_id in actor_list:
-                self.register_actor(actor_id)
+        for actor_id in _actor_ids(actors):
+            self.register_actor(actor_id)
 
     def register_actor(self, actor_id: str) -> None:
         """Register an Apify Actor as a function in the toolkit.

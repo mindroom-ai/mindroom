@@ -397,7 +397,7 @@ def test_registry_built_toolkit_does_not_trust_remote_instructions(tmp_path: Pat
     tools = resolve_agent_tools(config, "code", registry)
     (entry,) = (item for item in tools.candidates() if item.name == "mcp_demo")
     assert tools.functions_for(entry, runtime_paths, None)[0] is None
-    assert tools.functions_for(entry, runtime_paths, None, published_mcp=True)[0] == frozenset({"demo_list_projects"})
+    assert tools.functions_for(entry, runtime_paths, None, name_bound=True)[0] == frozenset({"demo_list_projects"})
 
 
 def test_non_oauth_mcp_toolkit_builds_for_private_per_user_worker_target(tmp_path: Path) -> None:
