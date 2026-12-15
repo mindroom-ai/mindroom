@@ -549,8 +549,11 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(tmp_
     )
 
     assert await restore_schedules(runtime, owner, ROOM_ID) == 0
-    assert not await get_scheduled_tasks_for_room(owner.client, ROOM_ID, paths)
+    [pending] = await get_scheduled_tasks_for_room(owner.client, ROOM_ID, paths)
+    assert (pending.task_id, pending.status) == (LEGACY_TASK_ID, "pending")
+    assert not runtime._runners
     owner.client.room_put_state.assert_not_awaited()
+    steward.client.room_put_state.assert_not_awaited()
     assert await restore_schedules(runtime, steward, ROOM_ID) == 1
     [slot_id] = runtime._runners
     assert runtime._runners[slot_id][0].owner == "general"
