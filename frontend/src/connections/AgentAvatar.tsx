@@ -38,12 +38,13 @@ export function AgentAvatar({
       : undefined
     : path;
   const fallback = <Icon className="h-4 w-4" aria-hidden="true" />;
+  const personalTone = embedded && !agent.is_shared ? "bg-primary/10 text-primary" : undefined;
   return src ? (
-    <AvatarImage src={src} fallback={fallback} />
+    <AvatarImage src={src} fallback={fallback} className={personalTone} />
   ) : (
     <span
       aria-hidden="true"
-      className="flex size-9 shrink-0 items-center justify-center rounded-[28%] bg-secondary text-muted-foreground"
+      className={`flex size-9 shrink-0 items-center justify-center rounded-[28%] ${personalTone ?? "bg-secondary text-muted-foreground"} ${embedded ? "border border-border" : ""}`}
     >
       {fallback}
     </span>

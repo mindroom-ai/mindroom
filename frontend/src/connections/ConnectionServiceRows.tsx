@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   disconnectDescription,
@@ -22,6 +23,12 @@ import type {
   ConnectionStatus,
 } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
+
+const STATUS_CHIP = {
+  set: "border-transparent bg-emerald-500/12 text-emerald-800 dark:text-emerald-300",
+  attention: "border-transparent bg-amber-500/12 text-amber-800 dark:text-amber-300",
+  unset: "bg-muted text-muted-foreground",
+} as const;
 
 const ISSUE_LABEL: Record<ConnectionIssue, string> = {
   temporarily_unavailable: "Check unavailable",
@@ -198,14 +205,33 @@ export function ConnectionServiceRows({
   // Everyone who uses a shared agent acts as its connected account, so everyone is told.
   const sharedConnected =
     service.is_shared && status?.connected === true && !status.reset_required;
+  const label = status && (embedded && sharedConnected
+    ? "Connected"
+    : connectionStatusLabel(status, service.can_manage, sharedConnected, agent.agent_display_name));
   const connectLabel = status?.issue ? "Reconnect" : "Connect";
   const removeLabel = status?.reset_required
     ? "Reset connection"
     : "Disconnect";
+  const tone =
+    service.can_manage && (status?.reset_required || status?.issue)
+      ? "attention"
+      : status?.connected
+        ? "set"
+        : "unset";
+  const rowStyle = embedded
+    ? "@max-xl:grid @max-xl:grid-cols-2 @max-xl:items-center @max-xl:gap-2 @max-xl:p-3 @max-xs:grid-cols-1"
+    : `${STACKED.row} max-sm:py-2`;
+  const cellStyle = embedded
+    ? "min-w-0 wrap-anywhere px-3 py-2.5 align-middle @max-xl:p-0"
+    : `px-5 py-3 ${STACKED_CELL} max-sm:px-4 max-sm:py-1`;
+  const actionStyle = embedded
+    ? "h-auto min-h-9 max-w-full wrap-anywhere whitespace-normal py-1.5 text-xs @max-xl:min-h-11"
+    : undefined;
   const removeButton = (
     <Button
       size="sm"
       variant="outline"
+      className={actionStyle}
       disabled={busy !== null}
       aria-label={`${removeLabel} for ${service.display_name}`}
       onClick={() => setConfirmOpen(true)}
@@ -222,31 +248,37 @@ export function ConnectionServiceRows({
     <>
       {tools.map((tool, index) => (
         <Fragment key={tool.name}>
-          {/* The Connection and Actions cells span the service's tools, so a line
-              between those tools would stop at them; only phones, where each
-              row is a card, separate them. */}
+          {/* The shared Connection and Actions cells span this service's tools. */}
           <tr
-            className={`${index === 0 ? "border-t" : "max-sm:border-t"} border-border/60 ${STACKED.row} max-sm:py-2`}
+            role="row"
+            className={`${index === 0 ? "border-t" : embedded ? "@max-xl:border-t" : "max-sm:border-t"} border-border/60 ${rowStyle}`}
           >
             <th
               scope="row"
-              className={`px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1`}
+              role="rowheader"
+              className={`text-start font-normal ${cellStyle} ${embedded ? "[&_p[title]]:whitespace-normal @max-xl:col-span-full" : ""}`}
             >
               <ToolName tool={tool} />
             </th>
             {index === 0 && (
               <td
+                role="cell"
                 rowSpan={tools.length}
                 data-label="Connection"
-                className={`px-5 py-3 align-top ${STACKED_CELL} ${STACKED_LABEL} max-sm:px-4 max-sm:py-1`}
+                className={`${cellStyle} ${embedded ? "" : `align-top ${STACKED_LABEL}`}`}
               >
+                {embedded && service.display_name !== tool.display_name && (
+                  <p className="mb-1 text-xs text-muted-foreground">
+                    {service.display_name} account
+                  </p>
+                )}
                 {loading ? (
                   <span
                     role="status"
-                    className="flex items-center gap-2 text-sm text-muted-foreground"
+                    className={`flex items-center gap-2 ${embedded ? "text-xs" : "text-sm"} text-muted-foreground`}
                   >
                     <Loader2
-                      className="h-3.5 w-3.5 animate-spin"
+                      className="h-3.5 w-3.5 shrink-0 animate-spin"
                       aria-hidden="true"
                     />
                     Checking connection…
@@ -254,24 +286,16 @@ export function ConnectionServiceRows({
                 ) : (
                   status && (
                     <>
-                      <StatusLabel
-                        // Someone who cannot manage the account is told only whether it is there, and the dot says the same.
-                        tone={
-                          service.can_manage &&
-                          (status.reset_required || status.issue)
-                            ? "attention"
-                            : status.connected
-                              ? "set"
-                              : "unset"
-                        }
-                      >
-                        {connectionStatusLabel(
-                          status,
-                          service.can_manage,
-                          sharedConnected,
-                          agent.agent_display_name,
-                        )}
-                      </StatusLabel>
+                      {embedded ? (
+                        <Badge
+                          variant="outline"
+                          className={`whitespace-normal ${STATUS_CHIP[tone]}`}
+                        >
+                          {label}
+                        </Badge>
+                      ) : (
+                        <StatusLabel tone={tone}>{label}</StatusLabel>
+                      )}
                       {service.can_manage &&
                         !status.reset_required &&
                         status.issue &&
@@ -281,12 +305,17 @@ export function ConnectionServiceRows({
                           </p>
                         )}
                       {status.account_label &&
-                        !sharedConnected &&
+                        (!sharedConnected || embedded) &&
                         (service.can_manage || status.connected) && (
-                          <p className="mt-1 max-w-56 break-all text-xs text-muted-foreground">
+                          <p className="mt-1 max-w-56 wrap-anywhere text-xs text-muted-foreground">
                             {status.account_label}
                           </p>
                         )}
+                      {embedded && sharedConnected && (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Shared with everyone using {agent.agent_display_name}.
+                        </p>
+                      )}
                     </>
                   )
                 )}
@@ -307,11 +336,16 @@ export function ConnectionServiceRows({
             )}
             {index === 0 && (
               <td
+                role="cell"
                 rowSpan={tools.length}
-                className={`px-5 py-3 text-right align-top ${STACKED_CELL} max-sm:px-4 max-sm:py-2 max-sm:text-left`}
+                className={`${cellStyle} text-end ${embedded ? "@max-xs:text-start" : "align-top max-sm:py-2 max-sm:text-start"}`}
               >
                 {!loading && !status && (
-                  <Button variant="outline" onClick={() => void loadStatus()}>
+                  <Button
+                    variant="outline"
+                    className={actionStyle}
+                    onClick={() => void loadStatus()}
+                  >
                     Retry status
                   </Button>
                 )}
@@ -332,7 +366,7 @@ export function ConnectionServiceRows({
                   </span>
                 )}
                 {!loading && status && service.can_manage && (
-                  <div className="flex flex-wrap items-center gap-2 max-sm:justify-start sm:justify-end">
+                  <div className={`flex flex-wrap items-center gap-2 ${embedded ? "justify-end @max-xs:justify-start" : "sm:justify-end"}`}>
                     {status.reset_required ? (
                       removeButton
                     ) : (
@@ -341,6 +375,7 @@ export function ConnectionServiceRows({
                           <Button
                             size="sm"
                             variant="outline"
+                            className={actionStyle}
                             disabled={busy !== null}
                             onClick={() => void loadStatus()}
                           >
@@ -351,7 +386,8 @@ export function ConnectionServiceRows({
                           status.issue !== "temporarily_unavailable" && (
                             <Button
                               size="sm"
-                              variant="outline"
+                              variant={embedded ? "secondary" : "outline"}
+                              className={embedded ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20` : undefined}
                               disabled={busy !== null || !status.can_connect}
                               aria-label={`${connectLabel} ${service.display_name}`}
                               onClick={() =>
@@ -372,6 +408,7 @@ export function ConnectionServiceRows({
                       <Button
                         size="sm"
                         variant="ghost"
+                        className={actionStyle}
                         onClick={() => {
                           operation.current?.abort();
                           setBusy(null);

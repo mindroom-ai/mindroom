@@ -12,7 +12,9 @@ import {
   useTable,
 } from "@tanstack/react-table";
 import { ChevronDown, ChevronRight, Search } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AgentTools } from "./AgentTools";
 import { AgentIdentity } from "./AgentAvatar";
 import { keyCounts, keysSetText } from "./egressRowText";
@@ -24,6 +26,7 @@ import type { AgentConnections, ConnectionStatus } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
 
 type AgentTableRow = AgentConnections & { mcp: McpSelectionState };
+const agentScopes = { all: "All", personal: "Personal", shared: "Shared" };
 
 /**
  * How many of an agent's accounts and keys are set, out of all of them: its
@@ -108,20 +111,16 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
   {
     id: "tools",
     header: "Tools & connections",
-    cell: ({ row }) => {
+    cell: function AgentSummary({ row }) {
+      const { embedded } = useConnectionsHost();
       const { set, total } = accountCounts(row.original);
       const count = row.original.tools.length;
       const tools = `${count} ${count === 1 ? "tool" : "tools"}`;
       // The agent's state fills in `egress_services`, null included, so nothing is counted before it arrives.
-      if (row.original.egress_services === undefined)
-        return (
-          <span className="text-muted-foreground tabular-nums">
-            {tools} /{" "}
-            {row.original.state_unavailable
-              ? "Could not check accounts"
-              : "Checking accounts…"}
-          </span>
-        );
+      const pending = row.original.egress_services === undefined;
+      const pendingLabel = row.original.state_unavailable
+        ? "Could not check accounts"
+        : "Checking accounts…";
       // An agent that shows no keys, as while Agent Keys is off, counts only accounts.
       const counted = Array.isArray(row.original.egress_services)
         ? total === 1
@@ -130,10 +129,30 @@ const portalColumns: ColumnDef<typeof features, AgentTableRow>[] = [
         : total === 1
           ? "account"
           : "accounts";
+      const summary = `${set} of ${total} ${counted} set`;
+      if (embedded)
+        return (
+          <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5 text-xs text-muted-foreground tabular-nums @max-xs:justify-start">
+            <span>{tools}</span>
+            {pending || total === 0 ? (
+              <span>{pending ? pendingLabel : "No setup needed"}</span>
+            ) : (
+              <Badge
+                variant="secondary"
+                title={summary}
+                className={set === total
+                  ? "bg-emerald-500/12 text-emerald-800 dark:text-emerald-300"
+                  : set > 0 ? "bg-primary/10 text-primary" : "text-muted-foreground"}
+              >
+                <span aria-hidden="true">{set}/{total} set</span>
+                <span className="sr-only">{summary}</span>
+              </Badge>
+            )}
+          </div>
+        );
       return (
         <span className="text-muted-foreground tabular-nums">
-          {/* An agent with no accounts or keys to set only counts its tools. */}
-          {total === 0 ? tools : `${tools} / ${set} of ${total} ${counted} set`}
+          {pending ? `${tools} / ${pendingLabel}` : total === 0 ? tools : `${tools} / ${summary}`}
         </span>
       );
     },
@@ -200,6 +219,10 @@ export function AgentTable({
 }) {
   const { embedded } = useConnectionsHost();
   const columns = embedded ? embeddedColumns : portalColumns;
+  const stacked = embedded
+    ? { table: "@max-xs:block", head: "@max-lg:sr-only", body: "@max-xs:block", row: "@max-xs:block" }
+    : STACKED;
+  const cellStyle = embedded ? "@max-xs:block @max-xs:py-1.5" : `${STACKED_CELL} max-sm:py-1.5`;
   const [expanded, setExpanded] = useState<ExpandedState>(() =>
     agentName ? { [`connection:${agentName}`]: true } : {},
   );
@@ -273,37 +296,63 @@ export function AgentTable({
               onChange={(event) => setSearch(event.target.value)}
             />
           </div>
-          <select
-            aria-label="Filter agents"
-            value={scope}
-            onChange={(event) => setScope(event.target.value)}
-            className="glass-control h-11 max-w-full rounded-lg px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <option value="all">All agents</option>
-            <option value="personal">Personal</option>
-            <option value="shared">Shared</option>
-            {!embedded && mcp.selection?.enabled && (
-              <option value="exposed">On MCP gateway</option>
-            )}
-          </select>
+          {embedded ? (
+            <ToggleGroup
+              type="single"
+              aria-label="Filter agents"
+              dir={globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr"}
+              value={scope}
+              onValueChange={(next) => {
+                if (next) setScope(next);
+              }}
+              className="h-auto min-w-0 max-w-full gap-0.5"
+            >
+              {Object.entries(agentScopes).map(([value, label]) => (
+                <ToggleGroupItem
+                  key={value}
+                  value={value}
+                  className="min-h-9 min-w-0 wrap-anywhere whitespace-normal px-2.5 text-xs data-[state=on]:bg-primary/12 data-[state=on]:text-primary @max-xl:min-h-11"
+                >
+                  {label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          ) : (
+            <select
+              aria-label="Filter agents"
+              value={scope}
+              onChange={(event) => setScope(event.target.value)}
+              className="glass-control h-11 max-w-full rounded-lg px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <option value="all">All agents</option>
+              <option value="personal">Personal</option>
+              <option value="shared">Shared</option>
+              {mcp.selection?.enabled && (
+                <option value="exposed">On MCP gateway</option>
+              )}
+            </select>
+          )}
         </div>
       </div>
-      <div className="overflow-x-auto">
+      <div className={embedded ? "min-w-0" : "overflow-x-auto"}>
         <table
           aria-label="Agents"
-          className={`w-full text-sm ${embedded ? "table-fixed" : "sm:min-w-[680px]"} ${STACKED.table}`}
+          role="table"
+          className={`w-full text-sm ${embedded ? "table-fixed" : "sm:min-w-[680px]"} ${stacked.table}`}
         >
           <thead
-            className={`bg-muted/30 text-start text-xs text-muted-foreground ${STACKED.head}`}
+            role="rowgroup"
+            className={`bg-muted/30 text-start text-xs text-muted-foreground ${stacked.head}`}
           >
             {table.getHeaderGroups().map((group) => (
-              <tr key={group.id}>
+              <tr key={group.id} role="row">
                 {group.headers.map((header) => (
                   <th
                     key={header.id}
                     scope="col"
-                    // The Agent column is as wide as an open agent's Tool column, so the columns after it line up.
-                    className={`px-3 py-3 font-medium @xl:px-5 ${header.column.id === "agent" ? "w-[44%]" : ""}`}
+                    role="columnheader"
+                    // Keep the Agent column aligned with the Tool column of an open agent.
+                    className={`px-3 py-3 font-medium @xl:px-5 ${header.column.id === "agent" ? "w-[44%]" : embedded ? "text-end" : ""}`}
                   >
                     {flexRender(
                       header.column.columnDef.header,
@@ -314,7 +363,7 @@ export function AgentTable({
               </tr>
             ))}
           </thead>
-          <tbody className={STACKED.body}>
+          <tbody role="rowgroup" className={stacked.body}>
             {table.getRowModel().rows.map((row) => (
               <Fragment key={row.id}>
                 <tr
@@ -323,17 +372,19 @@ export function AgentTable({
                       ? linkedRow
                       : undefined
                   }
-                  className={`border-t transition-colors hover:bg-muted/30 ${STACKED.row} max-sm:px-0 max-sm:py-2 ${row.getIsExpanded() ? "bg-muted/30" : ""}`}
+                  role="row"
+                  className={`border-t transition-colors hover:bg-muted/30 ${stacked.row} ${embedded ? "@max-xs:py-2" : "max-sm:py-2"} ${row.getIsExpanded() ? "bg-muted/30" : ""}`}
                 >
                   {row.getAllCells().map((cell) => (
                     <td
                       key={cell.id}
+                      role="cell"
                       data-label={
-                        cell.column.id === "agent"
+                        embedded || cell.column.id === "agent"
                           ? undefined
                           : String(cell.column.columnDef.header)
                       }
-                      className={`px-3 py-3 @xl:px-5 ${STACKED_CELL} max-sm:py-1.5 ${cell.column.id === "agent" ? "" : STACKED_LABEL}`}
+                      className={`px-3 py-3 @xl:px-5 ${cellStyle} ${embedded || cell.column.id === "agent" ? "" : STACKED_LABEL}`}
                     >
                       {flexRender(
                         cell.column.columnDef.cell,
@@ -343,10 +394,11 @@ export function AgentTable({
                   ))}
                 </tr>
                 {row.getIsExpanded() && (
-                  <tr className={STACKED.row}>
+                  <tr role="row" className={stacked.row}>
                     <td
+                      role="cell"
                       colSpan={columns.length}
-                      className={`border-t border-border/60 p-0 ${STACKED_CELL}`}
+                      className={`border-t border-border/60 p-0 ${embedded ? "@max-xs:block" : STACKED_CELL}`}
                     >
                       <section
                         id={`agent-tools-${row.original.agent_name}`}
@@ -368,10 +420,11 @@ export function AgentTable({
               </Fragment>
             ))}
             {!table.getRowModel().rows.length && (
-              <tr className={STACKED.row}>
+              <tr role="row" className={stacked.row}>
                 <td
+                  role="cell"
                   colSpan={columns.length}
-                  className={`px-5 py-12 text-center text-muted-foreground ${STACKED_CELL}`}
+                  className={`px-5 py-12 text-center text-muted-foreground ${embedded ? "@max-xs:block" : STACKED_CELL}`}
                 >
                   {agents.length === 0
                     ? "No agents are available on this server."

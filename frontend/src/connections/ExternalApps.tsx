@@ -30,7 +30,7 @@ export function McpSelectionFeedback({
         <Alert>
           <AlertDescription>
             MCP access isn't enabled for your account. You can still manage your
-            MindRoom connections below. Ask an administrator to enable access
+            MindRoom connections. Ask an administrator to enable access
             from external apps.
           </AlertDescription>
         </Alert>
@@ -82,7 +82,7 @@ export function McpSetup({ origin }: { origin: string }) {
           className="grid gap-1.5 sm:grid-cols-[6rem_minmax(0,1fr)] sm:items-center sm:gap-3"
         >
           <span className="font-medium">{name}</span>
-          <code className="block overflow-x-auto whitespace-nowrap rounded-md bg-muted/60 px-3 py-2 text-foreground">
+          <code className="block min-w-0 select-text wrap-anywhere whitespace-pre-wrap rounded-md bg-muted/60 px-3 py-2 text-foreground">
             {command}
           </code>
         </div>
