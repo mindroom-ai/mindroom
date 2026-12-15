@@ -198,7 +198,10 @@ class _Matrix:
         return nio.RoomSendResponse(self.transactions[tx], room_id)
 
     async def ingest(
-        self, event: dict[str, Any], *, provenance: nio.TimelineEventProvenance = nio.TimelineEventProvenance.LIVE
+        self,
+        event: dict[str, Any],
+        *,
+        provenance: nio.TimelineEventProvenance = nio.TimelineEventProvenance.LIVE,
     ) -> None:
         event = {"origin_server_ts": 100 + len(self.events), **event}
         room_id = event["room_id"]
@@ -778,5 +781,5 @@ async def test_a_focused_counterpart_reveals_historical_projected_evidence(serve
             "direction": "in",
             "here_event_id": "$planning",
             "there_event_id": "$old",
-        }
+        },
     ]
