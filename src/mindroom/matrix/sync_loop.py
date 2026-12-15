@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
-__all__ = ["bot_ingestion_config", "probe_initial_room_state", "subscribe_sliding_rooms"]
+__all__ = ["SlidingRoomObservations", "bot_ingestion_config", "probe_initial_room_state", "subscribe_sliding_rooms"]
 
 _SLIDING_SYNC_REQUIRED_STATE: tuple[tuple[str, str], ...] = (
     ("m.room.create", ""),
@@ -38,6 +38,35 @@ def _sliding_room_config(timeline_limit: int) -> dict[str, object]:
 def _sliding_sync_room_subscriptions(room_ids: Iterable[str], timeline_limit: int) -> dict[str, object]:
     """Subscribe to the given resolved rooms, including rooms outside discovery."""
     return {room_id: _sliding_room_config(timeline_limit) for room_id in room_ids if room_id.startswith("!")}
+
+
+class SlidingRoomObservations:
+    """Distinguish fresh Sliding room checkpoints from an earlier connection's cache."""
+
+    def __init__(self, session: DurableSync) -> None:
+        self._source = getattr(session, "_sliding", None)
+        self._reopened = dict(self._source.baselines) if self._source is not None else {}
+
+    def observe_frame(self) -> None:
+        """Account for durable input replay and retire checkpoints replaced by fresh frames."""
+        source = self._source
+        if source is None:
+            return
+        # Pinned nio replaces a room's checkpoint object even when the join event and timeline have not changed.
+        # It sets accepted_generation only for network input, not when it drains a previous connection's input.
+        if source.accepted_generation is None:
+            self._reopened.update(source.baselines)
+        else:
+            for room_id, held in tuple(self._reopened.items()):
+                if source.baselines.get(room_id) is not held:
+                    del self._reopened[room_id]
+
+    def unobserved(self, rooms: set[str]) -> set[str]:
+        """Return the rooms still missing a receive checkpoint on this connection."""
+        source = self._source
+        if source is None or source.accepted_generation is None:
+            return rooms.copy()
+        return rooms.difference(source.baselines).union(rooms.intersection(self._reopened))
 
 
 async def probe_initial_room_state(session: DurableSync, room_id: str) -> bool | None:
