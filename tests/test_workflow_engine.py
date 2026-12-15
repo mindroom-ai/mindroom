@@ -516,6 +516,21 @@ def _change_workflow_tools(stack: WorkflowStack, *tools: ToolConfigEntry) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("toolkit", ["calculator", None], ids=["qualified", "bare"])
+async def test_workflow_preset_does_not_shadow_an_exact_name(tmp_path: Path, toolkit: str | None) -> None:
+    """A preset adds toolkits but does not compete for a function name itself."""
+    with workflow_stack(tmp_path) as stack:
+        _change_workflow_tools(stack, "workflow", "openclaw_compat", "calculator")
+        await stack.start()
+        try:
+            result = await stack.result("@0", "tool", tool_args(toolkit, "calculate", action="add", a=1, b=2))
+        finally:
+            await stack.engine.close()
+    assert isinstance(result, str)
+    assert json.loads(result) == {"operation": "addition", "result": 3}
+
+
+@pytest.mark.asyncio
 async def test_exact_name_and_qualified_replay_share_the_saved_effect(stack: WorkflowStack) -> None:
     """Both spellings keep replaying after removal; a bare request still compares canonical JSON."""
     bare = tool_args(None, "append", line="a")

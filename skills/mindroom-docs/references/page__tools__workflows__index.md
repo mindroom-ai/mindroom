@@ -158,6 +158,7 @@ def main(args):
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
 - `tool("fn", **arguments)` calls an unambiguous exact function of the agent and returns its result; qualify it as `tool("kit.fn", **arguments)` or `tool("kit", "fn", **arguments)` when needed.
+  If a deferred toolkit's function names aren't known yet and MindRoom can't confirm the bare name is unique, use `tool("kit.fn", **arguments)`.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
 - `foreach(items, fn)`, `parallel(fn1, fn2)`, and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).

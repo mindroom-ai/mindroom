@@ -104,6 +104,7 @@ Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOL
 `tools describe` accepts an exact function name or a toolkit name; when they overlap, it describes the toolkit.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
 `tools call` accepts the exact function name alone when unambiguous, including in background scripts.
+If a deferred toolkit's function names aren't known yet and MindRoom can't confirm the bare name is unique, use `TOOLKIT.FUNCTION`.
 Outside background scripts, an unambiguous single-function toolkit name also works.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.

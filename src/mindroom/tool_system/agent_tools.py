@@ -293,6 +293,8 @@ class AgentTools:
         requested_name: str | None = None,
     ) -> _NameBound:
         """Bound the names of a validated candidate, or return None and enforced exclusions if opaque."""
+        if self.config.is_tool_preset(entry.name):
+            return frozenset(), frozenset()
         metadata = self.tools.entries[entry.name]
         declared = self._local_function_names(entry.name)
         if declared is None and metadata.mcp_server_id is None and entry.name not in {"apify", "composio"}:
