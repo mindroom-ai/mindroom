@@ -5,6 +5,7 @@ an HTTP status, so no caller reads success or failure from the wording.
 """
 
 __all__ = [
+    "ScheduledTaskInvalidLegacyError",
     "ScheduledTaskNotFoundError",
     "ScheduledTaskStateReadError",
     "ScheduledTaskStateRefusedError",
@@ -31,6 +32,13 @@ class ScheduledTaskUpgradePendingError(SchedulingError):
 
     def __init__(self, task_id: str) -> None:
         super().__init__(f"Task `{task_id}` is still pending a schedule upgrade and was not changed. Try again later.")
+
+
+class ScheduledTaskInvalidLegacyError(SchedulingError):
+    """A trusted legacy source exists but needs repair before it can be upgraded."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f"Task `{task_id}` has an invalid legacy source and was not changed; repair is required.")
 
 
 class ScheduledTaskStorageError(SchedulingError):

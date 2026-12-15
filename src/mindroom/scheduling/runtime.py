@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import nio
 from aiohttp import ClientError
@@ -76,7 +76,7 @@ _OWNER_POLL_INTERVAL_SECONDS = 1.0
 _STATUS_WRITE_RETRY_SECONDS = 180.0
 # How often a running task re-reads its persisted state for edits and cancellations.
 _TASK_STATE_POLL_INTERVAL_SECONDS = 30
-# A missed one-time task older than this is marked failed instead of run when its room is restored.
+# Expire a missed one-shot at restore or while waiting for delivery readiness before its first attempt.
 _MISSED_TASK_MAX_AGE_SECONDS = 86400
 # Reason shown on a scheduled tool call's approval card when its trigger never went out.
 _SCHEDULE_UNSENT_REASON = "Scheduled task did not run."
@@ -559,20 +559,31 @@ class _TaskRunner:
                 pass  # The existing due loop retries readiness without arming or sending.
         return False
 
-    async def _wait_until_due(self, task: ScheduledTaskRecord, when: datetime) -> bool:
+    async def _wait_until_due(
+        self,
+        task: ScheduledTaskRecord,
+        when: datetime,
+        *,
+        expire_unsent: bool = False,
+    ) -> Literal["ready", "recheck", "expired"]:
         delay = (when - datetime.now(UTC)).total_seconds()
         if delay > 0:
             await asyncio.sleep(min(delay, _TASK_STATE_POLL_INTERVAL_SECONDS))
-            return False
-        if await self._delivery_room_ready():
-            return True
-        # Keep the selected occurrence while its owner's room catches up, even with zero catch-up grace.
+            return "recheck"
+        # Cron keeps its selected occurrence while waiting, even with zero catch-up grace.
+        waited = False
         while True:
+            ready = await self._delivery_room_ready()
+            if ready and waited and await self._runnable_task() != task:
+                return "recheck"
+            if expire_unsent and (datetime.now(UTC) - when).total_seconds() > _MISSED_TASK_MAX_AGE_SECONDS:
+                return "expired"
+            if ready:
+                return "ready"
+            waited = True
             await asyncio.sleep(_TASK_STATE_POLL_INTERVAL_SECONDS)
             if await self._runnable_task() != task:
-                return False
-            if await self._delivery_room_ready():
-                return await self._runnable_task() == task
+                return "recheck"
 
     async def _execute(
         self,
@@ -671,7 +682,7 @@ class _TaskRunner:
                     except RecurringCheckpointUnavailableError:
                         await asyncio.sleep(poll_interval)
                         continue
-                    if not await self._wait_until_due(latest_task, occurrence.checkpoint.next_run_at):
+                    if await self._wait_until_due(latest_task, occurrence.checkpoint.next_run_at) != "ready":
                         continue
 
                     outcome = await self._execute(latest_task, occurrence)
@@ -719,7 +730,16 @@ class _TaskRunner:
                         logger.error("No execution time provided for one-time task", task_id=task_id)
                         return
 
-                    if not await self._wait_until_due(latest_task, execute_at):
+                    readiness = await self._wait_until_due(
+                        latest_task,
+                        execute_at,
+                        expire_unsent=latest_pending_task is None,
+                    )
+                    if readiness == "expired":
+                        logger.warning("scheduled_task_room_readiness_expired", task_id=task_id)
+                        await self._save_status(latest_task, "failed")
+                        return
+                    if readiness != "ready":
                         continue
 
                 latest_pending_task = latest_task

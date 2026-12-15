@@ -433,21 +433,68 @@ async def test_a_sole_uncached_owner_can_settle_an_ancient_migrated_schedule(sol
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("readiness", ["still_waiting", "returns_late", "retry_after_send"])
+async def test_one_shot_obeys_the_existing_age_limit_while_waiting_for_room_state(
+    sole_owner: _SoleOwner,
+    readiness: str,
+) -> None:
+    """Only an unsent one-shot expires, including when the first successful probe itself returns late."""
+    room, bot, client, runtime = sole_owner
+    now = datetime.now(UTC)
+    workflow = make_workflow().model_copy(update={"execute_at": now - timedelta(hours=23), "pre_approved_call": True})
+    await save_task(runtime, client, workflow)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    retry = readiness == "retry_after_send"
+
+    async def awaits_state(_room_id: str) -> bool:
+        if retry and bot.awaiting_room_state.await_count == 1:
+            return False
+        await asyncio.sleep(0)
+        clock.now.return_value = now + timedelta(hours=2)
+        return readiness == "still_waiting"
+
+    bot.awaiting_room_state.side_effect = awaits_state
+    execute = delivered_workflow()
+    if retry:
+        execute.side_effect = [scheduling_executor.ScheduledWorkflowOutcome(status="retry"), execute.return_value]
+    with (
+        patch.object(scheduling_runtime, "datetime", clock),
+        patch.object(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.01),
+        patch.object(scheduling_runtime, "_arm_scheduled_call", new=AsyncMock(return_value="armed")) as arm,
+        patch.object(scheduling_executor, "execute_scheduled_workflow", new=execute),
+    ):
+        assert await restore_schedules(runtime, bot, ROOM_ID) == 1
+        if runner := runtime._runners.get(TASK_ID):
+            await asyncio.wait_for(runner[1], timeout=2)
+    if retry:
+        assert arm.await_count == execute.await_count == 2
+        assert room.task()["content"]["status"] == "completed"
+    else:
+        arm.assert_not_awaited()
+        execute.assert_not_awaited()
+        assert room.task()["content"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bulk", [False, True])
-async def test_cancellation_reports_a_pending_legacy_upgrade(sole_owner: _SoleOwner, bulk: bool) -> None:
-    """Before the slot is published, neither a saved handle nor cancel-all says there is no work to cancel."""
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_cancellation_reports_a_pending_legacy_upgrade(
+    sole_owner: _SoleOwner,
+    bulk: bool,
+    malformed: bool,
+) -> None:
+    """Before publication, report pending work or the need to repair it, never mutate the source."""
     room, _, client, runtime = sole_owner
     paths = runtime.runtime_paths
-    room._put(
-        SCHEDULED_TASK_EVENT_TYPE,
-        LEGACY_TASK_ID,
-        {"workflow": make_workflow(due=False).model_dump_json()},
-        client.user_id,
-    )
+    payload = {"workflow": "invalid JSON" if malformed else make_workflow(due=False).model_dump_json()}
+    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+    room._put(*source, payload, client.user_id)
 
     cancel = cancel_all_scheduled_tasks if bulk else partial(cancel_scheduled_task, task_id=LEGACY_TASK_ID)
-    with pytest.raises(SchedulingError, match="upgrade"):
+    with pytest.raises(SchedulingError, match="invalid .*repair" if malformed else "upgrade"):
         await cancel(client, ROOM_ID, runtime_paths=paths, task_runtime=runtime)
+    assert room.events[source]["content"] == payload
     client.room_put_state.assert_not_awaited()
 
 
@@ -460,15 +507,31 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
     await save_task(runtime, client, workflow)
     payload = {"workflow": workflow.model_dump_json()}
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, client.user_id)
-    room._put(SCHEDULED_TASK_EVENT_TYPE, "forged", payload, "@unmanaged:localhost")
+    invalid = {"workflow": "invalid JSON", "status": "pending"}
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "malformed", invalid, client.user_id)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "forged", invalid, "@unmanaged:localhost")
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "empty", {}, client.user_id)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "redacted", invalid, client.user_id)
+    room.events[SCHEDULED_TASK_EVENT_TYPE, "redacted"]["unsigned"] = {"redacted_because": {"event_id": "$redaction"}}
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "settled", invalid, client.user_id)
+    slot = migrated_slot_id(ROOM_ID, "settled")
+    room._put(
+        *schedule_address(slot),
+        {**payload, "task_id": slot, "owner": client.user_id, "legacy_id": "settled", "status": "completed"},
+        client.user_id,
+    )
 
     result = await cancel_all_scheduled_tasks(client, ROOM_ID, paths)
 
     assert result == (
         "✅ Cancelled 1 scheduled task(s)\n⚠️ 1 legacy task(s) not cancelled: schedule upgrade pending. Try again later."
+        "\n⚠️ 1 legacy task(s) not cancelled: invalid legacy source; repair required."
     )
     assert room.task()["content"]["status"] == "cancelled"
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == payload
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, "malformed"]["content"] == invalid
+    assert room.task(slot)["content"]["status"] == "completed"
+    client.room_get_state.assert_awaited_once_with(ROOM_ID)
 
 
 @pytest.mark.asyncio

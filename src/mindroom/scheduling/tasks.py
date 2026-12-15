@@ -47,6 +47,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling.errors import (
+    ScheduledTaskInvalidLegacyError,
     ScheduledTaskNotFoundError,
     ScheduledTaskStateReadError,
     ScheduledTaskStateRefusedError,
@@ -619,23 +620,23 @@ def task_records(
     include_non_pending: bool = False,
     *,
     include_unresolved_legacy: bool = False,
+    invalid_legacy_ids: set[str] | None = None,
 ) -> list[ScheduledTaskRecord]:
-    """Read slots, with separate opt-ins for history and the bridge's read-only pending view."""
+    """Read slots and opt-in legacy views; bulk cancellation can also collect unresolved invalid IDs."""
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
     unresolved = (
         {
-            decoded[0].task_id: decoded[0]
+            candidate[0]: candidate[2]
             for event in state_response.events
-            if (decoded := decode_legacy_pending(room_id, event, runtime_account_ids)) is not None
+            if (candidate := _pending_legacy_candidate(room_id, event, runtime_account_ids)) is not None
+            and (candidate[2] is not None or invalid_legacy_ids is not None)
         }
         if include_unresolved_legacy
         else {}
     )
     tasks: list[ScheduledTaskRecord] = []
     unmanaged: Counter[str] = Counter()
-    for event in state_response.events:
-        if not isinstance(event, dict):
-            continue
+    for event in (entry for entry in state_response.events if isinstance(entry, dict)):
         event_type = event.get("type")
         if event_type != SCHEDULED_SLOT_EVENT_TYPE and not (
             (include_non_pending or include_unresolved_legacy) and event_type == SCHEDULED_TASK_EVENT_TYPE
@@ -675,7 +676,9 @@ def task_records(
         if key not in _logged_unmanaged_authors:
             _logged_unmanaged_authors.add(key)
             logger.info("scheduled_task_state_ignored_unmanaged_author", room_id=room_id, sender=sender, count=count)
-    tasks.extend(unresolved.values())
+    if invalid_legacy_ids is not None:
+        invalid_legacy_ids.update(old_id for old_id, task in unresolved.items() if task is None)
+    tasks.extend(task for task in unresolved.values() if task is not None)
     return tasks if include_non_pending else [task for task in tasks if task.status == "pending"]
 
 
@@ -799,12 +802,12 @@ async def read_schedule_event(
     return event
 
 
-def decode_legacy_pending(
+def _pending_legacy_candidate(
     room_id: str,
     event: object,
     authors: frozenset[str],
-) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
-    """Recognize usable pending legacy payloads for conversion, observation, or mutation diagnostics."""
+) -> tuple[str, dict[str, object], ScheduledTaskRecord | None] | None:
+    """Read a trusted pending envelope even if the stored workflow is unusable."""
     if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
         return None
     content = trusted_schedule_content(room_id, event, authors)
@@ -818,8 +821,21 @@ def decode_legacy_pending(
     if task is not None and task.workflow.room_id == room_id:
         workflow = task.workflow
         if workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule:
-            return task, legacy[1]
-    return None
+            return *legacy, task
+    return *legacy, None
+
+
+def decode_legacy_pending(
+    room_id: str,
+    event: object,
+    authors: frozenset[str],
+) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
+    """Read a usable legacy schedule for conversion; malformed envelopes are never migrated."""
+    candidate = _pending_legacy_candidate(room_id, event, authors)
+    if candidate is None:
+        return None
+    _, payload, task = candidate
+    return (task, payload) if task is not None else None
 
 
 async def _read_scheduled_task_state(
@@ -837,7 +853,9 @@ async def _read_scheduled_task_state(
     if record is None:
         if report_pending_upgrade and slot_id != task_id:
             legacy = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
-            if decode_legacy_pending(room_id, legacy, authors) is not None:
+            if (candidate := _pending_legacy_candidate(room_id, legacy, authors)) is not None:
+                if candidate[2] is None:
+                    raise ScheduledTaskInvalidLegacyError(task_id)
                 raise ScheduledTaskUpgradePendingError(task_id)
         return None
     if record.task_id != slot_id or task_id not in (record.task_id, record.legacy_id):
@@ -1725,7 +1743,17 @@ async def cancel_all_scheduled_tasks(
         SchedulingError: When the room's state cannot be read, or when every cancellation failed.
 
     """
-    tasks = await get_scheduled_tasks_for_room(client, room_id, runtime_paths)
+    response = await _room_state_for_tasks(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
+    invalid_ids: set[str] = set()
+    tasks = task_records(
+        room_id,
+        response,
+        runtime_paths,
+        include_unresolved_legacy=True,
+        invalid_legacy_ids=invalid_ids,
+    )
+    # Malformed snapshot entries are diagnostic only; do not read them again or attempt a mutation.
+    invalid_upgrades = len(invalid_ids)
     cancelled_count = pending_upgrades = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
 
@@ -1748,8 +1776,10 @@ async def cancel_all_scheduled_tasks(
                 await _cancel_stored_task(client, room_id, *current, task_runtime)
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)
-        except ScheduledTaskUpgradePendingError:
-            pending_upgrades += 1
+        except (ScheduledTaskUpgradePendingError, ScheduledTaskInvalidLegacyError) as error:
+            invalid = isinstance(error, ScheduledTaskInvalidLegacyError)
+            invalid_upgrades += invalid
+            pending_upgrades += not invalid
         except Exception as error:
             logger.exception("scheduled_task_cancel_failed", task_id=task_id)
             failures.append(refused_for_power(error))
@@ -1758,11 +1788,22 @@ async def cancel_all_scheduled_tasks(
     if failures:
         noun = "task(s)" if cancelled_count else "scheduled task(s)"
         warnings.append(f"Failed to cancel {len(failures)} {noun}")
-    if pending_upgrades:
-        warnings.append(f"{pending_upgrades} legacy task(s) not cancelled: schedule upgrade pending. Try again later.")
+    warnings.extend(
+        f"{count} legacy task(s) not cancelled: {reason}"
+        for count, reason in (
+            (pending_upgrades, "schedule upgrade pending. Try again later."),
+            (invalid_upgrades, "invalid legacy source; repair required."),
+        )
+        if count
+    )
     if cancelled_count:
         return "\n⚠️ ".join([f"✅ Cancelled {cancelled_count} scheduled task(s)", *warnings])
-    if failures and not pending_upgrades and all(failures) and (refusal := failures[0]) is not None:
+    if (
+        failures
+        and not (pending_upgrades or invalid_upgrades)
+        and all(failures)
+        and (refusal := failures[0]) is not None
+    ):
         raise refusal
     if warnings:
         raise SchedulingError(". ".join(warnings))
