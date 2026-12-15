@@ -111,6 +111,7 @@ def _approval_reply_event(
     event_id: str = "$approval-reply",
     *,
     sender: str = "@user:localhost",
+    body: str = "Deny it.",
 ) -> nio.RoomMessageText:
     event = nio.Event.parse_event(
         {
@@ -120,7 +121,7 @@ def _approval_reply_event(
             "origin_server_ts": 1,
             "content": {
                 "msgtype": "m.text",
-                "body": "Deny it.",
+                "body": body,
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$approval"}},
             },
         },
@@ -2751,7 +2752,7 @@ class TestAgentBot(AgentBotTestBase):
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _approval_reply_event(sender=bridge_id)
+        event = _approval_reply_event(sender=bridge_id, body="> earlier approval text\n\nDeny it.")
 
         with patch(
             "mindroom.approval.inbound.handle_matrix_approval_action",
@@ -2770,6 +2771,7 @@ class TestAgentBot(AgentBotTestBase):
         assert handled
         action = handle_matrix_approval_action.await_args.args[0]
         assert action.sender_id == owner_id
+        assert action.reason == "Deny it."
 
     @pytest.mark.asyncio
     async def test_reaction_hooks_inherit_thread_for_promoted_plain_reply_target(

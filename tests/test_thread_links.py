@@ -459,6 +459,7 @@ async def test_html_permalinks_resolve_replies_but_ignore_quotes(server: ThreadL
         pytest.param("> <@reader:example.org> {url}\r\n> Another line\r\n\r\n", "thread", False, False, id="crlf"),
         pytest.param(">{url}\n\n", "reply", True, False, id="legacy-edited-reply"),
         pytest.param(">\n> {url}\n\n", "reply", False, False, id="empty-quoted-line"),
+        pytest.param(">{url}\n\ncomment\n", "thread-fallback", False, True, id="legacy-thread-fallback-is-not-a-reply"),
         pytest.param("> <@reader:example.org> {url}\nNo blank separator\n", "thread", False, True, id="not-a-fallback"),
         pytest.param("> {url}\n\ncomment\n", "root", False, True, id="ordinary-root-quote"),
         pytest.param("> {url}\n\ncomment\n", "thread", True, True, id="ordinary-edited-thread-quote"),
@@ -480,8 +481,9 @@ async def test_plain_text_permalinks_exclude_only_the_reply_fallback(
     if kind != "root":
         await server.message(work, "$planning")
         relation: dict[str, object] = {"rel_type": "m.thread", "event_id": "$planning"}
-        if kind == "reply":
+        if kind in {"reply", "thread-fallback"}:
             relation["m.in_reply_to"] = {"event_id": "$planning"}
+            relation["is_falling_back"] = kind == "thread-fallback"
         extra["m.relates_to"] = relation
     body = fallback.format(url=f"https://matrix.to/#/{notes}/$quoted") + f"https://matrix.to/#/{notes}/$visible"
     await server.message(work, event_id, "First version" if edited else body, **extra)

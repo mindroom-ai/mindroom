@@ -272,8 +272,14 @@ def linked_permalinks(
             return ()
         # Edits replace the body, not the original's reply relation. A thread alone is not a quoted reply.
         relation = (content if original_content is None else original_content).get("m.relates_to")
-        reply = relation.get("m.in_reply_to") if isinstance(relation, dict) else None
+        reply = (
+            relation.get("m.in_reply_to")
+            if isinstance(relation, dict) and relation.get("is_falling_back") is not True
+            else None
+        )
         legacy_reply = isinstance(reply, dict) and is_event_id(reply.get("event_id"))
-        urls = _URL.findall(strip_matrix_rich_reply_fallback(body, allow_bare_quote=legacy_reply))
+        urls = _URL.findall(
+            strip_matrix_rich_reply_fallback(body, require_sender=True, allow_bare_quote=legacy_reply),
+        )
     # Bound work and point lookups even for a message full of links.
     return tuple(dict.fromkeys(parsed for url in urls[:32] if (parsed := _permalink(url)) is not None))

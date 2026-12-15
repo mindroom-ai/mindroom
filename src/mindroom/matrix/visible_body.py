@@ -38,18 +38,25 @@ def _strip_explicit_warmup_suffix(body: str, *, warmup_suffix: str) -> str:
     return body
 
 
-def strip_matrix_rich_reply_fallback(body: str, *, allow_bare_quote: bool = False) -> str:
-    """Remove a sender-quoted fallback, or a legacy bare prefix from a proven reply."""
-    if not body.startswith(">"):
+def strip_matrix_rich_reply_fallback(
+    body: str,
+    *,
+    require_sender: bool = False,
+    allow_bare_quote: bool = False,
+) -> str:
+    """Strip a known reply's quote, or require a sender header when scanning general messages."""
+    quote_prefix = ">" if require_sender or allow_bare_quote else "> "
+    if not body.startswith(quote_prefix):
         return body
     lines = body.splitlines()
-    first = lines[0]
-    sender_quote = first.startswith("> <") and first.find(">", 3) != -1
-    bare_quote = allow_bare_quote and not first.startswith("> ")
-    if not (sender_quote or bare_quote):
-        return body
+    if require_sender:
+        first = lines[0]
+        sender_quote = first.startswith("> <") and first.find(">", 3) != -1
+        bare_quote = allow_bare_quote and not first.startswith("> ")
+        if not (sender_quote or bare_quote):
+            return body
     quoted_line_count = 0
-    while quoted_line_count < len(lines) and lines[quoted_line_count].startswith(">"):
+    while quoted_line_count < len(lines) and lines[quoted_line_count].startswith(quote_prefix):
         quoted_line_count += 1
     if quoted_line_count >= len(lines) or lines[quoted_line_count] != "":
         return body
