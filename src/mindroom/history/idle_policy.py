@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.config.models import CompactionOverrideConfig
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.model_usage import message_context_tokens
 
 if TYPE_CHECKING:
     from mindroom.budgets.pricing import PricedModel
-    from mindroom.config.models import IdleCompactionConfig, ModelConfig, PromptCacheKeepWarmConfig
+    from mindroom.config.agent import AgentConfig, TeamConfig
+    from mindroom.config.main import Config
+    from mindroom.config.models import DefaultsConfig, IdleCompactionConfig, ModelConfig, PromptCacheKeepWarmConfig
     from mindroom.history.warm_frames import WarmCacheLease
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
@@ -22,6 +25,7 @@ __all__ = [
     "idle_policy_eligible",
     "plan_idle_action",
     "refresh_budget",
+    "same_replay_config",
     "supports_refresh",
 ]
 
@@ -42,6 +46,32 @@ class RefreshBudget:
     cached_tokens: int
     allowance: Decimal
     expected_cost: Decimal
+
+
+def same_replay_config(previous: Config, current: Config) -> bool:
+    """Allow the same replay after idle tuning, but not after prompt, tool, or credential changes."""
+    return previous is current or _without_idle_tuning(previous) == _without_idle_tuning(current)
+
+
+def _without_idle_tuning(config: Config) -> dict[str, object]:
+    """Compare live config objects, ignoring spend/deadline knobs, not prompt, tool, or credential changes."""
+
+    def normalized(scope: DefaultsConfig | AgentConfig | TeamConfig) -> tuple[object, dict[str, object] | None]:
+        compaction = scope.compaction
+        authored = (
+            compaction.model_dump(exclude={"idle"}, exclude_unset=isinstance(compaction, CompactionOverrideConfig))
+            if compaction is not None
+            else None
+        )
+        return scope.model_copy(update={"compaction": None, "prompt_cache_keep_warm": None}), authored or None
+
+    return {
+        **vars(config),
+        "defaults": normalized(config.defaults),
+        "agents": {key: normalized(agent) for key, agent in config.agents.items()},
+        "teams": {key: normalized(team) for key, team in config.teams.items()},
+        "models": {key: model.model_copy(update={"pricing": None}) for key, model in config.models.items()},
+    }
 
 
 def supports_refresh(policy: PromptCachePolicy | None) -> bool:

@@ -12,10 +12,9 @@ from mindroom.llm.request_context import has_bound_request_headers
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import CacheCredentialVersion, ModelIdentity, ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest
 
 __all__ = [
     "ELASTIC_PROMPT_CACHE",
@@ -26,7 +25,6 @@ __all__ = [
     "PromptCacheReason",
     "PromptCacheState",
     "PromptCacheStatus",
-    "SessionWarmKey",
     "assess_idle_prompt_cache",
     "assess_request_prompt_cache",
     "carried_answered_audio",
@@ -132,9 +130,6 @@ def prompt_activity_window(message: Message) -> tuple[float, float] | None:
         if duration is not None and isfinite(duration) and duration > 0
         else (latest, latest)
     )
-
-
-type SessionWarmKey = tuple[Path, str, str, ModelIdentity, str | None, CacheCredentialVersion]
 
 
 def assess_idle_prompt_cache(

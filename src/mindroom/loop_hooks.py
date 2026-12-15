@@ -40,6 +40,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.context_gauge import ChildMeterLimits
+from mindroom.history.idle_policy import same_replay_config
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -416,7 +417,7 @@ def _loop_hooks(  # noqa: C901 - hook ordering is significant
 
     async def remember_answer(state: LoopState, request: ModelRequest, message: Message) -> None:
         live = live_runtime_config()
-        if (live is not None and live is not turn.config) or (
+        if (live is not None and not same_replay_config(turn.config, live)) or (
             config_plugins(turn.config, turn.runtime_paths).generation is not plugins
         ):
             return  # An already-running turn can finish under an older prompt and tool configuration.

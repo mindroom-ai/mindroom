@@ -79,7 +79,6 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.identity import session_warm_key
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
 from mindroom.reply_scope import (
     ClaimRefused,
@@ -200,7 +199,6 @@ if TYPE_CHECKING:
     from mindroom.history.types import CompactionLifecycle, HistoryScope
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
@@ -2921,7 +2919,6 @@ class ResponseRunner:
         *,
         runtime_model: TurnModel,
         thread_id: str | None,
-        execution_identity: ToolExecutionIdentity,
     ) -> str:
         """Let a judge move a thread whose prompt cache went cold to the agent's cheap model."""
         resolved_model = runtime_model.model_name
@@ -2947,20 +2944,6 @@ class ResponseRunner:
         if cold_cache_route is None:
             return resolved_model
         settings, cheap_model = cold_cache_route
-
-        def resolve_session_key() -> SessionWarmKey | None:
-            paths = self.deps.runtime_paths
-            storage = resolve_agent_storage(self.deps.agent_name, config, paths, execution_identity)
-            return session_warm_key(
-                storage.session_state_root,
-                self.deps.agent_name,
-                request.response_envelope.target.session_id,
-                config.models[resolved_model],
-                model_name=resolved_model,
-                runtime_paths=paths,
-            )
-
-        session_key = await asyncio.to_thread(resolve_session_key) if settings.idle_seconds is None else None
         selected = await select_cold_cache_model(
             settings,
             config=config,
@@ -2974,7 +2957,6 @@ class ResponseRunner:
                 agent_user_id=self.deps.matrix_full_id,
                 source_event_ids=request.sources.logical_source_event_ids,
                 now=time.time(),
-                session_key=session_key,
             ),
             context=self.locked.judgment_context(request),
             prompt=request.prompt,
@@ -3042,12 +3024,7 @@ class ResponseRunner:
         active_model_name = (
             None
             if selection or (plan and plan.model_name)
-            else await self._cold_cache_model(
-                request,
-                runtime_model=runtime_model,
-                thread_id=request.thread_id,
-                execution_identity=execution_identity,
-            )
+            else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
         )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")

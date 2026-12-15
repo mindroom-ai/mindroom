@@ -10,17 +10,14 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.provider import ModelIdentity
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
-from mindroom.providers.credentials import prompt_cache_credential_version
+from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
 from mindroom.providers.names import ENDPOINT_VARIABLES, ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
 
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.prompt_cache import SessionWarmKey
 
 # The prefixes of model ids as the Kimi Code and Codex CLI configs and LLM plugins write them, which the endpoints
 # do not take, and the Codex aliases of the slugs the Codex endpoint accepts.
@@ -62,39 +59,4 @@ def resolve_base_url(
     return get_secret_from_env(variable, runtime_paths=runtime_paths) if variable else None
 
 
-def session_warm_key(
-    state_root: Path,
-    entity: str,
-    session: str,
-    model: ModelConfig,
-    *,
-    model_name: str,
-    runtime_paths: RuntimePaths,
-    built_endpoint: str | None = None,
-) -> SessionWarmKey | None:
-    """Partition warmth by store and effective route, without opening a provider or retaining raw options."""
-    route = provider_route(model.provider)
-    extra = model.extra_kwargs or {}
-    client_params = extra.get("client_params") or {}
-    # Only project a hint for plain routes. Custom options can change the account; do not fingerprint secrets.
-    if (
-        model.api_key is not None
-        or set(extra) - {"base_url", "extended_cache_time", "client_params"}
-        or set(client_params) - {"base_url"}
-    ):
-        return None
-    version = prompt_cache_credential_version(model_name, model, runtime_paths)
-    if version is None:
-        return None
-    endpoint = (built_endpoint if route == "anthropic" else None) or resolve_base_url(
-        route,
-        runtime_paths,
-        base_url=extra.get("base_url"),
-        client_params=client_params,
-    )
-    if route == "anthropic":
-        endpoint = (endpoint or ANTHROPIC_BASE_URL_DEFAULT).rstrip("/")
-    return state_root, entity, session, model_identity(model), endpoint, version
-
-
-__all__ = ["model_identity", "resolve_base_url", "session_warm_key"]
+__all__ = ["model_identity", "resolve_base_url"]

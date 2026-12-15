@@ -14,7 +14,7 @@ from uuid import uuid4
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
-from mindroom.config.models import CompactionOverrideConfig, resolve_prompt_cache_keep_warm
+from mindroom.config.models import resolve_prompt_cache_keep_warm
 from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
@@ -27,7 +27,13 @@ from mindroom.history.idle_compaction import (
     resolve_idle_prompt_cache_policy,
 )
 from mindroom.history.idle_keep_warm import keep_warm_idle_scope
-from mindroom.history.idle_policy import idle_policy_eligible, plan_idle_action, refresh_budget, supports_refresh
+from mindroom.history.idle_policy import (
+    idle_policy_eligible,
+    plan_idle_action,
+    refresh_budget,
+    same_replay_config,
+    supports_refresh,
+)
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import redacted_scope_history_events, remove_history_of_redacted_events
@@ -38,7 +44,7 @@ from mindroom.llm.request_context import new_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.credentials import prompt_cache_credential_version
-from mindroom.providers.identity import model_identity, session_warm_key
+from mindroom.providers.identity import model_identity
 from mindroom.session_ids import create_session_id
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, ThreadTagsError, get_thread_tag_content, parse_thread_tag_record
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -49,9 +55,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
-    from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
-    from mindroom.config.models import DefaultsConfig
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryPreparationInputs, ResolvedHistorySettings
@@ -114,27 +118,6 @@ def _execution_identity_key(config: Config, entity: str, requester_id: str | Non
     return requester_id if agent is not None and agent.private is not None else None
 
 
-def _without_idle_tuning(config: Config) -> dict[str, object]:
-    """Compare live config objects, ignoring spend/deadline knobs, not prompt, tool, or credential changes."""
-
-    def normalized(scope: DefaultsConfig | AgentConfig | TeamConfig) -> tuple[object, dict[str, object] | None]:
-        compaction = scope.compaction
-        authored = (
-            compaction.model_dump(exclude={"idle"}, exclude_unset=isinstance(compaction, CompactionOverrideConfig))
-            if compaction is not None
-            else None
-        )
-        return scope.model_copy(update={"compaction": None, "prompt_cache_keep_warm": None}), authored or None
-
-    return {
-        **vars(config),
-        "defaults": normalized(config.defaults),
-        "agents": {key: normalized(agent) for key, agent in config.agents.items()},
-        "teams": {key: normalized(team) for key, team in config.teams.items()},
-        "models": {key: model.model_copy(update={"pricing": None}) for key, model in config.models.items()},
-    }
-
-
 @dataclass
 class IdleCompactionService:
     """Own the in-memory due queue and discard it on shutdown."""
@@ -180,7 +163,7 @@ class IdleCompactionService:
 
     def on_config_published(self, previous: Config, config: Config, *, plugins_changed: bool) -> None:
         """Invalidate opportunities before reloaded prompt or tool settings can race an idle send."""
-        if plugins_changed or _without_idle_tuning(previous) != _without_idle_tuning(config):
+        if plugins_changed or not same_replay_config(previous, config):
             invalidate_warm_leases()
 
     async def sync(self, config: Config) -> None:
@@ -486,16 +469,6 @@ class IdleCompactionService:
             assert budget is not None
             if anchor_run.user_id != payer or lease.payer != payer:
                 return False
-            hint = await asyncio.to_thread(
-                session_warm_key,
-                current.storage.path.parent.parent,
-                entity,
-                key.session_id,
-                model_config,
-                model_name=model_name,
-                runtime_paths=paths,
-                built_endpoint=model.identity.endpoint,
-            )
             fields = {**log_context, "kind": "prompt_cache_keep_warm"}
             with bound_log_context(**fields), new_llm_request_log_context(**fields):
                 refreshed = await keep_warm_idle_scope(
@@ -506,7 +479,6 @@ class IdleCompactionService:
                     answer=answer,
                     lease=lease,
                     covered_tokens=budget.cached_tokens,
-                    session_hint=hint,
                     requester_id=payer,
                     timeout_seconds=inputs.execution_plan.compaction_timeout_seconds,
                     check_current=check_current,

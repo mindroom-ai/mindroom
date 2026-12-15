@@ -9,7 +9,7 @@ A refresh is useful only if the next ordinary request can still extend what it r
 Being idle for two hours and having a warm cache are compatible.
 Only conversation activity changes an explicit inactivity timer, including a configured cold-model switch or compaction delay.
 A confirmed provider read can extend the cache window for automatic expiry decisions, never the conversation clock.
-An early routing estimate is a hint, not proof that a provider request will hit.
+The cold-cache judge and turn planner run before history replay, so they use the real reply time, not the refresh time. A model switch can leave a paid refresh unused.
 
 A warm replay lease is temporary evidence about one completed answer in one conversation store, scope and session, on one route.
 A pre-send template is not evidence of completion.
@@ -24,7 +24,7 @@ Retaining serialized requests would duplicate large histories and risk replaying
 Keep the message-free template and the evidence needed to reconstruct the prefix from current history under the conversation lock.
 Use the same route, held prompt, native checkpoint boundary and prefix proof as foreground replay.
 A checkpoint cannot justify refreshing the context it replaced.
-Replay-changing tool, model or prompt configuration changes invalidate the old opportunity, even if resending the old template would still hit.
+Replay-changing tool, model or prompt configuration changes invalidate the old opportunity, even if resending the old template would still hit. Idle-only tuning changes are allowed while the same replay remains valid.
 Only refresh unchanged prompt and memory copies that participated in the hit.
 These are runtime state, not files to lock in a worker workspace; see the [security model](../architecture/security-posture.md).
 
@@ -40,5 +40,5 @@ One refresh by default limits the cost of abandoned threads; an operator can cho
 Require known, favorable cache rates and enough remaining allowance for another read, using settled costs rather than assuming each previous call was a pure read.
 An unexpected miss can already have cost money before the provider reports it, so this is an admission decision, not a guaranteed price ceiling.
 Charge actual usage to the original requester even on an unsuccessful attempt.
-Writes, incomplete usage or insufficient reads do not justify another request or a fresh warmth hint.
+Writes, incomplete usage or insufficient reads do not justify another request or a new confirmed cache window.
 Evaluate success with subsequent foreground cache reads and total cost including abandoned threads, not refresh success alone.

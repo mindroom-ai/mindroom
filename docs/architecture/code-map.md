@@ -441,7 +441,7 @@ Matrix sync callback
 | `providers/key_checks.py` | The request that proves a provider API key valid, which `mindroom doctor` and the dashboard's provider setup send |
 | `providers/names.py` | `provider_route`, the route a configured provider value selects with aliases such as `gemini` resolved, which model dispatch and the wire adapters compare, and `ROUTE_PROVIDERS`, the provider name of each route the provider registry builds, whose routes config validation accepts as a model's `provider`, in a module that imports nothing |
 | `providers/prompt_cache_policy.py` | Choose the cache lifetime of a configured model without building its provider |
-| `providers/identity.py` | Configured model identity (`model_identity`), runtime endpoint resolution (`resolve_base_url`), and session cache keys (`session_warm_key`) |
+| `providers/identity.py` | Configured model identity (`model_identity`) and runtime endpoint resolution (`resolve_base_url`) |
 | `providers/anthropic/messages.py` | The Claude adapter (`ModelProvider`) for the direct API, Vertex AI, and Bedrock Mantle routes, with their client factories, error mapping, and `build_provider` |
 | `providers/claude_code/` | Claude Code subscription adapter: lazy SDK loading, isolated prompts and MCP tools, and parked process continuation |
 | `providers/github_copilot/` | GitHub Copilot adapter: spawned SDK runtime, verified tool inventory, and external tool handoff |

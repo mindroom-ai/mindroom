@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock, patch
@@ -13,14 +14,23 @@ from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.history.types import HistoryScope
+from mindroom.history.warm_frames import complete_warm_answer, lookup_warm_lease, remember_answer_frame, warm_frame_key
 from mindroom.hooks.context import TurnPlanContext, TurnPromptCacheEstimate
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.execution import emit_turn_plan
-from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.types import EVENT_TURN_ENDED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, WorkflowPlan
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import PromptCacheStatus
+from mindroom.llm.provider import ModelRequest
+from mindroom.llm.request_identity import v2_digest
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.participation import ParticipationGate
+from mindroom.providers.credentials import prompt_cache_credential_version
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs import manager
 from mindroom.thread_models import resolve_thread_model_override
@@ -213,9 +223,38 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
     """The proposed model runs, the cold-cache selector cannot pin over it, and opaque metadata never reaches chat."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"chosen": [answer("New reply.")]})
     bot = turn.bot
-    bot.config.models["default"].extra_kwargs = {"client_params": None}
+    bot.config.models["default"] = ModelConfig(provider="anthropic", id="claude-sonnet-5-5")
     bot.config.models["chosen"] = ModelConfig(provider="openai", id="alternative")
     target = _target(thread_id="$root")
+    request = _plain_request(target)
+    identity = turn.runner.deps.tool_runtime.build_execution_identity(target=target, user_id=request.user_id)
+    storage = resolve_agent_storage(bot.agent_name, bot.config, bot.runtime_paths, identity)
+    now = int(time.time())
+    reply = ResolvedVisibleMessage(
+        turn.runner.deps.matrix_full_id,
+        "reply",
+        (now - 600) * 1000,
+        "$reply",
+        {},
+        "$root",
+        "$reply",
+    )
+    request = replace(request, thread_history=(reply,))
+    owner = HookRegistryState(HookRegistry.empty()).lifetime()
+    answer_message = Message(
+        role="assistant",
+        created_at=now - 600,
+        meta=MessageMeta(request_identity=v2_digest("prefix"), cache_routing=v2_digest("route")),
+    )
+    key = warm_frame_key(storage.session_state_root, HistoryScope("agent", bot.agent_name), target.session_id)
+    version = prompt_cache_credential_version("default", bot.config.models["default"], bot.runtime_paths)
+    assert version is not None
+    stored = RunRecord(run_id="original", status=RunStatus.completed, messages=[answer_message])
+    remember_answer_frame(key, stored.run_id, ModelRequest(messages=()), answer_message, owner, version)
+    complete_warm_answer(key, stored)
+    lease = lookup_warm_lease(key, answer_message)
+    assert lease is not None
+    lease.touch = (now - 10, now - 10)
     plans: list[TurnPlanContext] = []
     ended: list[TurnLifecycleContext] = []
 
@@ -230,13 +269,16 @@ async def test_a_plan_changes_only_this_turn_and_reports_namespaced_metadata(
 
     _publish_hooks(bot, [plan, observe])
     with patch.object(turn.runner, "_cold_cache_model", new_callable=AsyncMock) as cold_cache:
-        await turn.runner.generate_response(_plain_request(target))
+        await turn.runner.generate_response(request)
     cold_cache.assert_not_awaited()
     [context] = plans
     assert (context.agent_name, context.prompt, context.session_id) == ("general", "hello", target.session_id)
     assert (context.default_model_name, context.model_source, context.model_locked) == ("default", "agent", False)
     assert "chosen" in context.available_models
-    assert context.prompt_cache_idle_estimate.status in tuple(PromptCacheStatus)
+    assert context.prompt_cache_idle_estimate.status is PromptCacheStatus.COLD
+    idle = context.prompt_cache_idle_estimate.idle_seconds
+    assert idle is not None
+    assert idle >= 600
     [end] = ended
     assert end.routing_metadata == {"turn-events": {"details": ["opaque-marker"]}}
     assert end.turn_id == context.turn_id

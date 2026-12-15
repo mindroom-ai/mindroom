@@ -71,7 +71,6 @@ from mindroom.history.warm_frames import (
     lookup_warm_lease,
     remember_answer_frame,
     remember_fork_frame,
-    session_warm_touch,
     warm_frame_key,
 )
 from mindroom.history.warm_replay import pin_warm_answer_dispatch
@@ -101,10 +100,11 @@ from mindroom.native_compaction import (
     after_checkpoint_state,
     replay_basis,
 )
+from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.providers import registry as provider_registry
-from mindroom.providers.identity import model_identity, session_warm_key
+from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.pipeline import prompt_hold
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -1892,16 +1892,10 @@ def _keep_warm_usage(store: ConversationStore) -> list[dict[str, Any]]:
     return [json.loads(row[0]) for row in rows]
 
 
-def _keep_warm_touch(case: _Environment, store: ConversationStore) -> float | None:
-    key = session_warm_key(
-        store.path.parent.parent,
-        "agent",
-        _SESSION,
-        case.config.models["default"],
-        model_name="default",
-        runtime_paths=case.paths,
-    )
-    return session_warm_touch(key) if key is not None else None
+def _keep_warm_touch(store: ConversationStore) -> float | None:
+    key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
+    lease = lookup_warm_lease(key, _stored(store).runs[-1].messages[-1])
+    return lease.touch[1] if lease is not None and lease.touch is not None else None
 
 
 def _keep_warm_snapshot(store: ConversationStore, *, used: bool) -> Path:
@@ -1946,7 +1940,7 @@ async def test_keep_warm_replays_only_the_prefix_and_rearms_to_cap(
         assert candidate.wake_at == _T0 + (3300 - 120) * count
         case.now = candidate.wake_at
         await case.due()
-        assert _keep_warm_touch(case, store) == case.now
+        assert _keep_warm_touch(store) == case.now
         assert snapshot.stat().st_mtime == (case.now if snapshot_used else _T0)
     assert not case.service._pending
     assert _stored(store) == before
@@ -1977,7 +1971,7 @@ async def test_keep_warm_refresh_survives_a_contended_snapshot_lock(idle_compact
     await attempt
     assert attempt in done
     assert snapshot.stat().st_mtime == _T0
-    assert _keep_warm_touch(case, store) == case.now
+    assert _keep_warm_touch(store) == case.now
     assert len(_keep_warm_usage(store)) == 1
     assert case.service._pending  # The confirmed refresh still rearmed.
 
@@ -2006,7 +2000,7 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
         case.now += 3180
         await case.due()
         first_touch = case.now
-        assert _keep_warm_touch(case, store) == first_touch
+        assert _keep_warm_touch(store) == first_touch
     case.model.turns[:] = (
         [[UsageReported(usage(0, 0, cache_read_tokens=900), final=False), Await(fail)]]
         if outcome == "provider-error"
@@ -2035,7 +2029,7 @@ async def test_keep_warm_failure_never_refreshes_or_changes_history(
     if outcome == "mixed":
         assert sum(row["requests"][0]["metrics"].get("cache_write_tokens", 0) for row in billed) == 4100
     assert not case.service._pending
-    assert _keep_warm_touch(case, store) is None
+    assert _keep_warm_touch(store) is None
     key = warm_frame_key(store.identity_key, HistoryScope("agent", "agent"), _SESSION)
     lease = lookup_warm_lease(key, before.runs[-1].messages[-1])
     assert lease is not None
@@ -2159,7 +2153,7 @@ async def test_keep_warm_reload_and_fixed_reply_do_not_reset_progress(
     await case.due()
     assert case.service._pending  # The reload requeued while the old candidate was in flight.
     assert snapshot.stat().st_mtime == (case.now if cache_hit else _T0)
-    assert _keep_warm_touch(case, store) == (case.now if cache_hit else None)
+    assert _keep_warm_touch(store) == (case.now if cache_hit else None)
     await case.due()
     assert not case.service._pending
     case.note()  # No new stored answer.
@@ -2321,7 +2315,7 @@ async def test_keep_warm_uses_tiered_rates_even_if_the_ledger_write_fails(
     failed_write.assert_awaited_once()
     monitor.response_finished.assert_called_once_with(_REQUESTER, 0.0123, datetime.fromtimestamp(case.now, tz=UTC))
     assert not _keep_warm_usage(store)
-    assert _keep_warm_touch(case, store) == case.now
+    assert _keep_warm_touch(store) == case.now
     assert not case.service._pending  # Tier rates allow one ping, even though base rates permit two.
 
 
@@ -2347,7 +2341,7 @@ async def test_keep_warm_without_a_context_or_replay_window(idle_compaction_env:
     (ping,) = case.model.requests
     assert ping.prewarm
     assert ping.native_compaction == saved_native
-    assert _keep_warm_touch(case, store) == case.now
+    assert _keep_warm_touch(store) == case.now
 
 
 @pytest.mark.asyncio
@@ -2377,7 +2371,7 @@ async def test_keep_warm_presend_skip_has_no_usage(
     dispatched.assert_not_awaited()
     assert not _keep_warm_usage(store)
     monitor.response_finished.assert_not_called()
-    assert _keep_warm_touch(case, store) is None
+    assert _keep_warm_touch(store) is None
 
 
 @pytest.mark.asyncio
@@ -2556,30 +2550,22 @@ async def test_replaced_bot_cannot_spend_or_project_warmth(idle_compaction_env: 
         lease = lookup_warm_lease(key, saved)
         assert lease is not None
         assert lease.is_current()
-        hint = session_warm_key(
-            store.path.parent.parent,
-            "agent",
-            _SESSION,
-            case.config.models["default"],
-            model_name="default",
-            runtime_paths=case.paths,
-        )
-        assert hint is not None
-        # The real-wire test below independently proves how a confirmed ping sets these two views.
-        lease.session_hint = hint
         lease.touch = (_T0, _T0 + 1)
-        assert session_warm_touch(hint) == _T0 + 1
+        assert _keep_warm_touch(store) == _T0 + 1
         await replace_bot()
-        assert session_warm_touch(hint) is None
+        assert _keep_warm_touch(store) is None
         assert not lease.is_current()
     assert lookup_warm_lease(key, saved) is None
     assert lookup_fork_frame(key) is not None  # Retirement never clears the manual compaction frame.
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_at", [None, "in-flight", "after-save"])
-async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Environment, reload_at: str | None) -> None:
-    """Plugin-only reload keeps the Config object but disowns answers using the old serving generation."""
+@pytest.mark.parametrize("reload_at", [None, "tuning", "tools", "in-flight", "after-save"])
+async def test_live_reload_fences_only_replay_changing_warm_answers(
+    idle_compaction_env: _Environment,
+    reload_at: str | None,
+) -> None:
+    """A turn finishing after publication can grant spend only if its replay remains valid."""
     case = idle_compaction_env
     case.config.defaults.compaction = None
     case.model.capabilities = Capabilities(
@@ -2591,11 +2577,20 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     orchestrator.running = True
 
     async def reload() -> None:
-        await orchestrator.reload_plugins_now(source="test")
-        assert orchestrator.config is case.config
+        if reload_at in {"tuning", "tools"}:
+            incoming = case.config.model_copy(deep=True)
+            if reload_at == "tuning":
+                incoming.defaults.prompt_cache_keep_warm = PromptCacheKeepWarmConfig(min_tokens=51_000)
+            else:
+                incoming.agents["agent"].tools = ["calculator"]
+            orchestrator._publish_config(ConfigUpdatePlan(new_config=incoming), staged=None)
+            assert orchestrator.config is incoming
+        else:
+            await orchestrator.reload_plugins_now(source="test")
+            assert orchestrator.config is case.config
 
     steps = answer("Stored reply", usage(0, 4, cache_read_tokens=50_000))
-    case.model.turns[:] = [[Await(reload), *steps] if reload_at == "in-flight" else steps]
+    case.model.turns[:] = [[Await(reload), *steps] if reload_at in {"in-flight", "tuning", "tools"} else steps]
     turn = make_turn_context("agent", session_id=_SESSION, room_id=_ROOM, thread_id=_THREAD, requester_id=_REQUESTER)
     bot = _managed_bot(orchestrator, case)
     runtime = bot.tool_runtime_support.build_turn_context(
@@ -2616,7 +2611,7 @@ async def test_plugin_only_reload_fences_warm_answers(idle_compaction_env: _Envi
     if reload_at == "after-save":
         assert lookup_warm_lease(key, saved) is not None
         await reload()
-    assert (lookup_warm_lease(key, saved) is not None) is (reload_at is None)
+    assert (lookup_warm_lease(key, saved) is not None) is (reload_at in {None, "tuning"})
 
 
 @pytest.mark.parametrize("scope", ["defaults", "agents", "teams"])

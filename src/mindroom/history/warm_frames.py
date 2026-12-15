@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.llm.provider import CacheCredentialVersion
     from mindroom.llm.runs import AnyRunRecord
 
@@ -35,7 +34,6 @@ __all__ = [
     "lookup_warm_lease",
     "remember_answer_frame",
     "remember_fork_frame",
-    "session_warm_touch",
     "warm_activity_window",
     "warm_frame_key",
 ]
@@ -66,7 +64,6 @@ class WarmCacheLease:
     attempts: int = 0
     spent: float = 0.0
     touch: tuple[float, float] | None = None
-    session_hint: SessionWarmKey | None = None
 
     def matches(self, answer: Message) -> bool:
         """Bind evidence to this answer, not merely another message with the same prefix."""
@@ -226,23 +223,6 @@ def warm_activity_window(
     if lease is not None and lease.credential_version == credential_version and lease.touch is not None:
         return lease.touch
     return prompt_activity_window(answer)
-
-
-def session_warm_touch(key: SessionWarmKey) -> float | None:
-    """Project a routing hint from the bounded frames without opening the conversation store."""
-    with _WARM_FRAMES_LOCK:
-        return next(
-            (
-                lease.touch[1]
-                for frame in reversed(_WARM_FRAMES.values())
-                if (lease := frame.lease) is not None
-                and lease.touch is not None
-                and lease.session_hint == key
-                and lease.credential_version == key[-1]
-                and lease._owner_active()
-            ),
-            None,
-        )
 
 
 def invalidate_warm_leases() -> None:

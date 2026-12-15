@@ -182,7 +182,7 @@ MindRoom can pay the cache-read price to extend a large, already-warm prompt cac
 This applies only to unresolved Matrix threads that replay all history on a supported one-hour Claude cache (direct Anthropic or OpenRouter Messages or Chat Completions), and only when idle compaction has not sent a request for that reply.
 Configure both `cache_read` and `cache_write` for the model and its applicable pricing tier; MindRoom does not pay to refresh without explicit rates that show a saving.
 Keep-warm skips API credentials supplied through `*_FILE` environment variables.
-Keep-warm does not reset configured inactivity timers for compaction or a [cold-cache model switch](https://docs.mindroom.chat/configuration/models/).
+Keep-warm does not reset configured inactivity timers for compaction. The [cold-cache model switch](https://docs.mindroom.chat/configuration/models/) and turn planner still use the real reply time, before MindRoom can verify the exact replay. A model switch can leave a paid refresh unused.
 
 Set `defaults.prompt_cache_keep_warm` globally, or override individual fields on an agent or team:
 
@@ -206,7 +206,7 @@ extra_kwargs:
 
 MindRoom never adds the pin itself. `provider.order` alone or an allowlist with multiple upstreams is not enough.
 Opting in routes ordinary requests to Anthropic and gives up OpenRouter failover to other upstreams; foreground routing and compaction otherwise work as before.
-Even with the pin, a cache miss can still be billed. OpenRouter refreshes do not supply an early routing hint for the cold-cache model switch or turn planner; the foreground request checks the exact stored answer instead.
+Even with the pin, a cache miss can still be billed.
 
 ### Manual compaction
 

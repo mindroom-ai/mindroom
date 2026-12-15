@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.warm_frames import WarmCacheLease
     from mindroom.llm.messages import Message
-    from mindroom.llm.prompt_cache import SessionWarmKey
     from mindroom.llm.provider import ModelIdentity, ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import ProviderCall
@@ -49,7 +48,6 @@ async def keep_warm_idle_scope(  # noqa: C901 - settle every dispatch before acc
     answer: Message,
     lease: WarmCacheLease,
     covered_tokens: int,
-    session_hint: SessionWarmKey | None,
     requester_id: str | None,
     timeout_seconds: float,
     check_current: Callable[[], None],
@@ -81,7 +79,7 @@ async def keep_warm_idle_scope(  # noqa: C901 - settle every dispatch before acc
             raise WarmCacheUnavailableError(msg)
         lease.attempts += 1
         lease.stopped = True
-        lease.touch = lease.session_hint = None
+        lease.touch = None
         started_at = clock()
 
     calls: list[ProviderCall] = []
@@ -134,7 +132,6 @@ async def keep_warm_idle_scope(  # noqa: C901 - settle every dispatch before acc
     ):
         return False
     lease.touch = started_at, finished_at
-    lease.session_hint = session_hint
     lease.stopped = False
     for path, stat in replay.sidecars:
         if lease.is_current():
