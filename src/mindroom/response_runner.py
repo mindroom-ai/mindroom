@@ -2408,6 +2408,17 @@ class ResponseRunner:
             if isinstance(streaming_decision, Owned):
                 return
             use_streaming = streaming_decision
+        if (
+            use_streaming
+            and request.silent_schedule is not None
+            and (handle := current_span()) is not None
+            and handle.reply.placeholder_only
+            and handle.reply.event_id is None
+        ):
+            # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
+            if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
+                handle.note_reply(reply)
+            use_streaming = handle.reply.event_id is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",

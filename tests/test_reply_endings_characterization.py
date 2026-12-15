@@ -1625,38 +1625,53 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
     assert _SOURCE not in redacted
 
 
-@pytest.mark.parametrize("recover_early", [False, True], ids=["after-settlement", "before-settlement"])
+@pytest.mark.parametrize(
+    ("recover_early", "streaming"),
+    [
+        pytest.param(False, False, id="after-settlement"),
+        pytest.param(True, False, id="before-settlement"),
+        pytest.param(False, True, id="streamed-tool-before-settlement"),
+    ],
+)
 async def test_visible_no_report_audits_even_when_the_pending_create_lost_its_ack(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     recover_early: bool,
+    streaming: bool,
 ) -> None:
-    """One no-report audit settles the source whether recovery confirms the placeholder before or after it."""
+    """One no-report audit settles the source even when progress has no acknowledged parent to edit."""
     running, release = asyncio.Event(), asyncio.Event()
-
+    script = [[_blocks(running, release), *answer("NO_REPLY")]]
+    if streaming:
+        script = [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer("NO_REPLY")]
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=False,
-        scripts={"default": [[_blocks(running, release), *answer("NO_REPLY")]]},
+        streaming=streaming,
+        tools=["calculator"] if streaming else [],
+        scripts={"default": script},
     )
-    turn.bot.config.defaults.enable_streaming = False
+    turn.bot.config.defaults.enable_streaming = streaming
     turn.homeserver.lose_pending_ack = True
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")), visible=True)
-    run = asyncio.create_task(turn.runner.generate_response(request))
-    try:
-        await asyncio.wait_for(running.wait(), timeout=10)
-        assert set(turn.homeserver.statuses) == {"pending"}
-        [parent] = turn.homeserver.events.values()
-        assert (await turn.reply()).event_id is None
-        assert await turn.pending()
-        if recover_early:
-            turn.homeserver.lose_pending_ack = False
-            assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
-            assert (await turn.reply()).event_id == parent
-    finally:
-        release.set()
-        assert await asyncio.wait_for(run, timeout=10) == Owned()
+    if streaming:
+        assert await turn.runner.generate_response(request) == Owned()
+        parent = next(iter(turn.homeserver.events.values()))
+    else:
+        run = asyncio.create_task(turn.runner.generate_response(request))
+        try:
+            await asyncio.wait_for(running.wait(), timeout=10)
+            assert set(turn.homeserver.statuses) == {"pending"}
+            [parent] = turn.homeserver.events.values()
+            assert (await turn.reply()).event_id is None
+            assert await turn.pending()
+            if recover_early:
+                turn.homeserver.lose_pending_ack = False
+                assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
+                assert (await turn.reply()).event_id == parent
+        finally:
+            release.set()
+            assert await asyncio.wait_for(run, timeout=10) == Owned()
 
     assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
     assert not await turn.pending()
@@ -1665,13 +1680,18 @@ async def test_visible_no_report_audits_even_when_the_pending_create_lost_its_ac
     assert audit[SUPPRESS_PUSH_KEY] is True
     assert audit["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$thread"}
     assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+    if streaming:
+        [call] = _trace_events(audit)
+        assert call["tool_call_id"] == "check"
+        assert "42" in call["result_preview"]
     turn.homeserver.lose_pending_ack = False
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == int(not recover_early)
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
     assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
     assert parent in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert (await turn.reply()).event_id is None
-    assert len(turn.homeserver.audit_attempts) == len(turn.models["default"].requests) == 1
+    assert len(turn.homeserver.audit_attempts) == 1
+    assert len(turn.models["default"].requests) == (2 if streaming else 1)
     [run_record] = stored_runs(turn.bot.config, turn.bot.runtime_paths, request.response_envelope.target.session_id)
     assert (run_record.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) is None
 

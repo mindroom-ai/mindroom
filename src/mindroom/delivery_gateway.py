@@ -2388,9 +2388,9 @@ class DeliveryGateway:
         if (
             suppression_reason is Suppression.SILENT_NO_REPORT
             and handle.reply.event_id is not None
-            and not provisional_reply(handle.reply, handle.span)
+            and (request.identity.response_envelope.origin.silent or not provisional_reply(handle.reply, handle.span))
         ):
-            # Complete an approval or a previously shown answer in place; never show the no-report token.
+            # Finish existing silent replies, approvals, and shown answers in place without the no-report token.
             shown = content_keys.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
