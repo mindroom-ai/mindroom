@@ -15,8 +15,9 @@ The standalone portal and protected report handoff keep their browser sessions.
   Use the existing Connections public-origin, sign-in switch and visible-agent checks.
   Bind each bearer to the requesting origin and deployment origin.
   Recheck the current origin policy, local Matrix subject, user header and visible-agent eligibility on every data request.
-  An explicit `Authorization: Bearer` never falls back to a portal cookie or upstream login; a raw JWT in `Authorization` remains supported when trusted upstream auth is configured to read that header.
-  Chat sends `Authorization: Bearer …` and `X-MindRoom-Connections-User` with credentials omitted, and refuses redirects.
+  An attempt using the dedicated `MindRoom-Connections` scheme never falls back to a portal cookie or upstream login; invalid or expired tokens are challenged with `WWW-Authenticate: MindRoom-Connections`.
+  Generic Bearer, Basic, and raw trusted-upstream JWTs in `Authorization` do not select Connections token authentication.
+  Chat sends `Authorization: MindRoom-Connections <token>` and `X-MindRoom-Connections-User` with credentials omitted, and refuses redirects.
 - Web origins use the existing exact Connections allowlist or its hosted-Chat/local defaults.
   The bundled iOS and Electron `capacitor://localhost` origin uses the existing native sign-in rule: strict audience binding and the Connections off switch.
   Chat leaves Capacitor 9.2 Android’s `CapConfig` and `Bridge` defaults (`https://localhost`) unchanged; that origin follows the existing HTTP(S) origin policy, so a remote portal requires an explicit allowlist entry.

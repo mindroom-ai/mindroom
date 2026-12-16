@@ -62,6 +62,7 @@ _COMPLETE = "/api/connections/oauth/complete"
 _DRIVE = "/api/connections/agents/personal/google_drive"
 _SELECTION = "/api/connections/mcp/selection"
 _USER = "X-MindRoom-Connections-User"
+_SCHEME = "MindRoom-Connections"
 _NATIVE = "capacitor://localhost"
 _GETADDRINFO = socket.getaddrinfo
 _OPENID = {
@@ -90,7 +91,7 @@ def _bearer_headers(response: Response, peer: ComputerPeer, origin: str) -> dict
     assert "no-store" in response.headers["cache-control"]
     assert response.headers["access-control-allow-origin"] == origin
     assert "access-control-allow-credentials" not in response.headers
-    return {"Authorization": f"Bearer {body['token']}", _USER: body["matrix_user_id"], "Origin": origin}
+    return {"Authorization": f"{_SCHEME} {body['token']}", _USER: body["matrix_user_id"], "Origin": origin}
 
 
 @pytest.mark.asyncio
@@ -163,7 +164,7 @@ def test_codex_usage_rechecks_connections_bearer_after_read(
     monkeypatch.setattr(reader, "read", read_then_revoke)
     response = client.get(path, headers=headers)
     assert response.status_code == 401
-    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.headers["www-authenticate"] == _SCHEME
     assert response.headers["cache-control"] == "private, no-store"
     assert response.headers["referrer-policy"] == "no-referrer"
 
@@ -877,13 +878,20 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     binding_homeserver.openid_subject = "@bob:example.org"
     assert sign_in(client, "openid-secret").status_code == 200
     binding_homeserver.openid_subject = "@alice:example.org"
-    assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
-    assert client.get(_ME, headers={**headers, "Authorization": "Bearer invalid"}).status_code == 401
+    auth = headers["Authorization"]
+    assert client.get(_ME, headers={"Authorization": auth.replace(_SCHEME, "Bearer", 1)}).json()["matrix_user_id"] == (
+        "@bob:example.org"
+    )
+    assert client.get(_ME, headers={**headers, "Authorization": f"{auth}, Basic ZGVtbw=="}).status_code == 401
+    assert client.get(_ME, headers={**headers, "Authorization": f"{_SCHEME} invalid"}).status_code == 401
     mismatched = client.get(_ME, headers={**headers, _USER: "@bob:example.org"})
     assert mismatched.status_code == 401
     assert "www-authenticate" not in mismatched.headers
     assert client.get(_ME, headers={key: value for key, value in headers.items() if key != _USER}).status_code == 401
-    assert client.get(_ME, headers=headers).json()["matrix_user_id"] == "@alice:example.org"
+    mixed_case = headers["Authorization"].replace(_SCHEME, _SCHEME.swapcase(), 1)
+    assert client.get(_ME, headers={**headers, "Authorization": mixed_case}).json()["matrix_user_id"] == (
+        "@alice:example.org"
+    )
     personal = {**signin["payload"]["agents"]["personal"], "access": {"users": ["@bob:example.org"]}}
     _serve(signin, {**signin["payload"], "agents": {"personal": personal}})
     assert client.get(_ME, headers=headers).status_code == 403
@@ -900,8 +908,11 @@ def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
 
 
-@pytest.mark.parametrize("authorization", ["Basic ZXhhbXBsZTp0ZXN0", 'Digest username="demo, Bearer example"'])
-def test_forwarded_non_bearer_preserves_browser_session(signin: dict[str, Any], authorization: str) -> None:
+@pytest.mark.parametrize(
+    "authorization",
+    ["Bearer proxy-token", "Basic ZXhhbXBsZTp0ZXN0", f'Digest username="demo, {_SCHEME} example"'],
+)
+def test_forwarded_authorization_preserves_browser_session(signin: dict[str, Any], authorization: str) -> None:
     """Keep the standalone session probe and its data routes on the same browser login."""
     client = signin["client"]
     headers = {"Authorization": authorization}
@@ -912,6 +923,20 @@ def test_forwarded_non_bearer_preserves_browser_session(signin: dict[str, Any], 
     assert me.status_code == 200, me.text
     assert me.json()["matrix_user_id"] == "@alice:example.org"
     assert client.post(f"{_DRIVE}/connect", headers={**headers, "Origin": CHAT_ORIGIN}, json={}).status_code == 403
+
+
+def test_forwarded_bearer_preserves_trusted_upstream_connections_auth(signin: dict[str, Any]) -> None:
+    """A separate gateway assertion still signs in when the proxy forwards its own bearer."""
+    _serve(signin, **trusted_upstream_env())
+    client = signin["client"]
+    headers = {**trusted_upstream_headers(), "Origin": PORTAL_ORIGIN, "Authorization": "Bearer proxy-token"}
+    assert client.get("/api/connections/session", headers=headers).json()["matrix_user_id"] == "@alice:example.org"
+    response = client.get(_ME, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["matrix_user_id"] == "@alice:example.org"
+    response = client.get(_ME, headers={**headers, "Authorization": f"Bearer proxy-token, {_SCHEME}"})
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == _SCHEME
 
 
 def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[str, Any]) -> None:
@@ -942,11 +967,17 @@ def test_raw_authorization_jwt_preserves_upstream_connections_auth(signin: dict[
 
     assert sign_in(client, "bob").status_code == 200
     assert client.get(_ME).json()["matrix_user_id"] == "@bob:example.org"
-    for authorization in (f"bEaReR {jwt}", "Bearer", f"{jwt}, Bearer invalid", "Basic dGVzdA==, bEaReR\tinvalid"):
+    for authorization in (
+        f"{_SCHEME.swapcase()} {jwt}",
+        _SCHEME,
+        f"{_SCHEME}=malformed",
+        f"{jwt}, {_SCHEME} invalid",
+        f"Basic dGVzdA==, {_SCHEME.lower()}\tinvalid",
+    ):
         response = client.get(_ME, headers={"Authorization": authorization})
         assert response.status_code == 401
-        assert response.headers.get("www-authenticate") == "Bearer"
-    duplicate = client.get(_ME, headers=[("Authorization", jwt), ("authorization", "Bearer invalid")])
+        assert response.headers.get("www-authenticate") == _SCHEME
+    duplicate = client.get(_ME, headers=[("Authorization", jwt), ("authorization", f"{_SCHEME} invalid")])
     assert duplicate.status_code == 401
 
 
@@ -971,7 +1002,7 @@ def test_connections_bearer_expires_at_the_runtime_boundary(
     with client if boundary == "lifespan" else nullcontext():
         expired = client.get(_ME, headers=headers)
         assert expired.status_code == 401, expired.text
-        assert expired.headers.get("www-authenticate") == "Bearer"
+        assert expired.headers.get("www-authenticate") == _SCHEME
         assert expired.headers.get("access-control-expose-headers") == "WWW-Authenticate"
         assert client.get(_ME, headers=_bearer(client, binding_homeserver)).status_code == 200
 
@@ -1000,11 +1031,11 @@ def test_expired_connections_token_does_not_fall_back_to_the_portal_session(
         monkeypatch.setattr(store, "clock", expired_clock)
         completion = client.post(_COMPLETE, headers=headers, json={})
         assert completion.status_code == 401
-        assert completion.headers.get("www-authenticate") == "Bearer"
+        assert completion.headers.get("www-authenticate") == _SCHEME
         assert client.get(_ME, headers=headers).status_code == 401
         selection = client.get(_SELECTION, headers=headers)
         assert selection.status_code == 401
-        assert selection.headers.get("www-authenticate") == "Bearer"
+        assert selection.headers.get("www-authenticate") == _SCHEME
         assert client.get(_ME).status_code == 200
 
 

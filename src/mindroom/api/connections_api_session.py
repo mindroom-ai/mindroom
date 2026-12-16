@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 from urllib.request import parse_http_list
 
@@ -49,6 +50,8 @@ __all__ = [
 _DATA_PATH = "/api/connections"
 _SESSION_PATH = f"{_DATA_PATH}/session"
 _TOKEN_PATH = f"{_SESSION_PATH}/token"
+_SCHEME = "MindRoom-Connections"
+_SCHEME_ATTEMPT = re.compile(rf"{_SCHEME}(?![!#$%&'*+.^_`|~0-9A-Za-z-])", re.ASCII | re.IGNORECASE)
 
 router = APIRouter(prefix=_TOKEN_PATH, tags=["connections"], route_class=SignInRoute)
 
@@ -119,12 +122,15 @@ def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession
     headers = request.headers.getlist("authorization")
     scheme, _, token = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
     store = app_state(request.app).connections_sessions
-    session = store.lookup(token.strip()) if store is not None and scheme.lower() == "bearer" else None
+    if store is not None and scheme.lower() == _SCHEME.lower() and "," not in token:
+        session = store.lookup(token.strip())
+    else:
+        session = None
     if store is None or session is None:
         raise HTTPException(
             401,
             "Missing, invalid or expired Connections session",
-            headers={**CONNECTIONS_HEADERS, "WWW-Authenticate": "Bearer"},
+            headers={**CONNECTIONS_HEADERS, "WWW-Authenticate": _SCHEME},
         )
     paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
     if _request_origins(request, paths) != session.origins:
@@ -138,10 +144,11 @@ def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession
 
 
 async def require_connections_api_user(request: Request) -> SignedMatrixUser:
-    """Separate browser login from Connections Bearer, which never falls back on failure."""
-    # Detect attempts in every field, including proxy-merged credentials. The verifier rejects ambiguity.
+    """Dispatch only the dedicated scheme to personal token authentication."""
+    # Other schemes may belong to a browser's proxy. A Connections attempt in any field or
+    # merged credential must instead authenticate here or fail, never borrow browser identity.
     if any(
-        credential.lower().split(maxsplit=1)[:1] == ["bearer"]
+        _SCHEME_ATTEMPT.match(credential)
         for value in request.headers.getlist("authorization")
         for credential in parse_http_list(value)
     ):
