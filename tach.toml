@@ -8508,9 +8508,11 @@ depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.displays",
     "mindroom.desktop.input",
+    "mindroom.desktop.macos_event_source",
     "mindroom.desktop.macos_input",
     "mindroom.desktop.macos_capture",
     "mindroom.desktop.macos_paste",
+    "mindroom.desktop.macos_secure_input",
     "mindroom.desktop.native_config",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.macos_imageio",
@@ -8698,6 +8700,7 @@ path = "mindroom.desktop.gui_actions"
 depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
+    "mindroom.desktop.macos_keycodes",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]
@@ -15535,8 +15538,29 @@ path = "mindroom.desktop.macos_skylight"
 depends_on = []
 
 [[modules]]
+path = "mindroom.desktop.macos_keycodes"
+depends_on = []
+visibility = ["mindroom.desktop.gui_actions", "mindroom.desktop.macos_input"]
+
+[[modules]]
+path = "mindroom.desktop.macos_secure_input"
+depends_on = ["mindroom.desktop.os_safety", "mindroom.logging_config"]
+visibility = ["mindroom.desktop.provider"]
+
+[[modules]]
+path = "mindroom.desktop.macos_event_source"
+depends_on = ["mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.macos_input", "mindroom.desktop.provider"]
+
+[[modules]]
 path = "mindroom.desktop.macos_input"
-depends_on = ["mindroom.desktop.displays", "mindroom.desktop.macos_skylight", "mindroom.desktop.os_safety"]
+depends_on = [
+    "mindroom.desktop.displays",
+    "mindroom.desktop.macos_event_source",
+    "mindroom.desktop.macos_keycodes",
+    "mindroom.desktop.macos_skylight",
+    "mindroom.desktop.os_safety",
+]
 
 [[modules]]
 path = "mindroom.desktop.windows_input"

@@ -17,7 +17,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from PIL import Image
 
-from mindroom.desktop import macos_imageio
+from mindroom.desktop import macos_imageio, macos_input, macos_secure_input
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -39,11 +39,14 @@ from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.input import normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
+from mindroom.desktop.macos_event_source import PhysicalInputConflict
+from mindroom.desktop.macos_secure_input import SecureInputState
 from mindroom.desktop.os_safety import (
-    _MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     _PROTECTED_SECURITY_APP_IDS,
+    MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     SCREEN_LOCKED_ERROR,
     USER_INTERRUPTED_ERROR,
+    DesktopGUIError,
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     _is_physical_escape_event,
@@ -1037,7 +1040,7 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     # Tagged synthetic Esc is ignored.
     tagged_esc = dict(physical_esc)
     tag_macos_synthetic_event(quartz, tagged_esc)
-    assert tagged_esc[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA
+    assert tagged_esc[42] == MINDROOM_SYNTHETIC_EVENT_USER_DATA
     assert _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, tagged_esc, own_pid=9999) is False
 
     # Same-PID synthetic Esc is ignored.
@@ -1395,6 +1398,8 @@ def _make_macos_chunked_input_bridge(
 
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: SecureInputState(enabled=False))
+    monkeypatch.setattr("mindroom.desktop.provider.detect_physical_input_conflict", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _region, *, expected_window_id=None: 77 if expected_window_id is None else expected_window_id,
@@ -2570,6 +2575,76 @@ class _TestPasteboard:
         self.items = list(items)
         self._count += 1
         return True
+
+
+@pytest.mark.parametrize("block", ["secure-input", "held-shift", "late-shift"])
+def test_primary_paste_preflights_keyboard_safety_without_touching_clipboard(
+    monkeypatch: pytest.MonkeyPatch,
+    block: str,
+) -> None:
+    """An existing conflict leaves private clipboard items untouched; a late conflict still prevents delivery."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    original = {"public.utf8-plain-text": b"original-clipboard"}
+    if block != "late-shift":
+        marker = "ConcealedType" if block == "secure-input" else "TransientType"
+        original[f"org.nspasteboard.{marker}"] = b""
+    item = _TestPasteboardItem(original)
+    pb = _TestPasteboard([item])
+    initial_count = pb.changeCount()
+    clipboard_accessed = False
+
+    def clipboard() -> _TestPasteboard:
+        nonlocal clipboard_accessed
+        clipboard_accessed = True
+        return pb
+
+    monkeypatch.setitem(
+        sys.modules,
+        "AppKit",
+        SimpleNamespace(
+            NSPasteboard=SimpleNamespace(generalPasteboard=clipboard),
+            NSPasteboardItem=_TestPasteboardItem,
+            NSData=SimpleNamespace(dataWithBytes_length_=lambda raw, _n: bytes(raw)),
+        ),
+    )
+    monkeypatch.setattr(
+        macos_secure_input,
+        "secure_input_state",
+        lambda: SecureInputState(enabled=block == "secure-input"),
+    )
+
+    shift_held = block == "held-shift"
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda **_kwargs: PhysicalInputConflict(modifiers=("shift",)) if shift_held else None,
+    )
+
+    def keypress(_keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        nonlocal shift_held
+        shift_held = block == "late-shift"  # Shift is pressed while Quartz prepares the events.
+        before_deliver()
+        pytest.fail("Unexpected paste keystroke")
+
+    monkeypatch.setattr(macos_input, "keypress", keypress)
+    provider = LocalDesktopProvider(
+        allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
+        accessibility_backend=SimpleNamespace(  # type: ignore[arg-type]
+            prepare_keyboard=lambda _destination: KeyboardTarget(guard=lambda: None),
+        ),
+    )
+    error, reason = (
+        (DesktopGUIError, "Secure Event Input") if block == "secure-input" else (DesktopProviderError, "physical Shift")
+    )
+    with pytest.raises(error, match=reason):
+        provider.paste(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "s1"), text="payload")
+
+    if block == "late-shift":
+        assert clipboard_accessed
+        assert pb.items[0]._data == original
+    else:
+        assert not clipboard_accessed
+        assert pb.changeCount() == initial_count
+        assert pb.items == [item]
 
 
 def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
