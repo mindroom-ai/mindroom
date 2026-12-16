@@ -1671,7 +1671,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.providers.openai.settings"
-depends_on = ["mindroom.providers.extra_kwargs", "mindroom.providers.wire_options"]
+depends_on = ["mindroom.model_defaults", "mindroom.providers.extra_kwargs", "mindroom.providers.names", "mindroom.providers.wire_options"]
 
 [[modules]]
 path = "mindroom.providers.openai.openrouter_cache"
@@ -7099,7 +7099,6 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
-    "mindroom.model_defaults",
     "mindroom.providers.names",
     "mindroom.providers.openai.settings",
     "mindroom.providers.identity",

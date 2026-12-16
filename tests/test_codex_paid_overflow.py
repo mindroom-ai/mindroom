@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import UserDict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -57,8 +58,9 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.test_codex_allowance_guard import _Traffic
 
-_PAID = {"openai": "direct", "openrouter": "broker"}
-_BROKER_ONLY = {"openrouter": "broker"}
+_PAID = ["direct", "broker"]
+_BROKER_ONLY = ["broker"]
+_LEGACY_PAID = {"openai": "direct", "openrouter": "broker"}
 _EXHAUSTED = _PAYLOAD | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}}
 _DEFAULT_EXHAUSTED = _EXHAUSTED | {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default"}}
 
@@ -93,22 +95,69 @@ def _reply_request() -> ModelRequest:
 
 
 @pytest.mark.parametrize(
+    ("authored", "expected"),
+    [
+        (["broker", "direct", "broker2"], ["broker", "direct", "broker2"]),
+        ({"openrouter": "broker", "openai": "direct"}, ["direct", "broker"]),
+        ({"openai": "direct", "openrouter": None}, ["direct"]),
+    ],
+)
+def test_paid_overflow_normalizes_only_the_loaded_config(
+    authored: list[str] | dict[str, str | None],
+    expected: list[str],
+) -> None:
+    models = _models()
+    models["broker2"] = models["broker"] | {"api_key": "other-fake"}
+    models["direct"]["extra_kwargs"] = {"request_params": UserDict({"extra_body": UserDict({"temperature": 0.3})})}
+    guarded = ModelConfig.model_validate(models["default"])
+    assert guarded.extra_kwargs is not None
+    guarded.extra_kwargs["paid_overflow"] = authored
+
+    config = Config.model_validate({"models": models | {"default": guarded}})
+
+    assert config.paid_overflow_references("default") == expected
+    assert config.model_dump()["models"]["default"]["extra_kwargs"]["paid_overflow"] == expected
+    assert guarded.extra_kwargs["paid_overflow"] is authored
+
+
+@pytest.mark.parametrize("settings", [_EXTRA, {}], ids=["guarded", "unguarded"])
+def test_top_level_null_disables_paid_overflow(tmp_path: Path, settings: dict[str, object]) -> None:
+    models = _models()
+    extra = settings | {"paid_overflow": None}
+    authored = ModelConfig.model_validate(models["default"] | {"extra_kwargs": extra})
+
+    config = validate_config_with_runtime({"models": models | {"default": authored}}, _encrypted_paths(tmp_path))
+
+    assert config.paid_overflow_references("default") == []
+    assert config.models["default"].extra_kwargs == (settings or None)
+    assert authored.extra_kwargs == extra
+
+
+@pytest.mark.parametrize(
     ("name", "patch"),
     [
         ("default", {"provider": "openai", "extra_kwargs": {"paid_overflow": _PAID}}),
+        ("direct", {"extra_kwargs": {"paid_overflow": None}}),
         ("default", {"extra_kwargs": _EXTRA | {"require_included_usage": False, "paid_overflow": _BROKER_ONLY}}),
         *(
             ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": paid}})
             for paid in (
+                [],
+                ["broker", "broker"],
+                ["default"],
+                ["direct@high"],
+                ["missing"],
+                [123],
                 {},
+                {"openai": "broker", "openrouter": "direct"},
                 {"openrouter": None},
-                _BROKER_ONLY | {"openai": None},
-                _BROKER_ONLY | {"openai": ""},
-                _BROKER_ONLY | {"openai": 123},
+                _LEGACY_PAID | {"openai": None},
+                _LEGACY_PAID | {"openai": ""},
+                _LEGACY_PAID | {"openai": 123},
             )
         ),
         *(
-            ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": _PAID | patch}})
+            ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": _LEGACY_PAID | patch}})
             for patch in (
                 {"openai": "missing"},
                 {"openai": "default"},
@@ -118,6 +167,7 @@ def _reply_request() -> ModelRequest:
             )
         ),
         ("direct", {"id": "other"}),
+        ("direct", {"provider": "anthropic", "api": None}),
         ("direct", {"host": "https://example.org"}),
         ("direct", {"fallbacks": ["broker"]}),
         ("direct", {"extra_kwargs": {"paid_overflow": _PAID}}),
@@ -130,6 +180,8 @@ def _reply_request() -> ModelRequest:
             for key, value in (("base_url", 123), ("client_params", ["invalid"]))
         ),
         ("direct", {"extra_kwargs": {"client_params": {"base_url": "https://api.openai.com.example.org/v1"}}}),
+        ("direct", {"extra_kwargs": {"client_params": {"provider": {"base_url": "https://example.org"}}}}),
+        ("direct", {"api": "chat_completions", "extra_kwargs": {"request_params": [["model", "other"]]}}),
         *(
             pytest.param(name, {"extra_kwargs": extra | override}, id=f"{name}-model-override-{layer}")
             for name, extra in (("default", _EXTRA | {"paid_overflow": _PAID}), ("direct", {}))
@@ -137,10 +189,17 @@ def _reply_request() -> ModelRequest:
                 ("params", {"request_params": {"model": "other"}}),
                 ("body", {"extra_body": {"model": "other"}}),
                 ("params-body", {"request_params": {"extra_body": {"model": "other"}}}),
+                ("invalid-body", {"extra_body": []}),
+                ("invalid-params-body", {"request_params": {"extra_body": []}}),
             )
         ),
         ("broker", {"id": "other/gpt-5.6-sol"}),
         ("broker", {"extra_kwargs": {"request_params": {"route": "fallback"}}}),
+        ("broker", {"extra_kwargs": {"request_params": UserDict({"route": "fallback"})}}),
+        ("broker", {"extra_kwargs": {"extra_body": UserDict({"route": "fallback"})}}),
+        ("broker", {"extra_kwargs": {"request_params": UserDict({"extra_body": UserDict({"route": "fallback"})})}}),
+        ("broker", {"extra_kwargs": {"extra_body": {"models": ["other"]}}}),
+        ("broker", {"extra_kwargs": {"client_params": {"data_residency": "eu"}}}),
     ],
 )
 def test_invalid_overflow_config(name: str, patch: dict[str, object] | ModelConfig) -> None:
@@ -259,17 +318,214 @@ def paths(tmp_path: Path, traffic: _Traffic) -> RuntimePaths:
     return runtime
 
 
+def _ordered_models() -> dict[str, dict[str, Any]]:
+    models = _models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = ["broker", "direct", "broker2"]
+    models["broker2"] = models["broker"] | {"api_key": "last-fake"}
+    models["broker"]["api_key"] = "first-fake"
+    models["direct"]["api_key"] = "middle-fake"
+    return models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "code"), [(402, None), (429, None), (503, "service_unavailable")])
+async def test_three_paid_aliases_send_in_order_with_their_own_credentials(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str | None,
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 0)
+    models = _ordered_models()
+    for model in models.values():
+        model["reasoning"] = {"levels": ["medium", "high"], "default": "medium"}
+    config = Config.model_validate({"models": models})
+    provider = registry.build_model_provider(config, paths, "default@high", execution_identity=_identity(paths))
+    traffic.replies.extend([_reject(status, code), _reject(402)])
+
+    turn = await complete(provider, _reply_request())
+
+    assert turn.message.meta.fallback_model == "broker2@high"
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com", "openrouter.ai"]
+    assert [send.headers["authorization"] for send in traffic.sends] == [
+        "Bearer first-fake",
+        "Bearer middle-fake",
+        "Bearer last-fake",
+    ]
+    assert [json.loads(send.content)["reasoning"]["effort"] for send in traffic.sends] == ["high"] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "patch"),
+    [
+        (402, {}),
+        (402, {"metadata": {"provider_name": "upstream"}}),
+        (402, {"metadata": {"provider_name": None, "raw": "Upstream error"}}),
+        (402, {"metadata": {"provider_name": None, "unknown": True}}),
+        (402, {"message": "Provider returned error"}),
+        (402, {"message": "Upstream request timed out"}),
+        (429, {"message": "Rate limited"}),
+        (503, {"code": "service_unavailable", "message": "Unavailable"}),
+    ],
+)
+async def test_broker_credit_gate_metadata(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    patch: dict[str, object],
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 0)
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
+    error = {
+        "code": status,
+        "message": "This request requires more credits, or fewer max_tokens.",
+        "metadata": {"provider_name": None},
+    } | patch
+    traffic.replies.append(httpx.Response(status, json={"error": error}))
+
+    if status == 402 and not patch:
+        assert (await complete(provider, _reply_request())).message.meta.fallback_model == "direct"
+        assert traffic.order == ["usage", "openrouter.ai", "api.openai.com"]
+    else:
+        with pytest.raises(ProviderError) as failed:
+            await complete(provider, _reply_request())
+        assert failed.value.status_code == status
+        assert traffic.order == ["usage", "openrouter.ai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "retries"), [("chat_completions", 0), ("responses", 1)])
+async def test_wrapped_middle_rejection_blocks_the_next_alias(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    api: str,
+    retries: int,
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", retries)
+    models = _ordered_models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = ["broker", "broker2", "direct"]
+    models["broker2"]["api"] = api
+    # Neither the matching outer 503 nor the final clean 503 settles the upstream's first attempt.
+    wrapped = _reject(503, "503", error_type="service_unavailable", message="Provider returned error")
+    body = wrapped.json()
+    body["error"]["metadata"] = {"raw": '{"error":{"code":504,"message":"Upstream failure"}}'}
+    traffic.replies.extend([_reject(402), httpx.Response(503, json=body, headers=wrapped.headers)])
+    traffic.replies.extend(_reject(503, "service_unavailable") for _ in range(retries))
+    provider = _provider(paths, Config.model_validate({"models": models}))
+
+    with pytest.raises(ProviderError) as failed:
+        await complete(provider, _reply_request())
+
+    assert failed.value.status_code == 503
+    assert len(traffic.sends) == 2 + retries
+    assert [send.headers["authorization"] for send in traffic.sends] == [
+        "Bearer first-fake",
+        *["Bearer last-fake"] * (1 + retries),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True], ids=["plain-text", "status-code-only"])
+async def test_broker_gateway_503_blocks_paid_overflow_even_after_clean_retry(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    structured: bool,
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
+    models = _models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = ["broker", "direct"]
+    message = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
+    gateway = (
+        _reject(503, "503", message=message)
+        if structured
+        else httpx.Response(503, text=message, headers={"Retry-After": "0.001"})
+    )
+    traffic.replies.extend([gateway, _reject(402)])
+
+    with pytest.raises(ProviderError) as failed:
+        await complete(_provider(paths, Config.model_validate({"models": models})), _reply_request())
+
+    assert failed.value.status_code == 402
+    assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai"]
+
+
+@pytest.mark.asyncio
+async def test_middle_policy_denial_after_a_paid_send_stops_the_chain(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = _ordered_models()
+    for model in models.values():
+        model["tags"] = ["allowed"]
+    options = {"ai_policy": {"default": ["allowed"]}}
+    config = Config.model_validate({"models": models, **options})
+    live = config
+    models["direct"]["tags"] = []
+    denied = Config.model_validate({"models": models, **options})
+
+    def reload_on_retry(*_args: object, **_kwargs: object) -> None:
+        nonlocal live
+        live = denied
+
+    monkeypatch.setattr(retry, "_log_retry", reload_on_retry)
+    traffic.replies.extend([_reject(402), _reject(429)])
+    with (
+        detached_requester_context(replace(_budget_context(config, paths, None), config_provider=lambda: live)),
+        pytest.raises(ProviderError),
+    ):
+        await complete(_provider(paths, config), _reply_request())
+
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com"]
+    assert len(traffic.sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_paid_sdk_does_not_follow_redirects_but_ordinary_use_of_the_alias_does(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+) -> None:
+    config = Config.model_validate({"models": _ordered_models()})
+
+    def redirect() -> httpx.Response:
+        return httpx.Response(307, headers={"Location": "/api/v1/chat/completions"})
+
+    traffic.replies.append(redirect())
+    with pytest.raises(ProviderError) as failed:
+        await complete(_provider(paths, config), _reply_request())
+    assert failed.value.status_code == 307
+    assert len(traffic.sends) == 1
+
+    traffic.replies.append(redirect())
+    direct_use = registry.build_model_provider(config, paths, "broker")
+    assert (await complete(direct_use, _REQUEST)).message.content == "Answered"
+    assert [send.url.path for send in traffic.sends] == [
+        "/api/v1/responses",
+        "/api/v1/responses",
+        "/api/v1/chat/completions",
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("nested", [False, True])
 async def test_openrouter_only_requires_verified_exhaustion(
     paths: RuntimePaths,
     traffic: _Traffic,
     verified: bool,
+    nested: bool,
 ) -> None:
     models = _models()
     del models["direct"]
     del models["broker"]["api"]  # Use OpenRouter's default Chat Completions transport.
-    models["default"]["extra_kwargs"]["paid_overflow"] = _BROKER_ONLY
+    models["default"]["extra_kwargs"]["paid_overflow"] = {"openrouter": "broker"}
+    preferences = {"extra_body": {"provider": {"only": ["openai"]}}}
+    models["broker"]["extra_kwargs"] = {"request_params": preferences} if nested else preferences
     for model in models.values():
         model["reasoning"] = {"levels": ["medium", "high"], "default": "medium"}
     config = validate_config_with_runtime({"models": models}, paths)
@@ -288,7 +544,9 @@ async def test_openrouter_only_requires_verified_exhaustion(
     assert traffic.order == ["usage", "openrouter.ai"]
     (send,) = traffic.sends
     assert send.url.path == "/api/v1/chat/completions"
-    assert json.loads(send.content)["reasoning_effort"] == "high"
+    body = json.loads(send.content)
+    assert body["reasoning_effort"] == "high"
+    assert body["provider"] == {"only": ["openai"]}
 
 
 @pytest.mark.asyncio
@@ -307,12 +565,25 @@ async def test_participation_cannot_charge_paid_overflow(paths: RuntimePaths, tr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [429, 402, 503])
+@pytest.mark.parametrize(
+    ("status", "fields"),
+    [
+        (429, {}),
+        (402, {}),
+        (503, {"code": "service_unavailable"}),
+        pytest.param(
+            503,
+            {"error_type": "server_error", "message": "The server is overloaded or not ready yet."},
+            id="503-openai-overload",
+        ),
+    ],
+)
 async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
     paths: RuntimePaths,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    fields: dict[str, str],
 ) -> None:
     monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
     models = _models()
@@ -321,7 +592,7 @@ async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
     config = Config.model_validate({"models": models})
     provider = registry.build_model_provider(config, paths, "default@high", execution_identity=_identity(paths))
     sends = 1 if status == 402 else 2
-    traffic.replies.extend(_reject(status) for _ in range(sends))
+    traffic.replies.extend(_reject(status, **fields) for _ in range(sends))
     request = replace(
         _reply_request(),
         refused_routes={"direct:openai:gpt-5.6-sol:", "broker:openrouter:openai/gpt-5.6-sol:"},
@@ -346,6 +617,9 @@ async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
         (401, {}, None),
         (400, {"code": "insufficient_quota"}, None),
         (503, {"code": "insufficient_quota"}, None),  # Status and classification disagree.
+        (429, {"code": "invalid_api_key"}, 429),
+        (503, {"code": "internal_server_error"}, 503),
+        (503, {"error_type": "server_error", "message": "The server had an error while processing your request."}, 503),
         (503, {"code": "UPSTREAM_TIMEOUT"}, 503),
         (503, {"code": "server_error", "error_type": "vector_store_timeout"}, 503),
         (503, {"message": "Upstream request timed out"}, 503),
@@ -362,7 +636,7 @@ async def test_nonqualifying_openai_http_errors_never_authorize_openrouter(
     monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
     traffic.replies.append(_reject(status, **fields))
     if final_status is not None:
-        traffic.replies.append(_reject(final_status))
+        traffic.replies.append(_reject(final_status, "service_unavailable" if final_status == 503 else None))
 
     with pytest.raises(ProviderError) as failed:
         await complete(_provider(paths), _reply_request())
@@ -388,7 +662,7 @@ async def test_statusless_sse_failure_blocks_openrouter_after_http_rejection(
         if api == "responses"
         else _chat_reply({"data": {"error": {"code": "server_error", "message": "Interrupted"}}})
     )
-    traffic.replies.extend([encoded_response(error_stream), _reject(503)])
+    traffic.replies.extend([encoded_response(error_stream), _reject(503, "service_unavailable")])
     provider = _provider(paths, Config.model_validate({"models": models}))
 
     with pytest.raises(ProviderError) as failed:
@@ -429,7 +703,7 @@ async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, tr
 async def test_run_cap_blocks_unpriced_paid_overflow(
     paths: RuntimePaths,
     traffic: _Traffic,
-    paid: dict[str, str],
+    paid: list[str],
 ) -> None:
     models = _models()
     models["default"]["extra_kwargs"]["paid_overflow"] = paid
@@ -808,7 +1082,7 @@ async def test_direct_opened_stream_blocks_openrouter_after_reconnect(
 ) -> None:
     _reconnect_on_drop(monkeypatch)
     traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
-    traffic.replies.extend([httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(503)])
+    traffic.replies.extend([httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(503, "service_unavailable")])
     request = replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True))
 
     with pytest.raises(ProviderError) as failed:
@@ -816,6 +1090,64 @@ async def test_direct_opened_stream_blocks_openrouter_after_reconnect(
 
     assert failed.value.status_code == 503
     assert traffic.order == ["usage", "api.openai.com", "usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [402, 429])
+async def test_reconnect_reissues_the_current_paid_alias_without_rewinding_or_advancing(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    _reconnect_on_drop(monkeypatch)
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
+    traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
+    traffic.replies.extend([_reject(402), httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(status)])
+    request = replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True))
+
+    with pytest.raises(ProviderError) as failed:
+        await run_loop(spec(provider), list(_REQUEST.messages), request_template=request)
+
+    assert failed.value.status_code == status
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com", "usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reissue", ["output_limit", "optional_tail"])
+async def test_second_paid_alias_corrective_reissue(paths: RuntimePaths, traffic: _Traffic, reissue: str) -> None:
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
+    traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
+
+    async def optional_input(_state: LoopState) -> Message:
+        return Message(role="user", content="Optional tail")
+
+    if reissue == "output_limit":
+        traffic.replies.extend([_reject(402), _output_limit_response()])
+        hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+    else:
+        traffic.replies.extend([_reject(402), _reject(400, "context_length_exceeded")])
+        hooks = LoopHooks(optional_input=optional_input)
+
+    messages = list(_REQUEST.messages)
+    _, record = await run_loop(spec(provider), messages, hooks=hooks)
+
+    assert record.content == "Answered"
+    assert messages[-1].meta.fallback_model == "direct"
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com", "usage", "api.openai.com"]
+    if reissue == "optional_tail":
+        assert b"Optional tail" in traffic.sends[-2].content
+        assert b"Optional tail" not in traffic.sends[-1].content
+
+
+@pytest.mark.asyncio
+async def test_a_missing_paid_cursor_does_not_rewind(paths: RuntimePaths, traffic: _Traffic) -> None:
+    request = replace(_REQUEST, paid_overflow_history=PaidOverflowHistory(paid_alias="absent"))
+
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(_provider(paths), request)
+
+    assert traffic.order == ["usage"]
 
 
 @pytest.mark.asyncio
