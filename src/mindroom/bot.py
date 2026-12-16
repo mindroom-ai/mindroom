@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import nio
 from nio import AuthenticatedToDeviceEvent
+from nio.durable.model import OwnMembership
 
 from mindroom.approval.inbound import handle_tool_approval_response_event
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
@@ -146,7 +147,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.event_journal.approval_signals import EndedApproval
-    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission, RoomMembershipPosition
     from mindroom.event_journal.replies import AppliedTransition
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
@@ -1295,9 +1296,31 @@ class AgentBot:
 
     async def _restore_joined_room(self, room_id: str) -> None:
         """Queue schedule recovery for a validated join and restore the other room consumers."""
-        self.orchestrator.scheduled_tasks.queue_room_recovery(self, {room_id})
+        queue = self.orchestrator.scheduled_tasks.queue_room_recovery
+        if (session := self._ingestion_session) is None:
+            queue(self, {room_id})
+        else:
+            queue(self, {room_id}, wait_for_join=partial(self._admitted_rejoin, session))
         await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
+
+    async def _admitted_rejoin(self, session: DurableSync, room: str, epoch: int) -> RoomMembershipPosition | None:
+        """Wait only for this room's pending local rejoin, without borrowing another room's intent."""
+
+        def current() -> bool:
+            return session is self._ingestion_session and session.client is self.client and not session.closing
+
+        async with self._local_membership_lock:
+            if not current():
+                return None
+            batch = await session.next_batch()
+            join = OwnMembership("leave", "join", epoch, epoch, "local")
+            if batch is not None and any(
+                record.room_id == room and record.membership == join for record in batch.records
+            ):
+                await session.wait_for_membership_idle()
+        position = await self.journal_principal().ingestion_membership_position(room)
+        return position if current() and not session.poisoned else None
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.

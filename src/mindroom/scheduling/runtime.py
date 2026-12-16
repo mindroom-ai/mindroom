@@ -58,7 +58,7 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
     from typing import Literal
 
     from mindroom.bot import AgentBot
@@ -73,6 +73,8 @@ if TYPE_CHECKING:
 __all__ = ["ScheduledTaskRuntime"]
 
 logger = get_logger(__name__)
+
+type _JoinAdmission = Callable[[str, int], Awaitable[RoomMembershipPosition | None]]
 
 
 # How often a runner checks whether its owner runs again.
@@ -145,13 +147,14 @@ class ScheduledTaskRuntime:
         rooms: Collection[str],
         *,
         epoch: int | None = None,
+        wait_for_join: _JoinAdmission | None = None,
     ) -> asyncio.Task[None] | None:
-        """Queue a batch for independently confirmed rooms or an exact reported join."""
+        """Queue recovery for confirmed rooms, an exact reported join, or a validated local rejoin."""
         client = bot.client
         if not rooms or client is None or not self._active_recovery_bot(bot, client):
             return None
         task = bot.create_owned_task(
-            self._recover_rooms(bot, client, sorted(rooms), epoch),
+            self._recover_rooms(bot, client, sorted(rooms), epoch, wait_for_join),
             name=f"schedule_recovery:{bot.agent_name}",
         )
         self._recoveries[task] = bot
@@ -194,37 +197,47 @@ class ScheduledTaskRuntime:
         position = await bot.journal_principal().ingestion_membership_position(room_id)
         return self._current_recovery(bot, client, position, epoch)
 
-    async def _recover_rooms(self, bot: AgentBot, client: nio.AsyncClient, rooms: list[str], epoch: int | None) -> None:
+    async def _recover_rooms(
+        self,
+        bot: AgentBot,
+        client: nio.AsyncClient,
+        rooms: list[str],
+        epoch: int | None,
+        wait_for_join: _JoinAdmission | None,
+    ) -> None:
         with self._tracked(bot):
             async with asyncio.TaskGroup() as candidates:
                 for room_id in rooms:
                     try:
-                        await self._recover_room(bot, client, room_id, epoch, candidates)
+                        await self._recover_room(bot, client, room_id, epoch, candidates, wait_for_join)
                     except Exception:
                         logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)
 
-    async def _recover_room(
+    async def _recover_room(  # noqa: C901 - one authority check and read per room
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room_id: str,
         epoch: int | None,
         candidates: asyncio.TaskGroup,
+        wait_for_join: _JoinAdmission | None,
     ) -> None:
         if not self._active_recovery_bot(bot, client):
             return
         principal = bot.journal_principal()
         position = await principal.ingestion_membership_position(room_id)
-        if not self._current_recovery(bot, client, position, epoch):
-            # A stale journal leave is not a grant to read or convert the room. Request
-            # the observation that can admit a fresh join for a positively kept DM.
-            if (
-                epoch is None
-                and position is not None
-                and position.membership == "leave"
-                and self._active_recovery_bot(bot, client)
-            ):
+        if (
+            epoch is None
+            and position is not None
+            and position.membership == "leave"
+            and self._active_recovery_bot(bot, client)
+        ):
+            if wait_for_join is None:
                 await bot.ensure_kept_sliding_room_subscription(room_id)
+            else:
+                epoch = position.membership_epoch
+                position = await wait_for_join(room_id, epoch)
+        if not self._current_recovery(bot, client, position, epoch):
             return
         epoch = position.membership_epoch if position is not None else epoch
         response = await read_filtered_room_state(

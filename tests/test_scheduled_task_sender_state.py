@@ -791,14 +791,13 @@ async def test_native_one_shot_age_limit(  # noqa: PLR0915 - one shared temporal
     assert [(call.args[0], call.args[6]) for call in send.await_args_list] == [(client, NATIVE_SLOT_ID)] * attempts
 
 
-async def _rejoin_known_encrypted_room(
-    bot: AgentBot,
+def _serve_known_encrypted_rejoin(
     session: DurableSync,
     room_id: str,
     subscribed: asyncio.Event,
     release: asyncio.Event,
 ) -> None:
-    """Run nio's local rejoin against a server holding back the room's first frame."""
+    """Serve nio's local rejoin and hold back the room's first frame."""
     client = session.client
     client.encrypted_rooms.add(room_id)  # nio remembers rooms whose encryption it has already seen.
     own_join = joined_member() | {"state_key": client.user_id, "sender": client.user_id, "event_id": "$own_rejoin"}
@@ -822,23 +821,6 @@ async def _rejoin_known_encrypted_room(
         return frame
 
     session._transport.request = request
-
-    assert await session.change_membership(
-        operation_id=uuid4(),
-        room_id=room_id,
-        previous_membership="leave",
-        previous_epoch=0,
-        current_membership="join",
-    )
-    assert (
-        await _consume_one_ingestion_batch(
-            session,
-            bot.journal_principal(),
-            account_id=client.user_id,
-            after_admission=bot._after_ingestion_admission,
-        )
-        is not None
-    )
 
 
 @pytest.mark.asyncio
@@ -882,7 +864,23 @@ async def _exercise_encrypted_rejoin(bot: AgentBot, session: DurableSync, monkey
     runtime = bot.orchestrator.scheduled_tasks
     try:
         async with asyncio.timeout(4):
-            await _rejoin_known_encrypted_room(bot, session, room_id, attempted, release)
+            _serve_known_encrypted_rejoin(session, room_id, attempted, release)
+            assert await session.change_membership(
+                operation_id=uuid4(),
+                room_id=room_id,
+                previous_membership="leave",
+                previous_epoch=0,
+                current_membership="join",
+            )
+            assert (
+                await _consume_one_ingestion_batch(
+                    session,
+                    bot.journal_principal(),
+                    account_id=client.user_id,
+                    after_admission=bot._after_ingestion_admission,
+                )
+                is not None
+            )
             assert client.rooms[room_id].encrypted
             assert await session.wait_for_room_ready(room_id)  # Not the receive baseline.
             source = asyncio.create_task(bot.sync_forever())
@@ -909,6 +907,73 @@ async def _exercise_encrypted_rejoin(bot: AgentBot, session: DurableSync, monkey
                 await asyncio.gather(source, return_exceptions=True)
     finally:
         await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_validated_encrypted_rejoin_recovers_after_local_membership_admission(
+    native_bot: AgentBot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The validated lifecycle callback can run before its local join has reached the journal."""
+    bot = native_bot
+    bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    room_id = "!encrypted-rejoin:localhost"
+    bot.rooms = [room_id]
+    store = tmp_path / "validated-rejoin"
+    left = await _leave_before_restart(bot, store, room_id, "capture-first", [], previously_joined=(room_id,))
+    subscribed, release, observed, waiting = (asyncio.Event() for _ in range(4))
+    principal = bot.journal_principal()
+    runtime = bot.orchestrator.scheduled_tasks
+    enqueue = runtime.queue_room_recovery
+    batches: list[asyncio.Task[None]] = []
+
+    def capture_batch(*args: Any, **kwargs: Any) -> asyncio.Task[None]:  # noqa: ANN401
+        batch = enqueue(*args, **kwargs)
+        assert batch is not None
+        batches.append(batch)
+        return batch
+
+    queue, start = Mock(side_effect=capture_batch), Mock(wraps=runtime._start_runner)
+    monkeypatch.setattr(runtime, "queue_room_recovery", queue)
+    monkeypatch.setattr(runtime, "_start_runner", start)
+    read = AsyncMock(wraps=scheduling_runtime.read_filtered_room_state)
+    monkeypatch.setattr(scheduling_runtime, "read_filtered_room_state", read)
+    monkeypatch.setattr(bot, "_publish_server_state", AsyncMock())
+    monkeypatch.setattr(bot, "_run_sync_response_side_effects", AsyncMock(side_effect=lambda **_: observed.set()))
+
+    async with owned_schedule_source(bot, store) as session, asyncio.timeout(5):
+        _serve_native_slot(session.client, room_id, datetime.now(UTC) + timedelta(hours=1))
+        _serve_known_encrypted_rejoin(session, room_id, subscribed, release)
+        assert await AgentBot.change_local_membership(bot, room_id, "join")
+        assert session.client.rooms[room_id].encrypted  # Local command succeeded via SDK room readiness.
+        assert await principal.ingestion_membership_position(room_id) == left
+        wait_for_idle = session.wait_for_membership_idle
+
+        async def observe_barrier() -> None:
+            waiting.set()
+            await wait_for_idle()
+
+        monkeypatch.setattr(session, "wait_for_membership_idle", observe_barrier)
+        await bot._restore_joined_room(room_id)
+        (batch,) = batches
+        batch.add_done_callback(lambda _task: waiting.set())  # Red finishes without joining the barrier.
+        await waiting.wait()
+        read.assert_not_awaited()
+        start.assert_not_called()
+        async with running_schedule_sync(bot):
+            await subscribed.wait()
+            release.set()
+            await observed.wait()
+            await batch
+            assert await principal.ingestion_membership_position(room_id) == RoomMembershipPosition(
+                "join",
+                left.membership_epoch,
+            )
+            assert set(runtime._runners) == {NATIVE_SLOT_ID}
+            queue.assert_called_once()  # The matching frame did not synthesize a reported join.
+            start.assert_called_once()
+            read.assert_awaited_once()
 
 
 def _serve_native_slot(
