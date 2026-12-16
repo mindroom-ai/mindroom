@@ -117,12 +117,15 @@ Each agent, room, and requester may make 12 calls per 30 seconds, and each attac
 ## Reading messages
 
 `read` returns `messages` with one visible `body` per row, plus the sender, timestamps, `event_id` (the original), and `latest_event_id` (the visible revision).
-Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, `reply_to_event_id` for direct replies, and `attachment_ids`, `filename`, and `has_tool_trace` when present.
-`hook_source` marks trusted automated output, and `original_sender`, when present, identifies the requester for hook output or the author of a relayed message.
+Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, and `attachment_ids`, `filename`, and `has_tool_trace` when present.
+`reply_to_event_id` identifies a direct reply only when the relation survives in the visible message; some edits do not retain it.
+`sender` is the Matrix account that sent the event, while `original_sender` can name the requester behind a trusted send (including an ordinary agent send) or an automation owner without implying they wrote the text.
+`automation_origin` identifies the kind of trusted automation, such as a schedule or trigger, even when relayed; `hook_source` identifies the hook when present.
 Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
 Consumers of earlier results should use the row fields instead of raw `content` or the separate `edit_options` list; neither is returned.
 For diagnostics, if [`matrix_api_read`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api) is separately available and authorized to read the event, request `matrix_api_read(action="get_event", event_id=latest_event_id, room_id=source_room_id)`, where the source is the row's `room_id` or the result's `room_id` for local rows.
 For an edit, look in the raw event's `content["m.new_content"]` when that content is available; not every encrypted event can be decrypted.
+Native Matrix media URLs and info require that separately authorized raw event read; `attachment_ids` lists existing MindRoom attachment IDs, not IDs derived from native media.
 
 ## Attachments
 

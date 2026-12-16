@@ -19,7 +19,11 @@ from mindroom.custom_tools.attachments import (
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
 from mindroom.custom_tools.room_read_history import read_room_history_window
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, hook_source_from_content
+from mindroom.dispatch_source import (
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    automation_origin_from_content,
+    hook_source_from_content,
+)
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
@@ -89,6 +93,8 @@ def _message_payload(
     if message.sender in trusted_sender_ids:
         if isinstance(original_sender := content.get(ORIGINAL_SENDER_KEY), str) and original_sender:
             payload["original_sender"] = original_sender
+        if (automation_origin := automation_origin_from_content(content)) is not None:
+            payload["automation_origin"] = automation_origin
         if (hook_source := hook_source_from_content(content)) is not None:
             payload["hook_source"] = hook_source
     if room_id is not None:

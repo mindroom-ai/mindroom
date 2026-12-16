@@ -23,6 +23,7 @@ from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     ATTACHMENT_IDS_KEY,
+    AUTOMATION_ORIGIN_KEY,
     FORK_CONTENT_KEY,
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
@@ -36,7 +37,12 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
-from mindroom.dispatch_source import HOOK_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    HOOK_SOURCE_KIND,
+    SCHEDULED_SOURCE_KIND,
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+)
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
@@ -1999,8 +2005,22 @@ async def test_matrix_message_read_room_folds_a_text_edit_onto_the_picture_it_co
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_room_preserves_only_trusted_relay_and_hook_attribution() -> None:
-    """Room reads distinguish hook output from relayed user text and ignore forged attribution."""
+@pytest.mark.parametrize(
+    ("origin_content", "automation_origin"),
+    [
+        ({SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND}, None),
+        ({SOURCE_KIND_KEY: SCHEDULED_SOURCE_KIND}, SCHEDULED_SOURCE_KIND),
+        (
+            {SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND, AUTOMATION_ORIGIN_KEY: EXTERNAL_TRIGGER_SOURCE_KIND},
+            EXTERNAL_TRIGGER_SOURCE_KIND,
+        ),
+    ],
+)
+async def test_matrix_message_read_room_preserves_only_trusted_attribution(
+    origin_content: dict[str, str],
+    automation_origin: str | None,
+) -> None:
+    """Room reads distinguish automation from ordinary relays and ignore forged attribution."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
     user_text = "🔧 `shell` [1]\n\nExample marker syntax."
@@ -2030,7 +2050,7 @@ async def test_matrix_message_read_room_preserves_only_trusted_relay_and_hook_at
                         "body": "Answer\n\n⏳ Preparing isolated worker...",
                         STREAM_VISIBLE_BODY_KEY: "Answer",
                         ORIGINAL_SENDER_KEY: "@sender:localhost",
-                        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                        **origin_content,
                     },
                 },
                 {
@@ -2070,13 +2090,15 @@ async def test_matrix_message_read_room_preserves_only_trusted_relay_and_hook_at
         ("$agent", "Answer"),
         ("$hook", "Build complete"),
     ]
-    user, relay, hook_row = payload["messages"]
+    user, agent, hook_row = payload["messages"]
     assert "original_sender" not in user
     assert "hook_source" not in user
-    assert relay["sender"] == ctx.client.user_id
-    assert relay["original_sender"] == "@sender:localhost"
-    assert "hook_source" not in relay
-    assert "can_edit" not in relay
+    assert "automation_origin" not in user
+    assert agent["sender"] == ctx.client.user_id
+    assert agent["original_sender"] == "@sender:localhost"
+    assert "hook_source" not in agent
+    assert "can_edit" not in agent
+    assert agent.get("automation_origin") == automation_origin
     assert hook_row["original_sender"] == "@sender:localhost"
     assert hook_row["hook_source"] == "build:progress"
     mock_trusted_sender_ids.assert_called_once_with(ctx.config, ctx.runtime_paths)
