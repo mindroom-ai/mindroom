@@ -874,9 +874,7 @@ class DeliveryGateway:
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Return the target and result one delivered outbox row made visible."""
-        if claimed.event_type == content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE or (
-            claimed.edits_event_id is None and not claimed.has_interactive_prompt
-        ):
+        if claimed.edits_event_id is None and not claimed.has_interactive_prompt:
             return ()
         projections: list[ProjectedEvent] = []
         if claimed.edits_event_id is not None:
@@ -940,6 +938,7 @@ class DeliveryGateway:
             self._recovery_worker(),
             event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
+            observe_delivered=None,
         )
 
     async def _delivered_under_a_previous_device(self, claimed: MatrixDelivery) -> str | None:
@@ -2346,7 +2345,7 @@ class DeliveryGateway:
                 tool_trace=answer.trace,
                 extra_content=extra_content,
             )
-        if handle.reply.redaction_pending:
+        if silent and handle.reply.redaction_pending:
             try:
                 await self.settle_reply_debt(handle.reply_id)
             except Exception:
