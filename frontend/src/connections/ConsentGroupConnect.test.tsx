@@ -136,8 +136,13 @@ it("discards a late check after cancel and keeps the next check explicit", async
       }),
   );
   renderGroup();
-  fireEvent.click(check());
-  expect(check()).toBeDisabled();
+  const trigger = check();
+  trigger.focus();
+  fireEvent.click(trigger);
+  expect(trigger).toBeEnabled();
+  expect(trigger).toHaveFocus();
+  expect(trigger).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(trigger);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await act(async () => respond(json(valid)));
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -154,12 +159,18 @@ it("closing review discards its result without starting or keeping the previous 
       json({ detail: "Connect each service individually." }, 409),
     );
   renderGroup();
-  fireEvent.click(check());
+  const trigger = check();
+  trigger.focus();
+  fireEvent.click(trigger);
   const dialog = within(await screen.findByRole("dialog"));
   expect(
     dialog.getByText(/Sign in to Drive and Docs for Personal assistant/),
   ).toBeVisible();
+  expect(trigger).toBeEnabled();
+  expect(trigger).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(trigger);
   fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(trigger).toHaveFocus());
   expect(open).not.toHaveBeenCalled();
   expect(fetchMock).toHaveBeenCalledTimes(1);
   fireEvent.click(check());

@@ -204,15 +204,18 @@ function ConsentGroupRow({
   };
 
   const label = `Check ${group.display_name} sign-in options`;
+  const checkingOrReviewing = pending === "checking" || review !== null;
   return (
     <div className="border-t border-border/60 bg-primary/5 px-4 py-3">
       <div className="flex flex-wrap items-center gap-2">
+        {/* Guard activation without blurring the opener the review dialog captures. */}
         <Button
           size="sm"
-          className="h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
+          className="h-auto min-h-11 max-w-full whitespace-normal aria-disabled:opacity-50 @2xl:min-h-9"
           aria-label={`${label} for ${agentLabel}`}
-          disabled={pending !== null || review !== null || stale}
-          onClick={prepare}
+          disabled={pending === "connecting" || stale}
+          aria-disabled={checkingOrReviewing}
+          onClick={() => !checkingOrReviewing && prepare()}
         >
           <GroupLogo groupKey={group.key} />
           {pending === "checking"
