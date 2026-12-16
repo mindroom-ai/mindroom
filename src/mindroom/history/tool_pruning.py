@@ -44,7 +44,8 @@ _TOOL_OUTPUT_PRUNE_MIN_BYTES = 2_048
 _SAVED_OUTPUT_KEY = "mindroom_tool_output"
 _PROTECTED_TOOL_NAMES = frozenset({"tool_search", "read_tool_output"})
 _PLACEHOLDER = "[Earlier tool output omitted from replay ("
-_SHELL_RESULT_HEADER = r"(?:\[worker: [^\n]*\]\n)?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
+_WORKER_RESULT_HEADER = r"\[worker: [^\n]*\]\n"
+_SHELL_RESULT_HEADER = rf"(?:{_WORKER_RESULT_HEADER})?(?:(?:Exit code -?[0-9]+|Stopped after [0-9.e+-]+s\.)\n)?"
 # LEGACY_COMPAT: Plain-text shell spill receipts (introduced in v2026.11.716).
 # Legacy format: a generated spill name in the leading shell receipt line, after optional worker/status headers.
 # Last legacy release: v2026.11.734; unified spills use the canonical saved_to_file envelope instead.
@@ -133,6 +134,8 @@ def is_live_inline_tool_output(message: Message) -> bool:
     text = _prunable_text(message, min_bytes=0)
     if text is None:
         return False
+    if message.tool_name == "run_shell_command":
+        text = re.sub(rf"^{_WORKER_RESULT_HEADER}", "", text, count=1)
     receipt = _parse_output(text, allow_literal=True)
     # The CLI prints the call receipt itself, not just the protected tool's outcome.
     match receipt:
