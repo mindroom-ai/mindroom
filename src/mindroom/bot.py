@@ -1290,8 +1290,8 @@ class AgentBot:
         await self.steward_duties.room_joined(room_id)
 
     async def _restore_joined_room(self, room_id: str) -> None:
-        """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
-        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
+        """Restore a room after the lifecycle has validated its desired membership."""
+        await self.orchestrator.scheduled_tasks.restore_room(self, room_id, validated_join=True)
         await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
 

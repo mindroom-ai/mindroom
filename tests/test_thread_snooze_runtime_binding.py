@@ -928,7 +928,7 @@ async def test_joining_a_room_restores_its_schedules_and_snoozes() -> None:
 
     await AgentBot._restore_joined_room(bot, ROOM)
 
-    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM)
+    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM, validated_join=True)
     bot.orchestrator.thread_snooze.restore_room.assert_awaited_once_with(bot, ROOM)
 
 

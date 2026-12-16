@@ -38,7 +38,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
-from tests.scheduling_helpers import SharedScheduleRoom, scheduled_task_runtime, scheduling_bot
+from tests.scheduling_helpers import NATIVE_SLOT_ID, SharedScheduleRoom, scheduled_task_runtime, scheduling_bot
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
@@ -200,6 +200,69 @@ async def test_joined_is_not_positive_retention(fleet: _ScheduleRoom) -> None:
         bot.is_room_retained.return_value = False
     await runtime.restore_room(fleet.bots["steward"], _ROOM)
     assert (await fleet.read()).task_id == _OLD
+    assert schedule_address(_SLOT) not in fleet.room.events
+
+
+@pytest.mark.parametrize("probe", ["history", "room", "candidate"])
+@pytest.mark.parametrize("error", [OSError, TimeoutError])
+@pytest.mark.asyncio
+async def test_native_restore_does_not_depend_on_legacy_retention(
+    fleet: _ScheduleRoom,
+    probe: str,
+    error: type[OSError],
+) -> None:
+    """Historic sources need no probe; a transport failure in either live probe only affects migration."""
+    fleet.seed(router_owned=True, message="@general check the nursery")
+    source = fleet.room.task(_OLD)["content"]
+    steward, general = fleet.bots["steward"], fleet.bots["general"]
+    fleet.room._put(
+        *schedule_address(NATIVE_SLOT_ID),
+        source | {"task_id": NATIVE_SLOT_ID, "owner": steward.client.user_id},
+        steward.client.user_id,
+    )
+    if probe == "history":
+        source["status"] = "completed"
+    (general if probe == "candidate" else steward).is_room_retained.side_effect = error
+    runtime = fleet.boot()
+    assert await runtime.restore_room(steward, _ROOM) == 1
+    assert set(runtime._runners) == {NATIVE_SLOT_ID}
+    assert schedule_address(_SLOT) not in fleet.room.events
+    if probe == "history":
+        steward.is_room_retained.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unadmitted_restore_never_starts_source_from_stale_snapshot(fleet: _ScheduleRoom) -> None:
+    """Even without admission to write, a locked current-state read must notice a settled successor."""
+    fleet.seed()
+    owner = fleet.bots["general"]
+    owner.is_room_retained.return_value = False
+    snapshot = await owner.client.room_get_state(_ROOM)
+    content = fleet.room.task(_OLD)["content"]
+    fleet.room._put(
+        *schedule_address(_SLOT),
+        content | {"task_id": _SLOT, "legacy_id": _OLD, "status": "completed"},
+        owner.client.user_id,
+    )
+    owner.client.room_get_state.side_effect = None
+    owner.client.room_get_state.return_value = snapshot
+    runtime = fleet.boot()
+    assert await runtime.restore_room(owner, _ROOM) == 0
+    assert not runtime._runners
+
+
+@pytest.mark.asyncio
+async def test_due_router_once_waits_for_unavailable_prior_heir(fleet: _ScheduleRoom) -> None:
+    """A due one-shot could already have sent in the first heir's transaction namespace."""
+    fleet.seed(
+        router_owned=True,
+        message="@alpha then @general",
+        execute_at=datetime.now(UTC) - timedelta(seconds=1),
+        thread_id=None,
+    )
+    runtime = fleet.boot()
+    assert await runtime.restore_room(fleet.bots["general"], _ROOM) == 0
+    assert not runtime._runners
     assert schedule_address(_SLOT) not in fleet.room.events
 
 
@@ -383,12 +446,23 @@ async def test_slot_only_restart_keeps_one_time_trigger_and_approval_identity(
     assert fleet.room.task(_SLOT)["content"]["status"] == ("cancelled" if cancel else "completed")
 
 
+@pytest.mark.parametrize("router_owned", [False, True])
 @pytest.mark.asyncio
-async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device(fleet: _ScheduleRoom) -> None:
-    """A cold native runner replays the already prepared payload and transaction."""
-    workflow = fleet.seed(schedule_type="cron", execute_at=None, cron_schedule=CronSchedule())
+async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device(
+    fleet: _ScheduleRoom,
+    router_owned: bool,
+) -> None:
+    """Replay a real prepared transaction even when a router task's prior executor is initially down."""
+    workflow = fleet.seed(
+        router_owned=router_owned,
+        schedule_type="cron",
+        execute_at=None,
+        cron_schedule=CronSchedule(),
+        message="@alpha then @general, drain the plant trays",
+    )
     assert workflow.cron_timezone is None
-    owner = fleet.bots["general"]
+    other = fleet.bots["general"]
+    owner = fleet.bots["alpha"] if router_owned else other
     client = owner.client
     client.device_id = "NURSERY_TEST"
     seeded_at = datetime.now(UTC) - timedelta(minutes=2)
@@ -408,8 +482,14 @@ async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device
     before = occurrence.path.read_bytes()
     owner.first_sync_complete = False
     runtime = fleet.boot()
-    await runtime.restore_room(owner, _ROOM)
+    if router_owned:
+        assert await runtime.restore_room(other, _ROOM) == 0
+        assert not runtime._runners
+        assert (await fleet.read()).task_id == _OLD
+        owner.running = True
+    assert await runtime.restore_room(owner, _ROOM) == 1
     await runtime.stop()
+    assert (await fleet.read()).owner_id == client.user_id
     assert occurrence.path.read_bytes() == before
     del fleet.room.events[schedule_address(_OLD)]
     owner.first_sync_complete = True
@@ -428,3 +508,5 @@ async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device
     assert client.room_send.await_args.kwargs["content"] == frozen
     assert client.room_send.await_args.kwargs["tx_id"] == occurrence.transaction_id
     assert list(occurrence.path.parent.glob("*.json")) == [occurrence.path]
+    if router_owned:
+        other.client.room_send.assert_not_awaited()

@@ -363,7 +363,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
     )
     runtime, bot = _restoring_agent(client, tmp_path)
     content = {"workflow": workflow.model_dump_json(), "status": "pending", "owner": client.user_id}
-    serve_full_room_state(
+    serve_room_schedule_state(
         client,
         "!test:server",
         [
@@ -386,7 +386,8 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
         ("general", _NEW_TASK_ID, workflow),
     ]
     execute.assert_not_called()
-    client._send.assert_not_awaited()
+    client.room_put_state.assert_not_awaited()
+    client.room_send.assert_not_awaited()
     client.room_messages.assert_not_awaited()
 
 

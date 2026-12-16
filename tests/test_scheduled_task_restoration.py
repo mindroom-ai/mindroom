@@ -92,7 +92,7 @@ async def test_configured_join_restores_schedules_for_every_bot(tmp_path: Path, 
             await bot._room_lifecycle.join_configured_rooms()
 
         mock_join.assert_awaited_once_with(bot.client, "lobby")
-        restore_room.assert_awaited_once_with(bot, "lobby")
+        restore_room.assert_awaited_once_with(bot, "lobby", validated_join=True)
         assert mock_welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
 
 
@@ -119,7 +119,7 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
         assert leftovers == {"!unlisted:localhost"}
         joined_rooms.assert_awaited_once()
         mock_join.assert_not_awaited()
-        restore_room.assert_awaited_once_with(bot, "lobby")
+        restore_room.assert_awaited_once_with(bot, "lobby", validated_join=True)
         mock_welcome.assert_awaited_once_with("lobby")
 
 
@@ -141,6 +141,57 @@ def _serve_retained_legacy(client: nio.AsyncClient, room_id: str, *, refuse: boo
 
     client.room_put_state = AsyncMock(side_effect=put)
     return room
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("canonical", [True, False])
+async def test_listed_join_upgrades_only_after_canonical_validation(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    canonical: bool,
+) -> None:
+    """Only the validated lifecycle callback may upgrade while the listed join still holds its lock."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    parent, child = "!parent:localhost", "!listed:localhost"
+    client.rooms[parent] = nio.MatrixRoom(parent, client.user_id)
+    client.rooms[parent].children.add(child)
+    store = _serve_retained_legacy(client, child)
+    del store.events[schedule_address(NATIVE_SLOT_ID)]
+    client.room_get_state = store.client(client.user_id).room_get_state
+    monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", AsyncMock(return_value=RoomJoinOutcome.JOINED))
+    leave = AsyncMock(return_value=True)
+    monkeypatch.setattr("mindroom.matrix.client_room_admin.leave_room", leave)
+    read = client.room_get_state_event
+    runtime = bot.orchestrator.scheduled_tasks
+    converted = migrated_slot_id(child, "older")
+
+    async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
+        if event_type != "m.space.parent":
+            return await read(room_id, event_type, state_key)
+        assert (room_id, state_key) == (child, parent)
+        assert not await bot.is_room_retained(child)
+        principal = bot.journal_principal()
+        await admit_room_membership(principal, child, "join")
+        position = await principal.ingestion_membership_position(child)
+        assert position is not None
+        runtime.queue_room_recovery(bot, {child}, epoch=position.membership_epoch)
+        assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+        assert not runtime._runners
+        assert schedule_address(converted) not in store.events
+        return nio.RoomGetStateEventResponse({"canonical": canonical, "via": ["localhost"]}, event_type, parent, child)
+
+    client.room_get_state_event = AsyncMock(side_effect=get_state_event)
+    await bot._room_lifecycle._join_listed_room(parent, child)
+    if canonical:
+        assert set(runtime._runners) == {converted}
+        assert store.task("older")["content"] == {}
+        leave.assert_not_awaited()
+    else:
+        assert not runtime._runners
+        assert store.task("older")["content"]["status"] == "pending"
+        leave.assert_awaited_once_with(client, child)
 
 
 @pytest.mark.asyncio

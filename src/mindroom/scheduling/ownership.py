@@ -12,11 +12,11 @@ import nio
 from mindroom.scheduling.executor import scheduled_trigger_message_type
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from mindroom.scheduling.tasks import ScheduledWorkflow
 
-__all__ = ["legacy_router_task_owner", "room_from_state"]
+__all__ = ["legacy_router_task_candidates", "room_from_state"]
 
 
 def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, object]]) -> nio.MatrixRoom:
@@ -34,23 +34,20 @@ def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, o
     return room
 
 
-def legacy_router_task_owner(
+def legacy_router_task_candidates(
     room: nio.MatrixRoom,
     workflow: ScheduledWorkflow,
     *,
     agent_ids: Sequence[str],
-) -> str | None:
-    """Return the agent or team that runs a stored task the router owned, None where none can.
+) -> Iterator[str]:
+    """Yield the agents and teams that may run a stored task the router owned.
 
     ``agent_ids`` names the candidates in order of preference: those the task's message mentions, then every agent
     and team by Matrix ID. The candidates never include the router.
     The first one that is joined and may post the task's trigger wins, read from the room's full state, never from
     which bots run, so every bot that restores the room agrees.
     """
-    return next(
-        (agent_id for agent_id in agent_ids if _may_send_trigger(room, agent_id, workflow)),
-        None,
-    )
+    return (agent_id for agent_id in agent_ids if _may_send_trigger(room, agent_id, workflow))
 
 
 def _may_send_trigger(room: nio.MatrixRoom, user_id: str, workflow: ScheduledWorkflow) -> bool:

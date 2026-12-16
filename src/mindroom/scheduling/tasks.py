@@ -962,19 +962,20 @@ async def upgrade_scheduled_task(
     *,
     owner_id: str | None,
     writer: nio.AsyncClient | None,
-    admitted: Callable[[], Awaitable[bool]],
+    admitted: Callable[[], Awaitable[bool]] | None,
 ) -> ScheduledTaskRecord | None:
-    """Converge one source with the caller's address lock and writer loan; return authoritative state."""
+    """Resolve a source under the address lock. Only admitted restores may publish or retire it."""
     room_id, legacy_id = task.room_id, task.task_id
     slot_id = migrated_slot_id(room_id, legacy_id)
     try:
         source = await _read_scheduled_task_state(client, room_id, legacy_id, paths)
         event = await _read_task_event(client, room_id, slot_id)
-        if not await admitted():
+        if admitted is not None and not await admitted():
             return None
         if (
             event is None
             and writer is not None
+            and admitted is not None
             and source is not None
             and source.record == task
             and owner_id
@@ -997,10 +998,11 @@ async def upgrade_scheduled_task(
                 return None
         slot = _decode_task_event(room_id, event, persisted_bot_user_ids(paths))
         if slot is None or slot.record is None or slot.record.legacy_id != legacy_id:
-            return task if source is not None and source.record == task else None
+            return source.record if source is not None and (admitted is None or source.record == task) else None
         try:
             if (
                 writer is not None
+                and admitted is not None
                 and source is not None
                 and _stored_task_status(source.content) == "pending"
                 and source == await _read_scheduled_task_state(client, room_id, legacy_id, paths)
