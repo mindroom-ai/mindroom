@@ -20,6 +20,7 @@ from mindroom.bot import AgentBot
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission, RoomMembershipPosition
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, _validate_ingestion_batch
+from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
@@ -937,7 +938,7 @@ async def test_validated_encrypted_rejoin_recovers_after_local_membership_admiss
     queue, start = Mock(side_effect=capture_batch), Mock(wraps=runtime._start_runner)
     monkeypatch.setattr(runtime, "queue_room_recovery", queue)
     monkeypatch.setattr(runtime, "_start_runner", start)
-    read = AsyncMock(wraps=scheduling_runtime.read_filtered_room_state)
+    read = AsyncMock(wraps=read_filtered_room_state)
     monkeypatch.setattr(scheduling_runtime, "read_filtered_room_state", read)
     monkeypatch.setattr(bot, "_publish_server_state", AsyncMock())
     monkeypatch.setattr(bot, "_run_sync_response_side_effects", AsyncMock(side_effect=lambda **_: observed.set()))
