@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.displays import macos_display_bounds
+from mindroom.desktop.macos_event_source import create_synthetic_event_source
+from mindroom.desktop.macos_keycodes import resolve_macos_keycode
 from mindroom.desktop.os_safety import DesktopGUIError, tag_macos_synthetic_event
 
 if TYPE_CHECKING:
@@ -29,34 +31,6 @@ _ALT_DEVICE_MASK = 0x00000020
 _CTRL_DEVICE_MASK = 0x00000001
 _SHIFT_DEVICE_MASK = 0x00000002
 _MODIFIER_KEYCODES = {"cmd": 55, "command": 55, "shift": 56, "alt": 58, "option": 58, "ctrl": 59, "control": 59}
-
-_MACOS_KEYCODES: dict[str, int] = {
-    "a": 0,
-    "s": 1,
-    "f": 3,
-    "z": 6,
-    "x": 7,
-    "c": 8,
-    "v": 9,
-    "return": 36,
-    "enter": 36,
-    "l": 37,
-    "k": 40,
-    "tab": 48,
-    "space": 49,
-    "backspace": 51,
-    "escape": 53,
-    "esc": 53,
-    "home": 115,
-    "pageup": 116,
-    "delete": 117,
-    "end": 119,
-    "pagedown": 121,
-    "left": 123,
-    "right": 124,
-    "down": 125,
-    "up": 126,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +56,8 @@ def _button_spec(api: Any, button: str) -> tuple[int, int, int, int]:  # noqa: A
 
 
 def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int) -> object:  # noqa: ANN401
-    event = api.CGEventCreateMouseEvent(None, kind, point, button)
+    source = create_synthetic_event_source(api)
+    event = api.CGEventCreateMouseEvent(source, kind, point, button)
     if event is None:
         msg = "macOS could not create a pointer event; the action outcome may be unknown."
         raise RuntimeError(msg)
@@ -92,8 +67,9 @@ def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int
 def _create_scroll_event(api: Any, point: tuple[int, int], *, clicks: int, horizontal: bool) -> Any:  # noqa: ANN401
     # Callers pass +clicks for up/right and -clicks for down/left.
     # Quartz uses +up/-down on wheel1 and +left/-right on wheel2.
+    source = create_synthetic_event_source(api)
     event = api.CGEventCreateScrollWheelEvent(
-        None,
+        source,
         api.kCGScrollEventUnitLine,
         2,
         0 if horizontal else clicks,
@@ -245,8 +221,10 @@ def _key_chord_events(
     modifiers: Sequence[str],
     unicode_chunk: str | None = None,
 ) -> list[tuple[object, object]]:
+    source = create_synthetic_event_source(api)
+
     def make_event(code: int, down: bool, flags: int, *, modifier: bool = False) -> object:
-        event = api.CGEventCreateKeyboardEvent(None, code, down)
+        event = api.CGEventCreateKeyboardEvent(source, code, down)
         if event is None:
             msg = "macOS could not create a keyboard event."
             raise RuntimeError(msg)
@@ -321,8 +299,12 @@ def _post_pid_key(
 
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Post one normalized chord to the foreground HID tap, pairing every delivered down with an up."""
+    keycode = resolve_macos_keycode(keys[-1]) if keys else None
+    if keycode is None:
+        msg = f"Unsupported macOS key chord: {list(keys)!r}."
+        raise ValueError(msg)
     api = _quartz()
-    pairs = _key_chord_events(api, _MACOS_KEYCODES[keys[-1]], keys[:-1])
+    pairs = _key_chord_events(api, keycode, keys[:-1])
     _deliver_key_chord(pairs, partial(api.CGEventPost, api.kCGHIDEventTap), before_deliver=before_deliver)
 
 
@@ -586,12 +568,13 @@ def keypress_background(
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
-    if not keys or keys[-1] not in _MACOS_KEYCODES:
+    keycode = resolve_macos_keycode(keys[-1]) if keys else None
+    if keycode is None:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
         raise ValueError(msg)
     _post_pid_key(
         pid,
-        _MACOS_KEYCODES[keys[-1]],
+        keycode,
         window_id=window_id,
         modifiers=keys[:-1],
         focus_window=True,

@@ -29,7 +29,10 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
-from mindroom.desktop.os_safety import UserInterruptedError
+from mindroom.desktop.macos_event_source import PhysicalInputConflict
+from mindroom.desktop.macos_period_guard import PeriodSubstitutionGuard
+from mindroom.desktop.macos_secure_input import SecureInputState
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, DesktopGUIError, UserInterruptedError
 from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
     BackgroundClickEffectUnverifiedError,
@@ -50,9 +53,31 @@ if TYPE_CHECKING:
 
 @pytest.fixture(autouse=True)
 def _default_to_fake_pointer_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Default to a fake pointer backend and an unlocked session for simulated macOS tests."""
+    """Default to a fake pointer backend and isolated macOS OS guards for simulated tests."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.provider.secure_input_state", lambda: SecureInputState(enabled=False))
+    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", lambda *, state=None: state and None)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_period_guard._read_macos_period_substitution",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_period_guard._write_macos_period_substitution",
+        lambda _enabled: None,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_period_guard._read_macos_restore_marker",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_period_guard._write_macos_restore_marker",
+        lambda _marker: None,
+    )
 
 
 class FakeImage:
@@ -435,6 +460,7 @@ def _provider() -> tuple[LocalDesktopProvider, FakeLocalInput, FakeAccessibility
     provider._jpeg_quality = 80
     provider._accessibility = accessibility
     provider._display_geometry = lambda: (DisplayGeometry("primary", DesktopRect(0, 0, 1512, 982), 1512, 982),)
+    provider._period_substitution_guard = PeriodSubstitutionGuard()
     return provider, local_input, accessibility
 
 
@@ -2386,3 +2412,173 @@ def test_primary_paste_guards_clipboard_and_target_before_hid_cmd_v(monkeypatch:
     )
     send(lambda: calls.append("clipboard"))
     assert calls == ["target", "clipboard", ("command", "v")]
+
+
+def test_macos_type_text_guards_period_substitution_for_spaces_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Space-containing macOS typing disables and restores period substitution; non-space typing skips it."""
+    events: list[str] = []
+    pref_state: dict[str, bool | None] = {"enabled": True}
+    marker_state: dict[str, str | None] = {"marker": None}
+
+    def read_enabled() -> bool | None:
+        return pref_state["enabled"]
+
+    def write_enabled(val: bool | None) -> None:
+        pref_state["enabled"] = val
+        events.append(f"pref:{val}")
+
+    def write_marker(val: str | None) -> None:
+        marker_state["marker"] = val
+        events.append(f"marker:{val}")
+
+    guard = PeriodSubstitutionGuard(
+        read_enabled=read_enabled,
+        write_enabled=write_enabled,
+        read_restore_marker=lambda: marker_state["marker"],
+        write_restore_marker=write_marker,
+    )
+    accessibility = FakeAccessibilityBackend()
+    accessibility.process_id = None
+    accessibility.window_id = None
+    provider = LocalDesktopProvider(
+        allowed_app_ids=frozenset({PRIMARY_SCREEN_APP_ID}),
+        accessibility_backend=accessibility,
+        period_substitution_guard=guard,
+    )
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._type_macos_unicode",
+        lambda text, *, before_chunk: (before_chunk(), events.append(f"type:{text}")),
+    )
+
+    provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="nospace")
+    assert events == ["type:nospace"]
+
+    events.clear()
+    provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="two  spaces")
+    assert events == ["marker:true", "pref:False", "type:two  spaces", "pref:True", "marker:None"]
+
+    guard.acquire()
+    assert pref_state["enabled"] is False
+    provider.close()
+    assert pref_state["enabled"] is True
+    assert marker_state["marker"] is None
+
+
+def test_macos_secure_input_blocks_foreground_and_matching_background_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Secure Event Input blocks foreground typing and matching background PID, but allows unrelated background PIDs."""
+    from mindroom.desktop.macos_secure_input import ensure_not_secure_input as real_ensure  # noqa: PLC0415
+
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", real_ensure)
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.secure_input_state",
+        lambda: SecureInputState(enabled=True, owner_pid=42),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_secure_input.secure_input_state",
+        lambda: SecureInputState(enabled=True, owner_pid=42),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
+    )
+    typed: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.type_text_background",
+        lambda pid, _wid, text, *, before_chunk, before_focus: (
+            before_focus(),
+            before_chunk(),
+            typed.append((pid, text)),
+        ),
+    )
+
+    # Matching background PID (42) is blocked before typing.
+    accessibility.process_id = 42
+    with pytest.raises(DesktopGUIError, match=r"Secure Event Input.*PID 42"):
+        provider.type_text(destination=_DESTINATION, text="secret")
+    assert typed == []
+
+    # Unrelated background PID (99) is allowed to continue.
+    accessibility.process_id = 99
+    provider.type_text(destination=_DESTINATION, text="ok")
+    assert typed == [(99, "ok")]
+
+    # Foreground typing is always blocked while Secure Event Input is active.
+    accessibility.process_id = None
+    accessibility.window_id = None
+    with pytest.raises(DesktopGUIError, match="Secure Event Input"):
+        provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="blocked")
+
+
+def test_macos_physical_input_conflict_blocks_foreground_but_not_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Physically held modifiers/buttons block foreground HID actions while allowing background PID-routed input."""
+    provider, _, accessibility = _provider()
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_window_id",
+        lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.provider.detect_physical_input_conflict",
+        lambda *, check_modifiers=True, check_mouse_buttons=False: PhysicalInputConflict(
+            modifiers=("command",) if check_modifiers else (),
+            mouse_buttons=("left",) if check_mouse_buttons else (),
+        ),
+    )
+    posted: list[str] = []
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.type_text_background",
+        lambda *_args, **_kwargs: posted.append("bg_type"),
+    )
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.click_background",
+        lambda *_args, **_kwargs: posted.append("bg_click"),
+    )
+
+    # Background typing & clicking proceed even when physical keys/buttons are held.
+    accessibility.process_id = 42
+    provider.type_text(destination=_DESTINATION, text="ok")
+    provider.click(destination=_DESTINATION, x=100, y=100, button="left")
+    assert posted == ["bg_type", "bg_click"]
+
+    # Foreground keyboard & pointer actions fail cleanly before posting any HID events.
+    accessibility.process_id = None
+    accessibility.window_id = None
+    with pytest.raises(DesktopProviderError, match=r"foreground keyboard input.*physical Command"):
+        provider.type_text(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), text="ok")
+    with pytest.raises(DesktopProviderError, match=r"foreground keyboard input.*physical Command"):
+        provider.keypress(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), keys=["enter"])
+    with pytest.raises(DesktopProviderError, match=r"foreground pointer input.*physical Command.*left mouse button"):
+        provider.click(destination=InputDestination(PRIMARY_SCREEN_APP_ID, "state-1"), x=100, y=100, button="left")
+
+
+def test_type_macos_unicode_passes_synthetic_event_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Foreground Unicode typing stamps a zero-suppression synthetic CGEventSource when Quartz supports it."""
+    created_sources: list[dict[str, object]] = []
+    event_sources: list[object] = []
+
+    def create_source(state_id: int) -> dict[str, object]:
+        src: dict[str, object] = {"state_id": state_id}
+        created_sources.append(src)
+        return src
+
+    def create_key(source: object, _keycode: int, _down: bool) -> dict[str, object]:
+        event_sources.append(source)
+        return {"source": source}
+
+    quartz = SimpleNamespace(
+        kCGEventSourceStateHIDSystemState=1,
+        CGEventSourceCreate=create_source,
+        CGEventSourceSetLocalEventsSuppressionInterval=lambda src, interval: src.__setitem__("suppression", interval),
+        CGEventSourceSetUserData=lambda src, data: src.__setitem__("user_data", data),
+        CGEventCreateKeyboardEvent=create_key,
+        CGEventKeyboardSetUnicodeString=lambda _ev, _len, _txt: None,
+        CGEventPost=lambda _tap, _ev: None,
+        kCGHIDEventTap=0,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    _type_macos_unicode("hi", before_chunk=lambda: None)
+    assert created_sources == [{"state_id": 1, "suppression": 0.0, "user_data": MINDROOM_SYNTHETIC_EVENT_USER_DATA}]
+    assert event_sources == [created_sources[0], created_sources[0]]

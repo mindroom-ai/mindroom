@@ -39,9 +39,11 @@ from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.input import normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
+from mindroom.desktop.macos_period_guard import PeriodSubstitutionGuard
+from mindroom.desktop.macos_secure_input import SecureInputState
 from mindroom.desktop.os_safety import (
-    _MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     _PROTECTED_SECURITY_APP_IDS,
+    MINDROOM_SYNTHETIC_EVENT_USER_DATA,
     SCREEN_LOCKED_ERROR,
     USER_INTERRUPTED_ERROR,
     DisplaySleepAssertion,
@@ -1037,7 +1039,7 @@ def test_is_physical_escape_event_filters_synthetic_and_non_escape() -> None:
     # Tagged synthetic Esc is ignored.
     tagged_esc = dict(physical_esc)
     tag_macos_synthetic_event(quartz, tagged_esc)
-    assert tagged_esc[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA
+    assert tagged_esc[42] == MINDROOM_SYNTHETIC_EVENT_USER_DATA
     assert _is_physical_escape_event(quartz, quartz.kCGEventKeyDown, tagged_esc, own_pid=9999) is False
 
     # Same-PID synthetic Esc is ignored.
@@ -1395,6 +1397,9 @@ def _make_macos_chunked_input_bridge(
 
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+    monkeypatch.setattr("mindroom.desktop.provider.secure_input_state", lambda: SecureInputState(enabled=False))
+    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", lambda *, state=None: state and None)
+    monkeypatch.setattr("mindroom.desktop.provider.detect_physical_input_conflict", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _region, *, expected_window_id=None: 77 if expected_window_id is None else expected_window_id,
@@ -1409,6 +1414,12 @@ def _make_macos_chunked_input_bridge(
     provider = LocalDesktopProvider(
         allowed_app_ids=allowed_app_ids,
         accessibility_backend=_FakeMacAccessibility(),  # type: ignore[arg-type]
+        period_substitution_guard=PeriodSubstitutionGuard(
+            read_enabled=lambda: False,
+            write_enabled=lambda _val: None,
+            read_restore_marker=lambda: None,
+            write_restore_marker=lambda _marker: None,
+        ),
     )
     provider._display_geometry = lambda: (DisplayGeometry("primary", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
     bridge = DesktopBridge(

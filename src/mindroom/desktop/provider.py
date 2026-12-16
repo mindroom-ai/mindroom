@@ -7,6 +7,7 @@ import math
 import sys
 import time
 import unicodedata
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -41,6 +42,9 @@ from mindroom.desktop.input import (
     normalize_click_modifiers,
     normalize_key_chord,
 )
+from mindroom.desktop.macos_event_source import create_synthetic_event_source, detect_physical_input_conflict
+from mindroom.desktop.macos_period_guard import PeriodSubstitutionGuard, needs_period_substitution_guard
+from mindroom.desktop.macos_secure_input import ensure_not_secure_input, secure_input_state
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
 from mindroom.desktop.protocol import DEFAULT_WAIT_FOR_TIMEOUT_MS
@@ -394,6 +398,7 @@ class LocalDesktopProvider:
         jpeg_quality: int = 80,
         accessibility_backend: AccessibilityBackend | None = None,
         local_input: _LocalInput | None = None,
+        period_substitution_guard: PeriodSubstitutionGuard | None = None,
     ) -> None:
         if not allowed_app_ids:
             msg = "Desktop provider requires at least one allowed application."
@@ -419,6 +424,7 @@ class LocalDesktopProvider:
             allowed_app_ids,
             self._screen_size,
         )
+        self._period_substitution_guard = period_substitution_guard or PeriodSubstitutionGuard()
 
     def _require_local_input(self) -> _LocalInput:
         if self._local_input is None:
@@ -453,8 +459,39 @@ class LocalDesktopProvider:
         return int(reset()) if callable(reset) else 0
 
     def close(self) -> None:
-        """Release provider-level macOS accessibility enablement state on bridge teardown."""
+        """Release provider-level macOS accessibility and preference state on bridge teardown."""
         self.reset_ax_enablements()
+        self._period_substitution_guard.release(force_all=True)
+
+    def _period_guard_for_text(self, text: str) -> AbstractContextManager[object]:
+        if sys.platform == "darwin" and needs_period_substitution_guard(text):
+            return self._period_substitution_guard
+        return nullcontext()
+
+    def _check_macos_keyboard_safety(self, *, background_pid: int | None = None) -> None:
+        if sys.platform != "darwin":
+            return
+        if background_pid is None:
+            ensure_not_secure_input()
+            if (
+                conflict := detect_physical_input_conflict(check_modifiers=True, check_mouse_buttons=False)
+            ) is not None:
+                msg = (
+                    f"Cannot send foreground keyboard input while {conflict.describe()}; "
+                    "release physical keys and retry."
+                )
+                raise DesktopProviderError(msg)
+            return
+        state = secure_input_state()
+        if state.enabled and state.owner_pid == background_pid:
+            ensure_not_secure_input(state=state)
+
+    def _check_macos_foreground_pointer_safety(self) -> None:
+        if sys.platform != "darwin":
+            return
+        if (conflict := detect_physical_input_conflict(check_modifiers=True, check_mouse_buttons=True)) is not None:
+            msg = f"Cannot send foreground pointer input while {conflict.describe()}; release physical input and retry."
+            raise DesktopProviderError(msg)
 
     def list_apps(self) -> list[DesktopApp]:
         """List only applications explicitly allowed on this machine."""
@@ -820,6 +857,7 @@ class LocalDesktopProvider:
             allow_xpc_panel=target.allow_xpc_panel,
         )
         target_pid, resolved_window_id, _ = resolved_target
+        self._check_macos_keyboard_safety(background_pid=target_pid)
         target = target.for_recipient(target_pid)
         chunk_guard: Callable[[], None] = target
         if target_pid != process_id:
@@ -840,13 +878,14 @@ class LocalDesktopProvider:
                 target()
                 verify()
 
-        macos_input.type_text_background(
-            target_pid,
-            resolved_window_id,
-            text,
-            before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
-            before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
-        )
+        with self._period_guard_for_text(text):
+            macos_input.type_text_background(
+                target_pid,
+                resolved_window_id,
+                text,
+                before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
+                before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
+            )
 
     def type_text(
         self,
@@ -893,7 +932,9 @@ class LocalDesktopProvider:
             return
         chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=destination.app_id)
         if sys.platform == "darwin":
-            _type_macos_unicode(text, before_chunk=chunk_guard)
+            self._check_macos_keyboard_safety(background_pid=None)
+            with self._period_guard_for_text(text):
+                _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
             self._require_local_input().type_text(text, before_chunk=chunk_guard)
 
@@ -1014,6 +1055,7 @@ class LocalDesktopProvider:
                 check_clipboard()
 
             if process_id is None:
+                self._check_macos_keyboard_safety(background_pid=None)
                 macos_input.keypress(("command", "v"), before_deliver=before_deliver)
             elif not self._accessibility.perform_menu_shortcut(
                 destination.app_id,
@@ -1022,6 +1064,7 @@ class LocalDesktopProvider:
                 target=replace(target, guard=before_deliver),
                 is_xpc_panel=is_xpc_panel,
             ):
+                self._check_macos_keyboard_safety(background_pid=process_id)
                 macos_input.keypress_background(
                     process_id,
                     target.input_window_id,
@@ -1175,8 +1218,11 @@ class LocalDesktopProvider:
                 is_xpc_panel=target_pid != target.process_id,
             ):
                 return
+            self._check_macos_keyboard_safety(background_pid=target_pid)
             macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
             return
+        if sys.platform == "darwin":
+            self._check_macos_keyboard_safety(background_pid=None)
         input_api = macos_input if sys.platform == "darwin" else self._require_local_input()
         input_api.keypress(normalized, before_deliver=_interruptible_keyboard_target(target, is_interrupted))
 
@@ -1282,6 +1328,7 @@ class LocalDesktopProvider:
                     before_press=before_press,
                 )
             else:
+                self._check_macos_foreground_pointer_safety()
                 macos_input.drag(
                     start,
                     end,
@@ -1458,6 +1505,7 @@ class LocalDesktopProvider:
                     msg = "Background click events were posted to the app, but their effect is unverified."
                     raise BackgroundClickEffectUnverifiedError(msg)
             else:
+                self._check_macos_foreground_pointer_safety()
                 macos_input.click(x, y, button=button, count=count, check=check, modifiers=modifiers)
             return
         if is_interrupted is not None and is_interrupted():
@@ -1949,10 +1997,11 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
     """Post layout-independent Unicode keyboard events to the active macOS app after each focus check."""
     import Quartz  # noqa: PLC0415
 
+    source = create_synthetic_event_source(Quartz)
     for chunk in macos_input.chunk_utf16(text):
         utf16_length = len(chunk.encode("utf-16-le")) // 2
-        key_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)  # ty: ignore[missing-attribute]
-        key_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)  # ty: ignore[missing-attribute]
+        key_down = Quartz.CGEventCreateKeyboardEvent(source, 0, True)  # ty: ignore[missing-attribute]
+        key_up = Quartz.CGEventCreateKeyboardEvent(source, 0, False)  # ty: ignore[missing-attribute]
         if key_down is None or key_up is None:
             msg = "macOS could not create a Unicode keyboard event."
             raise DesktopProviderError(msg)
