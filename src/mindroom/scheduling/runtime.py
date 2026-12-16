@@ -336,11 +336,17 @@ class ScheduledTaskRuntime:
             if owner is not None:
                 if not (handoff or converted or owner == bot.agent_name):
                     return False
-                # A legacy or ancient native task has already been read under this same lock.
                 if (legacy or ancient) and _ancient(task.workflow):
                     running = self._runners.get(task.task_id)
                     logger.warning("Skipping ancient missed task", task_id=task.task_id)
-                    if running is None or running[1].done() or running[0].room_id != room_id:
+                    # An acknowledgement can seed a runner, not a settlement. Read the slot before writing.
+                    if (running is None or running[1].done() or running[0].room_id != room_id) and (
+                        not converted
+                        or (
+                            await _get_pending_task_record(client, room_id, task.task_id, self.runtime_paths) == task
+                            and await admitted()
+                        )
+                    ):
                         await _save_task_status(client, task, "failed", writers=self)
                     return False
                 return self._start_restored_task(task, owner, handoff=handoff)

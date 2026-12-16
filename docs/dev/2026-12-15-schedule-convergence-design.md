@@ -16,7 +16,9 @@ Neither this cleanup nor an ordinary retry is a cancellation.
 
 - Before publication the original is the only task. An unrelated occupant never authorizes a write and must not prevent cancelling the original.
 - After publication the exact trusted pair represents one task, even if cleanup failed, the slot was edited, or the slot is already terminal. Project the pair before filtering by status or thread. Retry cleanup, not publication.
-- Serialize conversion and mutations on the same physical lock. Recheck current state, not just a startup snapshot. If publication is uncertain, reconcile from current state; do not launch two guesses.
+- Serialize conversion and mutations on the same physical lock. Recheck current state, not just a startup snapshot.
+- An acknowledged write can register the exact slot when its read fails transiently; the runner still checks current state before delivery, and cleanup waits for an observed trusted pair.
+- A lost acknowledgement authorizes neither cleanup nor guessing which task to run. Repeat a transient observation once, never the PUT; if the exact pair still cannot be confirmed, leave both addresses alone for a later restore.
 - Never reuse a migrated slot while the old pending source could resurface. A later generation does not inherit the old handle, workflow, or execution identity.
 
 Matrix has no compare-and-swap across keys.
@@ -39,6 +41,7 @@ Only commit router succession to an eligible live agent or team with positive re
 For cron and due one-shots, wait for the original room election's first candidate without starting a fallback; its account may own an unacknowledged delivery.
 Only future one-shots may skip an unavailable candidate. Changes to membership or send power can still change the historical election; the bridge does not search for or move old delivery state.
 An unavailable writer, ambiguous read or unresolved owner must not discard the only copy.
+An active old runner started after a refused publication is not moved; conversion can resume only after it ends or on a cold restore with write permission.
 
 ## Removal condition
 
