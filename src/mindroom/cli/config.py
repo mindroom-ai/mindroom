@@ -1527,6 +1527,8 @@ agents:
         defer: true
       - name: thread_tags
         defer: true
+      - name: thread_links
+        defer: true
       - name: thread_summary
         defer: true
       - name: thread_resolution
