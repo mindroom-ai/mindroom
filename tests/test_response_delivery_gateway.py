@@ -92,6 +92,7 @@ from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.approval_continuation_helpers import approval_continuation
@@ -1020,6 +1021,43 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
             outcome = await final_in_span(gateway, alice, request)
+
+        assert outcome.ending == Suppressed(Suppression.SILENT_NO_REPORT)
+        assert outcome.event_id is None
+        assert not await _turn_rows(alice)
+        send.assert_not_awaited()
+
+    async def test_a_successful_silent_job_follow_up_with_no_terminal_text_is_suppressed(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """A silent follow-up collects job results, not a schedule to audit or an empty reply to report."""
+        gateway = _gateway(tmp_path, alice)
+        request = self._final_request("")
+        envelope = request.identity.response_envelope
+        identity = replace(
+            request.identity,
+            response_envelope=replace(
+                envelope,
+                origin=replace(envelope.origin, intent=TurnIntent.JOB_FOLLOW_UP, silent=True),
+            ),
+        )
+        request = replace(
+            request,
+            identity=identity,
+            stream_completion=StreamCompletion(
+                span=Segment(kind="answer", text=""),
+                audit_tool_trace=(ToolTraceEntry(type="tool_call_completed", tool_name="job"),),
+            ),
+            run_succeeded=True,
+        )
+
+        with patch(
+            "mindroom.delivery_gateway.send_frozen_outcome",
+            return_value=DeliveredMatrixEvent("$sent", {}),
+        ) as send:
+            outcome = await final_in_span(gateway, alice, request, end_failed_span=True)
 
         assert outcome.ending == Suppressed(Suppression.SILENT_NO_REPORT)
         assert outcome.event_id is None

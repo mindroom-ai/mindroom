@@ -2255,8 +2255,12 @@ class DeliveryGateway:
             stream is None
             or (terminal is not None and terminal.text is not None)
             or request.empty_reply_text
-            # A successful automation's before-response hook may supply an otherwise empty answer.
-            or (stream.failed_reply is None and request.run_succeeded and request.identity.silent_schedule is not None)
+            # An empty successful automation still goes through whole-answer hooks and suppression.
+            or (
+                stream.failed_reply is None
+                and request.run_succeeded
+                and (request.identity.silent_schedule is not None or request.identity.response_envelope.origin.silent)
+            )
         ):
             prepared = await self._prepare_whole_answer(request, handle, text=text)
             if isinstance(prepared, FinalDeliveryOutcome):
