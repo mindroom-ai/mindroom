@@ -435,6 +435,7 @@ class _StreamingResponse:
     replaces_text: bool = field(default=False, kw_only=True)
     hold_no_reply: bool = False
     quiet_progress: Mapping[str, Any] | None = None
+    withhold_draft: Callable[[], bool] | None = None
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
@@ -695,6 +696,11 @@ class _StreamingResponse:
         return bool(self.base_presentation.segments) or self._presentation.has_progress()
 
     @property
+    def draft_progress_blocked(self) -> bool:
+        """A liveness-independent privacy gate; the model and final delivery keep running."""
+        return self.withhold_draft is not None and self.withhold_draft()
+
+    @property
     def live_active(self) -> bool:
         """Whether live frames currently carry this reply's progress, making durable edits checkpoints."""
         return (
@@ -702,6 +708,7 @@ class _StreamingResponse:
             and self.live.running
             and self._shows_stream
             and not self._transport_ended
+            and not self.draft_progress_blocked
             and self.event_id is not None
         )
 
@@ -981,6 +988,9 @@ class _StreamingResponse:
         capture_completions: tuple[asyncio.Future[None], ...] = (),
     ) -> bool:
         """Send one progress update: the stream's first message, or an edit of it."""
+        if self.draft_progress_blocked:
+            _complete_capture_completions(capture_completions)
+            return True
         prepared_delivery = await self._prepare_delivery_async(
             client=client,
             allow_empty_progress=allow_empty_progress,
@@ -1022,17 +1032,15 @@ class _StreamingResponse:
                 self.last_update = time.time()
             _complete_capture_completions(capture_completions)
             return True
-        if not await self._direct_transport_allowed():
-            # Nothing owed and nothing failed. The room this stream is writing
-            # into is not one this bot is in any more, so there is no delivery
-            # left to make and no failure to report about not making it --
-            # reporting one would only produce another notice for the same
-            # room. The answer's own edit is exempt: it goes through the
-            # outbox, which can tell refusing an answer apart from stranding
-            # one the homeserver may already hold.
+        if not await self._direct_transport_allowed() or self.draft_progress_blocked:
+            # Nothing owed and nothing failed. An ended membership or a newly enabled draft hook blocks
+            # this progress edit, not the final delivery that goes through its own checks in the outbox.
             _complete_capture_completions(capture_completions)
             return True
         if not is_initial_send and not await self._progress_permitted(prepared_delivery, capture_completions):
+            return True
+        if self.draft_progress_blocked:
+            _complete_capture_completions(capture_completions)
             return True
         capture = asyncio.get_running_loop().create_future()
         self._inflight_nonterminal_capture = capture
@@ -1245,7 +1253,7 @@ class _StreamingResponse:
             terminal=self._terminal_answer(span),
             acknowledged_body=body,
             acknowledged_visible_state=state,
-            reasoning_content=self._reasoning_content(),
+            reasoning_content=None if self.draft_progress_blocked else self._reasoning_content(),
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
             failed_reply=self._failed_reply,
             record_live_presentation=self.record_live_presentation if self.live is not None else None,
@@ -1332,11 +1340,16 @@ class _StreamingResponse:
         has exited, so no edit's write-ahead races this one. Best effort: records that defer, refuse, or fail it leave
         the note below the last edit.
         """
-        if self.live is None or self._committed_live_seq >= self.live.seq or not self.has_uncommitted_presentation():
+        if (
+            self.draft_progress_blocked
+            or self.live is None
+            or self._committed_live_seq >= self.live.seq
+            or not self.has_uncommitted_presentation()
+        ):
             return
         try:
             prepared = await self._prepare_delivery_async(allow_empty_progress=False)
-            if prepared is not None:
+            if prepared is not None and not self.draft_progress_blocked:
                 await self.progress_write_ahead(_progress_state(prepared), shown_live=True)
         except Exception:
             logger.warning(
@@ -2053,6 +2066,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     hold_no_reply: bool = False,
     quiet_progress: Mapping[str, Any] | None = None,
+    withhold_draft: Callable[[], bool] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
     """Stream chunks to a Matrix room and return the drained presentation for terminal delivery.
@@ -2071,6 +2085,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         replaces_text=replaces_text,
         hold_no_reply=hold_no_reply,
         quiet_progress=quiet_progress,
+        withhold_draft=withhold_draft,
         provenance=provenance,
         extra_content=extra_content,
         update_interval=sc.update_interval,
@@ -2210,6 +2225,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     show_tool_calls: bool,
     hold_no_reply: bool = False,
     quiet_progress: Mapping[str, Any] | None = None,
+    withhold_draft: Callable[[], bool] | None = None,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     provenance: TurnOutput,
@@ -2252,6 +2268,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         show_tool_calls=show_tool_calls,
         hold_no_reply=hold_no_reply,
         quiet_progress=quiet_progress,
+        withhold_draft=withhold_draft,
         placeholder_progress_sent=quiet_progress is not None,
         provenance=provenance,
         extra_content=extra_content,

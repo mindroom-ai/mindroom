@@ -2858,6 +2858,7 @@ class DeliveryGateway:
             show_tool_calls=handle.base.show_tool_calls,
             hold_no_reply=request.identity.silent_schedule is not None or provisional,
             quiet_progress=self._quiet_progress_content(handle) if provisional else None,
+            withhold_draft=self._quiet_stream_privacy_gate(provisional=provisional),
             existing_event_id=handle.reply.live_event_id if provisional else request.existing_event_id,
             adopt_existing_placeholder=(
                 handle.reply.live_event_id is not None if provisional else request.adopt_existing_placeholder
@@ -2936,6 +2937,7 @@ class DeliveryGateway:
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,
             quiet_progress=quiet_progress,
+            withhold_draft=self._quiet_stream_privacy_gate(provisional=quiet_progress is not None),
             extra_content=dict(extra_content) if extra_content is not None else None,
             provenance=provenance,
             active_model=lambda: handle.reply_model,
@@ -2950,6 +2952,10 @@ class DeliveryGateway:
             progress_write_ahead=write_ahead,
             progress_delivered=progress_delivered,
         )
+
+    def _quiet_stream_privacy_gate(self, *, provisional: bool) -> Callable[[], bool] | None:
+        """A before-response hook can be enabled after this quiet stream has started."""
+        return partial(self.deps.response_hooks.requires_whole_silent_reply, silent=True) if provisional else None
 
     def _stream_transport_gate(
         self,

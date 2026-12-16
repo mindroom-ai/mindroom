@@ -80,6 +80,7 @@ from mindroom.hooks.types import (
     EVENT_TOOL_BEFORE_CALL,
 )
 from mindroom.ingress_validation import IngressValidator
+from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
@@ -181,6 +182,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.ingress_validation import _InboundEvent
+    from mindroom.live_frames.frames import LiveDocs
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
@@ -3888,6 +3890,88 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
     assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert (await turn.reply()).state is (rl.ReplyState.FAILED if resume else rl.ReplyState.COMPLETED)
     if not resume:
+        assert turn.homeserver.bodies == ["Public summary."]
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["complete", "stop"])
+async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_enabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stop: bool,
+) -> None:
+    """A live registry update holds new frames, checkpoints and Stop's snapshot without interrupting the run."""
+    draft = "Private text after hook activation."
+    started = asyncio.Event()
+    running = asyncio.Event()
+    checked_frame = asyncio.Event()
+    release = asyncio.Event()
+    frame_states: list[tuple[str, LiveDocs] | None] = []
+
+    async def enable_hook() -> None:
+        await started.wait()
+        turn.bot.orchestrator.hook_registry_state.registry = _hook_registry(
+            turn.bot.config,
+            turn.bot.runtime_paths,
+            turn.hooks,
+        )
+
+    async def check_frames(
+        publisher: LivePublisher,
+        *,
+        current: Callable[[], tuple[str, LiveDocs] | None],
+        on_tick: Callable[[], None],
+        on_stopped: Callable[[], None],  # noqa: ARG001
+    ) -> None:
+        # The live placeholder already has a frame not covered by a checkpoint. Stop must not write the new buffer
+        # as though a later frame showed it.
+        assert current() is not None
+        publisher.seq = 0
+        started.set()
+        await running.wait()
+        on_tick()
+        frame_states.append(current())
+        checked_frame.set()
+        await asyncio.Event().wait()
+
+    steps = [Await(enable_hook), Await(_past_edit_interval), TextDelta(draft), _blocks(running, release)]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        scripts={"default": [[*steps, *answer(draft)[-2:]]]},
+    )
+    turn.hooks.rewrite = "Public summary."
+    turn.bot.config.defaults.streaming.live_frames = True
+    monkeypatch.setattr("mindroom.streaming.homeserver_relays_live_frames", AsyncMock(return_value=True))
+    monkeypatch.setattr(LivePublisher, "run", check_frames)
+    write_ahead = AsyncMock(wraps=turn.bot._reply_runtime.write_ahead)
+    monkeypatch.setattr(turn.bot._reply_runtime, "write_ahead", write_ahead)
+    response = asyncio.create_task(
+        turn.runner.generate_response(_silent_schedule(_plain_request(_target(thread_id="$thread")))),
+    )
+    try:
+        await asyncio.wait_for(checked_frame.wait(), timeout=10)
+        live = (await turn.reply()).live_event_id
+        assert live is not None
+        if stop:
+            assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
+        else:
+            release.set()
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+    finally:
+        if not response.done():
+            response.cancel()
+            await asyncio.gather(response, return_exceptions=True)
+
+    assert frame_states == [None]
+    assert not turn.homeserver.live_checkpoint.is_set()
+    assert all(draft not in body for body in turn.homeserver.bodies)
+    assert not any(call.kwargs.get("shown_live") for call in write_ahead.await_args_list)
+    assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    if not stop:
+        assert turn.hooks.payload("before")["text"] == draft
         assert turn.homeserver.bodies == ["Public summary."]
 
 
