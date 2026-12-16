@@ -629,9 +629,8 @@ async def test_a_quiet_scheduled_team_reply_that_only_ran_tools_reports_nothing(
     )
 
     assert text == ""
-    assert [entry.tool_name for entry in tool_trace] == (
-        ["touch", "delegate_task_to_member"] if show_tool_calls else []
-    )
+    # The quiet audit collects both calls even when the reply hides tools.
+    assert [entry.tool_name for entry in tool_trace] == ["touch", "delegate_task_to_member"]
     assert team.recorder.outcome == "completed"
     assert team.recorder.assistant_text == ""
 
