@@ -343,10 +343,7 @@ export function WorkspaceLayout({
           </div>
         </header>
         <div className="grid min-h-0 min-w-0 grid-rows-[fit-content(50%)_minmax(0,1fr)]">
-          <div
-            className="connections-pending-sign-in min-w-0 overflow-auto"
-            hidden={!notice && !dialog}
-          >
+          <div className="connections-pending-sign-in min-w-0 overflow-auto">
             {notice}
             {dialog}
           </div>
