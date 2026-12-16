@@ -25,6 +25,7 @@ from mindroom.agent_loop.tools import (
     PreparedTools,
     RefusedCall,
     answered_tool_batch,
+    clear_tool_call_arguments,
     count_tool_failures,
     count_tool_refusals,
     decline_planned_call,
@@ -854,6 +855,12 @@ async def _run_tool_batch(
             failing_tools=record.failing_tools,
             definitions=request.tools,
         )
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
+        ]
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
