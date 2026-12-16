@@ -2286,13 +2286,15 @@ async def _run_api_server(  # noqa: PLR0915
             finally:
                 stack.close()
         finally:
-            # Both carriers have stopped accepting requests. Join storage work that outlived them before unpinning.
-            await run_coroutine_until_complete(codex_usage.close())
-        # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
-        await script_runtime.unbind_api()
-        unbind_room_members(api_main.app)
-        api_main.unbind_embedded_runtime(api_main.app)
-        clear_api_server_address()
+            try:
+                # Both carriers have stopped accepting requests. Join storage work before unpinning.
+                await run_coroutine_until_complete(codex_usage.close())
+            finally:
+                # The grace deadline can cancel the drain's waiter. Still withdraw all borrowed bindings.
+                await script_runtime.unbind_api()
+                unbind_room_members(api_main.app)
+                api_main.unbind_embedded_runtime(api_main.app)
+                clear_api_server_address()
     shutdown_expected = shutdown_requested.is_set()
     logger.info(
         "embedded_api_server_serve_returned",
