@@ -160,7 +160,7 @@ def _readers(message: ResolvedVisibleMessage) -> list[object]:
         _context_body_from_visible_message(message, response_sender_id=None),
         message_judgment_text(message),
         body_without_tool_markers(message.body, message.content),
-        json.dumps({key: _message_payload(message)[key] for key in ("body", "content")}, sort_keys=True),
+        json.dumps(_message_payload(message, trusted_sender_ids=frozenset()), sort_keys=True),
     ]
 
 

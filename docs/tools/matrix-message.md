@@ -115,9 +115,21 @@ The tool also takes the standard [`mindroom_output_path`](execution-and-coding.m
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
 [Interactive prompts](../interactive.md) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
-`read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.
 Each agent, room, and requester may make 12 calls per 30 seconds, and each attached file counts as one more call.
+
+## Reading messages
+
+`read` returns `messages` with one visible `body` per row, plus the sender, timestamps, `event_id` (the original), and `latest_event_id` (the visible revision).
+Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, and `attachment_ids`, `filename`, and `has_tool_trace` when present.
+`reply_to_event_id` identifies a direct reply on an unedited message and is never inferred from a thread fallback or an edit.
+`sender` is the Matrix account that sent the event, while `original_sender` can name the requester behind a trusted send (including an ordinary agent send) or an automation owner without implying they wrote the text.
+`automation_origin` identifies the kind of trusted automation, such as a schedule or trigger, even when relayed; `hook_source` identifies the hook when present.
+Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
+`read` omits raw event content and tool traces.
+For diagnostics, if [`matrix_api_read`](matrix-and-attachments.md#matrix_api) is separately available and authorized to read the event, request `matrix_api_read(action="get_event", event_id=latest_event_id, room_id=source_room_id)`, where the source is the row's `room_id` or the result's `room_id` for local rows.
+For an edit, look in the raw event's `content["m.new_content"]` when that content is available; not every encrypted event can be decrypted.
+Native unencrypted Matrix media can include an `mxc_uri` handle without media metadata; `attachment_ids` lists references carried by the message, not IDs inferred from native media, and does not guarantee the attachments are still available.
 
 ## Attachments
 
