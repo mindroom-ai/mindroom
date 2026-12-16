@@ -1723,6 +1723,6 @@ async def test_a_resumed_final_event_only_answer_lands_below_the_stopped_text(co
         outcome = await _run_resumed_stream(config, final_only(), hooks=gateway.hooks())
 
     assert outcome.span.text == ""
-    assert outcome.canonical_final_body_candidate == "The second half."
+    assert outcome.answer().text == "The second half."
     assert outcome.acknowledged_body == _RESUMED_PREFIX.rstrip()
     assert outcome.acknowledged_visible_state == "visible_body"

@@ -19,12 +19,11 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.usage import TokenCounts
     from mindroom.usage.provider_accounts import AccountSpec
-    from mindroom.usage.stats import UsageDailyBreakdownRow
+    from mindroom.usage.stats import DailyUsageScan, UsageDailyBreakdownRow
 
 __all__ = [
     "AgentUsage7d",
     "DailyAccountUsage",
-    "DailyUsageScan",
     "ModelUsage7d",
     "TokenMix",
     "UsageAttribution",
@@ -34,8 +33,6 @@ __all__ = [
 ]
 
 type _DailyBreakdown = tuple[UsageDailyBreakdownRow, ...]
-type _DailyByEntity = dict[str, _DailyBreakdown]
-type DailyUsageScan = tuple[_DailyBreakdown, _DailyByEntity]
 
 _MAX_TOP_ITEMS = 12
 _RICH_TOP_LEVEL_KEYS = ("top_agents_7d", "top_models_7d", "token_mix_7d", "cache_savings_usd_7d")

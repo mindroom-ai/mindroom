@@ -24,6 +24,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
+    AttemptDeadlineError,
     ModelIdentity,
     ModelRequest,
     ModelTurn,
@@ -293,7 +294,8 @@ async def _request_compaction_turn(
     committed_work: asyncio.Event | None = None,
 ) -> ModelTurn:
     """Bound one compaction request and persist usage before the caller validates the result."""
-    request = replace(request, overrides=replace(request.overrides, allow_fallbacks=False))
+    deadline = AttemptDeadlineError()
+    request = replace(request, overrides=replace(request.overrides, allow_fallbacks=False), deadline_error=deadline)
     # Portable summaries build a fresh request that must respect the turn's tool policy.
     if turn_disallows_tools():
         request = request.without_tools()
@@ -305,7 +307,10 @@ async def _request_compaction_turn(
     try:
         done, _pending = await asyncio.wait({provider_done}, timeout=timeout_seconds)
         if provider_done not in done:
+            error = deadline.error
             _cancel_and_detach(response_task, reason="timeout")
+            if error is not None:
+                raise error
             msg = f"compaction summary timed out after {timeout_seconds}s"
             raise _CompactionSummaryTimeoutError(msg)
         turn = await asyncio.shield(response_task)

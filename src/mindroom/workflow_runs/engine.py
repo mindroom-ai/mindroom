@@ -31,7 +31,7 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_FINISH_ACK_LOST_EXIT_CODE
 from mindroom.script_runs.manager import ScriptRunLimits, ScriptRuntimeNotReadyError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState, utc_timestamp
-from mindroom.script_runs.reasons import WORKFLOW_AUTO_RESUME_REASONS
+from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN, WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
@@ -218,6 +218,7 @@ class WorkflowEngine:
         # with. No other attempt is served: one an earlier primary left is a leftover process.
         self.launched: dict[str, int] = {}
         self.closed = False
+        self.shutting_down = False
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
@@ -909,9 +910,9 @@ class WorkflowEngine:
         only the engine's stop ends a launch, which leaves the run starting for the next primary. The run also stays
         as it is, for whoever launches it to try again, while `admit` cannot answer or the script runtime refuses
         a replay. A `ScriptRuntimeNotReadyError` also leaves the run in `STARTING` when a job, a `turn:` direct-reply
-        waiter, a nested caller, or recovery can retry it.
+        waiter, a nested caller, or recovery can retry it, including after shutdown begins.
         """
-        if self.closed:
+        if self.closed or self.shutting_down:
             return await run_blocking_until_complete(self.store.get_run, run_id)
         launcher = asyncio.current_task()
 
@@ -945,7 +946,7 @@ class WorkflowEngine:
             # A reserved run gets one attempt from one launch; a run that was launched or has ended gets none, a
             # stopping engine starts none, and neither does a launcher whose run moved on to another owner.
             moved = owner not in (None, run.owner) or epoch not in (None, run.epoch)
-            waits = run.state is WorkflowRunState.STARTING and not self.closed and not moved
+            waits = run.state is WorkflowRunState.STARTING and not (self.closed or self.shutting_down or moved)
             admitted = self.admit(run, caller, limits) if waits else None
             if admitted is None:
                 return run
@@ -980,7 +981,8 @@ class WorkflowEngine:
                     if replay or (
                         isinstance(exc, ScriptRuntimeNotReadyError)
                         and (
-                            run.job_id is not None
+                            self.shutting_down
+                            or run.job_id is not None
                             or (run.owner or "").startswith("turn:")
                             or nested_owner_parent(run.owner, run.parent_run_id) is not None
                             or retry_not_ready()
@@ -1616,14 +1618,23 @@ class WorkflowEngine:
         budget_stop = for_budget and cancelled and (state, error) == (stopped, reason)
         return await self.end_run(run, state, error, budget_stop=budget_stop)
 
+    def begin_shutdown(self) -> None:
+        """Wake receipt readers before the gateway stops; leave live runs for recovery."""
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        for run_id, node_id in list(self._node_events):
+            self.wake_node(run_id, node_id)
+
     async def close(self) -> None:
         """Stop the engine's own tasks and start no more; what was starting or unsettled stays for the next start."""
+        self.begin_shutdown()
         self.closed = True
         tasks = [*self._admissions, *(task for st in self._runs.values() for task in st.tasks)]
         self._admissions.clear()
         for task in tasks:
             if task not in self._finishing:
-                task.cancel()
+                task.cancel(msg=RUNTIME_SHUTDOWN)
         # Preserve stop intents and resources while any in-flight stop or settlement is still saving its outcome.
         await asyncio.gather(*tasks, return_exceptions=True)
         holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]

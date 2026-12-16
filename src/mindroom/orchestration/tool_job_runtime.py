@@ -103,6 +103,7 @@ __all__ = ["ToolJobRuntimeCoordinator"]
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
 _RETRY_SECONDS = 5.0
+_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS = 2.0
 # How long a stopped subagent job waits for its requester's access to resolve once its bot has synced.
 _ACCESS_WAIT_SECONDS = 600.0
 _REFUSED_NOT_AUTHORIZED = "Tool execution is no longer authorized for this caller."
@@ -300,6 +301,7 @@ class ToolJobRuntimeCoordinator:
     _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
     _publisher: JobStatePublisher = field(default_factory=JobStatePublisher, init=False)
+    _shutdown_publication_finished: bool = field(default=False, init=False)
     # Follow-ups this process admitted for jobs still waiting to be reported, which later passes leave alone.
     _admitted_follow_ups: set[str] = field(default_factory=set, init=False)
     # Held-jobs notices this process posted, by the jobs each names; kept until one of those jobs is reported or gone.
@@ -639,14 +641,24 @@ class ToolJobRuntimeCoordinator:
                 self._recovered = True
                 register_background_runtime(self.runtime_paths, runtime)
 
+    def begin_shutdown(self) -> None:
+        """Cancel the worker and its executions now; quiesce still joins both."""
+        if self._task is not None and not self._task.done() and not self._task.cancelling():
+            self._task.cancel()
+        if self._runtime is not None:
+            self._runtime.begin_shutdown()
+
     async def quiesce(self) -> None:
         """Stop the worker and execution while live response owners finish their receipts."""
         task, self._task = self._task, None
         if task is not None:
-            task.cancel()
+            if not task.done() and not task.cancelling():
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         if (runtime := self._runtime) is not None:
             await runtime.quiesce()
+            if self._shutdown_publication_finished:
+                return
             # The jobs it ended leave the rooms' state now; the subagent jobs it kept for the next start to continue
             # stay listed, unless the authored config turned jobs off for that start, when every job, published as
             # ended, clears its room. Jobs turned off while MindRoom is down leave them listed until a start with jobs
@@ -656,13 +668,18 @@ class ToolJobRuntimeCoordinator:
             ended_rooms = runtime.ended_rooms()
             if not enabled:
                 ended_rooms |= {(j.owner.recipient, j.owner.room_id) for j in live if j.owner.room_id is not None}
-            await self._publisher.publish(
-                self.bot_provider,
-                live if enabled else (),
-                awaited=runtime.awaited_job_ids(),
-                ended_rooms=ended_rooms,
-                waiting_on=runtime.waiting_on_by_job(),
-            )
+            try:
+                async with asyncio.timeout(_SHUTDOWN_PUBLICATION_TIMEOUT_SECONDS):
+                    await self._publisher.publish(
+                        self.bot_provider,
+                        live if enabled else (),
+                        awaited=runtime.awaited_job_ids(),
+                        ended_rooms=ended_rooms,
+                        waiting_on=runtime.waiting_on_by_job(),
+                    )
+            except TimeoutError:
+                logger.warning("background_job_shutdown_publication_timed_out")
+            self._shutdown_publication_finished = True
 
     async def stop(self) -> None:
         """Release the service after response finalization has stopped using its receipts."""
@@ -678,7 +695,7 @@ class ToolJobRuntimeCoordinator:
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
-            self._initialized = self._recovered = False
+            self._initialized = self._recovered = self._shutdown_publication_finished = False
 
     async def _run(self) -> None:
         next_retention = 0.0

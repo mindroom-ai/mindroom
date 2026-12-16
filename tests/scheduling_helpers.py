@@ -25,23 +25,23 @@ from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.recurring_schedule import complete_recurring_occurrence
 from mindroom.scheduling.runtime import ScheduledTaskRuntime, _TaskRunner
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
-from mindroom.scheduling.tasks import ScheduledWorkflow, persist_scheduled_task_state
+from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow, persist_scheduled_task_state
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.config_reload import orchestrator_runtime_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.hooks.types import HookMatrixAdmin
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.scheduling.tasks import ScheduledTaskRecord
 
 SCHEDULE_WRITER_ID = "@mindroom_router:server"
+NATIVE_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 ROOM_ID = "!room:localhost"
 TASK_ID = "s1_default000000000_fixture000000000"
 LEGACY_TASK_ID = "old-reminder"
@@ -80,11 +80,8 @@ async def save_task(runtime: ScheduledTaskRuntime, client: nio.AsyncClient, work
     """Save a pending task as a scheduling command does, without starting its runner."""
     await persist_scheduled_task_state(
         client,
-        ROOM_ID,
-        TASK_ID,
-        workflow,
+        ScheduledTaskRecord(TASK_ID, ROOM_ID, "pending", None, workflow, owner_id=client.user_id),
         config=runtime.config_provider(),
-        owner_id=client.user_id,
         writers=runtime,
     )
 
@@ -394,27 +391,23 @@ def scheduling_bot(
         password=None,
     )
     bot.client = client
-    bot.running = True
+    bot.running = bot.accepting_work = True
+    bot.create_owned_task.side_effect = asyncio.create_task
     bot.first_sync_complete = True
     bot.retains_joined_room.return_value = False
-    bot.awaiting_room_state.return_value = False
+    bot.has_initial_room_state.return_value = True
+    bot.journal_principal().ingestion_membership_position = AsyncMock(return_value=None)
     bot.conversation_reader = conversation_reader if conversation_reader is not None else AsyncMock()
     bot.hook_context.matrix_admin.return_value = matrix_admin
     return bot
 
 
 async def restore_schedules(runtime: ScheduledTaskRuntime, bot: AgentBot, room_id: str) -> int:
-    """For state assertions, also join the conversion spawned by a successful restore."""
-    tasks = []
-
-    def start(coro: Coroutine[object, object, int], *, name: str) -> asyncio.Task[int]:
-        task = asyncio.create_task(coro, name=name)
-        tasks.append(task)
-        return task
-
-    with patch.object(bot, "create_owned_task", side_effect=start):
-        native = await runtime.restore_room(bot, room_id)
-    return native + sum(await asyncio.gather(*tasks))
+    """Drain the production batch scheduler in tests that need to inspect its effects."""
+    before = runtime._runners.copy()
+    if task := runtime.queue_room_recovery(bot, {room_id}):
+        await task
+    return sum(pair[0].room_id == room_id and before.get(key) != pair for key, pair in runtime._runners.items())
 
 
 def scheduled_task_runtime(

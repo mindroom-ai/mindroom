@@ -433,7 +433,6 @@ Matrix sync callback
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
 | `scheduling/ownership.py` | Membership and power for schedule restoration, parsed from the room's Matrix state |
 | `scheduling/legacy_upgrade.py` | Verifies the move to a reusable slot and retires the old record; for router-owned schedules, elects a joined responder expected to stay |
-| `scheduling/legacy_state.py` | Normalizes historical per-task Matrix state for conversion, diagnostics, and read-only history |
 | `scheduling/errors.py` | `SchedulingError`, the one failure a scheduling operation reports, with subtypes for a missing task and failed task storage, which chat, the scheduler tool, and the schedules API each render |
 | `scheduling/scheduled_tool_calls.py` | Resolving a scheduled call on the agent's own live tools and running it once by task ID with its approval |
 | `scheduling/executor.py` | Fire one scheduled task: hook emission, visible or silent Matrix delivery, and failure notices |
@@ -485,6 +484,7 @@ Matrix sync callback
 | `providers/media_files.py` | Reads the attachment files every wire sends; a file that cannot be read raises `InvalidRequest`, so the media fallback replaces that file with its note |
 | `budgets/pricing.py` | Model tariff lookup, request rates, and lower bounds for aggregate usage |
 | `usage/evidence.py`, `usage/settlement.py` | Interpret live and retained billable evidence and apply settled or current prices |
+| `usage/provider_usage_scan.py` | Read-only SQLite accounting for provider limits outside the reply process; PostgreSQL uses the startup-pinned parent backend |
 | `budgets/spend.py` | Month-to-date per-requester spend derived from retained usage |
 | `budgets/caps.py` | Per-user monthly caps kept as runtime state under the storage root, written atomically and read lock-free |
 | `budgets/monitor.py` | Month-to-date spend from background usage scans plus each finished reply's cost, the per-user cap store, and the fallback-model decision `turn_model.py` applies |
@@ -513,6 +513,7 @@ Matrix sync callback
 | `session_storage/legacy_run_requirements.py` | The layout version 8 step, and the Agno-layout conversion's decode, that fold each paused run's stored requirements into the tool rows they copy, so a paused call is stored once |
 | `session_storage/legacy_compaction_state.py` | The conversion's step that turns earlier compaction state, the compaction archive, and unpositioned run rows into summary rows and positioned runs before they convert |
 | `history/mid_turn_compaction.py` | Compaction between the model requests of one reply: the limit check, folding, and the scoped or run-local summary |
+| `history/unread_tool_results.py` | Optional one-request handoff of the latest folded text tool results |
 | `history/run_checkpoint.py` | A run's checkpoints, saved before each tool batch runs and before each later request, and the recovery that finishes a run cut short as a turn of its own stored messages with every call answered |
 | `history/turn_recorder.py` | `TurnRecorder`: what one turn did, which the turn driver writes, and the interrupted-replay snapshot the driver stores when the turn stops |
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |

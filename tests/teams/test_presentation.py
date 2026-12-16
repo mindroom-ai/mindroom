@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.approval.response import require_ordered_pause_presentation
-from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import PausedAttempt
@@ -161,11 +161,8 @@ def test_a_failed_member_shows_its_redacted_reason_in_the_team_document(source: 
     )
     apply_team_event(presentation, TextDelta("Unchecked."))
 
-    attempt.reconcile_handovers(
-        TeamRunRecord(run_id="team-run", content="Unchecked.", ended_member_runs=[checker], team_id=None),
-        failures_only=True,
-    )
-    document = presentation.text_without_tool_markers(finished=True)
+    attempt.apply(MemberEvent("checker", "Checker", checker.run_id, RunFinished(checker)))
+    document = presentation.document(progress=False).text_without_tool_markers(finished=True)
     assert document == f"**Checker**: {reason}\n\n\n**Team Consensus**:\n\nUnchecked."
     assert "example-secret" not in document
 

@@ -105,6 +105,7 @@ __all__ = [
     "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
     "supports_tool_free_requests",
+    "validate_paid_overflow_endpoint",
 ]
 
 logger = get_logger(__name__)
@@ -319,6 +320,24 @@ def _route_base_url(
     if route_key == "cerebras":
         return f"{(configured or CEREBRAS_HOST_DEFAULT).rstrip('/')}/v1"
     return configured or route.base_url or ""
+
+
+def validate_paid_overflow_endpoint(model: ModelConfig, runtime_paths: RuntimePaths) -> None:
+    """Reject a paid route redirected by a runtime endpoint override."""
+    route = provider_route(model.provider)
+    extra = model.extra_kwargs or {}
+    if (
+        route not in {"openai", "openrouter"}
+        or _route_base_url(
+            route,
+            extra.get("client_params"),
+            extra.get("base_url"),
+            runtime_paths,
+        ).rstrip("/")
+        != _CHAT_ROUTES[route].base_url
+    ):
+        msg = "paid_overflow targets must use the official OpenAI or OpenRouter endpoint"
+        raise ValueError(msg)
 
 
 def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:

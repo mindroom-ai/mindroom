@@ -35,6 +35,7 @@ from mindroom.tool_system.tool_access import (
     InvalidToolArgumentsError,
     ToolKey,
     UnknownToolError,
+    exact_function_key,
     validate_tool_arguments,
 )
 from mindroom.tool_system.tool_function import (
@@ -94,6 +95,7 @@ class DeferredAgentToolkit:
     name: str
     description: str
     materialize: Callable[[], Awaitable[AdaptedToolkit]]
+    declared_names: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +193,7 @@ class PreparedAgentToolCatalog:
     _ai_policy_scope: AIPolicyScope | None = field(default_factory=current_ai_policy_scope, init=False)
     _bindings: dict[ToolKey, PreparedAgentToolBinding] = field(default_factory=dict, init=False)
     _deferred: dict[str, DeferredAgentToolkit] = field(default_factory=dict, init=False)
+    _empty_toolkits: set[str] = field(default_factory=set, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _call_count: int = field(default=0, init=False)
     _active_calls: int = field(default=0, init=False)
@@ -398,10 +401,29 @@ class PreparedAgentToolCatalog:
         )
         return records
 
+    def exact_key(self, name: str) -> ToolKey | None:
+        """Match a prepared name only when no unbuilt toolkit could also own it."""
+        self._check_open()
+        if any(item.declared_names is None or name in item.declared_names for item in self._deferred.values()):
+            return None
+        return exact_function_key(name, self._bindings)
+
+    def has_competing_function(self, name: str, *, exclude_toolkit: str) -> bool:
+        """Return whether another toolkit owns or explicitly declares exact function ``name``."""
+        self._check_open()
+        return any(key.function == name and key.toolkit != exclude_toolkit for key in self._bindings) or any(
+            item.name != exclude_toolkit and item.declared_names is not None and name in item.declared_names
+            for item in self._deferred.values()
+        )
+
     def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
         """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()
         return tuple(key for key in self._bindings if key.toolkit == toolkit)
+
+    def knows_toolkit(self, toolkit: str) -> bool:
+        """Check for a toolkit namespace, even if its deferred factory produced no functions."""
+        return self.is_deferred(toolkit) or toolkit in self._empty_toolkits or bool(self.prepared_keys(toolkit))
 
     def is_deferred(self, toolkit: str) -> bool:
         """Check whether a toolkit still needs materialization."""
@@ -450,9 +472,14 @@ class PreparedAgentToolCatalog:
                     toolkit = await deferred.materialize()
                 with rebind_ai_policy_scope(self._ai_policy_scope):
                     await connect_toolkits((toolkit,), self._closes)
+                self._check_open()
+                if check_current is not None:
+                    check_current()
                 # A deferred toolkit's functions are reached under the name it was listed under, which an agent's
                 # build gives as the registered tool they come from.
                 self._prepare(toolkit, toolkit.functions, deferred.name)
+                if not self.prepared_keys(toolkit_name):
+                    self._empty_toolkits.add(toolkit_name)
                 del self._deferred[toolkit_name]
             return self._lookup_binding(key)
 

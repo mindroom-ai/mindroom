@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id, persisted_bot_user_ids
+from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.mentions import parse_mentions_in_text
@@ -36,91 +36,114 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
-__all__ = ["recover_room", "retained_owner"]
+__all__ = ["legacy_owner_is_current", "recover_source"]
 
 logger = get_logger(__name__)
 _PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
 
 
-async def recover_room(
+async def recover_source(
     runtime: ScheduledTaskRuntime,
     bot: AgentBot,
+    client: nio.AsyncClient,
     room: nio.MatrixRoom,
-    sources: dict[str, dict[str, object]],
-) -> int:
-    """Convert positive legacy candidates using the join callback's room snapshot."""
-    client = bot.client
-    if client is None:
-        return 0
-    authors = persisted_bot_user_ids(runtime.runtime_paths)
+    old_id: str,
+    source: dict[str, object],
+    authors: frozenset[str],
+    *,
+    epoch: int | None,
+) -> None:
+    """Convert one source within the scheduler's batch; contain failure, not cancellation."""
     room_id = room.room_id
-
-    async def recover(old_id: str, source: dict[str, object]) -> bool:
-        restored = False
-        try:
-            result = await _publish_legacy_slot(client, room, old_id, source, authors, runtime)
-            if result is None:
-                return False
-            slot, source_current = result
-            if slot.status == "pending":
-                restored = await runtime.restore_owned_task(bot, client, room, slot, from_legacy_source=source_current)
-            if not source_current:
-                return restored
-            # Verification commits the move. Retirement must not hold the slot's runner or mutation lock.
-            address = SCHEDULED_TASK_EVENT_TYPE, old_id
-            async with schedule_state_address_lock(client, room_id, address):
-                with single_attempt_transport():
-                    current = await read_schedule_event(client, room_id, address)
-                    if _same_trusted_source(room_id, source, current, authors):
-                        await _write(client, room, address, {}, authors, runtime)
-        except SchedulingError as error:
-            logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
-        except Exception:
-            logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
-        return restored
-
-    # At shutdown, wait for every cancelled source to unwind, even after a sibling has exited.
-    async with asyncio.TaskGroup() as group:
-        recoveries = [group.create_task(recover(old_id, source)) for old_id, source in sources.items()]
-    return sum(recovery.result() for recovery in recoveries)
+    try:
+        if not await runtime.recovery_is_current(bot, client, room_id, epoch):
+            return
+        slot = await _publish_legacy_slot(runtime, bot, client, room, old_id, source, authors, epoch=epoch)
+        if slot is None or not await runtime.recovery_is_current(bot, client, room_id, epoch):
+            return
+        if slot.status == "pending":
+            await runtime.restore_owned_task(bot, client, room, slot, legacy=(source, authors), epoch=epoch)
+        # Verification commits the move. Retirement must not hold the slot's runner or mutation lock.
+        address = SCHEDULED_TASK_EVENT_TYPE, old_id
+        async with schedule_state_address_lock(client, room_id, address):
+            with single_attempt_transport():
+                if await _source_is_current(runtime, bot, client, room_id, old_id, source, authors, epoch):
+                    await _write(client, room, address, {}, authors, runtime)
+    except SchedulingError as error:
+        logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
+    except Exception:
+        logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
 
 
 def _joined(room: nio.MatrixRoom, user_id: str) -> bool:
     return user_id in room.users and user_id not in room.invited_users
 
 
-def _same_trusted_source(
+async def _source_is_current(
+    runtime: ScheduledTaskRuntime,
+    bot: AgentBot,
+    client: nio.AsyncClient,
     room_id: str,
+    old_id: str,
     expected: dict[str, object],
-    current: dict[str, object] | None,
     authors: frozenset[str],
+    epoch: int | None,
 ) -> bool:
+    current = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, old_id))
     return (
         current is not None
         and isinstance(current.get("event_id"), str)
         and all(expected.get(key) == current.get(key) for key in ("event_id", "sender", "content"))
         and trusted_schedule_content(room_id, current, authors) is not None
+        and await runtime.recovery_is_current(bot, client, room_id, epoch)
     )
 
 
-async def retained_owner(
+async def _retained_owner(
     runtime: ScheduledTaskRuntime,
     room: nio.MatrixRoom,
     name: str,
     user_id: str,
     *,
-    require_live: bool = True,
-) -> bool:
+    require_live: bool,
+) -> AgentBot | None:
     """Prove the registered owner's retention; delegated admission also requires a live bot."""
     bot = runtime._current_bot(name, require_live=require_live)
-    return (
-        _joined(room, user_id)
-        and bot is not None
-        and bot.agent_name == name
-        and bot.agent_user.user_id == user_id
-        and (bot.client is None or bot.client.user_id == user_id)
+    if bot is None or not _joined(room, user_id) or bot.agent_name != name or bot.agent_user.user_id != user_id:
+        return None
+    client = bot.client
+    if (
+        (client is None or client.user_id == user_id)
         and await bot.retains_joined_room(room.room_id)
         and runtime._current_bot(name, require_live=require_live) is bot
+        and bot.client is client
+    ):
+        return bot
+    return None
+
+
+async def legacy_owner_is_current(
+    runtime: ScheduledTaskRuntime,
+    bot: AgentBot,
+    client: nio.AsyncClient,
+    room: nio.MatrixRoom,
+    task: ScheduledTaskRecord,
+    owner: str,
+    legacy: tuple[dict[str, object], frozenset[str]],
+    epoch: int | None,
+) -> bool:
+    """Delegate only to the retained generation and after freshly authenticating the original source."""
+    if task.legacy_id is None or task.owner_id is None:
+        return False
+    heir = await _retained_owner(runtime, room, owner, task.owner_id, require_live=True)
+    if heir is None or (sender := heir.client) is None or not heir.accepting_work:
+        return False
+    source, authors = legacy
+    return (
+        await _source_is_current(runtime, bot, client, room.room_id, task.legacy_id, source, authors, epoch)
+        and runtime._current_bot(owner, require_live=True) is heir
+        and heir.accepting_work
+        and heir.client is sender
     )
 
 
@@ -142,7 +165,7 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
             (name := names.get(user_id)) is not None
             and user_id != router
             and room.power_levels.can_user_send_message(user_id, trigger)
-            and await retained_owner(runtime, room, name, user_id, require_live=False)
+            and await _retained_owner(runtime, room, name, user_id, require_live=False) is not None
         ):
             return user_id
     msg = "The router's schedule has no eligible retained heir"
@@ -150,28 +173,30 @@ async def _slot_owner(task: ScheduledTaskRecord, room: nio.MatrixRoom, runtime: 
 
 
 async def _publish_legacy_slot(
+    runtime: ScheduledTaskRuntime,
+    bot: AgentBot,
     client: nio.AsyncClient,
     room: nio.MatrixRoom,
     old_id: str,
     candidate: dict[str, object],
     authors: frozenset[str],
-    runtime: ScheduledTaskRuntime,
-) -> tuple[ScheduledTaskRecord, bool] | None:
-    """Read or publish the canonical slot and report whether this is still the exact legacy source."""
+    *,
+    epoch: int | None,
+) -> ScheduledTaskRecord | None:
+    """Read or publish the canonical slot under its physical address lock."""
     room_id = room.room_id
     if (task := decode_legacy_pending(room_id, old_id, candidate)) is None:
         return None
     slot_id = migrated_slot_id(room_id, old_id)
-    source, destination = (SCHEDULED_TASK_EVENT_TYPE, old_id), schedule_address(slot_id)
+    destination = schedule_address(slot_id)
     async with schedule_state_address_lock(client, room_id, destination):
         event = await read_schedule_event(client, room_id, destination)
-        current = await read_schedule_event(client, room_id, source)
-        source_current = _same_trusted_source(room_id, candidate, current, authors)
         if event is None:
-            if current is None or not source_current:
-                return None
             owner = await _slot_owner(task, room, runtime)
-            content = migrated_slot_content(task, current, slot_id, owner=owner)
+            # The heir lookup may wait on a DM proof. The snapshot only nominates the source.
+            if not await _source_is_current(runtime, bot, client, room_id, old_id, candidate, authors, epoch):
+                return None
+            content = migrated_slot_content(task, candidate, slot_id, owner=owner)
             try:
                 with single_attempt_transport(retry_rate_limits=True):
                     await _write(client, room, destination, content, authors, runtime)
@@ -190,8 +215,8 @@ async def _publish_legacy_slot(
         if decoded is None or decoded.legacy_id != old_id:
             logger.warning("scheduled_task_upgrade_destination_unverified", room_id=room_id, task_id=old_id)
             return None
-        # The source may have been retired since the owner's join snapshot. The slot is then native recovery only.
-        return decoded, source_current
+        # The actual owner can recover a committed slot even if the old address has already been retired.
+        return decoded
 
 
 async def _verify_publication(

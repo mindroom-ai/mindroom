@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import replace
-from functools import partial
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
 import nio
 import pytest
 import pytest_asyncio
 from aiohttp import ClientError
+from nio.durable import (
+    DurableSync,
+    RecordKind,
+    SyncBatch,
+    SyncRecord,
+)
+from nio.durable.model import OwnMembership
 from structlog.testing import capture_logs
 
 from mindroom.background_tasks import wait_for_background_tasks
@@ -27,22 +32,26 @@ from mindroom.event_journal.models import (
     RoomMembershipPosition,
 )
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
-from mindroom.matrix.users import AgentMatrixUser
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
-from tests.bot_helpers import make_test_agent_bot
-from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
+from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
+from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.scheduled_task_room_fixtures import (
+    bind_schedule_runtime,
+    joined_member,
+    make_schedule_bot,
+    managed_schedule_bot,
+    native_reminder,
+)
+from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import (
-    TASK_ID,
+    NATIVE_SLOT_ID,
     SharedRoom,
     delivered_workflow,
     make_workflow,
     persist_schedule_writer,
-    scheduled_task_state_event,
-    serve_task_state_events,
 )
-from tests.support.config_reload import orchestrator_runtime_paths
-from tests.support.turn_deps import install_runtime_journal_support
 from tests.test_room_invites import _cache_current_invite
 
 if TYPE_CHECKING:
@@ -52,169 +61,75 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
 
 
-def _bind_runtime(config: Config, tmp_path: Path) -> Config:
-    return bind_runtime_paths(config, orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml"))
-
-
-type _BotFactory = Callable[[str, Config, tuple[str, ...]], tuple[AgentBot, AsyncMock]]
+type _BotFactory = Callable[[str, Config, tuple[str, ...]], AgentBot]
 
 
 @pytest_asyncio.fixture
 async def bot_factory() -> AsyncIterator[_BotFactory]:
     """Own the runtime resources that these lightweight, never-started bots borrow."""
-    bots: list[AgentBot] = []
+    async with AsyncExitStack() as stack:
+        bots: list[AgentBot] = []
 
-    def make_bot(agent_name: str, config: Config, joined_room_ids: tuple[str, ...]) -> tuple[AgentBot, AsyncMock]:
-        user = AgentMatrixUser(
-            agent_name=agent_name,
-            user_id=f"@{agent_name}:mindroom.com",
-            password="test",  # noqa: S106
-            display_name=agent_name,
-        )
-        bot = make_test_agent_bot(
-            agent_user=user,
-            config=config,
-            runtime_paths=runtime_paths_for(config),
-            rooms=["lobby"],
-        )
-        bot.client = make_matrix_client_mock(user_id=user.user_id)
-        bot.client.rooms = {room_id: nio.MatrixRoom(room_id, user.user_id) for room_id in joined_room_ids}
-        install_runtime_journal_support(bot)
-        persist_schedule_writer(runtime_paths_for(config), user.user_id, entity_name=agent_name)
-        restore_room = AsyncMock(return_value=2)
-        bot.orchestrator.scheduled_tasks.restore_room = restore_room
-        bots.append(bot)
-        return bot, restore_room
+        def make_bot(agent_name: str, config: Config, joined_room_ids: tuple[str, ...]) -> AgentBot:
+            bot = make_schedule_bot(agent_name, config, joined_room_ids)
+            bot.running = True
+            persist_schedule_writer(runtime_paths_for(config), bot.agent_user.user_id, entity_name=agent_name)
+            bots.append(bot)
+            return bot
 
-    try:
-        yield make_bot
-    finally:
-        for bot in reversed(bots):
-            runtime = bot.orchestrator
-            try:
-                await runtime._workflow_runtime.close_store()
-            finally:
-                if runtime._open_journal is not None:
-                    await runtime._open_journal.close()
+        try:
+            yield make_bot
+        finally:
+            for bot in bots:
+                await stack.enter_async_context(managed_schedule_bot(bot))
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_name", [ROUTER_AGENT_NAME, "general"])
+@pytest.mark.parametrize(
+    ("agent_name", "already_joined"),
+    [(ROUTER_AGENT_NAME, False), ("general", False), (ROUTER_AGENT_NAME, True)],
+)
 async def test_configured_join_restores_schedules_for_every_bot(
     tmp_path: Path,
     agent_name: str,
+    already_joined: bool,
     bot_factory: _BotFactory,
 ) -> None:
-    """Every bot restores the schedules it owns; only the owner account welcomes."""
-    config = _bind_runtime(
+    """Both bots restore confirmed rooms, including the router on cold restart without a new join."""
+    config = bind_schedule_runtime(
         Config(
-            agents={"general": {"display_name": "GeneralAgent", "role": "General assistant", "rooms": ["lobby"]}},
+            agents={"general": {"display_name": "GeneralAgent", "rooms": ["lobby"]}},
             models={"default": {"provider": "openai", "id": "test-model"}},
         ),
         tmp_path,
     )
-    bot, restore_room = bot_factory(agent_name, config, ())
-
+    unlisted = "!unlisted:localhost"
+    joined = ("lobby", unlisted) if already_joined else ()
+    bot = bot_factory(agent_name, config, joined)
+    queue = Mock()
+    bot.orchestrator.scheduled_tasks.queue_room_recovery = queue
     with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new_callable=AsyncMock, return_value=[]),
+        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new=AsyncMock(return_value=list(joined))) as inventory,
         patch(
             "mindroom.matrix.client_room_admin.join_room",
-            new_callable=AsyncMock,
-            return_value=RoomJoinOutcome.JOINED,
-        ) as mock_join,
-        patch(
-            "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
-            new_callable=AsyncMock,
-        ) as mock_welcome,
+            new=AsyncMock(return_value=RoomJoinOutcome.JOINED),
+        ) as join,
+        patch("mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty", new=AsyncMock()) as welcome,
     ):
-        await bot._room_lifecycle.join_configured_rooms()
-
-    mock_join.assert_awaited_once_with(bot.client, "lobby")
-    restore_room.assert_awaited_once_with(bot, "lobby")
-    assert mock_welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
-
-
-@pytest.mark.asyncio
-async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: Path, bot_factory: _BotFactory) -> None:
-    """Restart setup runs even when the room is already joined."""
-    config = _bind_runtime(Config(models={"default": {"provider": "openai", "id": "test-model"}}), tmp_path)
-    bot, restore_room = bot_factory(ROUTER_AGENT_NAME, config, ("lobby",))
-
-    with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new_callable=AsyncMock, return_value=["lobby"]),
-        patch("mindroom.matrix.client_room_admin.join_room", new_callable=AsyncMock) as mock_join,
-        patch(
-            "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
-            new_callable=AsyncMock,
-        ) as mock_welcome,
-    ):
-        await bot._room_lifecycle.join_configured_rooms()
-
-    mock_join.assert_not_awaited()
-    restore_room.assert_awaited_once_with(bot, "lobby")
-    mock_welcome.assert_awaited_once_with("lobby")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["first_sync", "current", "superseded", "stopping"])
-async def test_only_current_reported_join_after_first_sync_queues_recovery(
-    tmp_path: Path,
-    bot_factory: _BotFactory,
-    state: str,
-) -> None:
-    """Recheck the epoch off-ingestion; do not sweep first-sync baselines or read /joined_rooms."""
-    room_id = "!public:localhost"
-    bot, restore_room = bot_factory("general", _bind_runtime(Config(), tmp_path), (room_id,))
-    bot._first_sync_done = state != "first_sync"
-    admission = IngestionRecordAdmission(
-        IngestionRecordDisposition.ROOM_LIFECYCLE,
-        source=DepartureSource.REPORTED,
-        room_id=room_id,
-        previous_membership="leave",
-        membership="join",
-        previous_membership_epoch=1,
-        membership_epoch=2,
-    )
-    checking, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    calls = 0
-
-    async def position(_room_id: str) -> RoomMembershipPosition:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return RoomMembershipPosition("join", 2)
-        checking.set()
-        try:
-            await release.wait()
-        finally:
-            finished.set()
-        return RoomMembershipPosition("join", 3 if state == "superseded" else 2)
-
-    with (
-        patch.object(
-            type(bot.journal_principal()),
-            "ingestion_membership_position",
-            new=AsyncMock(side_effect=position),
-        ),
-        patch.object(bot, "current_joined_room_ids", new=AsyncMock()) as joined_rooms,
-    ):
-        async with asyncio.timeout(3):
-            await bot._apply_ingestion_membership(admission)
-            restore_room.assert_not_awaited()
-            if state != "first_sync":
-                await checking.wait()
-                try:
-                    if state == "stopping":
-                        await bot.orchestrator.scheduled_tasks.stop()
-                        assert finished.is_set(), "scheduler stop left the reported join recovery running"
-                finally:
-                    release.set()
-                    assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
-    joined_rooms.assert_not_awaited()
-    if state == "current":
-        restore_room.assert_awaited_once_with(bot, room_id)
+        joined_at_setup, handled = await bot._room_lifecycle.join_configured_rooms()
+        if already_joined:
+            assert await bot._room_lifecycle.leave_unconfigured_rooms(
+                joined_at_setup=joined_at_setup,
+                handled=handled,
+            ) == {unlisted}
+    assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+    inventory.assert_awaited_once()
+    if already_joined:
+        join.assert_not_awaited()
     else:
-        restore_room.assert_not_awaited()
+        join.assert_awaited_once_with(bot.client, "lobby")
+    queue.assert_called_once_with(bot, {"lobby"})
+    assert welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
 
 
 @pytest.mark.asyncio
@@ -226,7 +141,7 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
 ) -> None:
     """Autoaccept runs outside room setup, while the mentioned agent still appears joined."""
     room_id = "!managed:localhost"
-    config = _bind_runtime(
+    config = bind_schedule_runtime(
         Config(
             agents={
                 "general": AgentConfig(display_name="General"),
@@ -235,9 +150,9 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
         ),
         tmp_path,
     )
-    router, _ = bot_factory(ROUTER_AGENT_NAME, config, ())
-    outgoing, _ = bot_factory("general", config, (room_id,))
-    helper, restore = bot_factory("helper", config, ())
+    router = bot_factory(ROUTER_AGENT_NAME, config, ())
+    outgoing = bot_factory("general", config, (room_id,))
+    helper = bot_factory("helper", config, ())
     bots = {bot.agent_name: bot for bot in (router, outgoing, helper)}
     router_id, outgoing_id, helper_id = (bot.agent_user.user_id for bot in (router, outgoing, helper))
     room = SharedRoom({router_id: 100, outgoing_id: 60, helper_id: 60}, room_id=room_id)
@@ -246,7 +161,7 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     room._put(*source, {"workflow": workflow.model_dump_json()}, router_id)
     helper.client = client = room.client(helper_id)
-    helper.running = True
+    outgoing.client = room.client(outgoing_id)
     client.rooms = {}
     invitation = _cache_current_invite(helper, room_id, router_id)
     event = nio.InviteEvent.parse_event(
@@ -255,7 +170,6 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     assert isinstance(event, nio.InviteEvent)
     setup, runtime = helper.orchestrator._rooms, helper.orchestrator.scheduled_tasks
     runtime.bots = lambda: bots
-    restore.side_effect = partial(type(runtime).restore_room, runtime)
     invited, finish = asyncio.Event(), asyncio.Event()
 
     async def hold_setup(*_args: object) -> None:
@@ -301,9 +215,9 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
 async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path, bot_factory: _BotFactory) -> None:
     """The room's direct marker, not stale configured rooms or an unknown read, proves DM retention."""
     room_id = "!direct:localhost"
-    config = _bind_runtime(Config(agents={"general": AgentConfig(display_name="General")}), tmp_path)
-    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
-    helper, restore_helper = bot_factory("general", config, ())
+    config = bind_schedule_runtime(Config(agents={"general": AgentConfig(display_name="General")}), tmp_path)
+    router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
+    helper = bot_factory("general", config, ())
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
     room = SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
     router.client, helper.client = room.client(router_id), room.client(helper_id)
@@ -314,7 +228,7 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
     room._put(*source, payload, router_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "general": helper}
-    restore_router.side_effect = restore_helper.side_effect = partial(type(runtime).restore_room, runtime)
+    helper.orchestrator.scheduled_tasks = runtime
     try:
         with capture_logs() as logs:
             await router._restore_joined_room(room_id)
@@ -342,7 +256,7 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
 ) -> None:
     """Skip the unproved candidate, and leave the router's source untouched only if no heir is proven."""
     room_id = "!mixed-legacy:localhost"
-    config = _bind_runtime(
+    config = bind_schedule_runtime(
         Config(
             agents={
                 "dm_candidate": AgentConfig(display_name="DM Candidate"),
@@ -351,9 +265,9 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
         ),
         tmp_path,
     )
-    router, restore = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
-    candidate, _ = bot_factory("dm_candidate", config, (room_id,))
-    owner, _ = bot_factory("owner", config, (room_id,))
+    router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
+    candidate = bot_factory("dm_candidate", config, (room_id,))
+    owner = bot_factory("owner", config, (room_id,))
     bots = {bot.agent_name: bot for bot in (router, candidate, owner)}
     room = SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
     for bot in bots.values():
@@ -367,7 +281,6 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
     room._put(*independent, payload, owner.agent_user.user_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: bots
-    restore.side_effect = partial(type(runtime).restore_room, runtime)
     try:
         probe = AsyncMock(side_effect=transport_error)
         with patch.object(candidate.client, "list_direct_rooms", new=probe):
@@ -399,9 +312,9 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
 ) -> None:
     """The router's early join is not a validated restore for a responder awaiting cleanup."""
     room_id = "!outgoing:localhost"
-    config = _bind_runtime(Config(agents={"owner": AgentConfig(display_name="Owner")}), tmp_path)
-    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, ())
-    owner, restore_owner = bot_factory("owner", config, (room_id,))
+    config = bind_schedule_runtime(Config(agents={"owner": AgentConfig(display_name="Owner")}), tmp_path)
+    router = bot_factory(ROUTER_AGENT_NAME, config, ())
+    owner = bot_factory("owner", config, (room_id,))
     router_id, owner_id = router.agent_user.user_id, owner.agent_user.user_id
     room = SharedRoom({router_id: 100, owner_id: 60}, room_id=room_id)
     router.client, owner.client = room.client(router_id), room.client(owner_id)
@@ -422,12 +335,12 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
         )
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "owner": owner}
-    restore_router.side_effect = restore_owner.side_effect = partial(type(runtime).restore_room, runtime)
+    owner.orchestrator.scheduled_tasks = runtime
     try:
         with (
             patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute,
             patch.object(owner, "retains_joined_room", wraps=owner.retains_joined_room) as retains,
-            patch.object(owner, "awaiting_room_state", new=AsyncMock(return_value=False)),
+            patch.object(owner, "has_initial_room_state", new=AsyncMock(return_value=True)),
         ):
             await router._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
@@ -443,6 +356,7 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
 
             config.agents["owner"] = AgentConfig(display_name="Owner", rooms=[room_id])
             await owner._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=owner._runtime_view)
             if runner := runtime._runners.get(slot):
                 await asyncio.wait_for(runner[1], timeout=2)
             assert room.task(slot)["content"]["status"] == "completed"
@@ -460,28 +374,21 @@ async def test_managed_setup_and_responder_restore_do_not_wait_for_a_router_left
 ) -> None:
     """Keep the router's existing inventory, but never put its leftover read on the managed setup path."""
     manual, later, native = "!manual:localhost", "!other-leftover:localhost", "!native:localhost"
-    config = _bind_runtime(Config(agents={"helper": AgentConfig(display_name="Helper", rooms=[native])}), tmp_path)
-    router, restore_router = bot_factory(ROUTER_AGENT_NAME, config, ("lobby", manual, later))
-    helper, restore_helper = bot_factory("helper", config, (native,))
+    config = bind_schedule_runtime(
+        Config(agents={"helper": AgentConfig(display_name="Helper", rooms=[native])}),
+        tmp_path,
+    )
+    router = bot_factory(ROUTER_AGENT_NAME, config, ("lobby", manual, later))
+    helper = bot_factory("helper", config, (native,))
     helper.rooms = [native]
-    helper_id = helper.agent_user.user_id
-    room = SharedRoom({helper_id: 100}, room_id=native)
-    helper.client = room.client(helper_id)
-    workflow = make_workflow(due=False).model_copy(update={"room_id": native})
-    room._put(
-        *schedule_address(TASK_ID),
-        {
-            "task_id": TASK_ID,
-            "owner": helper_id,
-            "status": "pending",
-            "revision": "r",
-            "workflow": workflow.model_dump_json(),
-        },
-        helper_id,
+    assert helper.client is not None
+    helper.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [native_reminder(native, helper.agent_user.user_id)],
+        native,
     )
     runtime, setup = router.orchestrator.scheduled_tasks, router.orchestrator._rooms
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "helper": helper}
-    restore_router.side_effect = restore_helper.side_effect = partial(type(runtime).restore_room, runtime)
+    helper.orchestrator.scheduled_tasks = runtime
     entered, finished, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     assert router.client is not None
     router.client.joined_rooms.return_value = nio.JoinedRoomsResponse(["lobby", manual, later])
@@ -515,7 +422,7 @@ async def test_managed_setup_and_responder_restore_do_not_wait_for_a_router_left
                 await setup_task
                 managed.assert_awaited_once()
                 invitations.assert_awaited_once()
-                assert runtime._runners[TASK_ID][0].owner == "helper"
+                assert runtime._runners[NATIVE_SLOT_ID][0].owner == "helper"
                 assert not finished.is_set()
                 await runtime.stop()
                 assert finished.is_set(), "scheduler stop left the router scan running"
@@ -524,157 +431,214 @@ async def test_managed_setup_and_responder_restore_do_not_wait_for_a_router_left
             await runtime.stop()
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
 
-    assert [call.args for call in restore_router.await_args_list] == [(router, "lobby"), (router, manual)]
     router.client.joined_rooms.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("admitted", [None, RoomMembershipPosition("join", 1)], ids=["absent", "still-joined"])
-async def test_setup_restores_only_confirmed_leftovers_after_cleanup(
-    tmp_path: Path,
-    bot_factory: _BotFactory,
-    admitted: RoomMembershipPosition | None,
+@pytest.mark.parametrize("first_inventory", ["complete", "unavailable", "newly_listed"])
+async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
+    native_bot: AgentBot,
+    first_inventory: str,
 ) -> None:
-    """A successful leave need not be journaled yet; only the positively kept DM should restore."""
-    agent_name = "outgoing"
-    config = _bind_runtime(Config(agents={agent_name: AgentConfig(display_name="Outgoing")}), tmp_path)
-    departed, failed, manual, unknown, excluded, journal_left = (
-        f"!{name}:localhost" for name in ("departed", "failed", "manual", "unknown", "excluded", "journal-left")
+    """Cleanup may leave a stale joined journal row, or skip a leave without proving retention."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    # Each inventory case needs independent DM probes; the classifier caches by user and room ID.
+    kept, outgoing, unknown, excluded = (
+        f"!{name}-{first_inventory}:localhost" for name in ("dm", "outgoing", "unknown", "excluded")
     )
-    joined = (departed, failed, manual, unknown, excluded, journal_left)
-    bot, restore_room = bot_factory(agent_name, config, joined)
-    bot.rooms = []
-    assert bot.client is not None
-    bot.client.joined_rooms.return_value = nio.JoinedRoomsResponse(list(joined))
-    bot.client.list_direct_rooms.return_value = nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND")
-
-    async def room_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
-        if room_id == unknown:
-            return nio.RoomGetStateError("State unavailable", "M_UNKNOWN")
-        return nio.RoomGetStateResponse(
-            [{"type": "m.room.member", "content": {"is_direct": room_id in {manual, journal_left}}}],
-            room_id,
-        )
-
-    bot.client.room_get_state.side_effect = room_state
-    leave = AsyncMock(side_effect=lambda room_id, _membership: room_id != failed)
-    deps = replace(
+    joined = (outgoing, unknown, excluded, kept)
+    client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id) for room_id in joined}
+    first = {
+        "complete": nio.JoinedRoomsResponse(list(joined)),
+        "unavailable": nio.JoinedRoomsError("Inventory unavailable", "M_UNKNOWN"),
+        "newly_listed": nio.JoinedRoomsResponse(list(joined[:-1])),
+    }
+    client.joined_rooms = AsyncMock(side_effect=[first[first_inventory], nio.JoinedRoomsResponse(list(joined))])
+    leaves = AsyncMock(return_value=True)
+    release = asyncio.Event()
+    kept_reads = 0
+    bot._room_lifecycle.deps = replace(
         bot._room_lifecycle.deps,
-        change_membership=leave,
+        change_membership=leaves,
         get_cleanup_exclusions=AsyncMock(return_value={excluded}),
     )
-    position = AsyncMock(
-        side_effect=lambda room_id: RoomMembershipPosition("leave", 2) if room_id == journal_left else admitted,
-    )
-    with (
-        patch.object(bot._room_lifecycle, "deps", deps),
-        patch.object(type(bot.journal_principal()), "ingestion_membership_position", position),
-    ):
-        await bot.ensure_rooms()
-        assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
 
-    assert {call.args for call in leave.await_args_list} == {(departed, "leave"), (failed, "leave")}
-    restore_room.assert_awaited_once_with(bot, manual)
-    assert bot.client.joined_rooms.await_count == 2  # Existing join and cleanup passes only.
+    async def state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        nonlocal kept_reads
+        if room_id == unknown:
+            return nio.RoomGetStateError("State unavailable", "M_UNKNOWN")
+        if room_id == kept:
+            kept_reads += 1
+            if kept_reads == 2:
+                await release.wait()  # Room setup must return before this read finishes.
+        reminder = native_reminder(room_id, client.user_id)
+        return nio.RoomGetStateResponse([joined_member(direct=room_id == kept), reminder], room_id)
+
+    client.room_get_state = AsyncMock(side_effect=state)
+    for room_id in joined:
+        await admit_room_membership(bot.journal_principal(), room_id, "join")
+    async with asyncio.timeout(2):
+        await bot.ensure_rooms()
+        release.set()
+        assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+
+    leaves.assert_awaited_once_with(outgoing, "leave")
+    assert client.joined_rooms.await_count == 2  # No third inventory scan for recovery.
+    scans = [call.args[0] for call in client.room_get_state.await_args_list]
+    assert sorted(scans) == sorted([outgoing, unknown, kept, kept])  # DM probe, then the detached scan.
+    runners = bot.orchestrator.scheduled_tasks._runners
+    assert list(runners) == [NATIVE_SLOT_ID]
+    runner, _ = runners[NATIVE_SLOT_ID]
+    assert (runner.room_id, runner.owner) == (kept, "general")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_by", ["another_bot", "another_rooms_legacy_state"])
-async def test_room_setup_restores_native_schedule_before_unrelated_work(
-    tmp_path: Path,
-    blocked_by: str,
-    bot_factory: _BotFactory,
+async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An already joined room's native slot must be runnable before unrelated work completes."""
-    room_id = "!native:localhost"
-    legacy_room_id = "!a-legacy:localhost"  # Sorts before the native room in the old sweep.
-    config = _bind_runtime(Config(), tmp_path)
-    bot, restore = bot_factory(ROUTER_AGENT_NAME, config, (legacy_room_id, room_id))
-    runtime = bot.orchestrator.scheduled_tasks
-    restore.side_effect = partial(type(runtime).restore_room, runtime)
-    entered, unblock = asyncio.Event(), asyncio.Event()
-    assert bot.client is not None
-    user_id = bot.client.user_id
-    paths = runtime_paths_for(config)
-    persist_schedule_writer(paths, user_id)
-    workflow = make_workflow(due=False).model_copy(update={"room_id": room_id})
-    state = {
-        room_id: [
-            scheduled_task_state_event(
-                TASK_ID,
-                {"status": "pending", "owner": user_id, "workflow": workflow.model_dump_json()},
-                room_id=room_id,
-                sender=user_id,
+    """Cleanup finishes before the replacement admits the rejoin of a retained DM."""
+    bot = native_bot
+    bot._first_sync_done = False
+    client = bot.client
+    assert client is not None
+    kept, unconfirmed = "!offline-rejoin:localhost", "!not-in-inventory:localhost"
+    principal = bot.journal_principal()
+    await admit_room_membership(principal, kept, "leave")
+    rejoin = await room_membership_admission(principal, kept, "join")
+    assert rejoin is not None
+    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([kept]))
+    release = asyncio.Event()
+
+    async def state(room_id: str) -> nio.RoomGetStateResponse:
+        if client.room_get_state.await_count > 1:
+            await release.wait()
+        return nio.RoomGetStateResponse(
+            [joined_member(direct=True), native_reminder(room_id, client.user_id)],
+            room_id,
+        )
+
+    client.room_get_state = AsyncMock(side_effect=state)
+    monkeypatch.setattr(bot, "_run_sync_response_side_effects", AsyncMock())
+    batch = SyncBatch(
+        rejoin.stream_id,
+        rejoin.sequence,
+        (
+            SyncRecord(
+                RecordKind.ROOM_LIFECYCLE,
+                kept,
+                {},
+                membership=OwnMembership("leave", "join", 1, 1, "reported"),
             ),
-        ],
-        legacy_room_id: [
-            {
-                "type": "com.mindroom.scheduled.task",
-                "state_key": "slow",
-                "sender": user_id,
-                "event_id": "$source",
-                "content": {"workflow": workflow.model_copy(update={"room_id": legacy_room_id}).model_dump_json()},
-            },
-        ],
-    }
+            SyncRecord(
+                RecordKind.ROOM_LIFECYCLE,
+                unconfirmed,
+                {},
+                membership=OwnMembership(None, "join", 0, 0, "reported"),
+            ),
+        ),
+        completes_sync=True,
+    )
+    source = create_autospec(DurableSync, instance=True)
+    source.next_batch.return_value = batch
+    async with asyncio.timeout(4):
+        await bot.ensure_rooms()
+        assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+        runtime = bot.orchestrator.scheduled_tasks
+        assert not runtime._runners  # The stale leave cannot authorize a read or restoration.
+        assert client.room_get_state.await_count == 1
+        for room_id in (kept, unconfirmed):
+            client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+        await _consume_one_ingestion_batch(
+            source,
+            principal,
+            account_id=client.user_id,
+            after_admission=bot._after_ingestion_admission,
+            after_sync=bot._on_ingestion_frame_completion,
+        )
+        assert bot.first_sync_complete
+        release.set()  # A blocked restore must not hold up the frame.
+        assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+    assert [call.args[0] for call in client.room_get_state.await_args_list] == [kept, kept]
+    assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
 
-    async def get_state(room_id: str) -> nio.RoomGetStateResponse:
-        member = {
-            "type": "m.room.member",
-            "state_key": user_id,
-            "sender": user_id,
-            "content": {"membership": "join"},
-            "event_id": "$joined",
-            "origin_server_ts": 1,
-        }
-        return nio.RoomGetStateResponse([member, *state[room_id]], room_id)
 
-    async def get_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
-        if (
-            room_id == legacy_room_id
-            and (event_type, state_key) == (SCHEDULED_TASK_EVENT_TYPE, "slow")
-            and blocked_by == "another_rooms_legacy_state"
-        ):
-            entered.set()
-            await unblock.wait()
-        return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["no_position", "unchanged", "leave", "rejoin"])
+async def test_kept_scan_does_not_restore_across_departure(native_bot: AgentBot, change: str) -> None:
+    """A known join must stay current while the positive kept scan reads its room."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    room_id = "!kept:localhost"
+    principal = bot.journal_principal()
+    if change != "no_position":
+        await admit_room_membership(principal, room_id, "join")
+    snapshot = nio.RoomGetStateResponse([native_reminder(room_id, client.user_id)], room_id)
 
-    async def join_router() -> set[str]:
-        if blocked_by == "another_rooms_legacy_state":
-            await bot._restore_joined_room(legacy_room_id)
-        await bot._restore_joined_room(room_id)
-        return set()
+    async def read(_room_id: str) -> nio.RoomGetStateResponse:
+        if change in {"leave", "rejoin"}:
+            await admit_room_membership(principal, room_id, "leave")
+            if change == "rejoin":
+                await admit_room_membership(principal, room_id, "join")
+        return snapshot
 
-    async def join_other_bot() -> None:
-        entered.set()
-        await unblock.wait()
+    client.room_get_state = AsyncMock(side_effect=read)
+    runtime = bot.orchestrator.scheduled_tasks
+    runtime.queue_room_recovery(bot, {room_id})
+    assert await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
+    client.room_get_state.assert_awaited_once_with(room_id)
+    assert list(runtime._runners) == ([NATIVE_SLOT_ID] if change in {"no_position", "unchanged"} else [])
 
-    others = [SimpleNamespace(agent_name="other", ensure_rooms=join_other_bot)] if blocked_by == "another_bot" else []
-    setup = bot.orchestrator._rooms
-    serve_task_state_events(bot.client, sender=user_id)
-    with (
-        patch.object(bot.client, "room_get_state", new=AsyncMock(side_effect=get_state)),
-        patch.object(bot.client, "room_get_state_event", new=AsyncMock(side_effect=get_event)),
-        patch.object(setup, "ensure_rooms_exist", new=AsyncMock(return_value={})),
-        patch.object(setup, "ensure_server_emoji_room", new=AsyncMock()),
-        patch.object(setup, "_ensure_room_invitations", new=AsyncMock()),
-        patch.object(setup, "resolve_aliases"),
-        patch.object(setup, "refresh_agent_reply_memberships", new=AsyncMock()),
-        patch.object(setup, "publish_room_state", new=AsyncMock()),
-        patch.object(bot._room_lifecycle, "join_configured_rooms", new=AsyncMock(side_effect=join_router)),
-        patch.object(bot, "current_joined_room_ids", new=AsyncMock(return_value=frozenset(state))),
-    ):
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["shutdown", "new_epoch", "leave_during_read"])
+async def test_reported_join_recovery_is_detached_and_epoch_bound(native_bot: AgentBot, interruption: str) -> None:
+    """Admission need not wait on room reads; runtime shutdown cancels them before stopping the bot."""
+    bot = native_bot
+    client = bot.client
+    assert client is not None
+    room_id = "!reported:localhost"
+    client.rooms[room_id] = nio.MatrixRoom(room_id, client.user_id)
+    reading, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held_state(_room_id: str) -> nio.RoomGetStateResponse:
+        reading.set()
         try:
-            async with asyncio.timeout(4), asyncio.TaskGroup() as group:
-                setup_task = group.create_task(setup.setup([bot, *others]))
-                await entered.wait()
-                try:
-                    if blocked_by == "another_rooms_legacy_state":
-                        await setup_task  # Publication is also independent of the upgrade read.
-                    assert TASK_ID in runtime._runners
-                finally:
-                    unblock.set()
-                    recovered = await wait_for_background_tasks(timeout=2, owner=bot._runtime_view)
-                assert recovered
+            await release.wait()
         finally:
-            await runtime.stop()
+            finished.set()
+        return nio.RoomGetStateResponse([native_reminder(room_id, client.user_id)], room_id)
+
+    client.room_get_state = AsyncMock(side_effect=held_state)
+    admitted = RoomMembershipPosition("join", 7)
+    first_check = RoomMembershipPosition("join", 8) if interruption == "new_epoch" else admitted
+    position = AsyncMock(side_effect=[admitted, first_check, RoomMembershipPosition("leave", 8)])
+    runtime = bot.orchestrator.scheduled_tasks
+    with patch.object(type(bot.journal_principal()), "ingestion_membership_position", position):
+        async with asyncio.timeout(2):
+            await bot._apply_ingestion_membership(
+                IngestionRecordAdmission(
+                    IngestionRecordDisposition.ROOM_LIFECYCLE,
+                    source=DepartureSource.REPORTED,
+                    room_id=room_id,
+                    previous_membership="leave",
+                    membership="join",
+                    membership_epoch=7,
+                ),
+                receipt_new=True,
+            )
+            if interruption == "new_epoch":
+                assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+                client.room_get_state.assert_not_awaited()
+            else:
+                await reading.wait()
+                if interruption == "shutdown":
+                    await runtime.stop()
+                    assert finished.is_set()
+                else:
+                    release.set()
+                    assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+            assert not runtime._runners

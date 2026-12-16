@@ -58,6 +58,7 @@ _.fetch_response  # Trafilatura spider download binding replaced by the server-f
 _.fetch_images  # Newspaper4k Article.parse step overridden to skip image downloads (src/mindroom/tools/newspaper4k.py)
 _._search_ops  # Search operations read by Graphiti's RelateDriver (src/mindroom/knowledge_graph/clients.py)
 _.edge_fulltext_search  # Fact search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
+_.node_fulltext_search  # Entity search dispatched by Graphiti (src/mindroom/knowledge_graph/clients.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
@@ -466,6 +467,7 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+_clear_allowance_cache  # Reset the Codex allowance cache between tests.
 _._log_path  # BackgroundProcess property used by shell lifecycle tests (src/mindroom/shell/registry.py).
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)

@@ -2030,7 +2030,7 @@ async def test_orchestrator_bot_and_external_trigger_runtime_wiring(tmp_path: Pa
 
     # AgentBot._restore_joined_room forwards restore_room
     fake_bot = MagicMock()
-    fake_bot.orchestrator.scheduled_tasks.restore_room = AsyncMock()
+    fake_bot.orchestrator.scheduled_tasks.queue_room_recovery = Mock()
     fake_bot.orchestrator.thread_snooze.restore_room = AsyncMock()
     fake_bot.orchestrator.reactive_triggers.restore_room = AsyncMock()
     await AgentBot._restore_joined_room(fake_bot, _ROOM_A)

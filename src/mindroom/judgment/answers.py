@@ -27,9 +27,10 @@ type JudgmentFailure = Literal[
 class JudgmentError(ValueError):
     """A backend failure safe to expose without provider text or credentials."""
 
-    def __init__(self, failure: JudgmentFailure) -> None:
+    def __init__(self, failure: JudgmentFailure, *, retryable: bool = False) -> None:
         super().__init__(failure)
         self.failure = failure
+        self.retryable = retryable
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +62,7 @@ class JudgmentResponse[T]:
 
 @dataclass(frozen=True, slots=True)
 class JudgmentResult[T]:
-    """A successful answer or one closed failure category."""
+    """A successful answer or a closed failure and whether the same request can be retried."""
 
     decision: T | None
     probability: float | None
@@ -71,3 +72,4 @@ class JudgmentResult[T]:
     input_tokens: int | None
     output_tokens: int | None
     state_bytes: int
+    retryable: bool = False

@@ -20,7 +20,7 @@ from mindroom.matrix_content_keys import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY, MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.teams.presentation import strip_team_display
-from mindroom.tool_system.events import strip_visible_tool_markers
+from mindroom.tool_system.events import strip_matching_visible_tool_markers
 from mindroom.user_turn_time import prefix_user_turn_time
 
 if TYPE_CHECKING:
@@ -340,19 +340,20 @@ def interrupted_attempt_model_prompt(
     model_prompt: str,
     *,
     span_kind: rl.SpanKind,
-    stopped_work: Segment | None,
+    stopped_work: tuple[Segment, ...],
     recorded: tuple[ToolTraceEntry, ...],
 ) -> str | None:
     """Return the model prompt telling a new attempt what its stopped attempts showed and which tool calls they made.
 
-    ``stopped_work`` is the stopped attempt a replay resumes in place, and ``recorded`` the tool calls the reply's
+    ``stopped_work`` holds the answers a replay resumes below, and ``recorded`` the tool calls the reply's
     records hold, the only account of its calls, since a stopped attempt's running calls no longer show as running;
     an inline delegation leaves no record of its own. Returns None when there is nothing to tell.
     """
     completed_tools, interrupted_tools = _split_recorded_calls(recorded)
-    if stopped_work is not None:
+    if stopped_work:
+        prose = (strip_matching_visible_tool_markers(segment.text, segment.tool_trace) for segment in stopped_work)
         attempt = render_stopped_attempt(
-            partial_text=strip_team_display(strip_visible_tool_markers(stopped_work.text).strip()),
+            partial_text="\n\n".join(text for part in prose if (text := strip_team_display(part.strip()))),
             completed_tools=completed_tools,
             interrupted_tools=interrupted_tools,
         )

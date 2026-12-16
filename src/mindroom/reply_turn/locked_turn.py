@@ -574,7 +574,7 @@ class LockedTurns:
                 target=target,
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
-                user_id=request.user_id,
+                user_id=request.progress_requester_id,
                 show_stop_button=not request.quiet,
             )
         except ResponsePausedForApproval as error:
@@ -894,7 +894,7 @@ class LockedTurns:
                     client=client,
                     logger=self.deps.logger,
                     show_stop_button=True,
-                    user_id=request.user_id,
+                    user_id=request.progress_requester_id,
                     message_id=message_id,
                     add_stop_button=partial(self.deps.delivery_gateway.add_reply_stop_button, handle),
                 )

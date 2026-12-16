@@ -15,7 +15,9 @@ __all__ = [
     "WorkerBackend",
     "WorkerBackendDefaults",
     "WorkerBackendError",
+    "WorkerBackendShuttingDownError",
     "WorkerStartTimeoutError",
+    "begin_worker_backend_shutdown",
     "effective_idle_status",
     "filter_and_sort_worker_handles",
     "maintain_workers",
@@ -26,6 +28,10 @@ __all__ = [
 
 class WorkerBackendError(RuntimeError):
     """Raised when a worker backend cannot satisfy a request."""
+
+
+class WorkerBackendShuttingDownError(WorkerBackendError):
+    """Raised when worker startup is refused or interrupted by backend shutdown."""
 
 
 class WorkerStartTimeoutError(WorkerBackendError):
@@ -126,6 +132,20 @@ class WorkerBackend(WorkerBackendDefaults, Protocol):
 
         ``startup_count`` and ``incarnation`` are those of the handle the failed request used.
         """
+
+
+@runtime_checkable
+class _ShutdownSignalingWorkerBackend(Protocol):
+    """Backend that can wake pending starts before its resources are released."""
+
+    def begin_shutdown(self) -> None:
+        """Wake pending starts without waiting for them."""
+
+
+def begin_worker_backend_shutdown(backend: WorkerBackend) -> None:
+    """Signal early shutdown when the backend supports it."""
+    if isinstance(backend, _ShutdownSignalingWorkerBackend):
+        backend.begin_shutdown()
 
 
 @runtime_checkable

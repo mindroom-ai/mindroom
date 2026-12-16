@@ -956,6 +956,36 @@ def _config_with_one_workflow() -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+async def test_headless_workflow_calls_bare_mcp_and_builtin_functions(
+    tmp_path: Path,
+    mcp_script: Path,  # noqa: F811 - imported fixture
+) -> None:
+    """A shared MCP catalog supports its own exact names without blocking unrelated ones."""
+    config = _config("workflow", "calculator", "mcp_echo")
+    pidfile = tmp_path / "mcp.pid"
+    config["mcp_servers"] = {"echo": _stdio(mcp_script, pidfile, "published")}
+    result = await run_workflow(
+        config,
+        agent="coder",
+        storage=tmp_path / "storage",
+        source="""
+from mindroom.workflow import tool
+
+def main(args):
+    return [tool("echo_echo", text="hello"), tool("calculate", action="add", a=2, b=3)]
+""",
+        max_wall_seconds=20,
+    )
+    assert (result.state, result.error) == (WorkflowRunState.COMPLETED, None), result
+    assert isinstance(result.result, list)
+    echoed, calculated = result.result
+    assert "published:hello" in str(echoed)
+    assert isinstance(calculated, str)
+    assert json.loads(calculated) == {"operation": "addition", "result": 5}
+    _assert_process_gone(pidfile)
+
+
+@pytest.mark.asyncio
 async def test_shared_storage_isolates_jobs_headers_workdirs_and_mcp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

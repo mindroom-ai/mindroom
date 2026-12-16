@@ -11,7 +11,6 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -27,15 +26,17 @@ from mindroom.usage.limit_store import (
     WindowKind,
     build_window,
     claude_window_metadata,
-    codex_window_metadata,
     finite_float,
-    format_utc_iso,
+    format_codex_plan,
     normalize_codex_scope_key,
+    parse_codex_usage_windows,
     parse_reset_timestamp,
     sort_windows,
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
@@ -53,14 +54,6 @@ _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
 _CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_CODEX_PLANS = {
-    "pro": "ChatGPT Pro",
-    "plus": "ChatGPT Plus",
-    "team": "ChatGPT Team",
-    "enterprise": "ChatGPT Enterprise",
-    "free": "ChatGPT Free",
-    "edu": "ChatGPT Edu",
-}
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
     "DISABLE_TELEMETRY": "1",
@@ -99,6 +92,8 @@ class ProbeResult:
     unavailable_reason: UnavailableReason | None = None
     observed_at: datetime | None = None
     succeeded: bool = False
+    passive: bool = False
+    codex_windows: Mapping[str, PassiveWindow] | None = None
 
 
 def _as_mapping(value: object) -> Mapping[str, Any] | None:
@@ -106,33 +101,17 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 
 def _parse_codex_payload(data: Mapping[str, Any], now: datetime) -> ProbeResult:
-    raw_plan = data.get("plan_type")
-    plan = (
-        _CODEX_PLANS.get(raw_plan.strip().lower(), raw_plan.strip())
-        if isinstance(raw_plan, str) and raw_plan.strip()
-        else None
-    )
-    rate_limit = _as_mapping(data.get("rate_limit")) or {}
-    windows: list[PassiveWindow] = []
-    for slot, default_mins in (("primary", 300), ("secondary", 10080)):
-        entry = _as_mapping(rate_limit.get(f"{slot}_window"))
-        if entry is None or (used := finite_float(entry.get("used_percent"))) is None:
-            continue
-        secs, mins = finite_float(entry.get("limit_window_seconds")), finite_float(entry.get("window_minutes"))
-        duration = round(secs / 60.0) if secs and secs > 0 else (round(mins) if mins and mins > 0 else default_mins)
-        resets_at = parse_reset_timestamp(entry.get("reset_at") or entry.get("resets_at"))
-        if resets_at is None and (after := finite_float(entry.get("reset_after_seconds"))) and after > 0:
-            resets_at = format_utc_iso(now + timedelta(seconds=after))
-        wid, kind, label = codex_window_metadata(slot, duration)
-        windows.append(build_window(wid, kind, label, used, duration, resets_at))
+    plan = format_codex_plan(data.get("plan_type"))
+    windows = parse_codex_usage_windows(data, now=now)
     ok = bool(windows or plan)
     return ProbeResult(
-        windows=sort_windows(windows),
+        windows=sort_windows(list(windows.values())),
         plan=plan,
         account_label=plan,
         observed_at=now,
         succeeded=ok,
         unavailable_reason=None if ok else "probe_failed",
+        codex_windows=windows,
     )
 
 

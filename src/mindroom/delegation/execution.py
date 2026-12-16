@@ -510,7 +510,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
             budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
             if budget.stop_if_exhausted(entity=child.child_agent_name):
                 return _ChildOutcome(response, toolkit_owners)
-            note_child_run_id(
+            await note_child_run_id(
                 child,
                 uuid4().hex,
                 runtime_paths,

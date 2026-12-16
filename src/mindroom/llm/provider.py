@@ -216,6 +216,22 @@ class ProviderCallSink:
     workflow_run_id: str | None = None
 
 
+@dataclass(slots=True)
+class AttemptDeadlineError:
+    """An adapter's pending terminal error, read only when the attempt's owner times out."""
+
+    error: ProviderError | None = None
+
+
+@dataclass(slots=True)
+class PaidOverflowHistory:
+    """Send history for a single logical model step, including reconnects and corrective reissues."""
+
+    primary_dispatched: bool = False
+    # Direct OpenAI opened a stream or left an attempt's send outcome unknown.
+    openrouter_blocked: bool = False
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -228,6 +244,7 @@ class ModelRequest:
     ``strip_encrypted_replay`` replays the history without provider-encrypted state, which the pipeline sets on the
     resend after a sticky-upstream failure (``Capabilities.sticky_replay_recovery``), with the ``retry_budget``
     the retry stage has left for a request it already sent that way.
+    ``force_fresh_allowance`` bypasses a cached Codex grant on retries without changing the sent body.
     ``optional_tail_id`` marks the last input message as omittable when a fallback route cannot fit it, unless
     ``requires_optional_tail`` says the request was made solely to answer that input.
     The adapter awaits ``on_send`` with the body it hands its SDK just before sending it, without request options such
@@ -255,9 +272,20 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
+    paid_overflow_history: PaidOverflowHistory | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
+    deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
+    force_fresh_allowance: bool = field(default=False, compare=False, repr=False)
     refused_routes: set[str] | None = field(default=None, compare=False, repr=False)
+    # Model-loop-local inline file omissions, keyed by dispatch route and fallback alias (None for the primary).
+    rejected_inline_files: dict[tuple[str, str | None], frozenset[str]] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
+    # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
+    stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
@@ -666,6 +694,7 @@ def count_turn_usage(metrics: RunMetrics, turn: ModelTurn, default: ModelIdentit
 
 __all__ = [
     "STRUCTURED_OUTPUT_TOOL",
+    "AttemptDeadlineError",
     "Capabilities",
     "DeferredTools",
     "MediaKind",
@@ -676,6 +705,7 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
+    "PaidOverflowHistory",
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",

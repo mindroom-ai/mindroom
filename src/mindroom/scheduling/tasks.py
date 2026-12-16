@@ -56,7 +56,6 @@ from mindroom.scheduling.errors import (
     SchedulingError,
     refused_for_power,
 )
-from mindroom.scheduling.legacy_state import legacy_task_content, legacy_task_key
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
 from mindroom.scheduling.slots import (
     SETTLED_SCHEDULE_STATUSES,
@@ -680,12 +679,8 @@ def _settled_legacy_record(
     event: dict[str, object],
     authors: frozenset[str],
 ) -> ScheduledTaskRecord | None:
-    key = legacy_task_key(event)
-    content = trusted_schedule_content(room_id, event, authors)
-    status = content.get("status") if content else None
-    if key is None or not isinstance(status, str) or status not in SETTLED_SCHEDULE_STATUSES:
-        return None
-    return _parse_scheduled_task_record(room_id, key, legacy_task_content(event))
+    key = _trusted_legacy_key(room_id, event, authors, pending=False)
+    return _parse_scheduled_task_record(room_id, key, _legacy_task_content(event)) if key is not None else None
 
 
 async def _room_state_for_tasks(
@@ -814,17 +809,52 @@ def pending_legacy_events(
     authors: frozenset[str],
 ) -> dict[str, dict[str, object]]:
     """Index trusted pending snapshots by their old address, without loading any workflow."""
-    return {key: event for event in events if (key := _pending_legacy_key(room_id, event, authors)) is not None}
+    return {
+        key: event
+        for event in events
+        if (key := _trusted_legacy_key(room_id, event, authors, pending=True)) is not None
+    }
 
 
-def _pending_legacy_key(room_id: str, event: object, authors: frozenset[str]) -> str | None:
-    """Nominate trusted pending state without copying or looking inside the workflow."""
-    if not isinstance(event, dict) or (key := legacy_task_key(event)) is None:
+# LEGACY_COMPAT: One state event per schedule, including earlier events without an owner or revision.
+# Legacy format: com.mindroom.scheduled.task with the old task ID as key. Missing status meant pending;
+#   a missing, empty or non-string owner meant the managed sender. Older events have no revision.
+# Last legacy release: v2026.12.457 was the last native writer for all tasks; v2026.12.458 introduced slots
+#   for new tasks but still rewrote legacy keys until the startup bridge.
+# Handling: Normalize the envelope for conversion, unresolved pending visibility and diagnostics, or opt-in settled history.
+# Coverage: tests/test_schedule_upgrade.py::test_restore_moves_pending_legacy_task_once,
+#   tests/test_scheduled_task_runtime.py::test_task_saved_without_an_owner_keeps_its_writer_as_owner_through_a_rewrite,
+#   tests/test_scheduling.py::test_list_unresolved_legacy_tasks_without_exposing_them_to_restore.
+def _trusted_legacy_key(
+    room_id: str,
+    event: object,
+    authors: frozenset[str],
+    *,
+    pending: bool,
+) -> str | None:
+    """Classify eligible legacy state without loading the workflow or requiring a snapshot event ID."""
+    if not isinstance(event, dict) or event.get("type") != SCHEDULED_TASK_EVENT_TYPE:
         return None
-    content = event.get("content")
-    if not isinstance(content, dict) or not content or content.get("status", "pending") != "pending":
+    key = event.get("state_key")
+    if not isinstance(key, str) or not key or is_slot_task_id(key):
         return None
-    return key if trusted_schedule_content(room_id, event, authors) is not None else None
+    content = trusted_schedule_content(room_id, event, authors)
+    if not content:
+        return None
+    status = content.get("status", "pending")
+    eligible = status == "pending" if pending else isinstance(status, str) and status in SETTLED_SCHEDULE_STATUSES
+    return key if eligible else None
+
+
+def _legacy_task_content(event: dict[str, object]) -> dict[str, object]:
+    """Apply the historical defaults to already verified state."""
+    content = event["content"]
+    assert isinstance(content, dict)
+    owner = content.get("owner")
+    owner = owner if isinstance(owner, str) and owner else event["sender"]
+    normalized = {"status": "pending", **content, "owner": owner}
+    normalized.pop("legacy_id", None)  # Only a verified migrated slot may override its execution identity.
+    return normalized
 
 
 def decode_legacy_pending(
@@ -833,7 +863,7 @@ def decode_legacy_pending(
     source: dict[str, object],
 ) -> ScheduledTaskRecord | None:
     """Decode a nominated source; unusable payloads stay available for repair, not execution."""
-    task = _parse_scheduled_task_record(room_id, key, legacy_task_content(source))
+    task = _parse_scheduled_task_record(room_id, key, _legacy_task_content(source))
     if task is None or not (task.owner_id or "").strip():
         return None
     workflow = task.workflow
@@ -885,7 +915,7 @@ async def _read_scheduled_task_state(
     if not include_unresolved or slot_id == task_id:
         return None
     source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
-    if source is None or _pending_legacy_key(room_id, source, authors) is None:
+    if source is None or _trusted_legacy_key(room_id, source, authors, pending=True) is None:
         return None
     task = decode_legacy_pending(room_id, task_id, source)
     if task is None:
@@ -1006,44 +1036,28 @@ async def put_schedule_state(
 
 async def persist_scheduled_task_state(
     client: nio.AsyncClient,
-    room_id: str,
-    task_id: str,
-    workflow: ScheduledWorkflow,
+    task: ScheduledTaskRecord,
     *,
     config: Config,
-    owner_id: str | None,
-    status: str = "pending",
-    created_at: datetime | None = None,
-    legacy_id: str | None = None,
     writers: ScheduledTaskRuntime | None = None,
 ) -> str:
-    """Persist scheduled task state to Matrix and return its unique revision.
-
-    The stored `cron_description` is written for clients in the task's own timezone, which `config` supplies for a
-    task that has none.
-    `owner_id` is the task's owner, which every rewrite keeps.
-    """
+    """Write a new revision, keeping the slot's ownership and execution identity together."""
     revision = str(uuid.uuid4())
+    workflow = task.workflow
     content: dict[str, object] = {
-        "task_id": task_id,
+        "task_id": task.task_id,
         "revision": revision,
         "workflow": workflow.model_dump_json(),
         "cron_description": workflow.cron_description(scheduled_task_timezone(workflow, config)),
-        "status": status,
-        "created_at": (created_at or datetime.now(UTC)).isoformat(),
+        "status": task.status,
+        "created_at": (task.created_at or datetime.now(UTC)).isoformat(),
         "updated_at": datetime.now(UTC).isoformat(),
     }
-    if owner_id is not None:
-        content["owner"] = owner_id
-    if legacy_id is not None:
-        content["legacy_id"] = legacy_id
-    await put_schedule_state(
-        client=client,
-        room_id=room_id,
-        address=schedule_address(task_id),
-        content=content,
-        writers=writers,
-    )
+    if task.owner_id is not None:
+        content["owner"] = task.owner_id
+    if task.legacy_id is not None:
+        content["legacy_id"] = task.legacy_id
+    await put_schedule_state(client, task.room_id, schedule_address(task.task_id), content, writers)
     return revision
 
 
@@ -1087,21 +1101,9 @@ async def save_edited_scheduled_task(
         if current_task != existing_task:
             msg = f"Task `{task_id}` changed while it was being edited; refresh and retry."
             raise SchedulingError(msg)
-        revision = await persist_scheduled_task_state(
-            client=client,
-            room_id=room_id,
-            task_id=task_id,
-            workflow=workflow,
-            config=config,
-            # An edit never changes which bot runs the task, whichever bot writes it.
-            owner_id=current_task.owner_id,
-            status="pending",
-            created_at=current_task.created_at,
-            legacy_id=current_task.legacy_id,
-            writers=writers,
-        )
-
-    return replace(current_task, workflow=workflow, revision=revision)
+        edited = replace(current_task, workflow=workflow)
+        revision = await persist_scheduled_task_state(client, edited, config=config, writers=writers)
+    return replace(edited, revision=revision)
 
 
 def _format_local_time(dt: datetime, timezone_str: str) -> str:
@@ -1274,15 +1276,8 @@ async def schedule_task(
     try:
         async with _claim_schedule_slot(context) as task_id:
             # A new task is owned by the bot that saves it; the room's steward only writes its state.
-            await persist_scheduled_task_state(
-                context.client,
-                room_id,
-                task_id,
-                workflow,
-                config=config,
-                owner_id=context.client.user_id,
-                writers=task_runtime,
-            )
+            new = ScheduledTaskRecord(task_id, room_id, "pending", None, workflow, owner_id=context.client.user_id)
+            await persist_scheduled_task_state(context.client, new, config=config, writers=task_runtime)
         if task_runtime is not None:
             task_runtime.start_new_task(task_id, workflow, owner_id=context.client.user_id)
     except SchedulingError as e:
@@ -1472,15 +1467,8 @@ async def schedule_approved_tool_call(
                 msg = "Could not post an approvable approval card for this call; nothing was scheduled."
                 raise SchedulingError(msg)
             try:
-                await persist_scheduled_task_state(
-                    context.client,
-                    room_id,
-                    task_id,
-                    workflow,
-                    config=config,
-                    owner_id=context.client.user_id,
-                    writers=task_runtime,
-                )
+                new = ScheduledTaskRecord(task_id, room_id, "pending", None, workflow, owner_id=context.client.user_id)
+                await persist_scheduled_task_state(context.client, new, config=config, writers=task_runtime)
             except SchedulingError as e:
                 msg = f"Failed to schedule: {e}"
                 raise SchedulingError(msg) from e

@@ -54,6 +54,11 @@ jobs:
           lfs: true
           persist-credentials: false
 
+      # AWS uses umask 0002 vs. release 0022; BuildKit COPY cache keys include file modes.
+      - name: Normalize checkout modes for BuildKit cache
+        if: runner.environment == 'self-hosted'
+        run: find . -mindepth 1 -path ./.git -prune -o \( -type f -o -type d \) -perm -0020 -exec chmod g-w -- {} +
+
       - name: Checkout mindroom-stack
         uses: actions/checkout@v5
         with:

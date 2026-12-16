@@ -284,7 +284,7 @@ def test_dashboard_shell_uses_canonical_logo_exports() -> None:
 
 
 def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
-    """Hatchling ships per-page docs but not the repo-only corpus or avatars."""
+    """Hatchling ships page references, task maps and pieces, but not the repo-only corpus or avatars."""
     repo_root = Path(__file__).resolve().parents[1]
     builder = WheelBuilder(str(repo_root))
     included = {Path(file.distribution_path).as_posix() for file in builder.recurse_included_files()}
@@ -302,6 +302,9 @@ def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
         f"{docs}/SKILL.md",
         f"{docs}/references/llms.txt",
         f"{docs}/references/reference-index.md",
+        f"{docs}/references/page__cli__index.md",
+        f"{docs}/references/page__cli__config.md",
+        f"{docs}/references/page__plugins__install-configure-update.md",
         *(f"{docs}/references/{page.name}" for page in pages),
     } <= included
 

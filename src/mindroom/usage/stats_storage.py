@@ -62,6 +62,7 @@ __all__ = [
     "UsageRunNode",
     "UsageSessionRow",
     "UsageStorageDiagnostic",
+    "UsageStorageScope",
     "UsageStorageSource",
     "discover_admin_usage_sources",
     "discover_private_usage_sources",
@@ -72,7 +73,7 @@ __all__ = [
     "retained_model_totals",
 ]
 
-type _UsageStorageScope = Literal["shared_agent", "private_agent", "team", "system"]
+type UsageStorageScope = Literal["shared_agent", "private_agent", "team", "system"]
 type _MetricValue = int | float | str | None
 
 _MAX_STRING_LENGTH = 512
@@ -86,7 +87,7 @@ class UsageStorageSource:
 
     path: Path
     path_label: str
-    scope: _UsageStorageScope
+    scope: UsageStorageScope
     source_agent_id: str | None
     allowed_agent_ids: frozenset[str]
     requester_isolated: bool
@@ -171,7 +172,7 @@ class UsageStorageDiagnostic:
     path_label: str
     status: Literal["absent", "busy", "corrupt", "unsupported_schema", "partial"]
     detail: str
-    scope: _UsageStorageScope | None = None
+    scope: UsageStorageScope | None = None
 
 
 def discover_self_usage_sources(
@@ -192,7 +193,7 @@ def discover_self_usage_sources(
     names = TableNames(agent_name)
     database = names.database_path(resolved.session_state_root)
     logical_relative = names.database_path(resolved.scope_path)
-    scope: _UsageStorageScope = "private_agent" if resolved.execution.is_private else "shared_agent"
+    scope: UsageStorageScope = "private_agent" if resolved.execution.is_private else "shared_agent"
     settings = session_database_settings(runtime_paths, config)
     if settings.backend == "postgres":
         from psycopg import Error  # noqa: PLC0415 - optional postgres extra
@@ -561,7 +562,7 @@ def _source(
     *,
     path: Path,
     root: Path,
-    scope: _UsageStorageScope,
+    scope: UsageStorageScope,
     agent_name: str | None,
     config: Config,
     owner_id: str | None = None,
@@ -882,7 +883,7 @@ def _bounded_string(value: str) -> str:
     return value
 
 
-def _discovery_unavailable(path_label: str, scope: _UsageStorageScope | None = None) -> UsageStorageDiagnostic:
+def _discovery_unavailable(path_label: str, scope: UsageStorageScope | None = None) -> UsageStorageDiagnostic:
     return UsageStorageDiagnostic(path_label, "partial", "source discovery unavailable", scope)
 
 

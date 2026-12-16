@@ -70,6 +70,7 @@ __all__ = [
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
     "is_member_notification",
+    "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
     "without_no_report_lines",
@@ -116,6 +117,11 @@ SCHEDULED_TASK_EVENT_TYPE = "com.mindroom.scheduled.task"
 SCHEDULED_SLOT_EVENT_TYPE = "com.mindroom.scheduled.slot"
 SCHEDULED_TASK_EVENT_TYPES = (SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE)
 SILENT_SCHEDULE_NO_REPLY_TOKEN = "NO_REPLY"  # noqa: S105 - Public no-report marker, not a credential.
+
+
+def is_no_reply_prefix(text: str) -> bool:
+    """Whether the text may yet be a standalone no-report marker, ignoring surrounding whitespace."""
+    return SILENT_SCHEDULE_NO_REPLY_TOKEN.casefold().startswith(text.strip().casefold())
 
 
 def is_standalone_no_reply(text: str) -> bool:

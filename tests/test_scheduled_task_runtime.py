@@ -24,6 +24,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
+from mindroom.scheduling.errors import ScheduledTaskStateRefusedError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
@@ -394,17 +395,14 @@ async def test_removed_agent_can_settle_its_slot_through_a_steward_removed_in_th
     runtime = fleet_runtime(runtime_paths, config, {"general": owner, "helper": steward})
     await persist_scheduled_task_state(
         owner.client,
-        ROOM_ID,
-        _SLOT_ID,
-        make_workflow(due=False),
+        ScheduledTaskRecord(_SLOT_ID, ROOM_ID, "pending", None, make_workflow(due=False), owner_id=ids["general"]),
         config=config,
-        owner_id=ids["general"],
         writers=runtime,
     )
     assert room.task(_SLOT_ID)["sender"] == ids["helper"]
 
     with patch("mindroom.scheduling.executor.send_scheduled_failure_notice", new=AsyncMock()) as notice:
-        assert await runtime.restore_room(owner, ROOM_ID) == 1
+        assert await restore_schedules(runtime, owner, ROOM_ID) == 1
         await runtime.release({"general", "helper"})
         await runtime.fail_removed({"general", "helper"})
 
@@ -483,7 +481,7 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
     runtime = fleet_runtime(runtime_paths, config, {"general": bot})
 
     with capture_logs() as logs:
-        restored = await runtime.restore_room(bot, ROOM_ID)
+        restored = await restore_schedules(runtime, bot, ROOM_ID)
 
     assert restored == 0
     assert not runtime._runners
@@ -556,6 +554,31 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
 
 
 @pytest.mark.asyncio
+async def test_restore_by_a_bot_that_does_not_own_the_task_starts_no_runner(tmp_path: Path) -> None:
+    """Another bot restoring an ordinary slot cannot adopt its saved owner's runner."""
+    config, runtime_paths, ids = config_and_ids(tmp_path)
+    workflow = make_workflow(due=False)
+    content = {
+        "task_id": _SLOT_ID,
+        "workflow": workflow.model_dump_json(),
+        "status": "pending",
+        "revision": "r",
+        "owner": ids["general"],
+    }
+    room = SharedRoom({ids["general"]: 100})
+    room._put(*schedule_address(_SLOT_ID), content, ids["general"])
+    router = scheduling_bot(room.client(ids["router"]))
+    agent = scheduling_bot(room.client(ids["general"]), agent_name="general")
+    runtime = fleet_runtime(runtime_paths, config, {"router": router, "general": agent})
+
+    with patch.object(runtime, "_start_runner", return_value=True) as start:
+        assert await restore_schedules(runtime, router, ROOM_ID) == 0
+        await restore_schedules(runtime, agent, ROOM_ID)
+
+    start.assert_called_once_with("general", _SLOT_ID, workflow)
+
+
+@pytest.mark.asyncio
 async def test_a_task_is_written_by_the_room_steward_and_owned_by_the_bot_that_saved_it(tmp_path: Path) -> None:
     """The bot with the most power in the room writes a task's state, and the bot that saved the task runs it."""
     config, runtime_paths, ids = config_and_ids(tmp_path, "general", "helper")
@@ -568,12 +591,12 @@ async def test_a_task_is_written_by_the_room_steward_and_owned_by_the_bot_that_s
     with patch.object(runtime, "_start_runner", return_value=True) as start:
         await save_task(runtime, agent.client, workflow)
         runtime.start_new_task(TASK_ID, workflow, owner_id=ids["general"])
-        restored = [await runtime.restore_room(bot, ROOM_ID) for bot in (agent, steward)]
+        for bot in (agent, steward):
+            await restore_schedules(runtime, bot, ROOM_ID)
 
     assert room.task()["content"]["owner"] == ids["general"]
     assert room.task()["sender"] == ids["helper"]
     agent.client.room_put_state.assert_not_awaited()
-    assert restored == [1, 0]
     assert [call.args[0] for call in start.call_args_list] == ["general", "general"]
 
 
@@ -600,7 +623,7 @@ async def test_an_edit_by_another_agent_keeps_the_owner_its_runner_and_who_fails
             config=config,
             writers=runtime,
         )
-        assert await runtime.restore_room(editor, ROOM_ID) == 0
+        assert await restore_schedules(runtime, editor, ROOM_ID) == 0
     runner, task = runtime._runners[TASK_ID]
 
     assert room.task()["sender"] == ids["helper"]
@@ -718,13 +741,14 @@ async def test_restore_waits_for_an_edit_still_rescheduling_an_overdue_task(tmp_
                 ),
             )
             await edit_writing.wait()
-            restoring = tasks.create_task(runtime.restore_room(agent, ROOM_ID))
+            restoring = runtime.queue_room_recovery(agent, {ROOM_ID})
+            assert restoring is not None
             waiting = tasks.create_task(restore_waiting.wait())
             await asyncio.wait({restoring, waiting}, return_when=asyncio.FIRST_COMPLETED)
             waiting.cancel()
             finish_edit.set()
 
-    assert restoring.result() == 1
+    await restoring
     start_runner.assert_called_once()
     assert room.task()["content"]["status"] == "pending"
 
@@ -742,8 +766,8 @@ async def test_restore_keeps_the_stored_owner_when_the_room_would_now_pick_anoth
     room.events["m.room.power_levels", ""]["content"]["users"][ids["router"]] = 100
 
     with patch.object(runtime, "_start_runner", return_value=True) as start:
-        assert await runtime.restore_room(router, ROOM_ID) == 0
-        assert await runtime.restore_room(agent, ROOM_ID) == 1
+        assert await restore_schedules(runtime, router, ROOM_ID) == 0
+        await restore_schedules(runtime, agent, ROOM_ID)
 
     assert room.task()["content"]["owner"] == ids["general"]
     start.assert_called_once_with("general", TASK_ID, workflow)
@@ -820,11 +844,12 @@ async def test_restore_reowns_router_task_and_fires_through_new_owner(tmp_path: 
     runtime = fleet_runtime(runtime_paths, config, {"general": general, "helper": helper})
 
     with patch("mindroom.scheduling.executor.execute_scheduled_workflow", new=delivered_workflow()) as execute:
-        restored = [await restore_schedules(runtime, bot, ROOM_ID) for bot in (general, helper)]
-        # The first bot to restore the room starts the heir's runner; the heir's own restore finds it running.
-        assert restored == [1, 0]
+        await restore_schedules(runtime, general, ROOM_ID)
         if running := runtime._runners.get(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)):
             await asyncio.wait_for(running[1], timeout=2)
+        # The first bot dispatched through the heir, before the heir's own recovery.
+        execute.assert_awaited_once()
+        await restore_schedules(runtime, helper, ROOM_ID)
 
     execute.assert_awaited_once()
     assert execute.await_args.args[0] is helper.client
@@ -1142,3 +1167,45 @@ async def test_process_shutdown_cancels_runners_before_any_bot_stops(tmp_path: P
     assert order == ["fleet stop, runner cancelled: True"]
     assert not orchestrator.scheduled_tasks._runners
     assert not orchestrator.scheduled_tasks._start_runner("router", "late", make_workflow(due=False))
+
+
+@pytest.mark.asyncio
+async def test_uncached_native_slot_write_borrows_only_the_running_callers_client(tmp_path: Path) -> None:
+    """An uncached slot write uses only its live caller, and a cached steward always takes precedence."""
+    config, paths, ids = config_and_ids(tmp_path, "general", "helper")
+    room = SharedRoom({ids["general"]: 50, ids["helper"]: 100})
+    own, other = (room.client(ids[name]) for name in ("general", "helper"))
+    own.rooms.clear()
+    other.rooms.clear()
+    caller = scheduling_bot(own, agent_name="general")
+    steward = scheduling_bot(other, agent_name="helper")
+    runtime = fleet_runtime(paths, config, {"general": caller, "helper": steward})
+    workflow = make_workflow(due=False)
+
+    async def write(client: nio.AsyncClient) -> None:
+        await persist_scheduled_task_state(
+            client,
+            ScheduledTaskRecord(_SLOT_ID, ROOM_ID, "pending", None, workflow, owner_id=own.user_id),
+            config=config,
+            writers=runtime,
+        )
+
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(room.client(own.user_id))  # Same account isn't the exact running client.
+    await write(own)
+    assert room.task(_SLOT_ID)["sender"] == own.user_id
+    other.room_put_state.assert_not_awaited()
+    caller.running = False
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(own)
+    caller.running = True
+
+    other.rooms[ROOM_ID] = nio.MatrixRoom(ROOM_ID, other.user_id)
+    await write(own)
+    assert room.task(_SLOT_ID)["sender"] == other.user_id
+
+    other.room_put_state.side_effect = None
+    other.room_put_state.return_value = nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(own)
+    own.room_put_state.assert_awaited_once()  # A refusal never retries as another account.

@@ -144,6 +144,8 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
         async for event in stream:
             if isinstance(event, ToolCompleted):
                 stored_when_the_delegation_completed.append(store.statuses)
+            if isinstance(event, MemberEvent) and isinstance(event.event, RunFinished):
+                assert store.statuses == [("writer", "COMPLETED")]
             yield event
 
     events, record = await collect(
@@ -211,7 +213,13 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
     ]
     # Member events are tagged with the member and its run; the leader's own tool events are not wrapped.
     writer_events = _member_events(events, "writer")
-    assert [type(event).__name__ for event in writer_events] == ["ToolStarted", "ToolCompleted", "TextDelta"]
+    assert [type(event).__name__ for event in writer_events] == [
+        "ToolStarted",
+        "ToolCompleted",
+        "TextDelta",
+        "RunFinished",
+    ]
+    assert writer_events[-1].record is member
     assert all(event.run_id == member.run_id for event in events if isinstance(event, MemberEvent))
     completed = next(event for event in writer_events if isinstance(event, ToolCompleted))
     assert completed.call.tool_name == "add"

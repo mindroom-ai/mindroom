@@ -11,6 +11,7 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, cast
@@ -43,6 +44,7 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
     WorkerBackendError,
+    WorkerBackendShuttingDownError,
     WorkerStartTimeoutError,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
@@ -613,6 +615,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         config.validate_runtime_security(self._runtime_paths)
         self._client, self._docker_errors = _load_docker_client_and_errors(runtime_paths=self._runtime_paths)
         self._worker_locks = WorkerLocks()
+        self._shutdown_event = threading.Event()
         self._network_lock = threading.Lock()
         self._metadata_lock = threading.Lock()
         self._ready_workers: dict[str, _ReadyWorkerCacheEntry] = {}
@@ -632,27 +635,23 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         self._workers_root.mkdir(parents=True, exist_ok=True)
         _migrate_worker_metadata(self._workers_root, prefix=self.config.name_prefix)
 
+    def begin_shutdown(self) -> None:
+        """Wake in-flight readiness waits before draining leases or worker locks."""
+        self._shutdown_event.set()
+
     def shutdown(self) -> None:
         """Remove backend-owned containers, then their network, before discarding this Docker manager."""
+        self.begin_shutdown()
         with self._ready_workers_lock:
             self._ready_workers.clear()
         failures: list[str] = []
-        for paths in self._metadata_paths():
-            metadata = self._load_metadata(paths)
-            if metadata is None:
-                continue
-            with self._worker_locks.for_key(metadata.worker_key):
-                self._invalidate_ready_worker(metadata.worker_key)
-                metadata = self._load_metadata(paths)
-                if metadata is None:
-                    continue
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="docker-worker-shutdown") as pool:
+            removals = [pool.submit(self._shutdown_worker, paths) for paths in self._metadata_paths()]
+            for removal in removals:
                 try:
-                    self._remove_container(self._read_owned_container(metadata.worker_key))
-                except WorkerBackendError as exc:
+                    removal.result()
+                except Exception as exc:
                     failures.append(str(exc))
-                    continue
-                metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-                self._save_metadata(paths, metadata)
         if not failures:
             name = self._worker_network_name()
             try:
@@ -669,7 +668,20 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             msg = f"Failed to shut down Docker workers: {failure_text}"
             raise WorkerBackendError(msg)
 
-    def ensure_worker(
+    def _shutdown_worker(self, paths: _DockerWorkerPaths) -> None:
+        metadata = self._load_metadata(paths)
+        if metadata is None:
+            return
+        with self._worker_locks.for_key(metadata.worker_key):
+            self._invalidate_ready_worker(metadata.worker_key)
+            metadata = self._load_metadata(paths)
+            if metadata is None:
+                return
+            self._remove_container(self._read_owned_container(metadata.worker_key))
+            metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
+            self._save_metadata(paths, metadata)
+
+    def ensure_worker(  # noqa: C901, PLR0915 - one locked startup and failure cleanup sequence
         self,
         spec: WorkerSpec,
         *,
@@ -686,6 +698,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             cached_handle = self._reuse_cached_ready_worker(spec, launch, now=timestamp, paths=paths)
             if cached_handle is not None:
                 return cached_handle
+            self._check_not_shutting_down()
             self._invalidate_ready_worker(spec.worker_key)
             # Docker creates missing bind sources as root, so shared workspaces exist before any plan.
             workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=True)
@@ -738,9 +751,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     self._wait_for_ready(container, on_poll_tick=reporter.on_poll_tick)
             except Exception as exc:
                 self._invalidate_ready_worker(spec.worker_key)
-                failure_reason = str(exc)
                 if reporter is not None:
                     reporter.finish(exc)
+                # Let shutdown force-remove the container instead of gracefully stopping it here.
+                if isinstance(exc, WorkerBackendShuttingDownError):
+                    raise
+                if self._shutdown_event.is_set():
+                    msg = "Docker worker backend is shutting down."
+                    raise WorkerBackendShuttingDownError(msg) from exc
+                failure_reason = str(exc)
                 self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
                 if isinstance(exc, WorkerBackendError):
                     raise
@@ -1238,6 +1257,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             # Docker resolves every bind destination again on start, through whatever worker code left in its root.
             self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in state.mounts))
             try:
+                self._check_not_shutting_down()
                 container.start()
             except self._docker_errors.DockerException as exc:
                 msg = f"Failed to start Docker worker '{worker_log_id(spec.worker_key)}': {exc}"
@@ -1256,6 +1276,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         self._ensure_worker_network()
         if image_id is None:
             image_id = self._pull_configured_image()
+            self._check_not_shutting_down()
         startup_manifest_hash = self._write_startup_manifest(paths, spec=spec, launch=launch)
         mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=True)
         assert mounts is not None, "a materialized config projection is ready"
@@ -1267,6 +1288,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
+        self._check_not_shutting_down()
         container = self._client.containers.run(rendered.image, **rendered.arguments)
         return self._published_container(container, worker_key=spec.worker_key)
 
@@ -1313,6 +1335,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             except WorkerBackendError as exc:
                 msg = f"{mismatch.error} {exc}"
                 raise WorkerBackendError(msg) from exc
+        self._check_not_shutting_down()
         container = self._require_owned_container(spec.worker_key)
         self._stop_container(container)
         self._remove_container(container)
@@ -1324,6 +1347,11 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         except self._docker_errors.DockerException as exc:
             msg = f"Failed to refresh Docker worker state: {exc}"
             raise WorkerBackendError(msg) from exc
+
+    def _check_not_shutting_down(self) -> None:
+        if self._shutdown_event.is_set():
+            msg = "Docker worker backend is shutting down."
+            raise WorkerBackendShuttingDownError(msg)
 
     def _wait_for_ready(
         self,
@@ -1340,6 +1368,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         deadline = time.time() + self.config.ready_timeout_seconds
         with _open_health_http_client(timeout=min(5.0, self.config.ready_timeout_seconds)) as client:
             while True:
+                self._check_not_shutting_down()
                 self._reload_container(container)
                 if not self._container_is_running(container):
                     msg = "Docker worker stopped before it became ready." + self._container_logs_excerpt(container)
@@ -1349,6 +1378,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     response = client.get(healthz_url)
                 except httpx.HTTPError:
                     response = None
+                self._check_not_shutting_down()
 
                 if response is not None and 200 <= response.status_code < 300:
                     mismatch = ready_worker_protocol_mismatch(
@@ -1367,7 +1397,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                     raise WorkerStartTimeoutError(msg)
                 if on_poll_tick is not None:
                     on_poll_tick()
-                time.sleep(_READY_POLL_INTERVAL_SECONDS)
+                self._shutdown_event.wait(_READY_POLL_INTERVAL_SECONDS)
 
     def _record_failure_locked(
         self,

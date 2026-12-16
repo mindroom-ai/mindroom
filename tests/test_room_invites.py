@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path  # noqa: TC003
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
 import nio
@@ -1228,8 +1228,8 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", join_room)
     welcome_message = AsyncMock()
     monkeypatch.setattr(bot._room_lifecycle, "send_welcome_message_if_empty", welcome_message)
-    restore_room = AsyncMock(return_value=0)
-    monkeypatch.setattr(bot.orchestrator.scheduled_tasks, "restore_room", restore_room)
+    queue_recovery = Mock(return_value=None)
+    monkeypatch.setattr(bot.orchestrator.scheduled_tasks, "queue_room_recovery", queue_recovery)
 
     room = MagicMock(room_id="!agent-invited:localhost")
     room.canonical_alias = None
@@ -1238,7 +1238,7 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     await _handle_invite(bot, room, event)
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
-    restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost")
+    queue_recovery.assert_called_once_with(bot, {"!agent-invited:localhost"})
     assert fenced_during_join == [True]
     welcome_message.assert_not_awaited()
     assert bot._room_lifecycle.decrypt_notice_is_fenced("!agent-invited:localhost")

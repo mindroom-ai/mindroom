@@ -20,6 +20,7 @@ from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_ma
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     persist_schedule_writer,
+    restore_schedules,
     run_once_task,
     runnable_task,
     schedule_runtime_paths,
@@ -163,8 +164,8 @@ async def test_creatorless_task_written_by_human_is_ignored_without_cancellation
     bot = scheduling_bot(client)
     runtime = scheduled_task_runtime(runtime_paths, bot, config=Config())
     with capture_logs() as logs:
-        assert await runtime.restore_room(bot, ROOM_ID) == 0
-        restored = await runtime.restore_room(bot, ROOM_ID)
+        assert await restore_schedules(runtime, bot, ROOM_ID) == 0
+        restored = await restore_schedules(runtime, bot, ROOM_ID)
         execute = await _run_once(client, workflow, runtime_paths)
         assert (
             await scheduling.cancel_all_scheduled_tasks(client, ROOM_ID, runtime_paths)

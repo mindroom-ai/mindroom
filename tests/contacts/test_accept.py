@@ -567,7 +567,7 @@ async def test_a_retried_acceptance_keeps_the_room_it_replaces_as_a_removed_cont
         "mindroom.bot_room_lifecycle.get_joined_rooms",
         AsyncMock(return_value=[CONTACT_ROOM, FAILED_ROOM]),
     )
-    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan())[0] == [FAILED_ROOM]
+    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0] == [FAILED_ROOM]
 
 
 @pytest.mark.asyncio
@@ -698,7 +698,7 @@ async def test_removing_then_restoring_contacts_revives_none_of_the_agents_conta
     found = contact_room(without, paths, CONTACT_ROOM, "mind_alice")
     assert found is not None
     assert found[0].status == "removed"
-    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan())[0] == []
+    assert (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0] == []
 
     await _room_lifecycle(without, paths, "mind_alice").leave_unconfigured_rooms()
 
@@ -796,8 +796,8 @@ async def test_room_cleanup_drops_a_non_partys_contact_membership(
         AsyncMock(return_value=[ADHOC_ROOM, CONTACT_ROOM]),
     )
 
-    assert (await outsider._room_cleanup_plan())[0] == [CONTACT_ROOM]
-    leaving, kept = await _room_lifecycle(config, paths, "mind_bob")._room_cleanup_plan()
+    assert (await outsider._room_cleanup_plan(None))[0] == [CONTACT_ROOM]
+    leaving, kept = await _room_lifecycle(config, paths, "mind_bob")._room_cleanup_plan(None)
     assert CONTACT_ROOM not in leaving
     assert CONTACT_ROOM in kept
 
@@ -813,9 +813,9 @@ async def test_room_cleanup_reads_the_contacts_store_only_for_a_personal_agent(
     _contacts_path(paths).write_text("not json", encoding="utf-8")
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=["!stale:localhost"]))
 
-    assert (await _room_lifecycle(config, paths, "creator")._room_cleanup_plan())[0] == ["!stale:localhost"]
+    assert (await _room_lifecycle(config, paths, "creator")._room_cleanup_plan(None))[0] == ["!stale:localhost"]
     with pytest.raises(ValueError, match="Contacts file"):
-        await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan()
+        (await _room_lifecycle(config, paths, "mind_alice")._room_cleanup_plan(None))[0]
 
 
 @pytest.mark.asyncio

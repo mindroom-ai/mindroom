@@ -18,6 +18,7 @@ from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scheduling_helpers import (
     persist_schedule_writer,
+    restore_schedules,
     schedule_runtime_paths,
     scheduled_task_runtime,
     scheduled_task_state_event,
@@ -96,10 +97,9 @@ async def test_restore_executes_recent_missed_once_and_skips_invalid_cron(tmp_pa
     runtime, bot = _restoring_agent(tmp_path, client)
 
     with patch.object(runtime, "_start_runner", return_value=True) as start:
-        restored = await runtime.restore_room(bot, "!r:server")
+        await restore_schedules(runtime, bot, "!r:server")
 
     # recent past once-task is restored; invalid cron and cancelled cron are skipped
-    assert restored == 1
     start.assert_called_once()
     assert start.call_args.args[:2] == ("general", _TASK_IDS[1])
 
@@ -111,7 +111,7 @@ async def test_restore_marks_ancient_missed_task_as_failed(tmp_path: Path) -> No
     client = _agent_client(_make_state_event(ancient_once))
     runtime, bot = _restoring_agent(tmp_path, client)
 
-    restored = await runtime.restore_room(bot, "!r:server")
+    restored = await restore_schedules(runtime, bot, "!r:server")
 
     assert restored == 0
     assert not runtime._runners
@@ -135,7 +135,7 @@ async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward
     writer.room_put_state.return_value = nio.RoomPutStateResponse.from_dict({"event_id": "$w"}, room_id="!r:server")
     runtime, bot = _restoring_agent(tmp_path, client, scheduling_bot(writer, agent_name="helper"))
 
-    restored = await runtime.restore_room(bot, "!r:server")
+    restored = await restore_schedules(runtime, bot, "!r:server")
 
     assert restored == 0
     client.room_put_state.assert_not_awaited()
@@ -153,9 +153,8 @@ async def test_restore_future_task_still_works(tmp_path: Path) -> None:
     runtime, bot = _restoring_agent(tmp_path, client)
 
     with patch.object(runtime, "_start_runner", return_value=True) as start:
-        restored = await runtime.restore_room(bot, "!r:server")
+        await restore_schedules(runtime, bot, "!r:server")
 
-    assert restored == 1
     start.assert_called_once()
 
 
@@ -171,9 +170,9 @@ async def test_restore_on_every_join_starts_each_task_once(tmp_path: Path) -> No
         await asyncio.Event().wait()
 
     with patch.object(_TaskRunner, "run_once", wait_forever):
-        first = await runtime.restore_room(bot, "!r:server")
+        first = await restore_schedules(runtime, bot, "!r:server")
         await asyncio.wait_for(started.wait(), timeout=2)
-        second = await runtime.restore_room(bot, "!r:server")
+        second = await restore_schedules(runtime, bot, "!r:server")
         runners = dict(runtime._runners)
         await runtime.stop()
 

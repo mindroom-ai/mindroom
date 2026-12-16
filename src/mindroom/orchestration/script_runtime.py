@@ -1318,7 +1318,7 @@ class ScriptRuntimeLifecycle:
     ) -> None:
         try:
             await asyncio.wait_for(
-                self._interrupt_and_prune_for_shutdown(runs),
+                self._interrupt_for_shutdown(runs),
                 timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
             )
         except TimeoutError:
@@ -1335,12 +1335,11 @@ class ScriptRuntimeLifecycle:
         if not cleanup_drained:
             logger.warning("script_shutdown_tool_cleanup_timeout", timeout_seconds=timeout_seconds)
 
-    async def _interrupt_and_prune_for_shutdown(self, runs: Sequence[ScriptRunRecord]) -> None:
+    async def _interrupt_for_shutdown(self, runs: Sequence[ScriptRunRecord]) -> None:
         await self._interrupt_runs_through_owning_backends(
             runs,
             reason_for=lambda _run: RUNTIME_SHUTDOWN,
         )
-        await self._prune_pass()
 
     def _detach_worker_leases(self) -> list[_WorkerManagerLease]:
         leases = [self._current_worker_lease] if self._current_worker_lease is not None else []

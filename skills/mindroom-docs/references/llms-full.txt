@@ -1056,10 +1056,8 @@ If Access protects the homeserver's Matrix endpoints, use MindRoom Chat in a bro
 
 If the app has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
 If the saved policy does not allow push, the app does not register.
-Moving a homeserver behind Access does not by itself update existing push registrations.
-Before moving a homeserver behind Access, have the homeserver operator remove existing `full` registrations with the public push gateway for iOS (`chat.mindroom.app`) and Android (`com.mindroom_ai.app`), because they can send unencrypted event content.
-Removing those registrations does not prevent a client without a saved Access policy from registering in `full` again.
-For app builds you control, configure `event_id_only` or disable push explicitly.
+Moving a homeserver behind Access does not by itself update existing push registrations, so a `full` registration can still send unencrypted event content.
+Follow the [migration precautions](https://docs.mindroom.chat/deployment/cloudflare-access/) before enabling Access.
 See the [Privacy Policy](https://docs.mindroom.chat/privacy/#push-notifications) for what the gateway receives and retains.
 
 ## Reporting Issues
@@ -1874,7 +1872,7 @@ agents:
 | `allow_self_config` | bool | `null` | Give the agent a tool to read and change its own entry under `agents:`; see [`self_config`](https://docs.mindroom.chat/tools/agent-orchestration/#self_config) |
 | `delegate_to` | list | `[]` | Agents this agent may run as subagents, including itself only when listed; see [Agent Delegation](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation) |
 | `dedicated_subagent_workers` | bool | `false` | Let this agent run a subagent in a worker of its own on the Docker or Kubernetes worker backend; see [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) |
-| `named_workers` | int | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
+| `named_workers` | int, >= 0 | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
 
 The model-call limit counts requests at start, including requests that fail or are interrupted. It spans retries of empty replies, model switches, and approval resumes of the same turn. Provider-level retries and fallbacks, requests to compact history, and requests made by subagents do not spend the caller's limit. Each subagent applies its own configured limit.
@@ -2199,7 +2197,7 @@ Composer edits count toward the signed-in user's [budget](https://docs.mindroom.
 | `api_key` | No | `null` | Model-specific API key used instead of the provider's shared key; equivalent to `extra_kwargs.api_key` |
 | `extra_kwargs` | No | `null` | Additional provider-specific parameters (see [Extra Kwargs](#extra-kwargs)) |
 | `context_window` | No | `null` | Provider context window in tokens, at least 1; budgets history replay and compaction (see [Context Window](https://docs.mindroom.chat/configuration/history/#context-window)); a `compaction.model` needs its own value |
-| `pricing` | No | `null` | Prices in USD per million tokens for [Budgets](https://docs.mindroom.chat/budgets/) and [reply costs](https://docs.mindroom.chat/usage/#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
+| `pricing` | No | `null` | Finite nonnegative prices in USD per million tokens for [Budgets](https://docs.mindroom.chat/budgets/) and [reply costs](https://docs.mindroom.chat/usage/#reply-cost): `input` and `output` (both required), plus `cache_read` and `cache_write`, which default to the `input` price; set `cache_write` for Claude models, whose cache writes cost more than input; optional [`tiers`](#long-context-pricing) set long-context rates |
 | `stream_idle_timeout_seconds` | No | `null` | Seconds a streamed request may go without a provider event before it counts as stalled, at least 0; `0` disables the limit (see [Stalled Streams](#stalled-streams)) |
 | `reasoning` | No | `null` | Reasoning levels the model offers: `levels` (non-empty, no repeats) and `default` (one of `levels`), each one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (see [Reasoning Levels](#reasoning-levels)) |
 | `fallbacks` | No | `[]` | Other model names under `models:`, in order, to answer with when this model's provider cannot serve a request; no repeats, no self-reference, no cycles (see [Fallback Models](#fallback-models)) |
@@ -2589,10 +2587,43 @@ This requires a named user sign-in on the official endpoint and no model fallbac
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
-MindRoom checks the selected login once before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
+MindRoom checks included usage for the selected login and can reuse a verified result for up to 15 minutes while reported usage stays below 90% in every window.
+During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before MindRoom checks again.
+Response headers can update or invalidate that result, but cannot authorize a send on their own.
+Window resets, changed credentials, failed attempts, retries, and contradictory limits trigger a new check.
+MindRoom does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.
 The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
+
+### Use a paid API after verified Codex exhaustion
+
+Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
+Its `openai` field is a required model alias and `openrouter` is an optional model alias, both exact keys in `models` without a `@level` suffix.
+For example, with `direct_sol` and `router_sol` already configured for the same model as your Codex connection:
+
+```yaml
+extra_kwargs:
+  auth_scope: user
+  connection: work
+  require_included_usage: true
+  paid_overflow:
+    openai: direct_sol
+    openrouter: router_sol
+```
+
+The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
+MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
+An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
+Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route is not skipped.
+With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
+When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
+For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
+Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
+OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
+Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.
 
 ## Kimi Models with Kimi Code Login
 
@@ -2902,7 +2933,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `paid_overflow`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -3128,7 +3159,9 @@ Thread and room overrides that named the deleted entry, or a level later removed
 ## Hot Reload
 
 After a successful config reload, changes to a model definition, including its provider options, model ID, and `context_window`, apply from the next agent or team reply and the next routing decision without restarting the bot.
-Agents with voice calls enabled can still restart, because their call runtime keeps its configuration between responses.
+Having voice calls enabled does not by itself require a restart.
+[An active voice call](https://docs.mindroom.chat/voice-calls/#when-an-agent-joins-a-call) drops when a config change is applied unless the change is limited to `knowledge_graph`.
+Changing an agent's call backend restarts that agent even when no call is active.
 
 ## Model Overrides in Chat
 
@@ -3231,7 +3264,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 | [Mid-turn coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) | `defaults.mid_turn` or `agents.<id>.mid_turn` | `0.8` | Opt-in block; requires a backend and inherits `judgments.default` when enabled. `"disabled"` is rejected; opt out with `enabled: false`. |
 | [Cold-cache model switching](https://docs.mindroom.chat/configuration/models/#cold-cache-model) | `defaults.cold_cache` or `agents.<id>.cold_cache` | `0.8` | Opt-in block and compatible `cheap_model`; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, `cheap_model` itself decides. |
 | [Agent contact rule checks](https://docs.mindroom.chat/agent-contacts/) | `contacts.judgment`, `contacts.threshold` | `0.8` | Active when `contacts` is configured; inherits `judgments.default`. `"disabled"` is allowed. Without a judge, skips the check and warns at startup or reload if `rules` exist, unless explicitly disabled. A judged check fails closed. |
-| [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, an error, or `unknown_judgment` prevents firing. |
+| [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, `unknown_judgment`, or a permanent error prevents firing (`triaged_no`). A transient error defers the firing and retries with backoff; the firing is marked `failed` if retries are exhausted. |
 | [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm`. Judgment reranking has its own eight-slot limit. |
 | [Plugins & hooks](https://docs.mindroom.chat/plugins/) | Plugin-specific settings; [`judgment:completed`](https://docs.mindroom.chat/hooks/#built-in-events) | Plugin-specific | Plugins choose how to judge; the observer hook reports completed evaluations and does not select a backend. |
 
@@ -5192,6 +5225,7 @@ Facts are embedded with [`memory.embedder`](https://docs.mindroom.chat/memory/#e
 Each agent or private instance has a separate persistent store under `knowledge_graph/relate/` in the storage directory, and MindRoom keeps only a bounded number open at once.
 Changing the embedder, raising `knowledge_graph.generation`, or upgrading from FalkorDB or another incompatible storage format starts empty graphs that rebuild from conversations active within `backfill_days`, which pays for extraction again, charged to each conversation's requester.
 Graph edits are not replayed during a rebuild; old graphs and ingestion progress stay on disk, so rolling back the backend or returning to an earlier generation can still use them.
+For an in-place RelateDB upgrade, follow the [backup and rollback instructions](https://docs.mindroom.chat/deployment/upgrades/#upgrading-embedded-relatedb-from-101-to-150).
 Replies and voice calls already running when you raise the generation keep reading the old graphs until they finish.
 
 ## What Goes Into the Graph
@@ -5647,9 +5681,7 @@ Set a positive integer `history_limit` to cap each run to recent messages, and p
 
 Schedules are visible by default.
 Pass `silent=True` to `scheduler(action="create", ...)` (or `action="edit"`) when the trigger and routine no-report results should stay out of the room timeline.
-For a visible wake sent directly to an agent or team, a successful response consisting solely of `NO_REPLY` (any case) still leaves a collapsed audit instead of a reply; reports arrive whole rather than streaming.
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
-There is no per-reply Stop button before an approval prompt or report appears.
+For visible schedules, see [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 ```python
 scheduler(
@@ -5674,7 +5706,9 @@ With `new_thread=True`, a silent schedule posts any finding or failure as a new 
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
 Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
-The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
+For eligible visible wakes, `show_tool_calls: false` hides tool details in the no-report audit.
+Genuinely silent runs can still include bounded tool previews in the audit with `show_tool_calls: false`.
+The task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.
@@ -6174,15 +6208,21 @@ Even when streaming is enabled, MindRoom streams a response only when the user w
 Everyone in the room sees the same edits.
 If the presence check fails, for example because the homeserver has presence disabled, MindRoom does not stream.
 A reply that continues after a restart keeps the part it already showed.
-The rest streams even when streaming is off or the requester is offline, except for the automation replies described below.
+The rest of an ordinary human reply streams even when streaming is off or the requester is offline.
 When no requester can be identified and streaming is enabled, MindRoom streams replies that aren't collected.
 
 ### Automation Replies
 
-[Silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) and eligible visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wakes collect their replies instead of streaming, including after a restart.
-A visible wake is eligible when sent directly to a single agent or team, not as a relay or batched with other messages; it need not mention the responder.
-Visible wakes can still show typing and tool approvals, but there is no initial `Thinking...` message or reply Stop button, and no live foreground progress while generating the reply.
-A visible wake's no-report audit omits tool details when `show_tool_calls: false`; genuinely silent wakes still include them.
+A visible [scheduled](https://docs.mindroom.chat/scheduling/) or [trigger](https://docs.mindroom.chat/external-triggers/) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
+It shows the usual placeholder and Stop control. This rule does not apply to relayed wakes.
+
+When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
+Only provisional progress gives way to a collapsed audit.
+A reply that already showed findings keeps them across restarts or [tool approval](https://docs.mindroom.chat/tool-approval/) and finishes in place.
+An approval with no findings also finishes in place.
+
+[Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) do not stream and use their own no-report rule.
+See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
 
@@ -6259,7 +6299,7 @@ The partial text stays in the message, followed by a note explaining how it ende
 |------|-------|
 | `**[Response cancelled by user]**` | The user stopped the response. |
 | `**[Response interrupted by service restart]**` | MindRoom restarted while the response was being generated; the reply continues below the note once MindRoom is back, or ends there if nothing is left to continue. |
-| `**[Response interrupted: agent restarted to apply a config change]**` | A `config.yaml` edit restarted this agent (for example, its tools changed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
+| `**[Response interrupted: agent restarted to apply a config change]**` | A [`config.yaml` edit](https://docs.mindroom.chat/configuration/#configuration-file) restarted this agent (for example, Desktop access was added or removed) while the response was being generated; MindRoom itself kept running, and the reply continues below the note once the agent is back, or ends there if nothing is left to continue. |
 | `**[Response interrupted]**` | The response was interrupted for another reason. |
 | `**[Response interrupted by an error: <error description>]**` | MindRoom could not finish the reply; the description says why. |
 | `Done.` | The agent finished without writing an answer of its own, for example after tool calls hidden by `show_tool_calls: false` or after a tool posted its answer; those tool calls still ran. |
@@ -8784,14 +8824,19 @@ A personal room that fails its ownership or membership checks keeps retrying onl
 A join or command that arrives before the personal-room agent connects is handled once it does.
 Revoking the human's access to the agent, or disabling `personal_rooms`, cancels a welcome that has not been sent yet.
 
-| Log message | Meaning |
+| Log message | What blocked onboarding and what to check |
 | --- | --- |
-| `Personal-room validation failed for an onboarding trigger` | An existing personal room failed ownership or membership checks, for example because another account already holds the alias, or a guest the agent cannot remove was raised to the agent's power level. |
-| `Personal-room imported roster has unattested members` | An adopted room contains someone other than a MindRoom agent that its record does not list; the warning names every unlisted member, and retries repeat it only when those members change. MindRoom does not change the room, and that human's onboarding, such as the invite, admin grant, and welcome, waits until the room holds only participants its record lists. |
-| `Personal-room validation failed for an owner membership event` | The owner joined or changed their profile in a personal room that fails these checks; the agent keeps answering there. A room whose reconciliation is still failing keeps retrying up to hourly; otherwise the room is checked again on restart or config reload. |
-| `Personal-room onboarding trigger failed` | Any other failure, such as an invite refused by the human's homeserver. |
-| `Personal-room reconciliation failed` | An automatic retry failed; the log shows the attempt number and the delay before the next try. It is a warning, because a retry usually succeeds, until the third failed attempt in a row; from then on, each kind of error logs one error and its repeats stay warnings. |
-| `Personal-room reconciliation recovered` | An attempt, such as a retry or a lobby join or command, succeeded after earlier attempts failed; `failed_attempts` says how many. |
+| `Personal-room validation failed for an onboarding trigger` | An existing room failed ownership or membership checks; resolve any alias collision, restore the agent's room admin power if it was demoted, or handle a guest the agent cannot remove as described below. |
+| `Personal-room imported roster has unattested members` | The log names unlisted members of an adopted room; remove them or correct the [adoption record](#adopting-an-existing-room) for participants meant to have access before MindRoom sends the invite, admin grant, or welcome. |
+| `Personal-room validation failed for an owner membership event` | An owner join or profile change found a room that fails those checks; fix the room's ownership or membership even though the agent keeps answering there. |
+| `Personal-room onboarding trigger failed` | Check the logged cause, such as an invite refused by the human's homeserver, and fix it before retrying. |
+| `Personal-room reconciliation failed` | An automatic retry failed; the log shows the attempt number and how long until the next try. |
+| `Personal-room reconciliation recovered` | Reconciliation succeeded after earlier failures; `failed_attempts` says how many. |
+
+If a guest's room power level is equal to or higher than the agent's, ask the guest to leave or lower their own power below the agent's.
+A room administrator with higher power than the guest can also remove the guest or lower their power below the agent's.
+
+MindRoom leaves an adopted room unchanged while it fails the roster check.
 
 ## Adopting an Existing Room
 
@@ -10333,15 +10378,16 @@ Background scripts and durable workflows import the shared helpers they use expl
 | `agent()`, `spawn()`, `ask_user()`, `sleep()`, `sleep_until()`, `phase()`, `log()`, `now()`, `random()`, `send()`, `inbox()`, `state`, `run()` | No | No | Yes, see the [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) |
 | Error classes | `ToolError`, `PartialFailure`, `WorkflowError` | Same | Same, plus `AgentError` for agent calls |
 
-Both `tool(toolkit, function, **arguments)` and `tool("toolkit.function", **arguments)` work in all three modes.
-A bare single-function toolkit name works only in CLI Code Mode.
+Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)` in any mode.
+In CLI Code Mode only, a bare toolkit name is shorthand when it has a single function and the name is unambiguous.
+See the [Agent CLI](https://docs.mindroom.chat/tools/agent-cli/#discover-and-call-tools) and [workflow helper reference](https://docs.mindroom.chat/tools/workflows/#what-the-script-can-call) for when a function name needs qualification.
 The `cached=` keyword controls durable replay; pass a literal tool parameter named `cached` in a third positional mapping, as in `tool(toolkit, function, {"cached": False})`.
 For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the call and its execution status when known, not whether the result was delivered.
 `shell()` returns a command's final nonzero exit code without raising for that exit, but can raise `ToolError` if the shell call fails or does not report a final exit status.
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
+`describe_tool()` accepts an exact function name, `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`, and describes the toolkit when a bare name matches both.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -10356,17 +10402,43 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 ## Shell-Free Code Mode (`code_mode`)
 
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
-Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
-The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
+The snippet has no direct OS access, including shell, filesystem, network, environment, or subprocess access.
+The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), approval-gated tools, jobs, run controls, delegation, recursive Code Mode calls, and tools that wait for human input.
 If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
-Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
-Pass `reset_state=True` to start a call with a fresh namespace.
-Media returned by successful inner tool calls attaches natively to the `code_mode` result.
+
+Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
+`describe_tool("toolkit")` lists its callable descriptors even for a single-function toolkit, and a toolkit name takes precedence over a matching exact function name.
+For one descriptor, use `describe_tool("function")` when no toolkit shares that name, or qualify it as `describe_tool("toolkit.function")` or `describe_tool(toolkit, function)`.
+Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
+Use `tool("function", **arguments)` with an unambiguous exact function name, or qualify it as `tool("toolkit.function", **arguments)` or `tool(toolkit, function, **arguments)`.
+Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
+
+```python
+import json
+
+first = json.loads(tool("calculate", action="multiply", a=6, b=7))
+second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
+second["result"]  # 43
+```
+
+Use `batch(calls, max_concurrent=8)` to run independent calls concurrently, mixing `(selector, kwargs)` pairs with bare or dotted selectors and `(toolkit, function, kwargs)` triples.
+It caps concurrency at 8 and returns one result or error per item in input order.
+A failed `tool()` call raises `RuntimeError` in the script.
+The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
+Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them.
+Individual tools may still write to their own application logs.
 Nested calls leave summaries in history, not their arguments or raw results.
+Media returned by successful inner tool calls attaches natively to the result in call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
+
+The sandbox has a 30-second Python compute limit.
+Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
+Each snippet can make up to 64 tool calls within the remaining turn budget.
+Concurrent `code_mode` calls within a turn run one at a time.
+Variables, functions, imports, and a pre-initialized `state` dict persist across calls within the turn, up to a 2 MiB in-memory snapshot.
+The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
+Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
+If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
+If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
 
 ### Keep Toolkit Schemas Out Of Standard Requests
 
@@ -10477,8 +10549,12 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
+`tools describe` accepts an exact function name or a toolkit name; when they overlap, it describes the toolkit.
 `tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
-`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools call` accepts the exact function name alone when unambiguous, including in background scripts.
+In minimal mode, qualify functions of toolkits that have not been opened yet.
+If an unopened toolkit could also own a prepared function name, qualify the call even if that function is already listed.
+Outside background scripts, an unambiguous single-function toolkit name also works.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -10768,7 +10844,7 @@ script_write(
 
 ## Calling Agent Tools From A Script
 
-Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names followed by JSON-compatible keyword arguments.
+Import `tool` and `ToolError` from `mindroom.workflow` and pass the toolkit and function names, or just the exact function name when it matches one launch grant, followed by JSON-compatible keyword arguments.
 
 ```python
 from mindroom.workflow import ToolError, tool
@@ -10797,8 +10873,9 @@ mindroom-agent tools call website website_read_url '{"url": "https://example.org
 ```
 
 Inside a background script, `mindroom-agent` offers only `tools call`, which waits until the call finishes and does not accept `--call-id` or `--timeout`.
-It prints the toolkit, function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
-A call is `failed` when MindRoom recorded it as failed or refused it before recording it, as for a tool outside the run's grants.
+It prints the supplied toolkit (`null` for an exact function name alone), function, status, and outcome: `completed` exits `0`, `failed` exits `1`, and `indeterminate` exits `4`, so a script must not repeat that call automatically.
+A call is `failed` when MindRoom records a failure or refuses an explicitly qualified tool outside the run's grants before recording the call.
+A bare function submission counts against the run's tool-call limits even if the function later proves unavailable.
 When the CLI cannot read the final receipt of a call MindRoom may have accepted, for example because the gateway refused the lookup, it reports `indeterminate`.
 Inside a script the CLI cannot look a call up again, so check the tool's effect before repeating an `indeterminate` call.
 A failed or indeterminate call also prints its `call_id`, and its outcome gives the error and its `kind`.
@@ -11060,7 +11137,9 @@ def main(args):
   Redirect stderr in the command (`2>/tmp/err.log` or `2>/dev/null`) when you need clean stdout on success.
   Pass `workdir` to change the command's starting directory without changing the workspace.
   The default inline limit is 50 KiB per stream (stdout and stderr separately); redirect to a file and read it for more.
-- `tool("kit.fn", **arguments)` calls another tool of the agent and returns its result; `tool("kit", "fn", **arguments)` is equivalent.
+- `tool("fn", **arguments)` calls an unambiguous exact function of the agent and returns its result; qualify it as `tool("kit.fn", **arguments)` or `tool("kit", "fn", **arguments)` when needed.
+  Bare names use static tool declarations and published MCP catalogs.
+  Qualify calls to Apify, Composio, uncached MCP servers, and plugins without declared function names; these can also make an unrelated bare name ambiguous.
   Name the toolkit as it is registered: another name of it, such as `file` for `filesystem`, is refused as a tool the run does not have.
   `tool("delegate", "run_subagent", ...)` and `tool("workflow", "workflow_write", action="start", ...)` start an agent and a run; see [Runs Inside Runs](#runs-inside-runs).
 - `foreach(items, fn)`, `parallel(fn1, fn2)`, and `parallel([fn1, fn2])` run calls in parallel; see [Fan-Out](#fan-out).
@@ -11415,7 +11494,7 @@ Set a run's cost limit with `workflow_write(action="start", ..., max_cost_usd=5)
 - A nested run is under its ancestors' limits too: before starting new work, it checks every ancestor run that has a `max_cost_usd`.
   At an ancestor's limit, a nested run whose calls all settled successfully can still return its report to the parent, but neither can start more work under that limit.
 - To continue a run stopped at its cost limit, call `workflow_write(action="resume", run_id=..., max_cost_usd=...)` with a limit above what the run has spent, or click Resume on the run's card.
-  Resume replays from stored results as any resume does; saved answers cost nothing, while calls that run again add to `cost_usd`, and an interrupted nested child continues under the parent's raised limit.
+  [Resume replays from stored results](#resume-a-run); saved answers cost nothing, while calls that run again add to `cost_usd`, and an interrupted nested child continues under the parent's raised limit.
   Calling `workflow_write(action="resume", ...)` on a run that has reached its limit without a higher `max_cost_usd` is refused with `Run <id> has already spent $<spent> (limit $<limit>). Pass max_cost_usd above $<spent> to resume it.`
   A card Resume control (`io.mindroom.workflow_control`) without `max_cost_usd` on a run stopped at its limit raises `max_cost_usd` to `spent + max_cost_usd` (one more allowance of the same size).
 - A turn on a model without a price adds nothing to `cost_usd`, so a limit cannot stop a run of unpriced models.
@@ -11553,7 +11632,7 @@ A call that may have written (a tool that raised, an agent that made tool calls)
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
   Only an ID exactly as listed names a call; any other is refused with `Run <id> has no call x1.` and nothing changes.
 - `source` or `path` replaces the script before the attempt starts; give at most one.
-- `max_cost_usd` sets the run's cost limit for the next attempt; when the run stopped at its cost limit, it must exceed what the run has spent.
+- `max_cost_usd` sets the run's cost limit for the next attempt; when the run stopped at its [cost limit](#cost-limit), it must exceed what the run has spent.
 - A call named in `rerun`, and the calls after one that ran again, stay marked until they have run, also when an interruption ends the attempt first.
 - Every attempt runs in the room and thread the run was started in, also when `workflow_write(action="resume", ...)` is called from another one by the same requester; the report goes to where it was called.
 
@@ -11620,8 +11699,7 @@ A run whose script had already returned its report ends with that report and get
 - The report of a run stays saved until its job has delivered it, however long ago the run ended.
 - Removing the `workflow` tool or the agent, or revoking the requester's access, ends the run `interrupted`; it is not resumed on its own.
   That holds when MindRoom was stopped at the time: the next start finds the tool or the agent gone and ends the run with `The requester no longer has access.`
-- A script process that MindRoom did not start itself, such as one that survived a restart in a worker, is stopped, and each of its requests is refused with status 409, before and after its capability is revoked, so the process exits at once.
-  The same answer goes to a process whose run has ended or has moved on to another attempt: nothing it sends late, its report included, changes the run.
+- MindRoom stops a leftover script process; late results cannot change a finished run or a newer attempt.
 
 ## Working Time
 
@@ -11646,14 +11724,18 @@ A saved workflow is a Python file at `workflows/<name>.py` in the agent's worksp
 Its description is the first non-empty line of its module docstring, and an optional top-level literal `ARGS = {"base": "Branch to compare against"}` documents its arguments.
 Listing a saved workflow does not run it.
 
-- `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py` through a confined, atomic, no-clobber write.
+- `workflow_write(action="save", run_id=..., name=..., description=None)` writes an owned run's script to `workflows/<name>.py`.
   If the script has no module docstring, MindRoom adds one from the explicit `description` or, when omitted, the run's description.
   Saving the exact same content again succeeds; if the file already exists with different content, it refuses with `workflows/<name>.py already exists with different content. Pick another name or edit the file.`
-- `workflow_write(action="start", name=...)` reads `workflows/<name>.py` through the same confined, no-follow path check as `path=` and snapshots the bytes at start, so later edits do not affect a running attempt.
+- Store scripts as regular files inside the workspace, with no symlinks in the path, including the `workflows/` directory.
+  `workflow_write(action="start", name=...)` snapshots `workflows/<name>.py` at start, so later edits do not affect a running attempt.
 - Inside a script, `run(name, args=None)` executes a saved workflow inside a child lane under a `group` node that records the source's SHA-256.
-  MindRoom snapshots the file on first use. Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
+  MindRoom snapshots the file on first use.
+  Resume and restart replay use the group's recorded snapshot, even if the file was edited or deleted.
   To pick up an edit, name the `run(name)` group's node ID in `workflow_write(action="resume", ..., rerun=["n4"])`.
-  This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow. Rerunning an upstream or inner call does not refresh the group's source.
+  This refreshes the targeted group's source without changing the source pinned by other groups that call the same workflow.
+  Before resuming, check what can repeat: plain Python side effects inside the refreshed workflow and [calls after the group](#resume-a-run), even if those calls already succeeded.
+  Rerunning an upstream or inner call does not refresh the group's source.
   `run(name, args)` is an inline call inside the current run and adds no delegation depth.
 - `!workflows` (or `/workflows`) lists your recent runs in this conversation and saved workflows from workflow-enabled agents you can address in the room.
   If the runtime cannot run workflows, it replies `Workflows are not running here.`
@@ -12803,9 +12885,11 @@ Deployments that route `shell` to Docker or Kubernetes workers already isolate c
 When running `shell` directly in the MindRoom process on a Linux systemd host (`defaults.allow_shell_without_worker: true`), spawned commands inherit MindRoom's own service cgroup by default, so heavy builds or test suites can compete with MindRoom for RAM and swap.
 
 To move local shell commands into their own bounded cgroup, set `MINDROOM_SHELL_SYSTEMD_SLICE` to a systemd user slice name ending in `.slice` (for example `mindroom-shells.slice`).
-MindRoom checks the active `systemd --user` manager generation (`systemctl --user show`) and caches the `systemd-run --user --scope` + `env` probe per `(slice, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, manager generation)`.
-It fails open automatically when the user manager is unavailable or stopping (or on older systemd releases without `--expand-environment=no`), and re-enables slice isolation automatically once the user manager recovers; transient probe timeouts fail open without being cached, so the next command re-probes.
-When active, each command runs in its own named scope (`--unit=mindroom-shell-<id>.scope`) with a fixed `--description=MindRoom shell` so raw arguments are not written to the systemd user journal, `--expand-environment=no` so literal `$$` and `$VAR` arguments pass through unchanged, `--property=OOMPolicy=kill` (setting `memory.oom.group=1` on each transient scope so a slice-level `MemoryMax` OOM cleanly terminates the whole offending command scope instead of picking off single workers one at a time), and `env` restoration so `systemd-run` uses MindRoom's user bus while the command sees the caller's original values or omissions for those two bus variables; stopping a command terminates every process in that scope atomically via `cgroup.kill`.
+This requires a working systemd user manager and a systemd version that supports disabling argument expansion for user scopes.
+Commands can run without slice isolation if the user manager is unavailable, stopping, or times out during the check, or if systemd is too old.
+Slice isolation resumes automatically once the user manager recovers.
+With isolation active, all processes in a command's scope are terminated if you stop the command or if the slice's memory limit triggers an out-of-memory (OOM) kill.
+MindRoom uses a fixed scope description so raw command arguments are not written to the systemd user journal.
 
 Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<uid>`):
 
@@ -13133,36 +13217,9 @@ calculate("is_prime", 97)
 
 ## [`code_mode`]
 
-Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct OS access, including shell, filesystem, network, environment, or subprocess access.
-Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-`describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
-Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
-Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
-The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), and tools that wait for human input.
-If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
-Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
-
-```python
-import json
-
-first = json.loads(tool("calculator", "calculate", action="multiply", a=6, b=7))
-second = json.loads(tool("calculator.calculate", action="add", a=first["result"], b=1))
-second["result"]  # 43
-```
-
-Concurrent `code_mode` calls within a turn run one at a time.
-Use `batch([(toolkit, function, kwargs), ...], max_concurrent=8)` to run independent tool calls concurrently and get one result or error per item, in input order.
-A failed `tool()` call raises `RuntimeError` in the script. The tool returns bounded printed output, the final expression's value if not `None`, and a call summary.
-Intermediate results and derived tool arguments stay out of the model context, reply recovery records, and `tool_calls.jsonl` unless the script prints them, returns them, or raises an uncaught exception containing them. Individual tools may still write to their own application logs.
-The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
-Each script has a maximum of 64 tool calls, subject to the remaining turn budget.
-Variables, functions, imports, and a pre-initialized `state` dict persist across `code_mode` calls within the turn, up to a 2 MiB in-memory namespace snapshot.
-The namespace resets when the turn finishes or pauses for approval and is never written to disk or storage.
-Pass `reset_state=True` to start a call with a fresh namespace and an empty `state` dict.
-If a cell fails or its snapshot cannot be saved, the previous namespace is retained even with `reset_state=True`, and completed tool calls are not undone.
-If a cell completes but its snapshot exceeds 2 MiB, it still returns its output normally with a note that the previous namespace was retained.
-Media returned by successful inner tool calls (images, audio, video, and files) is attached natively to the `code_mode` result in deterministic call order, deduplicated and capped at 8 items (10 MiB per item, 20 MiB total, retaining the newest items).
+Add `code_mode` to an agent's `tools` to call its other authorized tools by exact function name or toolkit-qualified name from one Python snippet.
+No `shell` toolkit is needed.
+See [Shell-Free Code Mode](https://docs.mindroom.chat/tools/code-mode/#shell-free-code-mode-code_mode) for callable tools, examples, limits, and state across calls.
 
 ## [`python_sandbox`]
 
@@ -19607,12 +19664,15 @@ You can also answer the card where the request was posted:
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls).
 
-With background jobs on, the default, most gated calls ask from their job instead; [Approvals](https://docs.mindroom.chat/tools/agent-orchestration/#approvals) says how long the reply waits for the decision, that 🛑 on the reply while it is still running denies its jobs' pending cards, and what a restart does.
+With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](https://docs.mindroom.chat/tools/agent-orchestration/#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
 While approval is pending, the agent stops typing and counts as still responding in that conversation: later messages to it there wait until the approval ends and get a ⏳ reaction, while other conversations and agents carry on.
 Stopping the reply with 🛑, or deleting the message it answers, cancels the approval and expires its card, and deleting the message also removes the reply; an edit that regenerates the reply cancels it too (see [Message Edits](https://docs.mindroom.chat/configuration/threads/#message-edits)).
-Pending approvals survive restarts and config reloads, and an approved call resumes the paused response.
+The paused reply keeps its pending approval across restarts and config reloads, and an approved call resumes the reply.
 The approved call runs only with the exact arguments shown on the card.
+
+A restart interrupts an ordinary background job waiting for approval and denies its cards.
+In a [workflow](https://docs.mindroom.chat/tools/workflows/#restarts-and-interruptions), an agent waiting for approval keeps its card across a restart, but a script's direct `tool()` or `shell()` call waiting for approval asks again on the next attempt.
 
 ### Auto-Approval for a Few Minutes
 
@@ -24794,6 +24854,7 @@ ResponseResult(
 - `wake_mentioned=False` keeps the message's mentions, but no agent it mentions is woken by that mention or counts as mentioned earlier in its thread; a mentioned person still keeps agents from answering, as with any mention of a person.
 - `extra_content` can set standard fields of the message content, such as `"msgtype": "m.notice"` for a notice, which agents never answer, or a `formatted_body` of your own in place of the HTML rendered from `text`; without `mentions`, an `m.mentions` in it only adds to the mentions found in `text`.
 - `trigger_dispatch=True` sends the message as `source_kind` `"hook_dispatch"`, which agents may answer without a mention, subject to normal permissions and routing.
+  A direct `bot:ready` dispatch can ask for `NO_REPLY` when there are no findings: a successful, standalone `NO_REPLY` is recorded instead of being posted as a reply.
 - Hook-sent text never runs as a chat command, even when it starts with `!`; agents receive it as conversation.
 - A hook-sent message passes through `message:received` once, skipping the plugin that sent it if the send came from `message:received`.
   Messages sent by hooks in response to hook-sent messages are still posted, but they skip `message:received` and do not trigger agent replies, which prevents feedback loops.
@@ -24905,10 +24966,7 @@ A silent wake posts no chat message and shows no typing or streaming progress.
 As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-For a visible reactive or direct trigger (including a callback), the wake stays in the conversation, but a successful response consisting solely of `NO_REPLY` (any case) leaves the same audit instead of a reply.
-If the wake paused for [tool approval](https://docs.mindroom.chat/tool-approval/), a no-report response instead finishes the approval message in place.
-For those wakes, the agent still shows typing and approval prompts, but normal reports arrive whole rather than streaming.
-There is no per-reply Stop button before an approval prompt or report appears.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation. See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
 `silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
@@ -25222,7 +25280,9 @@ A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.
 Triage is **strictly tool-less** and **fail-closed**: only a `True` decision can fire the trigger.
-A `False` decision, `None` result, timeout, missing API key, or provider error drops the candidate as `triaged_no` without incrementing `fire_count` or consuming `once=True`.
+A `False` decision, a `None` result (abstention), or a permanent error (such as missing credentials, an invalid request, a safeguard refusal, a non-retryable HTTP 4xx, or a configuration error) drops the candidate immediately as `triaged_no`.
+Transient failures such as timeouts, rate limits, capacity exhaustion, and temporary provider or transport errors leave the candidate pending and retry with exponential backoff. If the retry limit is reached, the firing is marked `failed`.
+Neither path increments `fire_count` or consumes `once=True`.
 If the selected alias is removed, including `default` for a rule that inherits it, triage fails closed with `unknown_judgment`; restore the alias or choose another one.
 
 ### Rate limits, cooldown, and expiry
@@ -27889,8 +27949,10 @@ Adding, removing, or re-scoping a `worker_scope: user` agent changes every user 
 ### Dashboard credentials and worker scopes
 
 The dashboard's generic credential forms work only for unscoped agents and agents with `worker_scope: shared`.
-OAuth connections are an exception: the dashboard can connect scoped `user` and `user_agent` credentials for any [OAuth framework](https://docs.mindroom.chat/oauth-framework/) provider, including the Google Drive, Docs, Gmail, Calendar, Sheets, and Tasks providers, whose tools still execute in the primary runtime, except Spotify, which, like the Home Assistant integration, stays shared-only.
-GitHub and Atlassian managed OAuth credentials always use the requester's `user` scope, independently of the agent's `worker_scope`, except an Atlassian connection registered with `requester_scoped=False` ([Share One Account](https://docs.mindroom.chat/tools/atlassian/#share-one-account)).
+For providers that support scoped OAuth connections, the dashboard can connect credentials for `user` and `user_agent` agents.
+Worker scope controls workspace isolation, not necessarily whose account a call uses.
+Providers that require per-requester OAuth use the requester's `user` connection regardless of worker scope, except an Atlassian connection explicitly configured to [share one account](https://docs.mindroom.chat/tools/atlassian/#share-one-account).
+For scope precedence and where tokens stay, see [Where Connections Are Stored](https://docs.mindroom.chat/oauth-framework/#where-connections-are-stored).
 Saved tool settings are stored by the primary per agent for `shared`, per requester across agents for `user`, and per requester-agent pair for `user_agent`, and reach worker-routed calls through [credential leases](#credential-leases).
 Tools without a scoped OAuth provider have no dashboard form for `user` and `user_agent` settings, so configure them in authored config (see [Per-Agent Tool Configuration](https://docs.mindroom.chat/tools/#per-agent-tool-configuration)) or through shared settings granted with `defaults.worker_grantable_credentials`.
 Only unscoped and `shared` agents are available through the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#model-selection).
@@ -29696,6 +29758,12 @@ Choose the dashboard authentication boundary that matches your deployment:
 This page puts MindRoom Chat, the Tuwunel homeserver, MatrixRTC calls, and the MindRoom runtime on one host behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/), reached through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/).
 Examples use `chat.example.com` for that host, `admin.example.com` for the dashboard, and the Service names of the [Kubernetes charts](https://docs.mindroom.chat/deployment/kubernetes/#charts).
 
+> [!WARNING]
+> Moving the homeserver behind Access does not update its existing push registrations.
+> Before enabling Access, have the homeserver operator remove existing `full` registrations with the public push gateway for iOS (`chat.mindroom.app`) and Android (`com.mindroom_ai.app`), since they can send unencrypted event content.
+> A client without a saved Access policy can still register in `full` again; for app builds you control, configure `event_id_only` or disable push explicitly.
+> See [Push Notifications](https://docs.mindroom.chat/privacy/#push-notifications) for the data sent to the gateway.
+
 ## Tunnel
 
 `cloudflared` uses the first ingress rule that matches, so order the rules for `chat.example.com` like this:
@@ -29870,8 +29938,24 @@ The [event journal](#event-journal) has its own database settings and URL.
 ### Connection pools
 
 Set `database.pool` for shared pool settings.
+Without a per-store pool block, the store inherits `database.pool`.
 A `session_storage.pool` or `workflow_runs.pool` block replaces the shared block: omitted fields use built-in defaults, not the values in `database.pool`.
+For example, leaving out `max_size` in a valid replacement block allows up to eight connections per pool, not eight across the installation.
 The session and workflow stores share a pool only when their connection URLs and effective pool settings match, even if their schemas differ.
+These settings do not configure the event journal.
+
+| Field | Default | Valid values and effect |
+| --- | --- | --- |
+| `min_size` | `0` | Integer from `0` to `max_size`; minimum number of connections to keep open |
+| `max_size` | `8` | Integer of at least `1`; maximum connections in this pool |
+| `connect_timeout_seconds` | `10` | Positive finite number; time limit for establishing a connection, rounded up to whole seconds |
+| `acquire_timeout_seconds` | `15` | Positive finite number; time limit for waiting for a pooled connection |
+| `max_idle_seconds` | `300` | Positive finite number; how long surplus connections may remain idle |
+| `max_lifetime_seconds` | `3600` | Positive finite number; how long a pooled connection may live before replacement |
+| `statement_timeout_ms` | `30000` | Nonnegative integer; time limit per statement, with `0` leaving the server default in effect |
+| `prepared_statements` | `true` | Boolean; disable for poolers that do not support automatic prepared statements |
+
+For PgBouncer in transaction mode, set `statement_timeout_ms: 0` and configure the timeout on the PostgreSQL role.
 
 ## Conversation history and usage
 
@@ -29887,13 +29971,22 @@ To prevent an accidental switch to another ledger, set `session_storage.expected
 Startup then refuses a missing or mismatched generation without initializing the target.
 
 Back up the entire PostgreSQL schema, including `ss_schema`, along with the local storage directory and any separate state volumes.
-Restore the schema with its generation intact. The generation check identifies the ledger; it does not tell you how recent a backup is.
+Restore the schema with its generation intact.
+The generation check identifies the ledger; it does not tell you how recent a backup is.
 
 ## Workflow runs
 
-Workflow runs use SQLite by default. With `workflow_runs.backend: postgres`, use a separate workflow schema for each orchestrator's event journal.
+Workflow runs use SQLite by default.
+With `workflow_runs.backend: postgres`, set `workflow_runs.postgres_schema` to a separate workflow schema for each orchestrator's event journal.
+The schema setting is a lowercase identifier of up to 63 characters, matching `[a-z_][a-z0-9_]*` and excluding `pg_*` and `information_schema`.
+It defaults to `null`, which uses `database.postgres_schema` or, if that is unset, the connection's current schema.
+To pin the store, set `workflow_runs.expected_generation` to the UUID in that schema's `workflow_schema` singleton row.
+Startup refuses a missing or different generation without initializing the target; the default `null` does not pin the store.
+
 On startup the first orchestrator binds the schema to its journal, which owns the jobs and replies that drive workflow recovery.
-An orchestrator with a different journal cannot start against that schema. Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+An orchestrator with a different journal cannot start against that schema.
+Keep the event journal, control-state volume, and workflow database together when moving or restoring an installation.
+Restore the schema with its generation intact; a matching UUID does not tell you how recent a backup is.
 
 Headless workflows still keep their ownership locks under `control_state/workflow_runs/locks/` with PostgreSQL.
 If a headless pod is replaced without its control-state volume, the new pod cannot safely reclaim the old pod's abandoned runs: they remain live in the database and can count against the workflow quota.
@@ -30242,7 +30335,10 @@ alert if  median(metric) over 10 minutes > 20
 ```
 
 When it fires, look for [`event_loop_stall_detected`](#event_loop_stall_detected) records, which carry the blocking stack of long stalls.
-Every stall above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables) also logs one `event_loop_stall_stack` record with the blocking stack and the stall's `lag_ms` once it ends, at most once every 10 seconds.
+When the watcher observes lag above `MINDROOM_EVENT_LOOP_STALL_STACK_THRESHOLD_SECONDS` (default `0.25`, `0` or a negative value disables), it can sample the blocking stack once per delayed heartbeat and log it as `event_loop_stall_stack` on recovery.
+A 10-second cooldown limits subsecond noise, but a heartbeat at least one second late can bypass it if the configured stack threshold is also exceeded.
+`lag_ms` is the total delay and `stack_lag_ms` is the delay when sampled.
+`suppressed_count` counts observed stalls since the previous capture that recovered without a stack because of the cooldown.
 Compare the frequency of `event_loop_gc_collection` records, which report garbage collections slower than 50 ms.
 Repeated `large_streaming_edit_preview_prepared` records with a growing `original_size_bytes` in one room point at one long streaming response.
 Setting `MINDROOM_EVENT_LOOP_STALL_THRESHOLD_SECONDS` to `0` or a negative value disables stall detection and this summary.
@@ -30731,6 +30827,13 @@ Upgrading from FalkorDB starts an empty RelateDB store for each scope under `kno
 The stores rebuild from conversations active within `knowledge_graph.ingest.backfill_days`, with repeated extraction charged to each conversation's requester.
 The upgrade leaves the old FalkorDB graph files and ingestion cursors untouched under `knowledge_graph/`.
 See [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) for details.
+
+## Upgrading embedded RelateDB from 1.0.1 to 1.5.0
+
+Before upgrading, stop all MindRoom processes using the storage directory and back up `knowledge_graph/relate/` and `knowledge_graph/ingestion/` together.
+RelateDB upgrades the store format on the first writable open, even if no graph data is written.
+To roll back, stop those processes again and replace both directories with their state from the same pre-upgrade backup before restarting the older version.
+Downgrading the package alone will not reopen the upgraded stores, and restoring the backup discards graph changes made since the backup.
 
 ## Upgrading to the `filesystem` toolkit
 
@@ -32466,7 +32569,9 @@ Inspect and rebind the event journal; see [Journal binding](https://docs.mindroo
 
 ### journal adopt
 
-See [journal adopt](https://docs.mindroom.chat/deployment/storage/#journal-adopt) before running it.
+Check the configured event-journal database URL first; restore the bound database's URL if the change was unintended.
+Stop MindRoom before [adopting a journal](https://docs.mindroom.chat/deployment/storage/#journal-adopt) to deliberately rebind the install.
+Adopting a different database abandons the previous journal's deduplication, delivery, and recovery history.
 
 <!-- CODE:START -->
 <!-- from mindroom.cli.main import app -->
@@ -32967,10 +33072,10 @@ MindRoom is built on Matrix.
 Mobile clients use MindRoom's open-source push gateway at `https://push.mindroom.chat/_matrix/push/v1/notify` unless push is disabled or configured to use a self-hosted gateway.
 
 - **Data in transit**: The gateway is a stateless relay with no database; it forwards delivery payloads and device push tokens to Apple Push Notification service (APNs) or Google Firebase Cloud Messaging (FCM), which process notifications under Apple's and Google's respective privacy policies.
-  To render notifications with the default `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
+  To render notifications in `full` format, the gateway can receive unencrypted event content and details such as room and event IDs, unread counts, and sender or room information; it does not receive plaintext for encrypted messages.
   The `event_id_only` format omits message content, sender display names, and room names.
-  Moving a homeserver behind Cloudflare Access does not by itself update existing push registrations.
-  If the client has a saved Access policy that allows push, it requests `event_id_only` when registering or updating a registration.
+  Moving a homeserver behind Cloudflare Access does not update existing push registrations, so `full` registrations can still send content.
+  See [Cloudflare Access & Tunnel](https://docs.mindroom.chat/deployment/cloudflare-access/) for migration precautions.
 - **Logging and retention**: Starting with the 2026-12-01 logging cutover, HTTP access and per-push delivery logging are disabled, and push payloads are not stored.
   Unexpected service or upstream dispatch errors may still be logged at `ERROR` level, with best-effort scrubbing of recognized tokens, Matrix identifiers, and IP addresses.
   Pre-cutover logs age out under existing log and backup retention schedules, but manually retained backups persist until removed.

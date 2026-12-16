@@ -39,7 +39,7 @@ _RAW_WRITERS = {
     ("scheduling/tasks.py", "put_schedule_state", "room_put_state"): "scheduled task state",
     ("steward_duties.py", "room_state_response_as_steward", "room_put_state"): "steward-owned state",
     ("thread_tags.py", "_put_thread_tag_state", "room_put_state"): "thread tag state",
-    ("tool_jobs/publication.py", "JobStatePublisher.publish", "room_put_state"): "job progress state",
+    ("tool_jobs/publication.py", "JobStatePublisher._publish_room", "room_put_state"): "job progress state",
     ("topic_generator.py", "ensure_room_has_topic", "room_put_state"): "room topic state",
 }
 _ADDITIONAL_REFERENCES = {

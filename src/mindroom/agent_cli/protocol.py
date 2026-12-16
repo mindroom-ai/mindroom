@@ -68,10 +68,10 @@ class ToolSearchOperation(_Operation):
 
 
 class ToolDescribeOperation(_Operation):
-    """Describe a toolkit or one function; shorthand calls require a singleton."""
+    """Describe a toolkit or one function; shorthand calls require a single target."""
 
     operation: Literal["tools.describe"]
-    toolkit: _TOOLKIT
+    toolkit: _SELECTOR
     function: _SELECTOR | None = None
     require_single: bool = False
 

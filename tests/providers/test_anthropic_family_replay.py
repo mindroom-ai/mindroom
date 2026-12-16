@@ -17,22 +17,27 @@ from structlog.testing import capture_logs
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import AttachmentRecord
 from mindroom.history.native import restore_native_history
+from mindroom.history.request_size import RequestSizer
 from mindroom.history.types import ScopeSummary
 from mindroom.llm.media import File, Image
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import DeferredTools, ModelRequest, ToolSpec
+from mindroom.llm.provider import DeferredTools, ModelRequest, ToolSpec, TurnCompleted, UsageReported
 from mindroom.llm.usage import TokenCounts
+from mindroom.model_defaults import ANTHROPIC_OPENROUTER_BASE_URL
+from mindroom.model_usage import ContextTokens, metrics_context_tokens
 from mindroom.providers.anthropic import prompt_cache
-from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
+from mindroom.providers.anthropic.native_compaction import COMPACTION_BETA, native_replay_messages_for_route
 from mindroom.providers.anthropic.stored_turns import replayed_blocks
-from tests.history_helpers import _completed_run, _session, record_native_checkpoint
+from tests.history_helpers import _completed_run, _session, record_native_checkpoint, stamp_request_identity
 from tests.providers.anthropic_family_support import (
+    claude_events,
+    claude_message,
     claude_turn,
     native_settings,
     route_provider,
     sse_reply,
 )
-from tests.providers.golden_support import Wire
+from tests.providers.golden_support import Wire, claude_stream_events, sse_response
 from tests.providers.openai_family_support import responses_adapter
 
 if TYPE_CHECKING:
@@ -883,6 +888,121 @@ async def test_compaction_iterations_are_billed_and_the_last_one_is_the_context(
     )
     assert (metrics.tokens.cache_read_tokens, metrics.tokens.cache_write_tokens) == (530, 120)
     assert metrics.context == TokenCounts(input_tokens=2000, cache_read_tokens=30, cache_write_tokens=20)
+
+
+_SEARCH_USAGE = {
+    "input_tokens": 9_100,
+    "output_tokens": 140,
+    "cache_read_input_tokens": 540,
+    "cache_creation_input_tokens": 60,
+}
+_SEARCH_COUNTS = TokenCounts(input_tokens=9_100, output_tokens=140, cache_read_tokens=540, cache_write_tokens=60)
+_LOCAL_USE = {"type": "tool_use", "id": "toolu_weather", "name": "get_weather", "input": {"city": "Paris"}}
+_SEARCH_REPLY = [_THINKING_BLOCK, _TOOL_SEARCH, _LOCAL_USE, _TOOL_SEARCH_RESULT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "split",
+    ["ordinary", "beta-missing", "beta-empty", "beta-untyped", "beta-compaction-only", "beta-split"],
+)
+async def test_openrouter_search_usage_requires_a_message_iteration(tmp_path: Path, split: str) -> None:
+    """The terminal partial and final reports separate billable use from a verified context, even after storage."""
+    settings: dict[str, Any] = {"base_url": ANTHROPIC_OPENROUTER_BASE_URL, "thinking": {"type": "disabled"}}
+    if split != "ordinary":
+        settings["betas"] = [COMPACTION_BETA]
+    compaction, last_message = _COMPACTION_USAGE["iterations"]
+    # A real split names the last sampling iteration even when a later entry bills something else.
+    search_pass = {**last_message, **_SEARCH_USAGE}
+    iterations = {
+        "beta-empty": [],
+        "beta-untyped": [_SEARCH_USAGE],
+        "beta-compaction-only": [compaction],
+        "beta-split": [search_pass, last_message, compaction],
+    }
+    response = claude_message(_SEARCH_REPLY, stop_reason="tool_use", usage=_SEARCH_USAGE)
+    events = claude_stream_events(response)
+    events[0]["message"]["usage"] = dict.fromkeys(_SEARCH_USAGE, 0)
+    events[-2]["usage"] = dict(_SEARCH_USAGE)
+    if split in iterations:
+        events[-2]["usage"]["iterations"] = iterations[split]
+    wire = Wire(sse_response(events, named=True))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs=settings)
+
+    events = await claude_events(provider, ModelRequest(messages=[_user("Choose a forecast tool.")]))
+
+    assert (wire.requests[0].url.host, wire.requests[0].url.path) == ("openrouter.ai", "/api/v1/messages")
+    assert ("anthropic-beta" in wire.requests[0].headers) == (split != "ordinary")
+    start, partial, final = [event for event in events if isinstance(event, UsageReported)]
+    assert start.usage.tokens == TokenCounts()
+    assert not partial.final
+    assert final.final
+    compacted = TokenCounts(input_tokens=60_000, output_tokens=1_000, cache_read_tokens=500, cache_write_tokens=100)
+    sampled = TokenCounts(input_tokens=2_000, output_tokens=100, cache_read_tokens=30, cache_write_tokens=20)
+    billed = {
+        "beta-split": (_SEARCH_COUNTS, sampled, compacted),
+        "beta-compaction-only": (compacted,),
+    }.get(split, (_SEARCH_COUNTS,))
+    for report in (partial, final):
+        assert report.usage.tokens == sum(billed, TokenCounts()).with_totals()
+        assert report.request_tokens == tuple(counts.with_totals() for counts in billed)
+    turn = events[-1]
+    assert isinstance(turn, TurnCompleted)
+    stored = _assistant(turn)
+    assert not stored.meta.aggregate_usage
+    for metrics in (partial.usage, final.usage, stored.metrics):
+        held = metrics_context_tokens(metrics, provider="Anthropic", configured_provider="anthropic", model_id=None)
+        assert held == (ContextTokens(2050, 30, 20) if split == "beta-split" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_anchor", [False, True])
+async def test_openrouter_search_replay_sizes_the_matched_prefix_without_billed_passes(
+    tmp_path: Path,
+    *,
+    earlier_anchor: bool,
+) -> None:
+    """An unsplit search cannot trigger a false fold, but genuine growth still exceeds the same budget."""
+    # With no search result, the local call and the orphan search use cannot invalidate reported context.
+    local_reply = [_THINKING_BLOCK, _TOOL_SEARCH, {**_LOCAL_USE, "id": "toolu_previous"}]
+    wire = Wire(sse_reply(local_reply, stop_reason="tool_use", usage=_SEARCH_USAGE))
+    provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": ANTHROPIC_OPENROUTER_BASE_URL})
+    request = ModelRequest(messages=(_user("Find tomorrow's forecast."),), tools=(_WEATHER_TOOL,))
+    sizer = RequestSizer(provider, "anthropic")
+    result = Message(role="tool", tool_call_id="toolu_weather", content="Tomorrow will be clear.")
+    control = (await claude_turn(provider, request)).message
+    stamp_request_identity(control, provider, request)
+    after_control = (*request.messages, control, replace(result, tool_call_id="toolu_previous"))
+    assert sizer.size(replace(request, messages=after_control)).tokens > 6_000
+
+    if earlier_anchor:
+        wire.replies[:] = [
+            sse_reply(local_reply, stop_reason="tool_use", usage={"input_tokens": 1_500, "output_tokens": 20}),
+        ]
+        older = (await claude_turn(provider, request)).message
+        stamp_request_identity(older, provider, request)
+        request = replace(request, messages=(*request.messages, older, after_control[-1]))
+    wire.replies[:] = [sse_reply(_SEARCH_REPLY, stop_reason="tool_use", usage=_SEARCH_USAGE)]
+    turn = await claude_turn(provider, request)
+    stamp_request_identity(turn.message, provider, request)
+    followup = replace(request, messages=(*request.messages, _assistant(turn), result))
+    size = sizer.size(followup)
+    assert size.tokens < 6_000
+    if earlier_anchor:
+        assert size.anchor_index == 1
+        assert size.tokens == 1_500 + provider.request_tokens(followup, start=1)
+    else:
+        assert size.anchor_index is None
+        assert size.tokens == provider.request_tokens(followup)
+    large = replace(followup, messages=(*followup.messages[:-1], replace(result, content="weather map " * 5_000)))
+    assert sizer.size(large).tokens > 6_000
+
+    wire.replies[:] = [sse_reply([_TEXT])]
+    body = await _sent(provider, wire, list(followup.messages), tools=followup.tools)
+    replayed = body["messages"][-2]["content"]
+    assert [
+        {key: value for key, value in block.items() if key != "cache_control"} for block in replayed
+    ] == _SEARCH_REPLY
 
 
 def _user(text: str) -> Message:

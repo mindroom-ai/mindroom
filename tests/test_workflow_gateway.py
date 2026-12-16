@@ -318,6 +318,53 @@ async def test_poll_returns_when_the_node_changes_and_after_wait_otherwise(
 
 
 @pytest.mark.asyncio
+async def test_shutdown_wakes_pending_receipts_but_keeps_terminal_reads(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown wake is a retryable 503, not a cancellation of the durable workflow."""
+    terminal = (await client.post("nodes", json=_NODE)).json()["id"]
+    await stack.until(lambda: stack.status(stack.run_id)[1][0].state is WorkflowNodeState.COMPLETED)
+    stack.resolver.hold_approvals = asyncio.Event()
+    pending = (await client.post("nodes", json={**_NODE, "key": "@1"})).json()["id"]
+    await stack.until(lambda: stack.status(stack.run_id)[1][-1].state is WorkflowNodeState.WAITING)
+    monkeypatch.setattr(nodes_module, "RECHECK_SECONDS", 20)
+
+    async with asyncio.TaskGroup() as requests:
+        poll = requests.create_task(client.get(f"nodes/{pending}", params={"wait": 20}))
+        await stack.until(lambda: (stack.run_id, pending) in stack.engine._node_events)
+        stack.engine.begin_shutdown()
+        response = await asyncio.wait_for(poll, timeout=3)
+    assert response.status_code == 503
+    assert "process is shutting down" in response.json()["detail"]
+    assert (await client.get(f"nodes/{terminal}", params={"wait": 20})).json()["state"] == "completed"
+    saved = stack.store.node_by_id(stack.run_id, pending)
+    assert saved is not None
+    assert saved.state is WorkflowNodeState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_shutdown_allows_nonblocking_receipt_without_waking_sleep(
+    stack: WorkflowStack,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A draining listener can read a live timer but cannot wait on it or settle it."""
+    submitted = await client.post("nodes", json={"key": "@0", "kind": "sleep", "args": {"seconds": 3600}})
+    submitted.raise_for_status()
+    assert submitted.json()["state"] == "waiting"
+    path = f"nodes/{submitted.json()['id']}"
+    stack.engine.begin_shutdown()
+    monkeypatch.setattr(nodes_module, "sleep_remaining", lambda _node: 0)
+
+    immediate = await client.get(path, params={"wait": 0})
+    assert immediate.status_code == 200
+    assert immediate.json() == submitted.json()
+    assert (await client.get(path, params={"wait": 20})).status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_routes_without_a_bound_engine_are_503() -> None:
     """Before the runtime lends its engine, and after it withdrew it, the routes fail closed."""
     app = FastAPI()
