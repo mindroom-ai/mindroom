@@ -313,6 +313,7 @@ async def test_explicit_sliding_demand_survives_other_requests(native_bot: Agent
     """Only current own-join evidence releases an explicit request, not another caller's refresh."""
     bot = native_bot
     bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    bot._first_sync_done = False  # Observe initial state without launching post-startup room recovery.
     first, second, configured = "!first:localhost", "!second:localhost", "!configured:localhost"
     async with owned_schedule_source(bot, tmp_path / "explicit") as session:
         source = session._sliding

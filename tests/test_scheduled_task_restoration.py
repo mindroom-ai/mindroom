@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, create_autospec, patch
@@ -33,6 +34,7 @@ from tests.scheduled_task_room_fixtures import (
     bind_schedule_runtime,
     joined_member,
     make_schedule_bot,
+    managed_schedule_bot,
     native_reminder,
 )
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
@@ -42,20 +44,23 @@ from tests.scheduling_helpers import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
 
 
-def _bot_with_scheduled_task_runtime(
+@asynccontextmanager
+async def _bot_with_scheduled_task_runtime(
     agent_name: str,
     config: Config,
     joined_room_ids: tuple[str, ...],
-) -> tuple[AgentBot, AsyncMock]:
+) -> AsyncIterator[tuple[AgentBot, AsyncMock]]:
     bot = make_schedule_bot(agent_name, config, joined_room_ids)
     restore_room = AsyncMock(return_value=2)
     bot.orchestrator.scheduled_tasks.restore_room = restore_room
-    return bot, restore_room
+    async with managed_schedule_bot(bot):
+        yield bot, restore_room
 
 
 @pytest.mark.asyncio
@@ -69,50 +74,51 @@ async def test_configured_join_restores_schedules_for_every_bot(tmp_path: Path, 
         ),
         tmp_path,
     )
-    bot, restore_room = _bot_with_scheduled_task_runtime(agent_name, config, ())
+    async with _bot_with_scheduled_task_runtime(agent_name, config, ()) as (bot, restore_room):
+        with (
+            patch("mindroom.bot_room_lifecycle.get_joined_rooms", new_callable=AsyncMock, return_value=[]),
+            patch(
+                "mindroom.matrix.client_room_admin.join_room",
+                new_callable=AsyncMock,
+                return_value=RoomJoinOutcome.JOINED,
+            ) as mock_join,
+            patch(
+                "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
+                new_callable=AsyncMock,
+            ) as mock_welcome,
+        ):
+            await bot._room_lifecycle.join_configured_rooms()
 
-    with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", new_callable=AsyncMock, return_value=[]),
-        patch(
-            "mindroom.matrix.client_room_admin.join_room",
-            new_callable=AsyncMock,
-            return_value=RoomJoinOutcome.JOINED,
-        ) as mock_join,
-        patch(
-            "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
-            new_callable=AsyncMock,
-        ) as mock_welcome,
-    ):
-        await bot._room_lifecycle.join_configured_rooms()
-
-    mock_join.assert_awaited_once_with(bot.client, "lobby")
-    restore_room.assert_awaited_once_with(bot, "lobby")
-    assert mock_welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
+        mock_join.assert_awaited_once_with(bot.client, "lobby")
+        restore_room.assert_awaited_once_with(bot, "lobby")
+        assert mock_welcome.await_count == int(agent_name == ROUTER_AGENT_NAME)
 
 
 @pytest.mark.asyncio
 async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: Path) -> None:
     """Restart setup runs even when the room is already joined."""
     config = bind_schedule_runtime(Config(models={"default": {"provider": "openai", "id": "test-model"}}), tmp_path)
-    bot, restore_room = _bot_with_scheduled_task_runtime(ROUTER_AGENT_NAME, config, ("lobby",))
+    async with _bot_with_scheduled_task_runtime(ROUTER_AGENT_NAME, config, ("lobby",)) as (bot, restore_room):
+        joined_rooms = AsyncMock(return_value=["lobby", "!unlisted:localhost"])
+        with (
+            patch("mindroom.bot_room_lifecycle.get_joined_rooms", joined_rooms),
+            patch("mindroom.matrix.client_room_admin.join_room", new_callable=AsyncMock) as mock_join,
+            patch(
+                "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
+                new_callable=AsyncMock,
+            ) as mock_welcome,
+        ):
+            joined_at_setup, handled = await bot._room_lifecycle.join_configured_rooms()
+            leftovers = await bot._room_lifecycle.leave_unconfigured_rooms(
+                joined_at_setup=joined_at_setup,
+                handled=handled,
+            )
 
-    joined_rooms = AsyncMock(return_value=["lobby", "!unlisted:localhost"])
-    with (
-        patch("mindroom.bot_room_lifecycle.get_joined_rooms", joined_rooms),
-        patch("mindroom.matrix.client_room_admin.join_room", new_callable=AsyncMock) as mock_join,
-        patch(
-            "mindroom.bot_room_lifecycle.BotRoomLifecycle.send_welcome_message_if_empty",
-            new_callable=AsyncMock,
-        ) as mock_welcome,
-    ):
-        joined_at_setup, handled = await bot._room_lifecycle.join_configured_rooms()
-        leftovers = await bot._room_lifecycle.leave_unconfigured_rooms(joined_at_setup=joined_at_setup, handled=handled)
-
-    assert leftovers == {"!unlisted:localhost"}
-    joined_rooms.assert_awaited_once()
-    mock_join.assert_not_awaited()
-    restore_room.assert_awaited_once_with(bot, "lobby")
-    mock_welcome.assert_awaited_once_with("lobby")
+        assert leftovers == {"!unlisted:localhost"}
+        joined_rooms.assert_awaited_once()
+        mock_join.assert_not_awaited()
+        restore_room.assert_awaited_once_with(bot, "lobby")
+        mock_welcome.assert_awaited_once_with("lobby")
 
 
 @pytest.mark.asyncio

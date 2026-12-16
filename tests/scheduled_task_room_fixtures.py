@@ -80,9 +80,16 @@ async def native_bot(tmp_path: Path) -> AsyncIterator[AgentBot]:
     bot.running = True
     bot._first_sync_done = True
     assert bot.client is not None
+    async with managed_schedule_bot(bot):
+        yield bot
+
+
+@asynccontextmanager
+async def managed_schedule_bot(bot: AgentBot) -> AsyncIterator[None]:
+    """Close the resources opened by a test schedule owner, even after a failed assertion."""
     runtime = bot.orchestrator
     try:
-        yield bot
+        yield
     finally:
         await runtime.scheduled_tasks.stop()
         await runtime._workflow_runtime.close_store()
