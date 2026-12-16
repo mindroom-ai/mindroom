@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 from nio import crypto
+from nio import store as nio_store
 from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
@@ -307,7 +308,7 @@ def _cache_bypass_client(*, encrypted: bool | None) -> AsyncMock:
     client.olm = MagicMock() if encrypted else None
     if client.olm is not None:
         client.olm.device_id = "DEVICE"
-    client.room_send.return_value = nio.RoomSendResponse(event_id="$event:localhost", room_id="!room:localhost")
+        client.room_send.side_effect = nio.LocalProtocolError("No such room with id !room:localhost found.")
     return client
 
 
@@ -334,6 +335,15 @@ async def test_room_encryption_resolution_names_each_refusal(monkeypatch: pytest
     ]
     assert await resolve(_mock_client()) is False
     assert await resolve(_cache_bypass_client(encrypted=False)) is False
+
+
+@pytest.mark.asyncio
+async def test_room_encryption_resolution_accepts_uncached_encrypted_room_with_olm() -> None:
+    """A state lookup can confirm encryption with Olm active even before nio has cached the room."""
+    client = _cache_bypass_client(encrypted=True)
+
+    assert await resolve_room_encryption_outcome(client, "!room:localhost", operation="op") is True
+    client.room_get_state_event.assert_awaited_once_with("!room:localhost", "m.room.encryption")
 
 
 @pytest.mark.asyncio
@@ -382,19 +392,48 @@ async def test_send_message_outcome_maps_encryption_guard(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_send_message_outcome_supports_uncached_encrypted_room() -> None:
-    """A remotely confirmed encrypted room can send before nio's room cache is populated."""
-    client = _cache_bypass_client(encrypted=True)
-
-    outcome = await send_message_outcome(
-        client,
-        "!room:localhost",
-        {"body": "hello", "msgtype": "m.text"},
-        provenance=SYSTEM_OUTPUT,
+async def test_send_message_outcome_uncached_encrypted_room_fails_without_raw_send() -> None:
+    """Nio rejects an uncached encrypted room before any send reaches the transport."""
+    room_id = "!room:localhost"
+    user_id = "@mindroom_test:localhost"
+    config = nio.AsyncClientConfig(encryption_enabled=True, store=nio_store.SqliteMemoryStore)
+    client = nio.AsyncClient("https://unused.invalid", user_id, "DEVICE", config=config)
+    room_get_state_event = AsyncMock(
+        return_value=nio.RoomGetStateEventResponse(
+            {"algorithm": "m.megolm.v1.aes-sha2"},
+            "m.room.encryption",
+            "",
+            room_id,
+        ),
     )
+    raw_send = AsyncMock()
+    try:
+        client.restore_login(user_id, "DEVICE", "test-token")
+        assert client.olm is not None
+        assert client.rooms == {}
+        with (
+            patch.object(client, "room_get_state_event", room_get_state_event),
+            patch.object(client, "_send", raw_send),
+            capture_logs() as logs,
+        ):
+            outcome = await send_message_outcome(
+                client,
+                room_id,
+                {"body": "hello", "msgtype": "m.text"},
+                provenance=SYSTEM_OUTPUT,
+            )
+    finally:
+        await client.close()
+        if client.store is not None:
+            client.store.database.close()
 
-    assert isinstance(outcome, DeliveredMatrixEvent)
-    assert outcome.event_id == "$event:localhost"
+    assert outcome == MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "local delivery exception")
+    room_get_state_event.assert_awaited_once_with(room_id, "m.room.encryption")
+    raw_send.assert_not_awaited()
+    (failure,) = [entry for entry in logs if entry["event"] == "matrix_message_delivery_exception"]
+    assert failure["exception_type"] == "LocalProtocolError"
+    assert failure["cache_bypass"] is False
+    assert str(failure["exception_site"]).endswith(" _prepare_room_encryption")
 
 
 @pytest.mark.asyncio
