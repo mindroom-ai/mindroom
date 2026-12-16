@@ -406,6 +406,40 @@ async def test_startup_sweep_clears_stale_skips_clean_and_respects_live_runs() -
     assert "!missing:localhost" not in cleared_rooms
 
 
+def _silent_schedule_request(req: ResponseRequest) -> ResponseRequest:
+    return replace(
+        req,
+        response_envelope=replace(
+            req.response_envelope,
+            origin=replace(req.response_envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_silent_schedule_publishes_active_run_without_room_typing_after_participation() -> None:
+    """A quiet run has the ordinary lease, but no room-wide typing and no progress before participation."""
+    client = _FakeClient()
+    publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
+    request = _silent_schedule_request(_plain_request(_target(thread_id="$root")))
+    gate = ParticipationGate()
+    async with response_typing_indicator(
+        cast("nio.AsyncClient", client),
+        request,
+        response_run_id="r0",
+        participation=gate,
+        active_runs=publisher,
+    ):
+        await asyncio.sleep(0.01)
+        assert client.puts == []
+        gate.approve_existing_response()
+        await _wait_for_puts(client, 1)
+        assert _threads_of(client.puts[-1]) == ["$root"]
+    await _wait_workers_done(publisher)
+    assert _threads_of(client.puts[-1]) == []
+    client.room_typing.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_response_typing_indicator_hooks_gating_pause_and_participation() -> None:
     """response_typing_indicator reuses visibility gating, clears on pause, and supports participation."""
@@ -413,24 +447,7 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     req = _plain_request(_target(thread_id="$root"))
 
-    # 1. Silent schedule does not publish active runs.
-    silent = replace(
-        req,
-        response_envelope=replace(
-            req.response_envelope,
-            origin=replace(req.response_envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND),
-        ),
-    )
-    async with response_typing_indicator(
-        cast("nio.AsyncClient", client),
-        silent,
-        response_run_id="r0",
-        active_runs=publisher,
-    ):
-        await asyncio.sleep(0.01)
-    assert client.puts == []
-
-    # 2. Contact turn sends contact_receipt and does not publish active runs.
+    # Contact turn sends contact_receipt and does not publish active runs.
     contact_req = replace(req, contact=cast("Any", object()))
     receipt = AsyncMock()
     async with response_typing_indicator(
@@ -444,7 +461,7 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
     receipt.assert_awaited_once()
     assert client.puts == []
 
-    # 3. Visible turn publishes and clears on ResponsePausedForApproval.
+    # Visible turn publishes and clears on ResponsePausedForApproval.
     async def run_and_pause() -> None:
         async with response_typing_indicator(
             cast("nio.AsyncClient", client),
@@ -461,7 +478,7 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []
 
-    # 4. Participation-gated turn waits for approval AND still pauses via ContextVar in caller task.
+    # Participation-gated turn waits for approval AND still pauses via ContextVar in caller task.
     gate = ParticipationGate()
     before = len(client.puts)
     async with response_typing_indicator(
@@ -1029,11 +1046,14 @@ async def test_reentrant_track_refcounts_single_lease_pause_and_deferred_activat
 
 
 @pytest.mark.asyncio
-async def test_response_runner_active_run_from_placeholder_through_finalization(tmp_path: Path) -> None:
+@pytest.mark.parametrize("quiet", [False, True], ids=["ordinary", "silent-schedule"])
+async def test_response_runner_active_run_from_placeholder_through_finalization(tmp_path: Path, *, quiet: bool) -> None:
     """_run_locked_turn publishes before placeholder, shares lease with typing, and clears cleanly."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
-    assert not req.quiet
+    if quiet:
+        req = _silent_schedule_request(req)
+    assert req.quiet is quiet
     seen: list[object] = []
 
     async def send_placeholder(*_a: object, **_kw: object) -> str:
@@ -1103,18 +1123,10 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
 
 @pytest.mark.asyncio
 async def test_response_runner_active_run_gates_non_visible_and_unapproved_participation(tmp_path: Path) -> None:
-    """Empty, refused, silent, contact, and unapproved participation turns skip early active-run publication."""
+    """Empty, refused, contact, and unapproved participation turns skip early active-run publication."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
-    silent_req = replace(
-        req,
-        response_envelope=replace(
-            req.response_envelope,
-            origin=replace(req.response_envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND),
-        ),
-    )
     contact_req = replace(req, contact=cast("Any", (SimpleNamespace(status="active"), "a")))
-    assert silent_req.quiet
     assert contact_req.quiet
 
     with (
@@ -1127,9 +1139,8 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
     ):
         await runner._run_locked_turn(replace(req, prompt="   "), team=None, participation=None)
         await runner._run_locked_turn(req, team=None, participation=None)
-    for gated in (silent_req, contact_req):
-        with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, gated):
-            await runner._run_locked_turn(gated, team=None, participation=None)
+    with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, contact_req):
+        await runner._run_locked_turn(contact_req, team=None, participation=None)
     assert client.puts == []
 
     part_req = replace(req, participation=ParticipationConfig())
@@ -1324,12 +1335,19 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
 
 
 @pytest.mark.asyncio
-async def test_approval_continuation_tracks_active_run_from_refresh_through_settlement(tmp_path: Path) -> None:
-    """Approval continuation publishes from refresh through settlement, shares pause lease, and skips silent schedules."""
+@pytest.mark.parametrize("quiet", [False, True], ids=["ordinary", "silent-schedule"])
+async def test_approval_continuation_tracks_active_run_from_refresh_through_settlement(
+    tmp_path: Path,
+    *,
+    quiet: bool,
+) -> None:
+    """Approval continuation publishes from refresh through settlement and shares the pause lease."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     approvals = runner.approvals
     target = _target(thread_id="$root", reply_to_event_id="$source")
     claimed = approval_continuation(approval_id="approval-1", response_event_id="$orig")
+    if quiet:
+        claimed = replace(claimed, origin=replace(claimed.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
     refresh_lease: list[object] = []
 
     async def fake_refresh(_req: ResponseRequest) -> None:
@@ -1366,21 +1384,3 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
         assert await approvals._run_claimed_approval_lifecycle(claimed, target=target) == Completed()
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []
-
-    before_silent = len(client.puts)
-    silent_claimed = replace(claimed, origin=replace(claimed.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
-
-    async def silent_settle(_req: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> FinalDeliveryOutcome:
-        progress.ending = Completed()
-        return FinalDeliveryOutcome(ending=progress.ending)
-
-    with (
-        patch.object(approvals.locked, "refresh_mid_turn_context_for_approval", new=AsyncMock()),
-        patch.object(approvals.locked, "run_and_settle_locked_response", new=silent_settle),
-        patch.object(approvals, "_facts", new=AsyncMock()),
-        patch.object(approvals, "_run_step", new=AsyncMock(return_value=True)),
-        patch("mindroom.approval.continuation_runner.next_step", return_value=object()),
-    ):
-        await approvals._run_claimed_approval_lifecycle(silent_claimed, target=target)
-    await _wait_workers_done(publisher)
-    assert len(client.puts) == before_silent
