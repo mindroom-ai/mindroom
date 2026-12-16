@@ -349,7 +349,7 @@ async def test_triage_interruption_leaves_firing_unchanged(
 
     install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(blocked)]])})
     if stop_loop:
-        service.start()
+        await service.sync(service.config_provider())
         try:
             await asyncio.wait_for(entered.wait(), 5)
         finally:
