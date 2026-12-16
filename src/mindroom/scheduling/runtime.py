@@ -23,6 +23,7 @@ from aiohttp import ClientError
 from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.failure_text import failure_text
+from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import (
@@ -55,9 +56,10 @@ from mindroom.scheduling.tasks import (
     task_records,
     withdraw_scheduled_call,
 )
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
     from typing import Literal
 
     from mindroom.bot import AgentBot
@@ -184,7 +186,10 @@ class ScheduledTaskRuntime:
             for room_id in sorted(rooms):
                 await self._restore(bot, room_id, detached=True, epoch=epoch)
 
-        task = bot.create_owned_task(recover(), name=f"schedule_recovery:{bot.agent_name}")
+        self._queue_recovery(bot, recover(), "schedule_recovery")
+
+    def _queue_recovery(self, bot: AgentBot, work: Coroutine[object, object, None], name: str) -> None:
+        task = bot.create_owned_task(work, name=f"{name}:{bot.agent_name}")
         self._recoveries[task] = bot
         task.add_done_callback(self._recoveries.pop)
 
@@ -238,6 +243,7 @@ class ScheduledTaskRuntime:
                         "m.room.power_levels",
                         "m.room.encryption",
                         *SCHEDULED_TASK_EVENT_TYPES,
+                        THREAD_TAGS_EVENT_TYPE,
                     ),
                 )
                 if not isinstance(response, nio.RoomGetStateResponse):
@@ -250,16 +256,33 @@ class ScheduledTaskRuntime:
                 ):
                     return 0
 
-                async def admits_upgrade() -> bool:
+                async def admits_upgrade(*, tags: bool = False) -> bool:
                     try:
                         if detached and not await bot.is_room_retained(room_id):
                             return False
                     except _RESTORE_IO_ERRORS:
                         logger.warning("schedule_upgrade_admission_failed", room_id=room_id, exc_info=True)
                         return False
-                    position = await principal.ingestion_membership_position(room_id) if principal is not None else None
-                    return await self._current_recovery(bot, position, epoch)
+                    check = bot.journal_principal() if tags and principal is None else principal
+                    position = await check.ingestion_membership_position(room_id) if check is not None else None
+                    return bot.client is client and await self._current_recovery(bot, position, epoch)
 
+                # LEGACY_COMPAT: Aggregate thread tag state (format and last release in legacy_thread_tags.py).
+                # Handling: Share admitted-room discovery, not the tag bridge's publication work.
+                # Coverage: tests/test_legacy_thread_tags.py::test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits.
+                async def admits_tags() -> bool:
+                    return await admits_upgrade(tags=True)
+
+                if not self._stopping and bot not in self._fenced and bot.accepting_work:
+                    work = prepare_thread_tag_upgrade(
+                        client,
+                        response,
+                        self.config_provider,
+                        self.runtime_paths,
+                        admits_tags,
+                    )
+                    if work is not None:
+                        self._queue_recovery(bot, work, "legacy_thread_tag_upgrade")
                 restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade)
         except Exception:
             logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 THREAD_TAGS_EVENT_TYPE = "com.mindroom.thread.tags"
+THREAD_TAG_ORIGINAL_TS = "io.mindroom.original_ts"
 RESOLVED_THREAD_TAG = "resolved"
 SNOOZED_THREAD_TAG = "snoozed"
 AUTOMATIC_THREAD_TAG_EXCLUSIONS = frozenset({RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG})
@@ -51,6 +52,7 @@ __all__ = [
     "RESOLVED_THREAD_TAG",
     "SNOOZED_THREAD_TAG",
     "THREAD_TAGS_EVENT_TYPE",
+    "THREAD_TAG_ORIGINAL_TS",
     "SetThreadTagsIfEmptyResult",
     "ThreadTagRecord",
     "ThreadTagsError",
@@ -70,6 +72,8 @@ __all__ = [
     "set_thread_tag",
     "set_thread_tags_if_empty",
     "snooze_until",
+    "thread_tag_mutation_lock",
+    "thread_tag_state_key",
 ]
 
 type _ThreadTagMutationKey = tuple[str, str]
@@ -189,7 +193,7 @@ class SetThreadTagsIfEmptyResult:
     skipped_due_to_prior_mutation: bool = False
 
 
-def _thread_tag_mutation_lock(room_id: str, thread_root_id: str) -> asyncio.Lock:
+def thread_tag_mutation_lock(room_id: str, thread_root_id: str) -> asyncio.Lock:
     """Return the process-local mutation lock shared by all clients for one thread."""
     key = room_id, thread_root_id
     lock = _thread_tag_mutation_locks.get(key)
@@ -437,7 +441,7 @@ def parse_thread_tag_record(
     return record.model_copy(update={"data": normalized_data})
 
 
-def _thread_tag_state_key(thread_root_id: str, tag: str) -> str:
+def thread_tag_state_key(thread_root_id: str, tag: str) -> str:
     """Build one canonical per-tag state key."""
     return json.dumps([thread_root_id, tag], separators=(",", ":"))
 
@@ -550,7 +554,7 @@ async def _put_thread_tag_state(
         room_id=room_id,
         event_type=THREAD_TAGS_EVENT_TYPE,
         content=content,
-        state_key=_thread_tag_state_key(thread_root_id, tag),
+        state_key=thread_tag_state_key(thread_root_id, tag),
     )
     if isinstance(response, nio.RoomPutStateResponse):
         return
@@ -783,7 +787,7 @@ async def get_thread_tag_content(
     response = await client.room_get_state_event(
         room_id,
         THREAD_TAGS_EVENT_TYPE,
-        _thread_tag_state_key(thread_root_id, tag),
+        thread_tag_state_key(thread_root_id, tag),
     )
     if isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
         return None
@@ -826,7 +830,7 @@ async def set_thread_tag(
         thread_root_id,
         field_name="thread_root_id",
     )
-    async with _thread_tag_mutation_lock(room_id, normalized_thread_root_id):
+    async with thread_tag_mutation_lock(room_id, normalized_thread_root_id):
         return await _set_thread_tag_under_lock(
             client,
             room_id,
@@ -925,7 +929,7 @@ async def set_thread_tags_if_empty(
     )
     normalized_set_by = _require_non_empty_string(set_by, field_name="set_by")
 
-    async with _thread_tag_mutation_lock(room_id, normalized_thread_root_id):
+    async with thread_tag_mutation_lock(room_id, normalized_thread_root_id):
         snapshot = await _get_room_thread_tags_snapshot(client, room_id, only_thread_root_id=normalized_thread_root_id)
         existing_state = snapshot.tag_state.get(normalized_thread_root_id)
         if existing_state is not None and any(tag != SNOOZED_THREAD_TAG for tag in existing_state.tags):
@@ -997,7 +1001,7 @@ async def remove_thread_tag(
         thread_root_id,
         field_name="thread_root_id",
     )
-    async with _thread_tag_mutation_lock(room_id, normalized_thread_root_id):
+    async with thread_tag_mutation_lock(room_id, normalized_thread_root_id):
         return await _remove_thread_tag_under_lock(
             client,
             room_id,
