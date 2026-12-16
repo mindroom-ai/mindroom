@@ -2312,9 +2312,10 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
         assert results["find"].splitlines()[-1] == "Report written"
         assert results["path"].startswith("No matches")
         assert results["find-report"].splitlines()[-1] == report
-        exposed = {kind for kind in misses if not results[f"page-{kind}"].startswith("No retained tool output")}
-        exposed.update(key for key in ("find-grep", "page-grep") if results[key].splitlines()[-1] == grep)
-        assert exposed == {"find-grep", "page-grep"}
+        assert results["find-grep"].splitlines()[-1] == grep
+        assert results["page-grep"].splitlines()[-1] == grep
+        for kind in misses:
+            assert results[f"page-{kind}"].startswith("No retained tool output"), kind
     finally:
         await runtime.shutdown()
 

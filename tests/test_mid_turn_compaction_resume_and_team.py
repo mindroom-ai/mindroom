@@ -1269,13 +1269,14 @@ async def test_member_recalls_its_output_after_its_own_delegation(
     summary_calls: SummaryCalls,
     folded: bool,
 ) -> None:
+    dig_rounds = 4 if folded else 0
     team = squad_turn(
         tmp_path,
         monkeypatch,
         leader=[_delegation("call-team", "writer", "Research it"), answer("All done.")],
         writer=[
             calls(tool_call("touch", "original", label="unique marker")),
-            *(calls(tool_call("dig", f"dig-{i}")) for i in range(4 if folded else 0)),
+            *(calls(tool_call("dig", f"dig-{i}")) for i in range(dig_rounds)),
             calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Double-check")),
             calls(
                 tool_call("read_tool_output", "exact", tool_call_id="original"),
@@ -1291,7 +1292,7 @@ async def test_member_recalls_its_output_after_its_own_delegation(
 
     assert chunks[-1].content.endswith("All done.")
     model = team.models["writer-model"]
-    before_delegation = model.requests[5 if folded else 1]
+    before_delegation = model.requests[1 + dig_rounds]
     assert any("touched unique marker" in summary for summary in summary_calls.inputs) is folded
     assert bool(_summaries(before_delegation.messages)) is folded
     assert any(m.tool_call_id == "original" for m in before_delegation.messages) is not folded

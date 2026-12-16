@@ -1,7 +1,7 @@
 # Read delivered inline results in the same attempt
 
 A second call to a source can return a different value, and a deliberate save only helps if the caller plans it before reading.
-Direct inline tool results could not be retrieved with even their exact IDs until pruned.
+Previously, even an exact ID could not retrieve a direct inline result before it was pruned or folded into a summary.
 
 Allow the owning attempt's authorized callers to look up a successful direct inline result during tool dispatch if the result was present in the request that produced the current model step.
 Successful means the loop did not report the invocation as failed, regardless of status fields in the returned data.

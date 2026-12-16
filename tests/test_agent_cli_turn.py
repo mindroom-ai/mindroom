@@ -1301,11 +1301,12 @@ async def test_write_failure_prevents_shell_and_inner_effects(
     [
         (None, None, "work", False),
         (None, None, ToolReceiptText("[Checked]\nStill running"), False),
+        (None, None, ToolReceiptText(""), False),
         (RuntimeError("worker unavailable"), None, "worker unavailable", True),
         (TimeoutError(), None, "TimeoutError", True),
         (None, 0, "Tool call limit reached", True),
     ],
-    ids=["succeeded", "rewritten_handoff", "raised", "raised_without_text", "over_the_call_limit"],
+    ids=["succeeded", "rewritten_handoff", "empty_handoff", "raised", "raised_without_text", "over_the_call_limit"],
 )
 async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     tmp_path: Path,
@@ -1322,7 +1323,7 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
     async def run_shell_command(args: str, tail: int = 100) -> str:
         if failure is not None:
             raise failure
-        return text if isinstance(text, ToolReceiptText) else args
+        return text
 
     catalog = await _catalog(tmp_path, [_toolkit("shell", run_shell_command)], max_tool_calls_per_turn=limit)
     catalog.store = create_agent_state_storage("helper", tmp_path)
@@ -1338,15 +1339,17 @@ async def test_a_failed_shell_call_answers_its_bash_call_as_failed(
             record = await run_bash_batch(owner, "work")
         [bash] = record.tools or []
         assert (bash.tool_name, bash.result, bash.is_error) == ("bash", text, failed)
+        assert type(bash.result) is type(text)
         [result] = [message for message in record.messages if message.role == "tool"]
-        assert (result.content, result.tool_call_error) == (text, failed)
-        assert type(result.content) is type(text)
+        shown = text or "The tool call succeeded with no text output."
+        assert (result.content, result.tool_call_error) == (shown, failed)
+        assert type(result.content) is type(shown)
         await owner.checkpoint.persist("bash-0", refresh=True)
         assert catalog.store is not None
         saved = catalog.store.get_run("run")
         assert saved is not None
         assert [(tool.result, tool.is_error) for tool in saved.tools or ()] == [(text, failed)]
-        assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text, failed)
+        assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (shown, failed)
     finally:
         await owner.close()
 

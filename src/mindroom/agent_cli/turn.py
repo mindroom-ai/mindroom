@@ -779,10 +779,11 @@ class LiveTurnTools(TurnToolBridge):
             if terminal is None:
                 msg = "Canonical shell returned no terminal execution"
                 raise RuntimeError(msg)
+            result = terminal.call.result
             # A control tool this command ran ends the run after its batch, so the next attempt runs with it, and a
             # failed shell call answers as failed, so Claude and Gemini read it as one.
             outcome = tool_outcome(
-                _with_media(ToolValue(content=terminal.call.result or ""), media_results),
+                _with_media(ToolValue(content="" if result is None else result), media_results),
                 stop_after_call=bool(self.control_calls),
                 is_error=bool(terminal.call.is_error),
                 counts_as_tool_failure=terminal.counts_as_tool_failure,
