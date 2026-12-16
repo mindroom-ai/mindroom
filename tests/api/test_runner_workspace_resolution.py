@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 import sys
 from dataclasses import asdict, dataclass
@@ -36,11 +35,10 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest, WorkerFailure
+from tests.api.sandbox_runner_support import execute_response_json
 from tests.api.test_view_file import HEADERS, TOKEN
 
 if TYPE_CHECKING:
-    import httpx
-
     from mindroom.constants import RuntimePaths
 
 _AGENTS = {
@@ -179,11 +177,6 @@ def _shape(tmp_path: Path, *, scope: str | None, agent: str | None, client_base_
         routing=routing,
         labels=labels,
     )
-
-
-def _response_line(response: httpx.Response) -> dict[str, object]:
-    """Return the final result line of a possibly streamed execute response."""
-    return json.loads(response.text.strip().splitlines()[-1])
 
 
 def _resolve_every_endpoint(shape: _Shape, monkeypatch: pytest.MonkeyPatch) -> dict[str, str | None]:
@@ -429,12 +422,13 @@ def test_keyed_base_dir_outside_visible_roots_is_refused(
     response = shape.client().post(f"/api/sandbox-runner/{endpoint}", headers=HEADERS, json=payload)
 
     assert response.status_code == 200, response.text
-    assert response.json() == {
+    result = execute_response_json(response)
+    assert result == {
         "ok": False,
-        "error": response.json()["error"],
+        "error": result["error"],
         "failure_kind": "tool",
     }
-    assert "base_dir must stay inside a visible workspace or the worker root" in response.json()["error"]
+    assert "base_dir must stay inside a visible workspace or the worker root" in result["error"]
     assert built == []
     assert not list(tmp_path.rglob("sample.txt"))
 
@@ -462,7 +456,7 @@ def test_unmounted_agent_workspace_is_a_tool_failure(tmp_path: Path, route: str,
         unmounted_parent.chmod(0o755)
 
     assert response.status_code == 200, response.text
-    result = _response_line(response)
+    result = execute_response_json(response)
     assert result["ok"] is False
     assert result["failure_kind"] == "tool"
     assert str(result["error"]).startswith("Agent workspace is not mounted in this worker yet"), result
