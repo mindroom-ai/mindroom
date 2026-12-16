@@ -247,7 +247,9 @@ it("keeps an unavailable phone deep link readable and lets the user leave it", a
   const menu = () =>
     within(screen.getByRole("menu", { name: "Connections sections" }));
   await user.click(picker);
-  expect(menu().getByRole("menuitemradio", { name: "Agent Keys" })).toBeChecked();
+  expect(
+    menu().getByRole("menuitemradio", { name: "Agent Keys" }),
+  ).toBeChecked();
   await user.click(
     menu().getByRole("menuitemradio", { name: "Agents & tools" }),
   );
