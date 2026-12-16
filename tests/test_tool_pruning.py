@@ -8,11 +8,13 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.protocol import ToolCallReceipt
 from mindroom.config.models import CompactionConfig
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import prompt_visible_history, scope_visible_runs
@@ -26,6 +28,7 @@ from mindroom.history.tool_pruning import (
     _render_pruned_tool_output,
     apply_pruned_tool_outputs,
     is_inline_prunable_tool_output,
+    is_live_inline_tool_output,
     is_prunable_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
@@ -187,6 +190,31 @@ async def test_cli_outcome_keeps_the_path_from_the_live_response_receipt(tmp_pat
         assert apply_pruned_tool_outputs([failed], {failed.id: _VERSION}) == [failed]
     finally:
         await owner.close()
+
+
+@pytest.mark.parametrize(
+    ("toolkit", "function"),
+    [("read_tool_output", "read_tool_output"), ("dynamic_tools", "tool_search")],
+)
+def test_live_lookup_skips_only_whole_protected_cli_receipts(toolkit: str, function: str) -> None:
+    """Protected CLI output is not a new live result, but mentioning it does not hide ordinary shell text."""
+    receipt = ToolCallReceipt(
+        call_id=UUID(int=1),
+        toolkit=toolkit,
+        function=function,
+        status="completed",
+        parent_bash_call_id="call-shell",
+        outcome="retained copper marker",
+    ).model_dump(mode="json")
+    raw = replace(_result("shell", canonical_json(receipt) + "\n"), tool_name="bash")
+    assert not is_live_inline_tool_output(raw)
+    assert is_inline_prunable_tool_output(raw, folded=True)
+    for report in (
+        {"receipts": [receipt]},
+        {key: receipt[key] for key in ("toolkit", "function", "parent_bash_call_id", "outcome")},
+        receipt | {"toolkit": "reports"},
+    ):
+        assert is_live_inline_tool_output(replace(raw, content=canonical_json(report)))
 
 
 def _assert_replay_keeps_artifact(root: Path, text: str, receipt: dict[str, object], content: str) -> None:

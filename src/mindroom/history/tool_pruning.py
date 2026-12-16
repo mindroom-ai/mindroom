@@ -133,7 +133,13 @@ def is_live_inline_tool_output(message: Message) -> bool:
     text = _prunable_text(message, min_bytes=0)
     if text is None:
         return False
-    match _output_envelope(_parse_output(text, allow_literal=True), parse_outcome=True):
+    receipt = _parse_output(text, allow_literal=True)
+    # The CLI prints the call receipt itself, not just the protected tool's outcome.
+    match receipt:
+        case {"toolkit": str(kit), "function": str(fn), "call_id": str(), "parent_bash_call_id": str(), "outcome": _}:
+            if fn in _PROTECTED_TOOL_NAMES and kit == ("dynamic_tools" if fn == "tool_search" else fn):
+                return False
+    match _output_envelope(receipt, parse_outcome=True):
         case {"status": "saved_to_file", "path": str()} | {"status": "error", "error": str()}:
             return False
     return True
