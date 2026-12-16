@@ -272,6 +272,7 @@ def _record_proxy_exception_for_worker(
     *,
     worker_handle: WorkerHandle | None,
     worker_manager: WorkerBackend,
+    client_factory: _WorkerProxyClientFactory,
 ) -> None:
     """Record one failed request against the worker unless the worker answered that the request was at fault.
 
@@ -291,7 +292,7 @@ def _record_proxy_exception_for_worker(
         )
         return
     if _is_request_level_proxy_transport_error(exc) or (
-        isinstance(exc, _DROPPED_ANSWER_ERRORS) and _worker_answers_health(worker_handle)
+        isinstance(exc, _DROPPED_ANSWER_ERRORS) and _worker_answers_health(worker_handle, client_factory)
     ):
         worker_manager.touch_worker(worker_handle.worker_key)
         return
@@ -307,12 +308,17 @@ _DROPPED_ANSWER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
 _HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
 
 
-def _worker_answers_health(worker_handle: WorkerHandle) -> bool:
-    """Return whether the worker still answers its health probe after one of its answers broke off."""
+def _worker_answers_health(worker_handle: WorkerHandle, client_factory: _WorkerProxyClientFactory) -> bool:
+    """Return whether the worker still answers its health probe after one of its answers broke off.
+
+    Only the real HTTP client can probe; a request on any other transport counts the worker as gone.
+    """
+    if client_factory is not _REAL_HTTPX_CLIENT:
+        return False
     server_root = worker_api_root(worker_handle).removesuffix(SANDBOX_RUNNER_API_ROOT)
     try:
-        with httpx.Client(timeout=_HEALTH_PROBE_TIMEOUT_SECONDS) as client:
-            return client.get(f"{server_root}/healthz").status_code == httpx.codes.OK
+        with _open_worker_http_client(client_factory, timeout=_HEALTH_PROBE_TIMEOUT_SECONDS) as client:
+            return cast("httpx.Client", client).get(f"{server_root}/healthz").status_code == httpx.codes.OK
     except httpx.HTTPError:
         return False
 
@@ -416,6 +422,7 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
             exc,
             worker_handle=worker_handle,
             worker_manager=worker_manager,
+            client_factory=client_factory,
         )
         raise
     return _checked_worker_answer(
@@ -789,6 +796,7 @@ def execute_worker_proxy_request(
                 exc,
                 worker_handle=worker_handle,
                 worker_manager=worker_manager,
+                client_factory=client_factory,
             )
             raise
         finally:
