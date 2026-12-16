@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import socket
 import sqlite3
 import sys
 import time
@@ -116,9 +115,6 @@ async def local_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
     """Real child-process SDK over a live local HTTP gateway with scripted agents."""
     monkeypatch.setattr(engine_module, "RECHECK_SECONDS", 0.05)
     monkeypatch.setattr(agent_nodes, "RECHECK_SECONDS", 0.05)
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = int(probe.getsockname()[1])
     with (
         workflow_stack(
             tmp_path,
@@ -130,7 +126,6 @@ async def local_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
     ):
         assert isinstance(stack, LocalWorkflowStack)
         stack.show()
-        stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
         stack.served = stack.app()
         stack.continues = coordinator_module._continues
         stack.engine.agents = stack._agents
@@ -140,11 +135,12 @@ async def local_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncI
             stack.served,
             name="workflow_peers_test_gateway",
             host="127.0.0.1",
-            port=port,
+            port=0,
             log_level="WARNING",
             ws="none",
             access_log=False,
-        ):
+        ) as port:
+            stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
             yield stack
         await stack.close()
 
