@@ -2879,7 +2879,8 @@ class DeliveryGateway:
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
             pipeline_timing=request.pipeline_timing,
-            visible_event_id_callback=request.visible_event_id_callback,
+            # A quiet reference is not the start of public delivery, even if a replay has a public parent.
+            visible_event_id_callback=None if provisional else request.visible_event_id_callback,
             visible_progress_callback=request.visible_progress_callback,
             pending_mid_turn_callback=request.pending_mid_turn_callback,
             latest_thread_event_id=latest_thread_event_id,

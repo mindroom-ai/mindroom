@@ -3155,14 +3155,14 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
 
 
-async def _replay_interrupted_approval(
+async def _release_interrupted_approval(
     turn: _Turn,
     request: ResponseRequest,
     running: asyncio.Event,
     *,
     tool_name: str = "echo",
 ) -> str:
-    """Interrupt the approved run, replay its turn, and return the approval's original event ID."""
+    """Interrupt the approved run and release its turn for replay, returning the public approval event ID."""
     _require_echo_approval(turn, tool_name=tool_name)
     try:
         with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
@@ -3178,11 +3178,10 @@ async def _replay_interrupted_approval(
             request_task_cancel(response, process_shutdown=True)
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(response, timeout=10)
-            # Recovery hands the stopped approved run back to its turn, which replays.
+            # Recovery hands the stopped approved run back to its turn for replay.
             stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
             assert stopped is not None
             await dispatch_approval(turn.runner.approvals, stopped, target=_target())
-            assert await turn.runner.generate_response(request) == Owned()
             return stopped.response_event_id
     finally:
         await shutdown_approval_runtime()
@@ -3241,7 +3240,8 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
         },
     )
     request = _silent_schedule(_plain_request(_target()))
-    await _replay_interrupted_approval(turn, request, running)
+    await _release_interrupted_approval(turn, request, running)
+    assert await turn.runner.generate_response(request) == Owned()
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
@@ -3260,6 +3260,48 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
     assert shown_calls == re.findall(r"🔧 `(\w+)`", turn.homeserver.bodies[-1])
     assert turn.bot.client.room_typing.await_args_list == []
     assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_sync_restart_of_a_silent_replay_keeps_its_approval_reply_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An acknowledged quiet reference is not delivery of the replay's public answer."""
+    approved, replaying = asyncio.Event(), asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "check", text="hi")), [_blocks(approved)], [_blocks(replaying)]]},
+    )
+    request = _silent_schedule(_plain_request(_target()))
+    parent = await _release_interrupted_approval(turn, request, approved)
+
+    replay = asyncio.create_task(turn.runner.generate_response(request))
+    try:
+        await asyncio.wait_for(replaying.wait(), timeout=10)
+        reply = await turn.reply()
+        assert reply.event_id == parent
+        live = reply.live_event_id
+        assert live is not None
+        assert turn.homeserver.statuses == ["pending"]
+        request_task_cancel(replay, cancel_source="sync_restart")
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(replay, timeout=10)
+    finally:
+        if not replay.done():
+            replay.cancel()
+            await asyncio.gather(replay, return_exceptions=True)
+
+    assert await turn.pending()
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.ACTIVE
+    assert reply.event_id == parent
+    assert reply.live_event_id is None
+    assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3323,12 +3365,13 @@ async def test_visible_automation_no_reply_after_restarting_an_approved_run(
     if case == "hook-error":
         hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
         monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("hook down")))
-    parent = await _replay_interrupted_approval(
+    parent = await _release_interrupted_approval(
         turn,
         request,
         running,
         tool_name="read_document" if in_place else "echo",
     )
+    assert await turn.runner.generate_response(request) == Owned()
     if in_place:
         assert _EchoTools.calls == ["hi"]
 
