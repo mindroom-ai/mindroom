@@ -17,6 +17,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
+from mindroom.api.client_sessions import client_session_store
 from mindroom.config.main import Config
 from mindroom.constants import agent_session_namespace
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 _ORIGIN = "https://portal.example.org"
 _PATH = "/api/connections/model-accounts"
 _SHARED_PATH = "/api/model-accounts"
+_CLIENT_PATH = "/api/client/codex-usage"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
 _CAROL = "@carol:example.org"
@@ -835,26 +837,30 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
     )
     now = time.time()
     root = agent_session_namespace(paths) / "agents"
-    persist_runs(
-        create_agent_state_storage("ok", root / "ok"),
-        ConversationSession(kind="agent", session_id="usage", owner_id="ok"),
-        RunRecord(
-            run_id="reported",
-            status=RunStatus.completed,
-            provider_calls=(
-                ProviderCall(
-                    provider_attempt_id="attempt",
-                    provider="OpenAI Codex",
-                    model_id="gpt-6.2-sol",
-                    started_at=now,
-                    duration_ms=1,
-                    outcome="completed",
-                    tokens=TokenCounts(total_tokens=8),
-                    codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+
+    def retain(agent: str, tokens: int) -> None:
+        persist_runs(
+            create_agent_state_storage(agent, root / agent),
+            ConversationSession(kind="agent", session_id="usage", owner_id=agent),
+            RunRecord(
+                run_id="reported",
+                status=RunStatus.completed,
+                provider_calls=(
+                    ProviderCall(
+                        provider_attempt_id=agent,
+                        provider="OpenAI Codex",
+                        model_id="gpt-6.2-sol",
+                        started_at=now,
+                        duration_ms=1,
+                        outcome="completed",
+                        tokens=TokenCounts(total_tokens=tokens),
+                        codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+                    ),
                 ),
             ),
-        ),
-    )
+        )
+
+    retain("ok", 8)
     broken = root / "broken" / "sessions" / "broken.db"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         endpoint = f"{_PATH}/codex/usage"
@@ -872,13 +878,22 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
             None: (None, True),
             "work": (8, True),
         }
+        # Repair the same admitted database, so source rediscovery alone cannot invalidate the result.
+        broken.write_bytes(b"")
+        retain("broken", 13)
+        recovered = await client.get(endpoint, headers=headers["alice"])
+        assert recovered.status_code == 200
+        assert {row["connection"]: (row["reported_tokens_7d"], row["incomplete"]) for row in recovered.json()} == {
+            None: (None, False),
+            "work": (21, False),
+        }
         override = await client.post(f"{_PATH}/codex/disconnect?connection=work", headers=headers["alice"])
         assert override.status_code == 400
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("secondary_reset", [None, -300], ids=["no-reset", "expired-reset"])
-async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
+async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa: PLR0915 - exercise both private reads
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     secondary_reset: int | None,
 ) -> None:
@@ -976,6 +991,12 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
         assert (await client.get(endpoint)).status_code == 401
         assert (await client.get(endpoint, params={"user_id": _BOB}, headers=headers["alice"])).status_code == 400
         alice, bob = await read("alicealias"), await read("bob")
+        for owner, expected in (("@alicealias:example.org", alice), (_BOB, bob)):
+            token = client_session_store(main.app).create(owner).token
+            report = await client.get(_CLIENT_PATH, headers={"Authorization": f"Bearer {token}"})
+            assert {row["connection"]: row["reported_tokens_7d"] for row in report.json()["accounts"]} == {
+                slot: row["reported_tokens_7d"] for slot, row in expected.items()
+            }
         assert {slot: row["reported_tokens_7d"] for slot, row in alice.items()} == {
             None: None,
             "work": 14,
@@ -1002,3 +1023,15 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(
         publish_api_payload(main.app, payload)
         assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 14
         assert (await read("bob"))["work"]["reported_tokens_7d"] == 55
+
+        # Show usage reads a new run in the same store, without waiting for Chat's snapshot to expire.
+        persist_runs(
+            storage,
+            ConversationSession(kind="agent", session_id="session-1", owner_id="code"),
+            RunRecord(
+                run_id="later",
+                provider_calls=(replace(work, provider_attempt_id="later-attempt"),),
+                status=RunStatus.completed,
+            ),
+        )
+        assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 26

@@ -2580,6 +2580,10 @@ When a named connection has a priced model, including a price inherited from an 
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
+In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
+API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
+Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
@@ -20595,6 +20599,8 @@ The Slack app's credentials (`slack_app`: bot token, signing secret, and app-lev
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
 The Connections portal reads personal Codex sign-ins and their per-connection usage only for the signed-in human; naming a connection neither limits who may select its model nor makes the destinations data boundaries.
+Chat’s client API reports only the authenticated human’s private Codex usage and identifies responders only when that viewer can discover them.
+The login’s normalized quota history stays beside its credentials in primary-only storage and is never used to authorize spending.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
 The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
 With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.
@@ -20911,7 +20917,7 @@ Every answer on the listener carries `Content-Security-Policy: frame-ancestors '
 On any other host, `GET /ask?domain=<host>` tells an on-demand TLS proxy whether the host's plugin says it serves it now, so certificates are issued only for hosts a plugin vouches for; the listener writes no access log line for its HTTP requests, since a path or query may carry a one-use link, while Uvicorn still logs each websocket handshake with its path.
 The call transcript routes under `/api/call-transcripts/v1/` take the same sessions and check rooms themselves through the room's steward: room membership to read a room's live call, permission to post messages to start or join a call, and for a call's own routes the room the call is in, never one the request names, answering 404 to anyone outside it.
 In a room an agent answers calls in, while no live call between people takes precedence, reading the room's live call checks room membership through that agent instead, also while call transcripts are off, and a call with the agent is read from the agent's transcript in memory, by its caller only, since other members could not tell they were heard.
-CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
+CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/codex-usage`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
 Browsers let only those origins read these paths' responses, with credentials off, and every response carries `Cache-Control: no-store`; behind a proxy that serves MindRoom under a root path, the paths are matched below that root path.
 CORS limits which pages may read a response, not which requests reach MindRoom: a simple request from any origin still reaches a public plugin route.
 

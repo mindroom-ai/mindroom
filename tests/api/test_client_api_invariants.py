@@ -67,6 +67,8 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("PATCH", "/api/reminders/{reminder_id}"),
         ("DELETE", "/api/reminders/{reminder_id}"),
         ("GET", "/api/client/agents"),
+        ("GET", "/api/client/codex-usage"),
+        ("GET", "/api/client/codex-usage/available"),
         ("GET", "/api/audit/agent-actions"),
         ("GET", "/api/audit/agent-actions/{action_id}"),
         ("GET", "/api/client/triggers"),

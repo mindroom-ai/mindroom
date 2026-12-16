@@ -36,7 +36,12 @@ from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
-from mindroom.providers.openai.codex_auth import CodexAuthError, delete_codex_auth, shared_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import (
+    CodexAuthError,
+    delete_codex_auth,
+    shared_codex_home,
+    write_codex_auth,
+)
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesWire
 from mindroom.providers.openai.settings import ResponsesSettings
@@ -58,6 +63,7 @@ from mindroom.usage.provider_limits import (
     fit_to_device_budget,
     get_provider_usage_snapshot,
 )
+from mindroom.usage.provider_usage_scan import USAGE_SCAN_TTL_SECONDS
 from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
@@ -2098,7 +2104,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         s1 = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
         assert (s1.partial, _acct(s1, "anthropic:default").tokens_7d, scan_calls[0]) == (False, 1500, 1)
 
-        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
+        clock[0] += USAGE_SCAN_TTL_SECONDS
         s2 = await asyncio.wait_for(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW),
             timeout=1.0,
@@ -2184,7 +2190,7 @@ async def test_failed_usage_scan_logs_warning_and_degrades_gracefully(
         assert _acct(warm_snap, "anthropic:default").tokens_7d == 1500
 
         mode[0] = "stale_fail"
-        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
+        clock[0] += USAGE_SCAN_TTL_SECONDS
         with capture_logs() as stale_logs:
             stale_snap = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
             assert (
