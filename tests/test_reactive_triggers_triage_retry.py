@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
@@ -146,8 +147,13 @@ async def test_triage_exhaustion_does_not_claim(pending: _Pending, monkeypatch: 
     install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(_timeout)]] * 5)})
     async with recording(service.runtime_paths.storage_root) as recorder:
         for attempt in range(1, 6):
-            await service._process_firing(firing)
+            with capture_logs() as logs:
+                await service._process_firing(firing)
             saved = _saved(store, firing)
+            event = (
+                "Reactive trigger triage exhausted" if saved.status == "failed" else "Reactive trigger triage deferred"
+            )
+            assert [entry["event"] for entry in logs if entry.get("firing_id") == firing.id] == [event]
             assert (saved.attempt_count, saved.error_message) == (attempt, "timeout")
             if attempt < 5:
                 assert saved.status == "pending"

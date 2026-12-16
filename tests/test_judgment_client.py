@@ -289,6 +289,7 @@ async def test_decode_response_rejects_schema_drift(mutate: Callable[[dict[str, 
     [
         (401, "http_error", False),
         (408, "http_error", True),
+        (409, "http_error", True),
         (429, "rate_limited", True),
         (503, "http_error", True),
         (529, "rate_limited", True),

@@ -26,6 +26,7 @@ from mindroom.judgment.answers import (
 )
 from mindroom.judgment.execution import SHARED_CAPACITY, JudgmentCapacity, run_judgment
 from mindroom.judgment.state import MAX_BATCH_REQUEST_BYTES
+from mindroom.llm.errors import is_transient_status
 from mindroom.llm.usage import ProviderCall, TokenCounts
 
 if TYPE_CHECKING:
@@ -198,7 +199,7 @@ def _closed_failures() -> Iterator[None]:
         status = error.response.status_code
         if status in {429, 529}:
             raise JudgmentError(failure="rate_limited", retryable=True) from error
-        raise JudgmentError(failure="http_error", retryable=status == 408 or 500 <= status < 600) from error
+        raise JudgmentError(failure="http_error", retryable=is_transient_status(status)) from error
     except httpx.HTTPError as error:
         raise JudgmentError(failure="transport_error", retryable=True) from error
     except JudgmentModelDriftError as error:

@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
-    from mindroom.reactive_triggers.store import EventSourceNoticeKey
+    from mindroom.reactive_triggers.store import EventSourceNoticeKey, RetryResult
 
 __all__ = ["ReactiveTriggerService"]
 
@@ -1600,8 +1600,8 @@ class ReactiveTriggerService:
         reason: str,
         *,
         max_attempts: int = 5,
-    ) -> None:
-        """Defer before claim and project only if the retry commits a terminal failure."""
+    ) -> RetryResult | None:
+        """Defer before claim, project terminal failure, and return the committed disposition."""
         assert self._store is not None
         retry = await self._run_store_update_safe(
             self._store.defer_pending_firing,
@@ -1611,6 +1611,7 @@ class ReactiveTriggerService:
         )
         if retry == "failed":
             self._project_firing_activity(firing, rule, config, "failed")
+        return retry
 
     async def _check_pending_access(  # noqa: PLR0911 - stop before mutating after each awaited access check
         self,
@@ -1731,13 +1732,18 @@ class ReactiveTriggerService:
             if not outcome.act:
                 failure = outcome.failure
                 if outcome.retryable and failure is not None:
-                    logger.info(
-                        "Reactive trigger triage deferred",
-                        firing_id=firing.id,
-                        trigger_id=firing.trigger_id,
-                        failure=failure,
+                    retry = await run_coroutine_until_complete(
+                        self._record_pending_retry(firing, rule, config, failure),
                     )
-                    await run_coroutine_until_complete(self._record_pending_retry(firing, rule, config, failure))
+                    if retry is not None:
+                        logger.info(
+                            "Reactive trigger triage deferred"
+                            if retry == "retrying"
+                            else "Reactive trigger triage exhausted",
+                            firing_id=firing.id,
+                            trigger_id=firing.trigger_id,
+                            failure=failure,
+                        )
                 else:
                     await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
                 return False, None
