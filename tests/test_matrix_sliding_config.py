@@ -224,7 +224,9 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
                 assert ["m.room.member", "$LAZY"] in request["room_subscriptions"]["!outside:example.org"][
                     "required_state"
                 ]
-                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set())))
+                monkeypatch.setattr(
+                    bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set()))
+                )
                 bot.rooms = []
                 await bot.ensure_rooms()
                 assert json.loads(session._sliding.request(0)[2])["room_subscriptions"] == {}
