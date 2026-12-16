@@ -39,10 +39,12 @@ from tests.scheduling_helpers import (
     NATIVE_SLOT_ID as _SLOT_ID,
 )
 from tests.scheduling_helpers import (
+    SharedScheduleRoom as _SharedRoom,
+)
+from tests.scheduling_helpers import (
     persist_schedule_writer,
     scheduled_task_runtime,
     scheduling_bot,
-    serve_task_state_events,
 )
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths
 
@@ -625,68 +627,52 @@ async def test_restore_by_a_bot_that_does_not_own_the_task_starts_no_runner(tmp_
         assert await runtime.restore_room(router, ROOM_ID) == 0
         assert await runtime.restore_room(agent, ROOM_ID) == 1
 
-    start.assert_called_once_with("general", TASK_ID, workflow, handoff=False)
+    start.assert_called_once_with("general", TASK_ID, workflow, handoff=False, legacy_id=None)
 
 
-class _SharedRoom:
-    """One room's full state, read and written by every bot's client the way a homeserver would."""
-
-    def __init__(self, members: dict[str, int]) -> None:
-        self.members = members
-        self.events: dict[tuple[str, str], dict[str, Any]] = {}
-        self._put("m.room.power_levels", "", {"users": members, "state_default": 50}, next(iter(members)))
-        for member in members:
-            self._put("m.room.member", member, {"membership": "join"}, member)
-
-    def _put(self, event_type: str, state_key: str, content: dict[str, Any], sender: str) -> None:
-        self.events[event_type, state_key] = {
-            "type": event_type,
-            "state_key": state_key,
-            "content": content,
-            "sender": sender,
-            "event_id": f"${event_type}:{state_key}:{len(self.events)}",
-            "origin_server_ts": 1,
-            "room_id": ROOM_ID,
-        }
-
-    def task(self, task_id: str = TASK_ID) -> dict[str, Any]:
-        return self.events[schedule_address(task_id)]
-
-    def client(self, user_id: str) -> AsyncMock:
-        """Return a client whose synced view of the room has its power levels and, as lazy loading leaves it, no members."""
-        client = make_matrix_client_mock(user_id=user_id)
-        client.rooms = {ROOM_ID: nio.MatrixRoom(ROOM_ID, user_id)}
-        client.rooms[ROOM_ID].power_levels.users.update(self.members)
-
-        async def get_state(room_id: str) -> nio.RoomGetStateResponse:
-            return nio.RoomGetStateResponse.from_dict(list(self.events.values()), room_id=room_id)
-
-        async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
-            if event_type == "m.room.member":
-                return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
-            return nio.RoomGetStateEventResponse(
-                dict(self.events[event_type, state_key]["content"]),
-                event_type,
-                state_key,
-                room_id,
-            )
-
-        async def put_state(*, room_id: str, event_type: str, content: dict[str, Any], state_key: str) -> object:
-            levels = self.events["m.room.power_levels", ""]["content"]
-            required = levels.get("events", {}).get(event_type, levels.get("state_default", 50))
-            if self.members[user_id] < required:
-                return nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
-            self._put(event_type, state_key, dict(content), user_id)
-            return nio.RoomPutStateResponse(f"${state_key}", room_id)
-
-        client.room_get_state.side_effect = get_state
-        client.room_get_state_event.side_effect = get_state_event
-        client.room_put_state.side_effect = put_state
-        serve_task_state_events(
-            client,
-            sender=lambda key: next(e["sender"] for e in self.events.values() if e["state_key"] == key),
+@pytest.mark.asyncio
+async def test_restore_publishes_only_pending_dedicated_schedules(tmp_path: Path) -> None:
+    """Converge a pending once and indefinite cron, preserving both kinds of control."""
+    config, paths, ids = _config_and_ids(tmp_path)
+    owner = ids["general"]
+    room = _SharedRoom({owner: 100})
+    bot = scheduling_bot(room.client(owner), agent_name="general")
+    bot.is_room_retained.return_value = True
+    runtime = _runtime(paths, config, {"general": bot})
+    once = json.loads(_workflow(due=False).model_dump_json()) | {"future_field": "preserve me"}
+    cron = once | {"schedule_type": "cron", "execute_at": None, "cron_schedule": {"minute": "15"}}
+    for task_id, workflow in (("once", once), ("cron", cron), ("history", once), (_SLOT_ID, once)):
+        room._put(
+            *schedule_address(task_id),
+            {
+                "task_id": task_id,
+                "status": "completed" if task_id == "history" else "pending",
+                "owner": owner,
+                "workflow": json.dumps(workflow),
+                "created_at": "2026-12-01T01:02:03+00:00",
+                **({"revision": "untouched"} if task_id == _SLOT_ID else {}),
+            },
+            owner,
         )
-        return client
+    controls = [room.task(task_id) for task_id in ("history", _SLOT_ID)]
+
+    try:
+        await runtime.restore_room(bot, ROOM_ID)
+        migrated = {
+            event["content"]["legacy_id"]: event["content"]
+            for (event_type, _), event in room.events.items()
+            if event_type == SCHEDULED_SLOT_EVENT_TYPE and "legacy_id" in event["content"]
+        }
+        assert set(migrated) == {"once", "cron"}
+        for task_id, workflow in (("once", once), ("cron", cron)):
+            assert room.task(task_id)["content"] == {}
+            assert json.loads(migrated[task_id]["workflow"]) == workflow
+            assert migrated[task_id]["owner"] == owner
+            assert migrated[task_id]["created_at"] == "2026-12-01T01:02:03+00:00"
+            assert migrated[task_id]["revision"]
+        assert [room.task(task_id) for task_id in ("history", _SLOT_ID)] == controls
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -880,7 +866,7 @@ async def test_restore_keeps_the_stored_owner_when_the_room_would_now_pick_anoth
         assert await runtime.restore_room(agent, ROOM_ID) == 1
 
     assert room.task()["content"]["owner"] == ids["general"]
-    start.assert_called_once_with("general", TASK_ID, workflow, handoff=False)
+    start.assert_called_once_with("general", TASK_ID, workflow, handoff=False, legacy_id=None)
 
 
 @pytest.mark.asyncio

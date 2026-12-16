@@ -429,6 +429,7 @@ Matrix sync callback
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
 | `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/legacy_schedules.py` | Dedicated schedule state conversion at the upgrade bridge |
 | `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |

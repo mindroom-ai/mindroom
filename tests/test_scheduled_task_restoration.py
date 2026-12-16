@@ -29,6 +29,8 @@ from mindroom.event_journal.models import (
 )
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
 from tests.scheduled_task_room_fixtures import (
     bind_schedule_runtime,
@@ -40,7 +42,7 @@ from tests.scheduled_task_room_fixtures import (
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import (
     NATIVE_SLOT_ID,
-    scheduled_task_state_event,
+    SharedScheduleRoom,
 )
 
 if TYPE_CHECKING:
@@ -121,11 +123,33 @@ async def test_router_restores_tasks_without_rejoining_existing_room(tmp_path: P
         mock_welcome.assert_awaited_once_with("lobby")
 
 
+def _serve_retained_legacy(client: nio.AsyncClient, room_id: str, *, refuse: bool = False) -> SharedScheduleRoom:
+    """Share current state between the full restore read and the converter's exact reads and writes."""
+    user_id = client.user_id
+    room = SharedScheduleRoom({user_id: 100}, room_id=room_id)
+    native = native_reminder(room_id, user_id)["content"]
+    room._put(*schedule_address(NATIVE_SLOT_ID), native, user_id)
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "older", native | {"task_id": "older"}, user_id)
+    wire = room.client(user_id)
+    client._send = wire._send
+    client.room_get_state_event = wire.room_get_state_event
+
+    async def put(**kwargs: object) -> nio.Response:
+        if refuse and kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE:
+            return nio.RoomPutStateError("not permitted", "M_FORBIDDEN")
+        return await wire.room_put_state(**kwargs)
+
+    client.room_put_state = AsyncMock(side_effect=put)
+    return room
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("publication_refused", [False, True])
 @pytest.mark.parametrize("first_inventory", ["complete", "unavailable", "newly_listed"])
 async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
     native_bot: AgentBot,
     first_inventory: str,
+    publication_refused: bool,
 ) -> None:
     """Cleanup may leave a stale joined journal row, or skip a leave without proving retention."""
     bot = native_bot
@@ -133,9 +157,11 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
     assert client is not None
     # Each inventory case needs independent DM probes; the classifier caches by user and room ID.
     kept, outgoing, unknown, excluded = (
-        f"!{name}-{first_inventory}:localhost" for name in ("dm", "outgoing", "unknown", "excluded")
+        f"!{name}-{first_inventory}-{publication_refused}:localhost"
+        for name in ("dm", "outgoing", "unknown", "excluded")
     )
     joined = (outgoing, unknown, excluded, kept)
+    store = _serve_retained_legacy(client, kept, refuse=publication_refused)
     client.rooms = {room_id: nio.MatrixRoom(room_id, client.user_id) for room_id in joined}
     first = {
         "complete": nio.JoinedRoomsResponse(list(joined)),
@@ -160,9 +186,8 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
             kept_reads += 1
             if kept_reads == 2:
                 await release.wait()  # Room setup must return before this read finishes.
-        reminder = native_reminder(room_id, client.user_id)
-        legacy = scheduled_task_state_event("older", reminder["content"], room_id=room_id, sender=client.user_id)
-        return nio.RoomGetStateResponse([joined_member(direct=room_id == kept), reminder, legacy], room_id)
+        current = list(store.events.values()) if room_id == kept else [native_reminder(room_id, client.user_id)]
+        return nio.RoomGetStateResponse([joined_member(direct=room_id == kept), *current], room_id)
 
     client.room_get_state = AsyncMock(side_effect=state)
     for room_id in joined:
@@ -177,9 +202,15 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
     scans = [call.args[0] for call in client.room_get_state.await_args_list]
     assert sorted(scans) == sorted([outgoing, unknown, kept, kept])  # DM probe, then the detached scan.
     runners = bot.orchestrator.scheduled_tasks._runners
-    assert list(runners) == [NATIVE_SLOT_ID]  # The native sweep did not broaden legacy admission.
-    runner, _ = runners[NATIVE_SLOT_ID]
-    assert (runner.room_id, runner.owner) == (kept, "general")
+    converted = migrated_slot_id(kept, "older")
+    assert set(runners) == {NATIVE_SLOT_ID, "older" if publication_refused else converted}
+    assert {(runner.room_id, runner.owner) for runner, _ in runners.values()} == {(kept, "general")}
+    if publication_refused:
+        assert store.task("older")["content"]["status"] == "pending"
+        assert schedule_address(converted) not in store.events
+    else:
+        assert store.task("older")["content"] == {}
+        assert store.task(converted)["content"]["legacy_id"] == "older"
 
 
 @pytest.mark.asyncio
@@ -193,6 +224,7 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
     client = bot.client
     assert client is not None
     kept, unconfirmed = "!offline-rejoin:localhost", "!not-in-inventory:localhost"
+    store = _serve_retained_legacy(client, kept)
     principal = bot.journal_principal()
     await admit_room_membership(principal, kept, "leave")
     rejoin = await room_membership_admission(principal, kept, "join")
@@ -204,7 +236,7 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
         if client.room_get_state.await_count > 1:
             await release.wait()
         return nio.RoomGetStateResponse(
-            [joined_member(direct=True), native_reminder(room_id, client.user_id)],
+            [joined_member(direct=True), *store.events.values()],
             room_id,
         )
 
@@ -250,7 +282,11 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
         release.set()  # A blocked restore must not hold up the frame.
         assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
     assert [call.args[0] for call in client.room_get_state.await_args_list] == [kept, kept]
-    assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
+    converted = migrated_slot_id(kept, "older")
+    assert set(runtime._runners) == {NATIVE_SLOT_ID, converted}
+    assert {runner.room_id for runner, _ in runtime._runners.values()} == {kept}
+    assert store.task("older")["content"] == {}
+    assert store.task(converted)["content"]["legacy_id"] == "older"
 
 
 @pytest.mark.asyncio

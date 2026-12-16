@@ -67,10 +67,11 @@ def _room_with_task(content: dict[str, Any], *, sender: str) -> AsyncMock:
     client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
     client.homeserver = "https://matrix.example"
 
-    async def read_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.RoomGetStateEventResponse:
+    async def read_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
         if event_type == "m.room.member":
             return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
-        assert (room_id, event_type, state_key) == (ROOM_ID, "com.mindroom.scheduled.task", TASK_ID)
+        if (room_id, event_type, state_key) != (ROOM_ID, "com.mindroom.scheduled.task", TASK_ID):
+            return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
         return nio.RoomGetStateEventResponse(dict(content), event_type, state_key, room_id)
 
     client.room_get_state_event.side_effect = read_state_event

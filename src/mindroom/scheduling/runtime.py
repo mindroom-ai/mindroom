@@ -33,7 +33,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.room_steward import room_steward
+from mindroom.room_steward import room_steward, room_steward_from_state
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
@@ -52,11 +52,12 @@ from mindroom.scheduling.tasks import (
     scheduled_cron_timezone,
     scheduled_task_state_lock,
     task_records,
+    upgrade_scheduled_task,
     withdraw_scheduled_call,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
     from typing import Literal
 
     from mindroom.bot import AgentBot
@@ -104,7 +105,15 @@ class ScheduledTaskRuntime:
     _operation_ended: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopping: bool = field(default=False, init=False)
 
-    def _start_runner(self, owner: str, task_id: str, workflow: ScheduledWorkflow, *, handoff: bool = False) -> bool:
+    def _start_runner(
+        self,
+        owner: str,
+        task_id: str,
+        workflow: ScheduledWorkflow,
+        *,
+        handoff: bool = False,
+        legacy_id: str | None = None,
+    ) -> bool:
         """Start one task's runner under its owner unless a runner for it already runs.
 
         Only a task the router owned is ever started under another owner: on a ``handoff`` restore of the same room, a
@@ -124,7 +133,7 @@ class ScheduledTaskRuntime:
         if not workflow.room_id:
             logger.error("No room_id provided for scheduled task", task_id=task_id)
             return False
-        runner = _TaskRunner(self, owner, workflow.room_id, task_id)
+        runner = _TaskRunner(self, owner, workflow.room_id, task_id, legacy_id)
         run = runner.run_once(workflow) if workflow.schedule_type == "once" else runner.run_cron(workflow)
         # A schedule outlives the tool call that creates it, and a turn's contextvars hold its Agent and tools.
         self._runners[task_id] = (runner, asyncio.create_task(run, name=f"scheduled_task_{task_id}", context=Context()))
@@ -147,13 +156,13 @@ class ScheduledTaskRuntime:
             running[1].cancel()
 
     def queue_room_recovery(self, bot: AgentBot, rooms: Collection[str], *, epoch: int | None = None) -> None:
-        """Recover native schedules off setup and ingestion, from cleanup's kept rooms or an exact reported join."""
+        """Recover schedules off setup and ingestion, from cleanup's kept rooms or an exact reported join."""
         if not rooms or self._stopping or bot in self._fenced or not bot.accepting_work:
             return
 
         async def recover() -> None:
             for room_id in sorted(rooms):
-                await self._restore(bot, room_id, native_only=True, epoch=epoch)
+                await self._restore(bot, room_id, detached=True, epoch=epoch)
 
         task = bot.create_owned_task(recover(), name=f"schedule_recovery:{bot.agent_name}")
         self._recoveries[task] = bot
@@ -186,22 +195,20 @@ class ScheduledTaskRuntime:
         """
         return await self._restore(bot, room_id)
 
-    async def _restore(
+    async def _restore(  # noqa: C901
         self,
         bot: AgentBot,
         room_id: str,
         *,
-        native_only: bool = False,
+        detached: bool = False,
         epoch: int | None = None,
     ) -> int:
         client = bot.client
         if self._stopping or client is None or bot in self._fenced:
             return 0
-        # A native recovery scan is not another election for a legacy router task.
-        event_types = (SCHEDULED_SLOT_EVENT_TYPE,) if native_only else SCHEDULED_TASK_EVENT_TYPES
         try:
             with self._tracked(bot):
-                principal = bot.journal_principal() if native_only else None
+                principal = bot.journal_principal() if detached else None
                 if principal is not None:
                     position = await principal.ingestion_membership_position(room_id)
                     if not await self._current_recovery(bot, position, epoch, request_rejoin=room_id):
@@ -211,7 +218,13 @@ class ScheduledTaskRuntime:
                 response = await read_filtered_room_state(
                     client,
                     room_id,
-                    ("m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *event_types),
+                    (
+                        "m.room.create",
+                        "m.room.member",
+                        "m.room.power_levels",
+                        "m.room.encryption",
+                        *SCHEDULED_TASK_EVENT_TYPES,
+                    ),
                 )
                 if not isinstance(response, nio.RoomGetStateResponse):
                     logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
@@ -222,7 +235,14 @@ class ScheduledTaskRuntime:
                     epoch,
                 ):
                     return 0
-                restored = await self._restore_tasks(bot, client, room_id, response, event_types)
+
+                async def admits_upgrade() -> bool:
+                    if not await bot.is_room_retained(room_id):
+                        return False
+                    position = await principal.ingestion_membership_position(room_id) if principal is not None else None
+                    return await self._current_recovery(bot, position, epoch)
+
+                restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade, detached=detached)
         except Exception:
             logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)
             return 0
@@ -230,15 +250,24 @@ class ScheduledTaskRuntime:
             logger.info("restored_scheduled_tasks", agent=bot.agent_name, room_id=room_id, restored_task_count=restored)
         return restored
 
-    async def _restore_tasks(
+    async def _restore_tasks(  # noqa: C901, PLR0912, PLR0915
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room_id: str,
         response: nio.RoomGetStateResponse,
-        event_types: Collection[str],
+        admits_upgrade: Callable[[], Awaitable[bool]],
+        *,
+        detached: bool,
     ) -> int:
-        tasks = task_records(room_id, response, self.runtime_paths)
+        upgrade = (
+            any(
+                isinstance(event, dict) and event.get("type") == SCHEDULED_TASK_EVENT_TYPE and event.get("content")
+                for event in response.events
+            )
+            and await admits_upgrade()
+        )
+        tasks = task_records(room_id, response, self.runtime_paths, include_claimed_sources=upgrade)
         if not tasks:
             return 0
         config = self.config_provider()
@@ -247,36 +276,74 @@ class ScheduledTaskRuntime:
         agent_ids = sorted(m.full_id for m in registry.current_ids.values() if m.full_id != router_id)
         room = room_from_state(room_id, client.user_id, response.events)
         restored = 0
-        for task in tasks:
-            # Every task read from a room has an owner; one whose stored owner is no Matrix ID fails as ownerless.
-            owner_id: str | None = task.owner_id or ""
+        for snapshot in tasks:
+            task = snapshot
+            owner_id = task.owner_id or ""
             event_type, _ = schedule_address(task.task_id)
-            if event_type not in event_types:
-                continue  # A Classic full-state response can include more than the requested types.
-            legacy = event_type == SCHEDULED_TASK_EVENT_TYPE and owner_id == router_id
-            if legacy:
-                # LEGACY_COMPAT: Scheduled tasks the router owned.
-                # Legacy format: Scheduled-task state whose "owner" is the router's Matrix ID, or that has no owner
-                #   and was last written by the router; the router ran every task in a room it could serve.
-                # Last legacy release: every release before the router-free change ships, v2026.11.459 the newest
-                #   when written; replacement: unreleased, the first release with this change stores the bot that
-                #   saves a task as its owner.
-                # Handling: The task runs under the first agent or team its message mentions that is joined and may
-                #   post its trigger, else the one with the lowest Matrix ID, read from the room's full state. The first
-                #   bot that restores the room starts that heir's runner, so two reads that disagree start one runner.
-                #   The new owner is never written back; a room with no such agent keeps the task pending and logs a
-                #   warning.
-                # Coverage: tests/test_scheduled_task_runtime.py::test_restore_reowns_router_task_and_fires_through_new_owner,
-                #   tests/test_scheduled_task_runtime.py::test_restores_that_straddle_a_power_change_start_one_runner_for_a_router_task.
+            legacy = event_type == SCHEDULED_TASK_EVENT_TYPE
+            if legacy and detached and not upgrade:
+                continue
+            handoff = legacy and owner_id == router_id
+            converted = False
+            heir = None
+            if handoff:
+                # LEGACY_COMPAT: Router-owned schedules on dedicated keys.
+                # Legacy format: The router owned schedules explicitly, or as their last writer without an owner.
+                # Last legacy release: v2026.11.490; v2026.11.491 makes new schedules belong to the saving bot.
+                # Handling: Prefer mentioned, joined bots with send power; only pin a running, retained heir.
+                # Coverage: tests/test_legacy_schedules.py::test_only_live_retained_heir_is_pinned_regardless_of_restore_order.
                 mentioned = parse_mentions_in_text(task.workflow.message, config, self.runtime_paths)[1]
-                owner_id = legacy_router_task_owner(
-                    room,
-                    task.workflow,
-                    agent_ids=[*(user_id for user_id in mentioned if user_id in agent_ids), *agent_ids],
+                preferred = list(
+                    dict.fromkeys([*(user_id for user_id in mentioned if user_id in agent_ids), *agent_ids]),
                 )
-                if owner_id is None:
-                    logger.warning("scheduled_task_of_router_skipped", room_id=room_id, task_id=task.task_id)
+                if upgrade:
+                    eligible = [
+                        user_id
+                        for user_id in preferred
+                        if user_id in room.users
+                        and await self._retained_executor(
+                            registry.current_entity_name_for_user_id(user_id),
+                            room_id,
+                        )
+                    ]
+                    heir = legacy_router_task_owner(room, task.workflow, agent_ids=eligible)
+                owner_id = heir or legacy_router_task_owner(room, task.workflow, agent_ids=preferred) or ""
+            if legacy and upgrade:
+                successor = (
+                    heir if handoff else owner_id if registry.current_entity_name_for_user_id(owner_id) else None
+                )
+                async with scheduled_task_state_lock(client, room_id, task.task_id):
+                    running = self._runners.get(task.task_id)
+                    # An existing runner may be sending or settling. Leave its address alone until a cold restore.
+                    if running is not None and not running[1].done():
+                        successor = None
+                    # A full restore read knows the steward even if Sliding has not cached the room yet.
+                    with self.lend_client(room_id, client, snapshot=room) as writer:
+                        current = await upgrade_scheduled_task(
+                            client,
+                            task,
+                            self.runtime_paths,
+                            owner_id=successor,
+                            writer=writer,
+                            admitted=admits_upgrade,
+                        )
+                if current is None or current.status != "pending":
                     continue
+                converted = current.task_id != task.task_id
+                task = current
+                if converted:
+                    event_type = SCHEDULED_SLOT_EVENT_TYPE
+                    owner_id = task.owner_id or ""
+                    handoff = False
+                    # The writer may be restoring after the executor already read the room.
+                    if owner_id != client.user_id and not await self._retained_executor(
+                        registry.current_entity_name_for_user_id(owner_id),
+                        room_id,
+                    ):
+                        continue
+            if handoff and not owner_id:
+                logger.warning("scheduled_task_of_router_skipped", room_id=room_id, task_id=task.task_id)
+                continue
             owner = registry.current_entity_name_for_user_id(owner_id)
             if owner is None:
                 writer_id = client.user_id
@@ -293,9 +360,28 @@ class ScheduledTaskRuntime:
                     continue
                 await self._fail_owner_removed_task(bot, room_id, task.task_id, owner_id)
                 continue
-            if (legacy or owner == bot.agent_name) and await self._restore_task(owner, client, task, handoff=legacy):
+            if (handoff or converted or owner == bot.agent_name) and await self._restore_task(
+                owner,
+                client,
+                task,
+                handoff=handoff,
+            ):
                 restored += 1
         return restored
+
+    async def _retained_executor(self, owner: str | None, room_id: str) -> bool:
+        bot = self.bots().get(owner) if owner is not None else None
+        return (
+            bot is not None
+            and bot.client is not None
+            and bot.running
+            and bot.accepting_work
+            and bot not in self._fenced
+            and await bot.is_room_retained(room_id)
+            and bot.running
+            and bot.accepting_work
+            and bot not in self._fenced
+        )
 
     async def _restore_task(
         self,
@@ -339,7 +425,7 @@ class ScheduledTaskRuntime:
             if missed_by > 0:
                 # Its runner fires once the owner finished its first sync.
                 logger.warning("Restored missed one-time task", task_id=task.task_id, missed_by_seconds=missed_by)
-        return self._start_runner(owner, task.task_id, workflow, handoff=handoff)
+        return self._start_runner(owner, task.task_id, workflow, handoff=handoff, legacy_id=task.legacy_id)
 
     async def fail_removed(self, entity_names: set[str]) -> None:
         """Fail tasks for the successfully prepared removal batch, while its bots still have their clients.
@@ -398,7 +484,7 @@ class ScheduledTaskRuntime:
                 if task is None:
                     return
                 if task.workflow.pre_approved_call:
-                    await withdraw_scheduled_call(task_id, reason=_OWNER_REMOVED_REASON)
+                    await withdraw_scheduled_call(task.execution_id, reason=_OWNER_REMOVED_REASON)
                 # Admit the prepared steward alongside non-fenced bots for this write alone.
                 steward = room_steward(prepared, room_id) if prepared is not None else None
                 prepared_client = steward.client if steward is not None else None
@@ -466,6 +552,8 @@ class ScheduledTaskRuntime:
         self,
         room_id: str | None = None,
         own: nio.AsyncClient | None = None,
+        *,
+        snapshot: nio.MatrixRoom | None = None,
     ) -> Iterator[nio.AsyncClient | None]:
         """Lend the client of the room's steward, or of any running bot for no room, among the bots not stopping.
 
@@ -473,11 +561,17 @@ class ScheduledTaskRuntime:
         The loan counts as that bot's operation in flight, so its stop waits for it within the stop's bound.
         A stopping bot is eligible only when it is the bot whose ``own`` client asks. Removal settlement can pass
         its batch's prepared steward as that client for one state write.
-        Without a cached steward, only the exact running bot supplying ``own`` can write, subject to Matrix permissions.
+        Room restore can supply an authoritative snapshot before Sliding has cached the room.
+        Without a steward, only the exact running bot supplying ``own`` can write, subject to Matrix permissions.
         """
         bots = {name: bot for name, bot in self.bots().items() if bot not in self._fenced or bot.client is own}
         running = (bot for bot in bots.values() if bot.running and bot.client is not None)
-        bot = next(running, None) if room_id is None else room_steward(bots, room_id)
+        if room_id is None:
+            bot = next(running, None)
+        elif snapshot is not None:
+            bot = room_steward_from_state(bots, snapshot)
+        else:
+            bot = room_steward(bots, room_id)
         if bot is None and own is not None:
             bot = next((candidate for candidate in running if candidate.client is own), None)
         if bot is None or bot.client is None:
@@ -518,8 +612,13 @@ class _TaskRunner:
     owner: str
     room_id: str
     task_id: str
+    legacy_id: str | None = None
     # Whether this runner ever borrowed its owner's bot; one that did is never replaced.
     used_owner: bool = field(default=False, init=False)
+
+    @property
+    def execution_id(self) -> str:
+        return self.legacy_id or self.task_id
 
     @asynccontextmanager
     async def _operation(self) -> AsyncIterator[tuple[AgentBot, nio.AsyncClient]]:
@@ -570,7 +669,7 @@ class _TaskRunner:
                             continue
                         if current_task.workflow.pre_approved_call:
                             await withdraw_scheduled_call(
-                                self.task_id,
+                                current_task.execution_id,
                                 reason=SCHEDULE_CANCELLED_REASON,
                             )
                         await _save_task_status(client, current_task, "cancelled", writers=runtime)
@@ -615,7 +714,7 @@ class _TaskRunner:
             homeserver=homeserver,
             sender=sender,
             room_id=self.room_id,
-            task_id=self.task_id,
+            task_id=self.execution_id,
             workflow_json=workflow.model_dump_json(),
             cron=cron,
             now=now,
@@ -690,7 +789,7 @@ class _TaskRunner:
                 self.runtime.runtime_paths,
                 bot.conversation_reader,
                 self.runtime.hooks,
-                self.task_id,
+                self.execution_id,
                 bot.hook_context.matrix_admin(),
                 occurrence=occurrence,
                 owner_stopped=lambda: bot in self.runtime._fenced,
@@ -723,7 +822,12 @@ class _TaskRunner:
                         if stored != task:
                             self.runtime._runner_finished(self.task_id)
                             if stored is not None:
-                                self.runtime._start_runner(self.owner, self.task_id, stored.workflow)
+                                self.runtime._start_runner(
+                                    self.owner,
+                                    self.task_id,
+                                    stored.workflow,
+                                    legacy_id=stored.legacy_id,
+                                )
                             return
                         await _save_task_status(client, task, status, writers=self.runtime)
                 except Exception as exc:
@@ -835,7 +939,7 @@ class _TaskRunner:
 
                     latest_pending_task = latest_task
                     approval_state = (
-                        await _arm_scheduled_call(task_id, workflow, self.runtime.config_provider())
+                        await _arm_scheduled_call(self.execution_id, workflow, self.runtime.config_provider())
                         if workflow.pre_approved_call
                         else "none"
                     )
@@ -848,7 +952,7 @@ class _TaskRunner:
                             # Its owner stopped under the send; the replacement sends it under the same transaction ID.
                             continue
                         if approval_state == "armed" and outcome.status != "delivered":
-                            await _withdraw_unsent_scheduled_call(task_id)
+                            await _withdraw_unsent_scheduled_call(self.execution_id)
                         final_status = "completed" if outcome.status == "delivered" else "failed"
 
                     # After a delivered or failed send, only the status write is retried; the send never repeats.
@@ -862,7 +966,7 @@ class _TaskRunner:
             with bound_log_context(**current_target.log_context):
                 logger.exception("one_time_task_failed", task_id=task_id)
                 if approval_state == "armed":
-                    await _withdraw_unsent_scheduled_call(task_id)
+                    await _withdraw_unsent_scheduled_call(self.execution_id)
                 if workflow.room_id:
                     error_message = f"❌ One-time task failed: {workflow.description}\nTask ID: `{task_id}`\nError: {failure_text(e)}"
                     await self._send_failure_notice(current_target, error_message)
@@ -884,6 +988,7 @@ async def _get_pending_task_record(
         room_id=room_id,
         task_id=task_id,
         runtime_paths=runtime_paths,
+        resolve_legacy=False,
     )
     if not task_record or task_record.status != "pending":
         return None
@@ -942,6 +1047,7 @@ async def _save_task_status(
         owner_id=task.owner_id,
         status=status,
         created_at=task.created_at,
+        legacy_id=task.legacy_id,
         writers=writers,
     )
 

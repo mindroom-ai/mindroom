@@ -106,8 +106,7 @@ def _owner_schedule(
                 return membership
             content = membership
         else:
-            assert (event_type, state_key) == address
-            if not state:
+            if (event_type, state_key) != address or not state:
                 return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
             content = state.copy()
         return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
