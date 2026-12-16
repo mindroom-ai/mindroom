@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -63,7 +64,10 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
     assert not (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
 
 
-@pytest.mark.parametrize("damage", ["none", "wrong-sender", "redacted", "foreign-selector", "unlinked"])
+@pytest.mark.parametrize(
+    "damage",
+    ["none", "wrong-sender", "redacted", "foreign-selector", "acting-requester", "unlinked"],
+)
 async def test_fixture_pairing_ignores_message_bodies_and_incomplete_markers(
     server: ThreadLinksMatrix,
     damage: str,
@@ -82,6 +86,8 @@ async def test_fixture_pairing_ignores_message_bodies_and_incomplete_markers(
         other["unsigned"] = {"redacted_because": {}}
     elif damage == "foreign-selector":
         other["content"]["room_id"] = work
+    elif damage == "acting-requester":
+        other["content"][ACTING_REQUESTER_KEY] = server.context.requester_id
     await server.ingest(other)
     if damage == "unlinked":
         # The newer page can omit the tombstone; local relation reads must still check it.

@@ -11654,7 +11654,7 @@ depends_on = ["mindroom.entity_resolution", "mindroom.matrix.joined_members", "m
 [[modules]]
 path = "mindroom.matrix.thread_links"
 depends_on = [
-    "mindroom.constants",
+    "mindroom.matrix.provenance",
     "mindroom.matrix_content_keys",
     "mindroom.matrix_identifiers",
 ]
@@ -12723,6 +12723,11 @@ visibility = ["mindroom.matrix.olm_to_device"]
 [[interfaces]]
 expose = ["OutboundProvenance", "PROVENANCE_CONTENT_KEYS", "TurnOutput", "UNRESTRICTED_OUTPUT", "stamped"]
 from = ["mindroom.matrix.provenance"]
+
+[[interfaces]]
+expose = ["is_restriction_stamp_key"]
+from = ["mindroom.matrix.provenance"]
+visibility = ["mindroom.matrix.thread_links"]
 
 [[interfaces]]
 expose = ["read_acting_requester"]

@@ -10,6 +10,7 @@ share a sender and a random 64-character lowercase hex ID. Each has an
 Exactly two distinct endpoints form a pair; an incomplete write does not.
 An `op: unlink` with the same ID on either endpoint suppresses that pair.
 Markers are silent and do not add to unread counts.
+The only allowed transport fields are push suppression and the delivery boundary's inherited denials stamp, not requester attribution.
 
 Agents can list, link, and unlink pairs. A successful `matrix_message` send
 from a real thread to a distinct real thread, including a newly sent root,

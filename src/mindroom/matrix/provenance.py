@@ -22,6 +22,7 @@ __all__ = [
     "FrozenContent",
     "OutboundProvenance",
     "TurnOutput",
+    "is_restriction_stamp_key",
     "read_acting_requester",
     "stamped",
 ]
@@ -45,6 +46,11 @@ UNRESTRICTED_OUTPUT = TurnOutput(UNRESTRICTED)
 
 type OutboundProvenance = TurnOutput | TurnSource
 FrozenContent = NewType("FrozenContent", dict[str, Any])
+
+
+def is_restriction_stamp_key(key: str) -> bool:
+    """Recognize the denials stamp without accepting requester attribution as metadata."""
+    return key == TURN_RESTRICTIONS_KEY
 
 
 def read_acting_requester(content: Mapping[str, object]) -> str | None:

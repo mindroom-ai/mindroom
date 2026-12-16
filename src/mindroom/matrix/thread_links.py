@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from secrets import token_hex
 from typing import TYPE_CHECKING, Literal, TypeIs
 
-from mindroom.constants import TURN_RESTRICTIONS_KEY
+from mindroom.matrix.provenance import is_restriction_stamp_key
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
 
@@ -28,7 +28,6 @@ __all__ = [
 LINK_EVENT_TYPE = "io.mindroom.thread.link"
 _ID = re.compile("[0-9a-f]{64}")
 _FIELDS = {"v", "op", "id", "m.relates_to"}
-_TRANSPORT_FIELDS = {SUPPRESS_PUSH_KEY, TURN_RESTRICTIONS_KEY}
 
 
 def _matrix_id(value: object, prefix: str) -> TypeIs[str]:
@@ -85,9 +84,10 @@ def link_content(marker: LinkMarker) -> dict[str, object]:
 
 def parse_link_marker(content: Mapping[str, object]) -> LinkMarker | None:
     """Accept only v1 local link/unlink markers and the delivery stamps."""
+    fields = {key for key in content if key != SUPPRESS_PUSH_KEY and not is_restriction_stamp_key(key)}
     version, op, opaque, relation = (content.get(key) for key in ("v", "op", "id", "m.relates_to"))
     if (
-        content.keys() - _TRANSPORT_FIELDS != _FIELDS
+        fields != _FIELDS
         or type(version) is not int
         or version != 1
         or op not in ("link", "unlink")
