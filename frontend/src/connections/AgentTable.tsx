@@ -63,7 +63,7 @@ function AgentSummary({ agent }: { agent: AgentConnections }) {
         <span aria-hidden="true" className="mx-0.5">
           ·
         </span>{" "}
-        {tools}
+        <span>{tools}</span>
       </bdi>
       <bdi>
         {pending ? pendingLabel : total === 0 ? "No setup needed" : summary}
