@@ -327,6 +327,9 @@ class ScheduledTaskRuntime:
                     if _ancient(current.workflow):
                         return executor.client.user_id
                     started = self._restore_runner(executor.agent_name, current, handoff=handoff)
+                    # An unsynced router heir is provisional: a later room read may elect a ready replacement.
+                    if handoff and self._ready_bot(executor.agent_name) is not executor:
+                        return None
                     return executor.client.user_id if started else None
 
                 running = self._runners.get(task_id)

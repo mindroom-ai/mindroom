@@ -1039,16 +1039,22 @@ async def test_restores_that_straddle_a_power_change_start_one_runner_for_a_rout
     await runtime.stop()
 
 
+@pytest.mark.parametrize("joins", [False, True], ids=["power-change", "join"])
 @pytest.mark.asyncio
-async def test_a_ready_heir_of_a_later_restore_replaces_one_that_never_became_ready(tmp_path: Path) -> None:
+async def test_ready_heir_can_replace_a_never_synced_heir(tmp_path: Path, joins: bool) -> None:
     """A router task whose first heir never finishes its sync fires through the ready heir a later read elects."""
     config, runtime_paths, ids = _config_and_ids(tmp_path, "alpha", "general", "helper")
     assert ids["alpha"] < ids["general"] < ids["helper"]
-    room = _SharedRoom({ids["alpha"]: 0, ids["general"]: 0, ids["helper"]: 100})
-    power = {"state_default": 50, "events_default": 50, "events": {SCHEDULED_SLOT_EVENT_TYPE: 101}}
-    # Every agent may post when the first bot reads the room, so that read elects the lowest Matrix ID.
+    level = 100 if joins else 0
+    room = _SharedRoom({ids["alpha"]: level, ids["general"]: level, ids["helper"]: 100})
+    power = {"state_default": 50, "events_default": 50, "events": {SCHEDULED_SLOT_EVENT_TYPE: 50 if joins else 101}}
+    # At first either the mentioned helper has not joined, or alpha wins by Matrix ID.
     room._put("m.room.power_levels", "", {"users": dict.fromkeys(room.members, 100), **power}, ids["helper"])
-    content = {"task_id": TASK_ID, "workflow": _workflow().model_dump_json(), "status": "pending"}
+    workflow = _workflow()
+    if joins:
+        workflow = workflow.model_copy(update={"message": "@helper water the plants"})
+        room._put("m.room.member", ids["helper"], {"membership": "invite"}, ids["router"])
+    content = {"task_id": TASK_ID, "workflow": workflow.model_dump_json(), "status": "pending"}
     room._put("com.mindroom.scheduled.task", TASK_ID, {**content, "owner": ids["router"]}, ids["router"])
     bots = {name: scheduling_bot(room.client(ids[name]), agent_name=name) for name in ("alpha", "general", "helper")}
     bots["alpha"].is_room_retained.return_value = True
@@ -1059,9 +1065,13 @@ async def test_a_ready_heir_of_a_later_restore_replaces_one_that_never_became_re
         assert await runtime.restore_room(bots["general"], ROOM_ID) == 1
         waiting = runtime._runners[TASK_ID]
         assert waiting[0].owner == "alpha"
-        # Only the helper may post by the time it reads the room, so its read elects itself.
-        room._put("m.room.power_levels", "", {"users": dict(room.members), **power}, ids["helper"])
+        published = schedule_address(migrated_slot_id(ROOM_ID, TASK_ID)) in room.events
+        if joins:
+            room._put("m.room.member", ids["helper"], {"membership": "join"}, ids["helper"])
+        else:
+            room._put("m.room.power_levels", "", {"users": dict(room.members), **power}, ids["helper"])
         assert await runtime.restore_room(bots["helper"], ROOM_ID) == 1
+        assert not published
         await asyncio.wait_for(runtime._runners[TASK_ID][1], timeout=2)
         # A third read finds the task done and its runner gone.
         assert await runtime.restore_room(bots["general"], ROOM_ID) == 0

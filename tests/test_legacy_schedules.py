@@ -826,7 +826,6 @@ async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device
     frozen = {"msgtype": "m.text", "body": "Already prepared", SCHEDULED_TASK_ID_KEY: _OLD}
     await prepare_recurring_delivery(occurrence, frozen, client.device_id)
     before = occurrence.path.read_bytes()
-    owner.first_sync_complete = False
     runtime = fleet.boot()
     if router_owned:
         assert await runtime.restore_room(other, _ROOM) == 0
@@ -834,11 +833,11 @@ async def test_slot_only_restart_delivers_prepared_utc_occurrence_on_same_device
         assert (await fleet.read()).task_id == _OLD
         owner.running = True
     assert await runtime.restore_room(owner, _ROOM) == 1
-    await runtime.stop()
+    await runtime.stop()  # Cancel on return from the locked restore, before the source runner can send.
+    client.room_send.assert_not_awaited()
     assert (await fleet.read()).owner_id == client.user_id
     assert occurrence.path.read_bytes() == before
     del fleet.room.events[schedule_address(_OLD)]
-    owner.first_sync_complete = True
     delivered = asyncio.Event()
 
     async def send(**_kwargs: object) -> nio.RoomSendResponse:

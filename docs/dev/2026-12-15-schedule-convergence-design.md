@@ -40,7 +40,8 @@ A validated inline join is positive evidence for that bot; reported joins still 
 The restore scan supplies the legacy address and expected owner only. Under their shared lock the exact paired generation wins; otherwise elect and restore from the current pending source, including an edit that won the lock first.
 Register its runner after admission and before publishing; its first state read waits for the same lock and follows any observed pair.
 A shutdown or membership change can revoke cleanup permission without hiding an already-admitted task from removal settlement.
-Only commit router succession to an eligible live agent or team with positive retention evidence, never to a joined account that failed startup.
+Only commit router succession to an eligible live agent or team with positive retention evidence and a completed first sync.
+An unsynced heir can wait on the legacy source; a later restore can replace that never-used runner if the room now elects a different, ready heir.
 For cron and due one-shots, wait for the original room election's first candidate without starting a fallback; its account may own an unacknowledged delivery.
 Only future one-shots may skip an unavailable candidate. Changes to membership or send power can still change the historical election; the bridge does not search for or move old delivery state.
 An unavailable writer, ambiguous read or unresolved owner must not discard the only copy.
