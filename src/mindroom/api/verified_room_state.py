@@ -126,7 +126,7 @@ async def verify_private_personal_destination(
 ) -> str | None:
     """Return this exact room's private assistant, or None for confirmed ineligibility.
 
-    Only revalidation supplies the pinned, elected assistant as a retained agent. Unavailable evidence raises.
+    Only revalidation supplies the pinned assistant as a retained agent. Unavailable evidence raises.
     """
     destination = await asyncio.to_thread(_personal_room_destination, config, paths, user_id, room_id, retained_agent)
     if destination is None:

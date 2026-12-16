@@ -19,7 +19,7 @@ from mindroom.call_transcripts.store import CallTranscriptStore, database_path
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.logging_config import get_logger
 from mindroom.matrix.personal_room_store import is_personal_room
-from mindroom.room_steward import pending_higher_priority_posters, room_poster, room_steward
+from mindroom.room_steward import joined_bot, pending_higher_priority_posters, room_poster, room_steward
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -168,11 +168,11 @@ class CallTranscriptsRuntimeCoordinator:
         bots = self.bots()
         retained_agent = None
         if config.personal_rooms is None and expected_assistant is not None:
-            # Disabling onboarding leaves an admitted call's proof with its original elected assistant.
-            elected = room_poster(bots, room_id)
-            if elected is None or (client := _synced_client(elected)) is None or client.user_id != expected_assistant:
+            # The pinned assistant can prove audience drift even when another bot is elected to post.
+            assistant = joined_bot(bots, room_id, expected_assistant)
+            if assistant is None or not assistant.first_sync_complete:
                 raise unavailable
-            retained_agent = elected.agent_name
+            retained_agent = assistant.agent_name
         try:
             verified = await verify_private_personal_destination(
                 config,

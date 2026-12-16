@@ -870,8 +870,15 @@ async def test_stopped_private_capture_survives_partial_restart_until_assistant_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("template", "drift"),
-    [(False, None), (True, None), (False, "audience"), (True, "roster"), (False, "assignment")],
-    ids=["retained", "retained-template", "guest-invited", "owner-changed", "reassigned"],
+    [
+        (False, None),
+        (True, None),
+        (False, "audience"),
+        (False, "router-joined"),
+        (True, "roster"),
+        (False, "assignment"),
+    ],
+    ids=["retained", "retained-template", "guest-invited", "router-joined", "owner-changed", "reassigned"],
 )
 async def test_stopped_private_capture_revalidates_without_onboarding(
     tmp_path: Path,
@@ -899,6 +906,18 @@ async def test_stopped_private_capture_revalidates_without_onboarding(
                 "content": {"membership": "invite"},
             },
         )
+    elif drift == "router-joined":
+        router = _router()
+        bots[ROUTER_AGENT_NAME] = router
+        router.client.room_get_state.side_effect = agent.client.room_get_state.side_effect
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": router.client.user_id,
+                "sender": router.client.user_id,
+                "content": {"membership": "join"},
+            },
+        )
     elif drift == "roster":
         [entry] = read_personal_agent_roster(paths)
         reassigned = PersonalAgentRoster(entries=[entry.model_copy(update={"user_id": "@another:example.org"})])
@@ -910,14 +929,24 @@ async def test_stopped_private_capture_revalidates_without_onboarding(
     try:
         service = runtime.service()
         assert service is not None
+        if drift == "router-joined":
+            assert service._room.poster(ROOM) is bots[ROUTER_AGENT_NAME].client
         if drift is None:
             with pytest.raises(CallRefusedError, match="no longer your private"):
                 await service.join(ROOM, ANN, source_kind="external", personal_only=True)
         await _settle_capture(service)
-        stored = CallTranscriptStore(paths.storage_root).call(call_id)
-        assert stored is not None
+        store = CallTranscriptStore(paths.storage_root)
+        assert (stored := store.call(call_id)) is not None
         assert stored.privacy_revoked is (drift is not None)
         assert stored.transcript_event_id == ("$after-restart" if drift is None else None)
+        if drift == "router-joined":
+            bots.pop(ROUTER_AGENT_NAME).client.room_send.assert_not_called()
+            events.pop()
+            clock.advance(61)
+            await _settle_capture(service)
+            assert store.lines(call_id) == []
+            assert (after_departure := store.call(call_id)) is not None
+            assert after_departure.transcript_event_id is None
     finally:
         await runtime.stop()
 
