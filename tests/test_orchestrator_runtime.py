@@ -6980,7 +6980,9 @@ async def test_dispatch_waits_for_every_started_bot_first_sync(tmp_path: Path, e
         patch.object(orchestrator, "refresh_agent_reply_memberships", new=AsyncMock()) as refresh,
         patch("mindroom.orchestrator.matrix_sync_startup_timeout_seconds", return_value=deadline),
     ):
-        gate = asyncio.create_task(orchestrator._wait_for_first_syncs(shutdown, [synced, slow]))
+        gate = asyncio.create_task(
+            orchestrator._wait_for_first_syncs(shutdown, [synced, slow], deadline=orchestrator._first_sync_deadline()),
+        )
         await asyncio.sleep(0.2)
         assert not gate.done()
         refresh.assert_not_awaited()
@@ -7035,7 +7037,7 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
     real_wait = orchestrator._wait_for_first_syncs
     real_start = orchestrator._startup_maintenance.start
 
-    async def tracked_wait(shutdown: asyncio.Event, bots: list[Any], *, deadline: float | None = None) -> bool:
+    async def tracked_wait(shutdown: asyncio.Event, bots: list[Any], *, deadline: float) -> bool:
         slow.first_sync_complete = True
         result = await real_wait(shutdown, bots, deadline=deadline)
         events.append("wait_for_first_syncs")
@@ -7468,11 +7470,11 @@ async def test_service_ready_waits_for_a_replacement_bots_first_sync(tmp_path: P
     original.client.rooms = {}
     replacement = _startable_bot("general", synced=False)
     replacement.client.rooms = {}
-    waits: asyncio.Queue[tuple[list[AgentBot], float | None]] = asyncio.Queue()
+    waits: asyncio.Queue[tuple[list[AgentBot], float]] = asyncio.Queue()
     joined, emitted = _install_service_ready_hook(orchestrator)
     wait_for_sync = orchestrator._wait_for_bots_first_sync
 
-    async def track_wait(bots: list[AgentBot], deadline: float | None = None) -> None:
+    async def track_wait(bots: list[AgentBot], deadline: float) -> None:
         waits.put_nowait((bots, deadline))
         await wait_for_sync(bots, deadline)
 
@@ -7596,7 +7598,7 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
     orchestrator, _config, stuck = _startup_waiting_for_first_sync(tmp_path)
     cleanup_called = asyncio.Event()
     timeout_calls = 0
-    seen_deadlines: list[float | None] = []
+    seen_deadlines: list[float] = []
     real_wait = orchestrator._wait_for_bots_first_sync
 
     def short_timeout(_runtime_paths: object) -> float:
@@ -7604,7 +7606,7 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
         timeout_calls += 1
         return 0.06
 
-    async def tracked_wait(bots: list[Any], deadline: float | None = None) -> None:
+    async def tracked_wait(bots: list[Any], deadline: float) -> None:
         seen_deadlines.append(deadline)
         if replaced_during_wait and len(seen_deadlines) == 1:
             swap_fleet_bot(orchestrator, "general", _startable_bot("general", synced=False))
@@ -7625,9 +7627,8 @@ async def test_unsynced_bot_shares_one_first_sync_deadline_between_readiness_and
 
     assert cleanup_called.is_set()
     assert len(seen_deadlines) == 2
-    assert seen_deadlines[0] is not None
     if replaced_during_wait:
-        assert seen_deadlines[1] is None
+        assert seen_deadlines[1] > seen_deadlines[0]
         assert timeout_calls == 2
     else:
         assert not stuck.first_sync_complete

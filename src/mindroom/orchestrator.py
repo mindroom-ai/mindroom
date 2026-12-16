@@ -675,6 +675,7 @@ class _MultiAgentOrchestrator:
             setup_rooms_and_memberships=self._setup_startup_rooms_and_memberships,
             sync_runtime_support=lambda config: self._sync_runtime_support_services(config),
             mark_runtime_support_ready=lambda: self._approval_recovery.mark_startup_runtime_support_ready(),
+            new_first_sync_deadline=self._first_sync_deadline,
             cleanup_orphaned_bots=self._cleanup_orphaned_bots,
             wait_for_first_syncs=self._wait_for_bots_first_sync,
             sync_script_checks=lambda config: self.reactive_triggers.sync_script_checks(config),
@@ -1608,10 +1609,8 @@ class _MultiAgentOrchestrator:
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
 
-    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float | None = None) -> None:
+    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float) -> None:
         """Wait until every running bot in *bots* synced once, stopped, or reached the first-sync deadline."""
-        if deadline is None:
-            deadline = self._first_sync_deadline()
         # Polled, because a bot's stop has no event to await.
         while time.monotonic() < deadline and any(  # noqa: ASYNC110
             bot.running and not bot.first_sync_complete for bot in bots
@@ -1623,7 +1622,7 @@ class _MultiAgentOrchestrator:
         runtime_shutdown_event: asyncio.Event,
         started_bots: list[AgentBot],
         *,
-        deadline: float | None = None,
+        deadline: float,
     ) -> bool:
         """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 

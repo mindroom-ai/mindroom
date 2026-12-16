@@ -2815,7 +2815,6 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
 
     maintenance_started = asyncio.Event()
     maintenance_released = asyncio.Event()
-    replayed: list[tuple[list[object], object]] = []
 
     async def blocked_startup_maintenance() -> None:
         maintenance_started.set()
@@ -2826,9 +2825,6 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
         orchestrator._startup_maintenance.task = old_maintenance_task
         await asyncio.wait_for(maintenance_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
 
-        def replay_startup_maintenance(bots: list[object], config: object) -> None:
-            replayed.append((bots, config))
-
         with (
             patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(new_config)),
             patch("mindroom.orchestration.config_lifecycle.build_config_update_plan", return_value=plan),
@@ -2836,7 +2832,7 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
             patch.object(orchestrator, "_sync_runtime_support_services", new=AsyncMock()),
             patch.object(orchestrator, "_refresh_running_bots", new=AsyncMock()),
             patch.object(orchestrator, "_emit_config_reloaded", new=AsyncMock()),
-            patch.object(orchestrator._startup_maintenance, "start", side_effect=replay_startup_maintenance),
+            patch.object(orchestrator._startup_maintenance, "start") as replay_start,
             patch.object(
                 orchestrator._approval_recovery,
                 "mark_startup_runtime_support_ready",
@@ -2847,7 +2843,7 @@ async def test_update_config_replays_cancelled_startup_maintenance_and_runs_appr
 
         assert updated is False
         assert old_maintenance_task.cancelled()
-        assert replayed == [([router_bot], new_config)]
+        replay_start.assert_called_once_with([router_bot], new_config, first_sync_deadline=None)
         mark_startup_runtime_support_ready.assert_awaited_once()
     finally:
         maintenance_released.set()
