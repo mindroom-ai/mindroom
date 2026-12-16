@@ -2,7 +2,7 @@
 
 The steward rule also picks the account that observes a room's members for reply access.
 
-Both answers come from the live bots and each bot's own room cache at the moment of the call; nothing is saved.
+These answers come from live bots and their room caches (or a full state read during restore); nothing is saved.
 """
 
 from __future__ import annotations

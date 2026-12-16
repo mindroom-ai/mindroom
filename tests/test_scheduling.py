@@ -2092,7 +2092,7 @@ async def test_steward_write_failure_that_is_not_about_power_gives_no_moderator_
     writers = scheduled_task_runtime(_runtime_paths(), scheduling_bot(writer, agent_name="general"), config=Config())
 
     with pytest.raises(SchedulingError, match="Failed to persist") as exc_info:
-        await scheduling._put_scheduled_task_state_content(
+        await scheduling.put_scheduled_task_state_content(
             client=client,
             room_id="!test:server",
             task_id="taskfail",

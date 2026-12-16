@@ -17,6 +17,7 @@ from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scheduling_helpers import (
+    SharedScheduleRoom,
     persist_schedule_writer,
     schedule_runtime_paths,
     scheduled_task_runtime,
@@ -134,13 +135,11 @@ async def test_restore_marks_ancient_missed_task_as_failed(tmp_path: Path) -> No
 async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward(tmp_path: Path) -> None:
     """The failure write goes through the room's steward, not through the restoring bot the room would refuse."""
     ancient_once = _once(datetime.now(UTC) - timedelta(seconds=_MISSED_TASK_MAX_AGE_SECONDS + 3600), "Ancient task")
-    client = _agent_client(_make_state_event("id-ancient", ancient_once))
-    client.room_put_state.return_value = nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
-    writer = make_matrix_client_mock(user_id="@mindroom_helper:server")
-    room = nio.MatrixRoom("!r:server", writer.user_id)
-    room.power_levels.users[writer.user_id] = 100
-    writer.rooms = {"!r:server": room}
-    writer.room_put_state.return_value = nio.RoomPutStateResponse.from_dict({"event_id": "$w"}, room_id="!r:server")
+    steward_id = "@mindroom_helper:server"
+    room = SharedScheduleRoom({_SCHEDULE_WRITER_ID: 0, steward_id: 100}, room_id="!r:server")
+    event = _make_state_event("id-ancient", ancient_once)
+    room.events[event["type"], event["state_key"]] = event
+    client, writer = room.client(_SCHEDULE_WRITER_ID), room.client(steward_id)
     runtime, bot = _restoring_agent(tmp_path, client, scheduling_bot(writer, agent_name="helper"))
 
     restored = await runtime.restore_room(bot, "!r:server")

@@ -146,7 +146,7 @@ def joined_member_state(room_id: str, event_type: str, state_key: str = "") -> n
 def serve_task_state_events(
     client: Any,  # noqa: ANN401
     *,
-    sender: str | Callable[[str], str] = SCHEDULE_WRITER_ID,
+    sender: str | Callable[[str, str], str] = SCHEDULE_WRITER_ID,
 ) -> AsyncMock:
     """Answer the scheduler's ``format=event`` task reads from the client's ``room_get_state_event`` mock.
 
@@ -174,7 +174,7 @@ def serve_task_state_events(
         response = await client.room_get_state_event(room_id=room_id, event_type=event_type, state_key=state_key)
         if not isinstance(response, nio.RoomGetStateEventResponse):
             return response
-        writer = sender if isinstance(sender, str) else sender(state_key)
+        writer = sender if isinstance(sender, str) else sender(event_type, state_key)
         event = scheduled_task_state_event(state_key, response.content, room_id=room_id, sender=writer)
         event.update(type=event_type, state_key=state_key)
         return nio.RoomGetStateEventResponse(event, event_type, state_key, room_id)
@@ -251,7 +251,7 @@ class SharedScheduleRoom:
         client.room_put_state.side_effect = put_state
         serve_task_state_events(
             client,
-            sender=lambda key: next(e["sender"] for e in self.events.values() if e["state_key"] == key),
+            sender=lambda event_type, state_key: self.events[event_type, state_key]["sender"],
         )
         return client
 

@@ -43,9 +43,8 @@ def legacy_router_task_candidates(
     """Yield the agents and teams that may run a stored task the router owned.
 
     ``agent_ids`` names the candidates in order of preference: those the task's message mentions, then every agent
-    and team by Matrix ID. The candidates never include the router.
-    The first one that is joined and may post the task's trigger wins, read from the room's full state, never from
-    which bots run, so every bot that restores the room agrees.
+    and team by Matrix ID, excluding the router. Membership and send power come from the full room state;
+    the caller checks liveness and retention before pinning an executor.
     """
     return (agent_id for agent_id in agent_ids if _may_send_trigger(room, agent_id, workflow))
 

@@ -16,8 +16,10 @@ from mindroom.config.main import Config
 from mindroom.scheduling import tasks as scheduling
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, ScheduledTaskStateReadError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
+from mindroom.scheduling.slots import schedule_address
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
+    NATIVE_SLOT_ID,
     SCHEDULE_WRITER_ID,
     persist_schedule_writer,
     run_once_task,
@@ -38,7 +40,9 @@ ROOM_ID = "!test:server"
 TASK_ID = "task1"
 HUMAN_ID = "@mallory:server"
 RETIRED_AGENT_ID = "@mindroom_retired:server"
-TASK_STATE_PATH = "/_matrix/client/v3/rooms/%21test%3Aserver/state/com.mindroom.scheduled.task/task1?format=event"
+SLOT_STATE_PATH = (
+    "/_matrix/client/v3/rooms/%21test%3Aserver/state/com.mindroom.scheduled.slot/v1%3Aabc_defghijklmno?format=event"
+)
 CREATE_STATE_PATH = "/_matrix/client/v3/rooms/%21test%3Aserver/state/m.room.create"
 
 
@@ -62,7 +66,7 @@ def _pending_content(workflow: scheduling.ScheduledWorkflow) -> dict[str, Any]:
     }
 
 
-def _room_with_task(content: dict[str, Any], *, sender: str) -> AsyncMock:
+def _room_with_task(content: dict[str, Any], *, sender: str, task_id: str = TASK_ID) -> AsyncMock:
     """Return a client for a room holding one task state event from ``sender`` where every member is joined."""
     client = make_matrix_client_mock(user_id=SCHEDULE_WRITER_ID)
     client.homeserver = "https://matrix.example"
@@ -70,13 +74,13 @@ def _room_with_task(content: dict[str, Any], *, sender: str) -> AsyncMock:
     async def read_state_event(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
         if event_type == "m.room.member":
             return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, state_key, room_id)
-        if (room_id, event_type, state_key) != (ROOM_ID, "com.mindroom.scheduled.task", TASK_ID):
+        if (room_id, event_type, state_key) != (ROOM_ID, *schedule_address(task_id)):
             return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
         return nio.RoomGetStateEventResponse(dict(content), event_type, state_key, room_id)
 
     client.room_get_state_event.side_effect = read_state_event
     client.room_get_state.return_value = nio.RoomGetStateResponse.from_dict(
-        [scheduled_task_state_event(TASK_ID, content, room_id=ROOM_ID, sender=sender)],
+        [scheduled_task_state_event(task_id, content, room_id=ROOM_ID, sender=sender)],
         room_id=ROOM_ID,
     )
     client.room_put_state.return_value = nio.RoomPutStateResponse("$written", ROOM_ID)
@@ -228,13 +232,12 @@ async def test_task_written_by_removed_agent_stays_listable_and_cancellable(tmp_
 
 
 @pytest.mark.asyncio
-async def test_task_polls_read_one_state_event_and_never_full_room_state(tmp_path: Path) -> None:
-    """Each poll reads one task state event and checks the homeserver on the create event.
-
-    No poll fetches the task event again by its ID or reads full room state.
-    """
+async def test_slot_polls_read_one_state_event_and_never_full_room_state(tmp_path: Path) -> None:
+    """A native slot runner reads only its own address and checks the homeserver on the create event."""
     runtime_paths = schedule_runtime_paths(tmp_path)
-    client = _room_with_task(_pending_content(_workflow(created_by="@alice:server")), sender=SCHEDULE_WRITER_ID)
+    content = _pending_content(_workflow(created_by="@alice:server"))
+    content.update(task_id=NATIVE_SLOT_ID, owner=SCHEDULE_WRITER_ID, revision="rev")
+    client = _room_with_task(content, sender=SCHEDULE_WRITER_ID, task_id=NATIVE_SLOT_ID)
 
     # A failed read retries forever, so make it fail fast instead of hanging until the timeout.
     with patch(
@@ -245,7 +248,7 @@ async def test_task_polls_read_one_state_event_and_never_full_room_state(tmp_pat
             task = await runnable_task(
                 client,
                 ROOM_ID,
-                TASK_ID,
+                NATIVE_SLOT_ID,
                 config=Config(),
                 runtime_paths=runtime_paths,
             )
@@ -253,7 +256,7 @@ async def test_task_polls_read_one_state_event_and_never_full_room_state(tmp_pat
 
     client.room_get_state.assert_not_awaited()
     assert [call.args[2] for call in client._send.await_args_list] == [
-        TASK_STATE_PATH,
+        SLOT_STATE_PATH,
         f"{CREATE_STATE_PATH}?format=event",
         CREATE_STATE_PATH,
     ] * 3

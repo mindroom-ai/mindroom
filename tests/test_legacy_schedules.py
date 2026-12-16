@@ -138,6 +138,11 @@ def test_migrated_id_matches_chat_vector() -> None:
     assert migrated_slot_id("!example:example.org", "legacy-🌱") == "s1_1753hxDAa4oSMUeD_uI5F7SITGCcz4s9p"
 
 
+def _legacy_tx_id(workflow: ScheduledWorkflow) -> str:
+    digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
+    return f"schedule_{_ROOM}_{_OLD}_{digest}"
+
+
 @pytest.mark.parametrize("cut", ["refused", "not-confirmed", "accepted"])
 @pytest.mark.asyncio
 async def test_reconcile_publication_before_starting_either_generation(fleet: _ScheduleRoom, cut: str) -> None:
@@ -193,14 +198,15 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
         "lost-ack",
         "dropped",
         "delayed",
+        "departed",
         "ancient",
         "ancient-moved",
     ],
 )
 @pytest.mark.asyncio
-async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom, cut: str) -> None:
+async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom, cut: str) -> None:  # noqa: C901
     """A single configured bot can deliver once without waiting for another restore to finish the upgrade."""
-    ancient = cut.startswith("ancient")
+    ancient, departed = cut.startswith("ancient"), cut == "departed"
     workflow = fleet.seed(
         execute_at=datetime.now(UTC) - timedelta(days=2 if ancient else 0),
         new_thread=True,
@@ -213,7 +219,7 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
     read, write = client.room_get_state_event.side_effect, client.room_put_state.side_effect
     runtime = fleet.boot()
     sending, finish = asyncio.Event(), asyncio.Event()
-    publication: dict[str, object] = {}
+    publications: list[dict[str, object]] = []
     failure_at = schedule_address(_OLD if cut in {"preflight-source", "ancient"} else _SLOT)
     fail_read = cut in {"acknowledged", "preflight-source", "preflight-slot", "lost-ack", "ancient"}
 
@@ -224,9 +230,8 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
             and isinstance(content, dict)
             and content.get("status") == "pending"
         ):
-            assert not publication, "do not retry this publication"
-            publication.update(kwargs)
-            if cut in {"dropped", "delayed"}:
+            publications.append(kwargs)
+            if cut in {"dropped", "delayed", "departed"}:
                 return nio.RoomPutStateError("gateway dropped write", "M_UNKNOWN", http_status=503)
             response = await write(**kwargs)
             if cut == "lost-ack":
@@ -236,10 +241,13 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
 
     async def get(**kwargs: object) -> nio.Response:
         nonlocal fail_read
+        if departed and kwargs["event_type"] == "m.room.member" and schedule_address(_SLOT) not in fleet.room.events:
+            await write(**publications[0])  # The delayed slot appears between membership proof and locked cancellation.
+            return nio.RoomGetStateEventResponse({"membership": "leave"}, "m.room.member", workflow.created_by, _ROOM)
         if (
             fail_read
             and (kwargs["event_type"], kwargs["state_key"]) == failure_at
-            and (publication or cut.startswith("preflight-") or ancient)
+            and (publications or cut.startswith("preflight-") or ancient)
         ):
             fail_read = False
             return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", room_id=_ROOM, http_status=503)
@@ -260,23 +268,19 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
         runners = [running for _, running in runtime._runners.values()]
         if cut == "delayed":
             await asyncio.wait_for(sending.wait(), timeout=2)
-            await write(**publication)  # A delayed Matrix write becomes visible during the real send.
+            await write(**publications[0])  # A delayed Matrix write becomes visible during the real send.
             assert await runtime.restore_room(owner, _ROOM) == 0
             assert [running for _, running in runtime._runners.values()] == runners
             assert fleet.room.task(_OLD)["content"] == {}
             finish.set()
         await asyncio.wait_for(asyncio.gather(*runners), timeout=2)
-        assert delivery.await_count == int(not ancient)
-        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
-        assert [call.kwargs["content"][SCHEDULED_TASK_ID_KEY] for call in delivery.await_args_list] == [_OLD] * int(
-            not ancient,
-        )
-        assert [call.kwargs["tx_id"] for call in delivery.await_args_list] == [
-            f"schedule_{_ROOM}_{_OLD}_{digest}",
-        ] * int(not ancient)
+        assert len(publications) == int(not (cut.startswith("preflight-") or cut == "ancient"))
+        expected_sends, sent = int(not (ancient or departed)), [call.kwargs for call in delivery.await_args_list]
+        assert [message["content"][SCHEDULED_TASK_ID_KEY] for message in sent] == [_OLD] * expected_sends
+        assert [message["tx_id"] for message in sent] == [_legacy_tx_id(workflow)] * expected_sends
     slot = fleet.room.events.get(schedule_address(_SLOT))
     settled = fleet.room.task(_OLD) if slot is None else slot
-    assert settled["content"]["status"] == ("failed" if ancient else "completed")
+    assert settled["content"]["status"] == ("failed" if ancient else "cancelled" if departed else "completed")
     assert not runtime._runners
 
 
@@ -347,8 +351,7 @@ async def test_transient_preflight_uses_current_router_authority(fleet: _Schedul
         assert sum(call.kwargs["event_type"] == SCHEDULED_TASK_EVENT_TYPE for call in reads.await_args_list) == 1
     alpha.client.room_send.assert_not_awaited()
     client.room_send.assert_awaited_once()
-    digest = hashlib.sha256(delivery_workflow.model_dump_json().encode()).hexdigest()[:16]
-    assert client.room_send.await_args.kwargs["tx_id"] == f"schedule_{_ROOM}_{_OLD}_{digest}"
+    assert client.room_send.await_args.kwargs["tx_id"] == _legacy_tx_id(delivery_workflow)
     settled = fleet.room.task(_SLOT if paired else _OLD)["content"]
     assert settled["status"] == "completed"
     steward_writes = fleet.bots["steward"].client.room_put_state.await_args_list
@@ -370,6 +373,78 @@ async def test_only_live_retained_heir_is_pinned_regardless_of_restore_order(fle
     assert fleet.room.task(_SLOT)["sender"] == fleet.ids["steward"]
     assert runtime._runners[_SLOT][0].owner == "general"
     assert not fleet.bots["general"].client.room_put_state.await_count
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["ancient", "removed-owner"])
+@pytest.mark.asyncio
+async def test_cold_restore_settles_with_snapshot_steward(fleet: _ScheduleRoom, removed: bool) -> None:
+    """A low-power restorer uses the joined steward's client even before either room cache exists."""
+    fleet.seed(execute_at=datetime.now(UTC) + timedelta(days=2 if removed else -2))
+    if removed:
+        fleet.config.agents.pop("alpha")
+        fleet.room.task(_OLD)["content"]["owner"] = fleet.ids["alpha"]
+    for bot in fleet.bots.values():
+        bot.client.rooms.clear()
+    reader, steward = (fleet.bots[name].client for name in ("general", "steward"))
+    runtime = fleet.boot()
+    with patch("mindroom.scheduling.executor.send_scheduled_failure_notice", new=AsyncMock()) as notice:
+        assert await runtime.restore_room(fleet.bots["general"], _ROOM) == 0
+    assert not runtime._runners
+    settled = fleet.room.task(_OLD if removed else _SLOT)
+    assert settled["content"]["status"] == "failed"
+    assert settled["sender"] == fleet.ids["steward"]
+    reader.room_put_state.assert_not_awaited()
+    reader.room_send.assert_not_awaited()
+    steward.room_send.assert_not_awaited()
+    if removed:
+        notice.assert_awaited_once()
+        assert notice.await_args.args[0] is reader
+        assert "Schedule failed because its agent was removed" in notice.await_args.args[2]
+    else:
+        notice.assert_not_awaited()
+        assert fleet.room.task(_OLD)["content"] == {}
+
+
+@pytest.mark.asyncio
+async def test_router_handoff_drains_with_elected_executor(fleet: _ScheduleRoom) -> None:
+    """Reload must see the exact heir's runner even if another bot publishes and restores it."""
+    fleet.seed(router_owned=True, message="@general check the nursery", execute_at=datetime.now(UTC), new_thread=True)
+    executor, steward = fleet.bots["general"], fleet.bots["steward"]
+    executor.client.room_send.return_value = nio.RoomSendResponse("$notice", _ROOM)
+    runtime = fleet.boot()
+    writing, finish, releasing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    write = steward.client.room_put_state.side_effect
+
+    async def put(**kwargs: object) -> nio.Response:
+        if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE and not writing.is_set():
+            writing.set()
+            await finish.wait()
+        return await write(**kwargs)
+
+    async def remove() -> None:
+        releasing.set()
+        await runtime.release({"general"})
+        await runtime.fail_removed({"general"})
+        executor.running = executor.accepting_work = False
+
+    with patch.object(steward.client, "room_put_state", AsyncMock(side_effect=put)) as writes:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            group.create_task(runtime.restore_room(steward, _ROOM))
+            await writing.wait()
+            group.create_task(remove())
+            await releasing.wait()
+            finish.set()
+    assert not runtime._runners
+    assert fleet.room.task(_OLD)["content"] == {}
+    assert fleet.room.task(_SLOT)["content"]["status"] == "failed"
+    assert fleet.room.task(_SLOT)["content"]["owner"] == fleet.ids["general"]
+    assert [call.kwargs["content"].get("status") for call in writes.await_args_list] == ["pending", None, "failed"]
+    executor.client.room_send.assert_awaited_once()
+    assert (
+        "Schedule failed because its agent was removed"
+        in executor.client.room_send.await_args.kwargs["content"]["body"]
+    )
+    steward.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -630,8 +705,7 @@ async def test_slot_only_restart_keeps_one_time_trigger_and_approval_identity(
         owner.client.room_send.assert_awaited_once()
         sent = owner.client.room_send.await_args.kwargs
         assert sent["content"][SCHEDULED_TASK_ID_KEY] == _OLD
-        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
-        assert sent["tx_id"] == f"schedule_{_ROOM}_{_OLD}_{digest}"
+        assert sent["tx_id"] == _legacy_tx_id(workflow)
     assert fleet.room.task(_SLOT)["content"]["status"] == ("cancelled" if cancel else "completed")
 
 

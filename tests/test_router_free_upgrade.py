@@ -33,7 +33,7 @@ from mindroom.scheduling import runtime as scheduling_runtime
 from mindroom.scheduling.slots import migrated_slot_id
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
-from tests.scheduling_helpers import scheduling_bot
+from tests.scheduling_helpers import SharedScheduleRoom, scheduling_bot
 from tests.support.turn_mocks import make_visible_message
 from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_hook_execution import _emit_message_as, _stewarded_registry
@@ -43,7 +43,7 @@ from tests.test_legacy_approval_records import (  # noqa: F401 - recorded_journa
     _manager,
     recorded_journal,
 )
-from tests.test_scheduled_task_runtime import ROOM_ID, TASK_ID, _runtime, _SharedRoom, _workflow
+from tests.test_scheduled_task_runtime import ROOM_ID, TASK_ID, _runtime, _workflow
 from tests.test_turns_focused import (
     _ROOM_ID,
     _SENDER,
@@ -103,7 +103,7 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     """The schedule the router owned fires through the agent its message mentions."""
     runtime_paths = runtime_paths_for(config)
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, runtime_paths).items()}
-    room = _SharedRoom({ids["general"]: 100, ids["helper"]: 100})
+    room = SharedScheduleRoom({ids["general"]: 100, ids["helper"]: 100})
     workflow = _workflow().model_copy(update={"message": "@helper water the plants"})
     task = {"task_id": TASK_ID, "workflow": workflow.model_dump_json(), "status": "pending", "owner": ids["router"]}
     room._put("com.mindroom.scheduled.task", TASK_ID, task, ids["router"])
