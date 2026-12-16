@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
-__all__ = ["legacy_owner_is_current", "recover_source"]
+__all__ = ["is_joined", "legacy_owner_is_current", "recover_source"]
 
 logger = get_logger(__name__)
 _PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
@@ -75,7 +75,8 @@ async def recover_source(
         logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
 
 
-def _joined(room: nio.MatrixRoom, user_id: str) -> bool:
+def is_joined(room: nio.MatrixRoom, user_id: str) -> bool:
+    """Whether the bridge can treat this room member as joined, not invited."""
     return user_id in room.users and user_id not in room.invited_users
 
 
@@ -109,7 +110,7 @@ async def _retained_owner(
 ) -> AgentBot | None:
     """Prove the registered owner's retention; delegated admission also requires a live bot."""
     bot = runtime._current_bot(name, require_live=require_live)
-    if bot is None or not _joined(room, user_id) or bot.agent_name != name or bot.agent_user.user_id != user_id:
+    if bot is None or not is_joined(room, user_id) or bot.agent_name != name or bot.agent_user.user_id != user_id:
         return None
     client = bot.client
     if (
@@ -253,7 +254,7 @@ async def _write(
             user_id = writer.user_id
             if (
                 user_id in authors
-                and _joined(room, user_id)
+                and is_joined(room, user_id)
                 and room.power_levels.can_user_send_state(user_id, address[0])
             ):
                 await put_schedule_state(writer, room.room_id, address, content)

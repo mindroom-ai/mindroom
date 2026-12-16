@@ -528,6 +528,8 @@ def _parse_scheduled_task_record(
     room_id: str,
     task_id: str,
     content: dict[str, object],
+    *,
+    legacy_id: str | None = None,
 ) -> ScheduledTaskRecord | None:
     """Parse a Matrix state event content payload into a scheduled task record."""
     status = content.get("status")
@@ -547,7 +549,6 @@ def _parse_scheduled_task_record(
     created_at = _parse_datetime(content.get("created_at"))
     revision = content.get("revision")
     owner = content.get("owner")
-    legacy_id = content.get("legacy_id")
     return ScheduledTaskRecord(
         task_id=task_id,
         room_id=room_id,
@@ -556,7 +557,7 @@ def _parse_scheduled_task_record(
         workflow=workflow,
         revision=revision if isinstance(revision, str) else None,
         owner_id=owner if isinstance(owner, str) else None,
-        legacy_id=legacy_id if isinstance(legacy_id, str) else None,
+        legacy_id=legacy_id,
     )
 
 
@@ -607,7 +608,12 @@ def decode_slot_event(
         and migrated_slot_id(room_id, legacy_id) == task_id
     ):
         return None
-    record = _parse_scheduled_task_record(room_id, task_id, content)
+    record = _parse_scheduled_task_record(
+        room_id,
+        task_id,
+        content,
+        legacy_id=legacy_id if isinstance(legacy_id, str) else None,
+    )
     if record is None or not (record.owner_id or "").strip():
         return None
     if record.status == "pending":
@@ -651,7 +657,7 @@ def task_records(
                 sources.pop(record.legacy_id, None)
         else:
             record = _settled_legacy_record(room_id, event, runtime_account_ids) if include_non_pending else None
-        if record is not None:
+        if record is not None and (include_non_pending or record.status == "pending"):
             tasks.append(record)
 
     for sender, count in unmanaged.items():
@@ -664,7 +670,7 @@ def task_records(
     if unusable_legacy_ids is not None:
         unusable_legacy_ids.update(key for key, record in unresolved.items() if record is None)
     tasks.extend(record for record in unresolved.values() if record is not None)
-    return tasks if include_non_pending else [task for task in tasks if task.status == "pending"]
+    return tasks
 
 
 def _slot_may_affect_pending(content: object, sources: Collection[str]) -> bool:
@@ -853,9 +859,7 @@ def _legacy_task_content(event: dict[str, object]) -> dict[str, object]:
     assert isinstance(content, dict)
     owner = content.get("owner")
     owner = owner if isinstance(owner, str) and owner else event["sender"]
-    normalized = {"status": "pending", **content, "owner": owner}
-    normalized.pop("legacy_id", None)  # Only a verified migrated slot may override its execution identity.
-    return normalized
+    return {"status": "pending", **content, "owner": owner}
 
 
 def decode_legacy_pending(
@@ -938,8 +942,7 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
     response = await _room_state_for_tasks(client, room_id, (SCHEDULED_SLOT_EVENT_TYPE,))
     runtime_account_ids = persisted_bot_user_ids(paths)
     for event in response.events:
-        # A full-state fallback may contain legacy tasks and unrelated state.
-        if not isinstance(event, dict) or event.get("type") != SCHEDULED_SLOT_EVENT_TYPE:
+        if not isinstance(event, dict):
             continue
         candidate = decode_slot_event(room_id, event, runtime_account_ids)
         if candidate is None or not _reusable_slot(candidate, client.user_id):
@@ -972,9 +975,9 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
                 return
 
 
-def _reusable_slot(record: ScheduledTaskRecord | None, owner_id: str) -> bool:
+def _reusable_slot(record: ScheduledTaskRecord, owner_id: str) -> bool:
     """A valid settled slot, owned by this bot."""
-    return record is not None and record.owner_id == owner_id and record.status in SETTLED_SCHEDULE_STATUSES
+    return record.owner_id == owner_id and record.status in SETTLED_SCHEDULE_STATUSES
 
 
 async def get_scheduled_task(
@@ -1731,11 +1734,10 @@ async def _retire_unusable_source(
         current = await read_schedule_event(client, room_id, address)
         if (
             current is None
-            or any(current[key] != source[key] for key in ("sender", "content"))
-            or (
-                current.get("event_id") != event_id
-                or _trusted_legacy_key(room_id, current, persisted_bot_user_ids(runtime_paths), pending=True) != task_id
-            )
+            or current["sender"] != source["sender"]
+            or current["content"] != source["content"]
+            or current.get("event_id") != event_id
+            or _trusted_legacy_key(room_id, current, persisted_bot_user_ids(runtime_paths), pending=True) != task_id
         ):
             msg = f"Legacy source for task `{task_id}` changed during cancellation; it was not retired."
             raise ScheduledTaskStorageError(msg)
@@ -1845,10 +1847,10 @@ async def cancel_all_scheduled_tasks(
                 continue
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)
-        except (ScheduledTaskUpgradePendingError, ScheduledTaskInvalidLegacyError) as error:
-            invalid = isinstance(error, ScheduledTaskInvalidLegacyError)
-            invalid_upgrades += invalid
-            pending_upgrades += not invalid
+        except ScheduledTaskUpgradePendingError:
+            pending_upgrades += 1
+        except ScheduledTaskInvalidLegacyError:
+            invalid_upgrades += 1
         except Exception as error:
             logger.exception("scheduled_task_cancel_failed", task_id=task_id)
             failures.append(refused_for_power(error))

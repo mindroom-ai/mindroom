@@ -35,7 +35,7 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import legacy_owner_is_current, recover_source
+from mindroom.scheduling.legacy_upgrade import is_joined, legacy_owner_is_current, recover_source
 from mindroom.scheduling.ownership import room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
@@ -239,11 +239,10 @@ class ScheduledTaskRuntime:
         room = room_from_state(room_id, client.user_id, response.events)
         restored = 0
         for slot in task_records(room_id, response, self.runtime_paths):
-            admitted = await self.restore_owned_task(bot, client, room, slot)
-            restored += admitted
+            restored += await self.restore_owned_task(bot, client, room, slot)
         if restored:
             logger.info("restored_scheduled_tasks", agent=bot.agent_name, room_id=room_id, restored_task_count=restored)
-        if client.user_id in room.users and client.user_id not in room.invited_users:
+        if is_joined(room, client.user_id):
             authors = persisted_bot_user_ids(self.runtime_paths)
             for key, source in pending_legacy_events(room_id, response.events, authors).items():
                 candidates.create_task(recover_source(self, bot, client, room, key, source, authors, epoch=epoch))
