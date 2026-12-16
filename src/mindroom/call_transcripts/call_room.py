@@ -162,13 +162,12 @@ class CallRoom:
             if (
                 not personal
                 and poster_joined
-                and poster_power is False
                 and self.pending_posters is not None
                 and any(
                     state.joined(user) and state.may_post(user) is True for user in self.pending_posters(poster.user_id)
                 )
             ):
-                # A read-only fallback is not proof of lost eligibility while a writable predecessor is syncing.
+                # Do not start or resume external writes on a fallback while a known writable predecessor is syncing.
                 poster_power = None
         return ExternalRoom(
             joined=joined,

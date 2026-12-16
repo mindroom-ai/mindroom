@@ -817,6 +817,58 @@ async def test_transcript_send_checks_after_sidecar_upload() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["revoked", "unavailable", "unchanged", "native"])
+async def test_room_event_rechecks_external_consent_on_real_nio_retry(tmp_path: Path, mode: str) -> None:
+    """Every external PUT, including the retry below, needs current consent; native retries stay unchanged."""
+    attempts: list[tuple[str, int]] = []
+    state_reads = 0
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"versions": ["v1.11"]})
+
+    async def state(_request: web.Request) -> web.Response:
+        nonlocal state_reads
+        state_reads += 1
+        if attempts and mode == "unavailable":
+            return web.json_response({"errcode": "M_UNKNOWN", "error": "State unavailable"}, status=503)
+        membership = "leave" if attempts and mode in {"revoked", "native"} else "join"
+        return web.json_response([_create("11"), _power_levels(), _member(ROUTER), _member(ANN, membership)])
+
+    async def send(request: web.Request) -> web.Response:
+        attempts.append((request.match_info["tx_id"], state_reads))
+        if len(attempts) == 1:
+            return web.json_response(
+                {"errcode": "M_LIMIT_EXCEEDED", "error": "Rate limited", "retry_after_ms": 1},
+                status=429,
+            )
+        return web.json_response({"event_id": "$row"})
+
+    config = nio.AsyncClientConfig(max_limit_exceeded=1, max_timeouts=0)
+    async with authorization_state_client(versions, state, send=send, user_id=ROUTER, config=config) as client:
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, ROUTER)
+        room = CallRoom(lambda _: True, lambda _: client, lambda _: client, lambda *_: None)
+        store = CallTranscriptStore(tmp_path)
+        service = CallTranscriptService(store, room, FakeTranscriber(), FakeNotes(), clock=FakeClock())
+        try:
+            call = await service.join(ROOM, ANN, source_kind="native" if mode == "native" else "external")
+            await asyncio.gather(*service._settling.values())
+            recorded = store.call(call.id)
+            assert recorded is not None
+            if mode in {"revoked", "unavailable"}:
+                assert len(attempts) == 1
+                assert recorded.row_event_id is None
+                assert recorded.privacy_revoked is (mode == "revoked")
+                assert (recorded.retry_at is not None) is (mode == "unavailable")
+            else:
+                (tx, first_reads), (retry_tx, retry_reads) = attempts
+                assert retry_tx == tx
+                assert retry_reads == first_reads + (mode == "unchanged")
+                assert recorded.row_event_id == "$row"
+        finally:
+            await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_transcript_whose_sidecar_cannot_be_uploaded_is_not_posted() -> None:
     """Without its sidecar the transcript is not sent at all, never as a cut-short text that would replace it."""
     client = FakeRouterClient(

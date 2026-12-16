@@ -227,8 +227,9 @@ async def _send_prepared_room_message(
             ignore_unverified_devices=True,
             **({"tx_id": transaction_id} if transaction_id is not None else {}),
         )
-    except MatrixRoomSendAbortedError:
-        pass
+    except MatrixRoomSendAbortedError as aborted:
+        if aborted.__cause__ is not None:
+            raise aborted.__cause__ from None  # The caller owns its validation refusal.
     except Exception as error:
         _log_matrix_delivery_exception(
             client,
@@ -541,8 +542,6 @@ async def _send_resolved_message(
     )
     if isinstance(prepared, MatrixDeliveryFailure):
         return prepared
-    if validate_send is not None:
-        await validate_send()
     emit_timing_event(
         "Matrix send timing",
         phase="prepare_finish",
@@ -559,6 +558,7 @@ async def _send_resolved_message(
         transaction_id=transaction_id,
         write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
+        validate_send=validate_send,
     )
 
 
@@ -574,6 +574,7 @@ async def _deliver_prepared_message(
     write_allowed: Callable[[], bool] | None,
     transient_failure_recoverable: bool,
     wire_event_type: str | None = None,
+    validate_send: Callable[[], Awaitable[None]] | None = None,
 ) -> MatrixSendOutcome:
     content_sent = prepared.content
     cache_bypass = prepared.cache_bypass
@@ -584,10 +585,21 @@ async def _deliver_prepared_message(
         message_type=message_type,
         cache_bypass=cache_bypass,
     )
-    if (write_allowed is not None or wire_event_type is not None) and isinstance(client, MindRoomAsyncClient):
+    # Only actual managed clients run the PUT guard; validate inline after preparation for other clients.
+    if issubclass(type(client), MindRoomAsyncClient) and any(
+        guard is not None for guard in (write_allowed, wire_event_type, validate_send)
+    ):
         transaction_id = transaction_id or str(uuid4())
-        scope = client.scoped_room_send(room_id, transaction_id, write_allowed, wire_event_type=wire_event_type)
+        scope = cast("MindRoomAsyncClient", client).scoped_room_send(
+            room_id,
+            transaction_id,
+            write_allowed,
+            wire_event_type=wire_event_type,
+            validate_send=validate_send,
+        )
     else:
+        if validate_send is not None:
+            await validate_send()
         scope = nullcontext()
     with scope:
         response = await _send_prepared_room_message(
