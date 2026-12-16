@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type MouseEvent, useState } from "react";
 import {
   act,
   cleanup,
@@ -684,116 +684,147 @@ const groupedState = (granted = false) =>
 const groupReview = () =>
   json({ providers: { notes: "user_agent", files: "user_agent" } });
 
-it.each([
-  ["grouped", "Check Example docs sign-in options for Reader agent"],
-  ["individual", "Connect Files for Reader agent"],
-  ["Agent Keys", "Connect GitHub for Agent Keys for GitHub"],
-])("returns keyboard focus after cancelling %s sign-in", async (flow, name) => {
-  const user = userEvent.setup();
-  const external = vi.fn();
-  const keys = flow === "Agent Keys";
-  const writes: string[] = [];
-  const props = workspaceProps((path, init) => {
-    if (init.method !== "GET")
-      writes.push(path.slice(path.lastIndexOf("/") + 1));
-    if (path === api)
-      return json({
-        agents: [
-          flow === "individual"
-            ? {
-                ...groupedAgent,
-                services: [
-                  groupedServices[0],
-                  {
-                    ...groupedServices[1],
-                    account_scope: "shared",
-                    is_shared: true,
-                  },
-                ],
-              }
-            : groupedAgent,
-        ],
-      });
-    if (path === `${api}/egress`)
-      return json({
-        agents: [
-          keyAgent([
-            credentialService({
-              oauth: oauthStatus({ reuse_enabled: false, reuse_access: null }),
-            }),
-          ]),
-        ],
-      });
-    if (path.endsWith("/state")) return groupedState();
-    if (path.endsWith("/status"))
-      return json({
-        connected: false,
-        can_connect: true,
-        reset_required: false,
-      });
-    if (path.endsWith("/prepare")) return groupReview();
-    if (path.endsWith("/oauth-reuse"))
-      return new Response(null, { status: 204 });
-    if (path.endsWith("/connect"))
-      return json({
-        provider: keys ? "github" : flow === "individual" ? "files" : "notes",
-        auth_url: "https://auth.example.test/consent",
-        completion_origin: "https://gateway.example.test",
-        flow_id: "sample-flow",
-        completion_secret: "sample-proof",
-      });
-    return baseResponse(path);
-  });
-  render(
-    <ConnectionsWorkspace
-      {...props}
-      view={keys ? "keys" : "agents"}
-      identity={{ ...identity, egress_enabled: keys }}
-      onExternalLink={external}
-    />,
-  );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Expand Reader agent" }),
-  );
-  const opener = await screen.findByRole("button", { name });
-  const press = async (button: HTMLElement) => {
-    button.focus();
-    await user.keyboard("{Enter}");
-  };
-  await press(opener);
-  const review = within(await screen.findByRole("dialog"));
-  expect(writes).toEqual(flow === "grouped" ? ["prepare"] : []);
-  await press(review.getByRole("button", { name: "Continue" }));
-  const consent = within(
-    await screen.findByRole("dialog", { name: "Connect an account" }),
-  );
-  expect(
-    await consent.findByRole("link", { name: "Continue in browser" }),
-  ).toBeVisible();
-  await press(consent.getByRole("button", { name: "Cancel" }));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  expect(external).not.toHaveBeenCalled();
-  expect(writes).toEqual([
-    ...(flow === "grouped" ? ["prepare"] : keys ? ["oauth-reuse"] : []),
-    "connect",
-  ]);
-  await waitFor(
-    () =>
+it.each(
+  [
+    ["grouped", "Check Example docs sign-in options for Reader agent"],
+    ["individual", "Connect Files for Reader agent"],
+    ["Agent Keys", "Connect GitHub for Agent Keys for GitHub"],
+  ].flatMap(([flow, name]) =>
+    ["modal", "banner"].map((surface) => [flow, surface, name]),
+  ),
+)(
+  "returns keyboard focus after cancelling %s sign-in from the %s",
+  async (flow, surface, name) => {
+    const user = userEvent.setup();
+    const external = vi.fn((event: MouseEvent<HTMLAnchorElement>) =>
+      event.preventDefault(),
+    );
+    const keys = flow === "Agent Keys";
+    const writes: string[] = [];
+    const props = workspaceProps((path, init) => {
+      if (init.method !== "GET")
+        writes.push(path.slice(path.lastIndexOf("/") + 1));
+      if (path === api)
+        return json({
+          agents: [
+            flow === "individual"
+              ? {
+                  ...groupedAgent,
+                  services: [
+                    groupedServices[0],
+                    {
+                      ...groupedServices[1],
+                      account_scope: "shared",
+                      is_shared: true,
+                    },
+                  ],
+                }
+              : groupedAgent,
+          ],
+        });
+      if (path === `${api}/egress`)
+        return json({
+          agents: [
+            keyAgent([
+              credentialService({
+                oauth: oauthStatus({
+                  reuse_enabled: false,
+                  reuse_access: null,
+                }),
+              }),
+            ]),
+          ],
+        });
+      if (path.endsWith("/state")) return groupedState();
+      if (path.endsWith("/status"))
+        return json({
+          connected: false,
+          can_connect: true,
+          reset_required: false,
+        });
+      if (path.endsWith("/prepare")) return groupReview();
+      if (path.endsWith("/oauth-reuse"))
+        return new Response(null, { status: 204 });
+      if (path.endsWith("/connect"))
+        return json({
+          provider: keys ? "github" : flow === "individual" ? "files" : "notes",
+          auth_url: "https://auth.example.test/consent",
+          completion_origin: "https://gateway.example.test",
+          flow_id: "sample-flow",
+          completion_secret: "sample-proof",
+        });
+      return baseResponse(path);
+    });
+    render(
+      <ConnectionsWorkspace
+        {...props}
+        view={keys ? "keys" : "agents"}
+        identity={{ ...identity, egress_enabled: keys }}
+        onExternalLink={external}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Expand Reader agent" }),
+    );
+    const opener = await screen.findByRole("button", { name });
+    const press = async (button: HTMLElement) => {
+      button.focus();
+      await user.keyboard("{Enter}");
+    };
+    await press(opener);
+    const review = within(await screen.findByRole("dialog"));
+    expect(writes).toEqual(flow === "grouped" ? ["prepare"] : []);
+    await press(review.getByRole("button", { name: "Continue" }));
+    const consent = within(
+      await screen.findByRole("dialog", { name: "Connect an account" }),
+    );
+    const link = await consent.findByRole("link", {
+      name: "Continue in browser",
+    });
+    expect(link).toBeVisible();
+    if (surface === "banner") {
+      await press(link);
+      await press(consent.getByRole("button", { name: "Hide for now" }));
+      const resume = screen.getByRole("button", { name: "Resume sign-in" });
+      await waitFor(() => expect(resume).toHaveFocus());
+      expect(opener).toHaveAttribute("aria-disabled", "true");
+      await press(opener);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      resume.focus();
+      await user.tab();
       expect(
-        document.activeElement?.getAttribute("aria-label"),
-        "focus owner after cancelling sign-in",
-      ).toBe(name),
-    {
-      onTimeout: (error) => error,
-    },
-  );
-  if (flow === "grouped") {
-    await user.tab();
-    expect(
-      screen.getByRole("button", { name: "Connect Notes for Reader agent" }),
-    ).toHaveFocus();
-  }
-});
+        screen.getByRole("button", { name: "Cancel sign-in" }),
+      ).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(resume).not.toBeInTheDocument();
+      expect(external).toHaveBeenCalledOnce();
+    } else {
+      await press(consent.getByRole("button", { name: "Cancel" }));
+      expect(external).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(writes).toEqual([
+      ...(flow === "grouped" ? ["prepare"] : keys ? ["oauth-reuse"] : []),
+      "connect",
+    ]);
+    await waitFor(
+      () =>
+        expect(
+          document.activeElement?.getAttribute("aria-label"),
+          "focus owner after cancelling sign-in",
+        ).toBe(name),
+      {
+        onTimeout: (error) => error,
+      },
+    );
+    if (flow === "grouped") {
+      await user.tab();
+      expect(
+        screen.getByRole("button", { name: "Connect Notes for Reader agent" }),
+      ).toHaveFocus();
+    }
+  },
+);
 
 async function reviewGroup() {
   fireEvent.click(
@@ -1105,6 +1136,7 @@ it("completes the original grouped consent after resizing the default Agents pan
 it.each(["waiting", "submitting"] as const)(
   "collapses an Agent Keys row while its sign-in is %s",
   async (phase) => {
+    const user = userEvent.setup();
     const flowId = "example_keys_1234";
     const { receiver, close } = mockReturnChannel();
     let finishExchange!: (value: Response) => void;
@@ -1170,8 +1202,13 @@ it.each(["waiting", "submitting"] as const)(
           }),
         ),
       );
-    if (phase === "submitting") await receive();
-    fireEvent.click(owner);
+    if (phase === "submitting") {
+      await receive();
+      expect(
+        screen.queryByRole("button", { name: "Cancel sign-in" }),
+      ).not.toBeInTheDocument();
+    }
+    await user.click(owner);
     if (phase === "waiting") {
       await receive();
       expect(complete).not.toHaveBeenCalled();
@@ -1190,6 +1227,7 @@ it.each(["waiting", "submitting"] as const)(
       );
     }
     expect(close).toHaveBeenCalledOnce();
+    expect(owner).toHaveFocus();
     expect(resume()).not.toBeInTheDocument();
     expect(
       screen.queryByText(/Browser sign-in in progress/),

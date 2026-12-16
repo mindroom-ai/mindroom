@@ -208,7 +208,8 @@ function ConsentGroupRow({
   };
 
   const label = `Check ${group.display_name} sign-in options`;
-  const checkingOrReviewing = pending === "checking" || review !== null;
+  const popupPending = pending === "connecting" && authFlow === "popup";
+  const held = pending !== null || review !== null;
   const action =
     pending === "checking"
       ? "Checking…"
@@ -225,9 +226,9 @@ function ConsentGroupRow({
           variant="secondary"
           className="h-auto min-h-11 max-w-full gap-2 rounded-lg border border-primary/15 bg-primary/12 text-start wrap-anywhere whitespace-normal text-foreground hover:bg-primary/20 aria-disabled:opacity-50 @md:pointer-fine:min-h-9"
           aria-label={`${label} for ${agentLabel}`}
-          disabled={pending === "connecting" || stale}
-          aria-disabled={checkingOrReviewing}
-          onClick={() => !checkingOrReviewing && prepare()}
+          disabled={popupPending || stale}
+          aria-disabled={held && !popupPending}
+          onClick={() => !held && prepare()}
         >
           <GroupLogo groupKey={group.key} />
           {showAgentLabel ? (
@@ -238,8 +239,7 @@ function ConsentGroupRow({
             action
           )}
         </Button>
-        {(pending === "checking" ||
-          (pending === "connecting" && authFlow === "popup")) && (
+        {(pending === "checking" || popupPending) && (
           <Button
             size="sm"
             variant="ghost"

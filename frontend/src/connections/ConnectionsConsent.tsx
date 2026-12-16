@@ -49,6 +49,14 @@ const COMPLETE_FAILED =
 const isTextList = (values: unknown) =>
   Array.isArray(values) && values.every((value) => typeof value === "string");
 
+// Return lost consent focus to Resume or the original row, never over another control.
+// Return-code rows stay focusable, but not actionable, while their async work settles.
+function restoreFocus(owner?: HTMLButtonElement | null, from?: HTMLElement) {
+  if (!owner?.isConnected || owner.disabled) return;
+  const { activeElement, body } = owner.ownerDocument;
+  if (activeElement === body || activeElement === from) owner.focus();
+}
+
 /** A deliberate browser handoff for Chat; standalone keeps the existing popup. */
 export function useConnectionsConsent(
   request: typeof requestConnection,
@@ -293,7 +301,14 @@ export function useConnectionsConsent(
                   : "Resume sign-in"}
             </Button>
             {!submitting && !terminal && (
-              <Button type="button" variant="ghost" onClick={close}>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={(event) => {
+                  restoreFocus(details?.focusOwner, event.currentTarget);
+                  close();
+                }}
+              >
                 Cancel sign-in
               </Button>
             )}
@@ -303,16 +318,10 @@ export function useConnectionsConsent(
       <DialogContent
         className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto"
         onCloseAutoFocus={(event) => {
-          // In a handoff the captured opener can be part of the outgoing review, not the row.
           const owner = resume.current ?? details?.focusOwner;
           if (!owner) return;
           event.preventDefault();
-          if (
-            owner.isConnected &&
-            !owner.disabled &&
-            owner.ownerDocument.activeElement === owner.ownerDocument.body
-          )
-            owner.focus();
+          restoreFocus(owner);
         }}
       >
         <DialogHeader>

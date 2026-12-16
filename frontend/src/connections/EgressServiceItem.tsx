@@ -370,6 +370,7 @@ export function EgressServiceItem({
   };
 
   const name = service.display_name;
+  const returning = authFlow === "return-code" && busy === "connect";
   // Connecting reads the saved connection first, so an unreadable one needs a reset before.
   const canConnect =
     oauth !== null &&
@@ -614,15 +615,17 @@ export function EgressServiceItem({
                 ref={focusOwner}
                 size="sm"
                 variant="outline"
-                disabled={busy !== null}
+                className="aria-disabled:opacity-50"
+                disabled={busy !== null && !returning}
+                aria-disabled={returning}
                 aria-label={`Connect ${oauth.display_name} for Agent Keys for ${name}`}
-                onClick={() =>
-                  !reuseEnabled
-                    ? askReuse("read")
-                    : asksAboutSharedAccount || scope === "user"
-                      ? setConfirm("shared")
-                      : connect()
-                }
+                onClick={() => {
+                  if (busy !== null) return;
+                  if (!reuseEnabled) askReuse("read");
+                  else if (asksAboutSharedAccount || scope === "user")
+                    setConfirm("shared");
+                  else connect();
+                }}
               >
                 {busy === "connect" ? "Connecting…" : "Connect"}
               </Button>

@@ -112,6 +112,7 @@ export function ConnectionServiceRows({
   const consentAudience = accountSignInAudience(audience, scope === "user");
   const staleStatus = accountScopeChanged(service, status);
   const needsReview = scope ? scope !== "user_agent" : service.is_shared;
+  const returning = authFlow === "return-code" && busy === "connect";
   const blocked = staleStatus || error instanceof PreconditionFailedError;
 
   const loadStatus = useCallback(async () => {
@@ -391,11 +392,15 @@ export function ConnectionServiceRows({
                     ref={focusOwner}
                     size="sm"
                     variant="secondary"
-                    className={`${actionStyle} bg-primary/12 text-foreground hover:bg-primary/20`}
-                    disabled={busy !== null || !status.can_connect}
+                    className={`${actionStyle} bg-primary/12 text-foreground hover:bg-primary/20 aria-disabled:opacity-50`}
+                    disabled={
+                      (busy !== null && !returning) || !status.can_connect
+                    }
+                    aria-disabled={returning}
                     aria-label={actionName(connectLabel)}
                     onClick={() =>
-                      needsReview ? setSharedOpen(true) : connect()
+                      busy === null &&
+                      (needsReview ? setSharedOpen(true) : connect())
                     }
                   >
                     {busy === "connect" ? "Connecting…" : connectLabel}
