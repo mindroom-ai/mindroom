@@ -1170,7 +1170,7 @@ class DeliveryGateway:
             content.pop("m.relates_to", None)
             if handle.reply.thread_id is not None:
                 content["m.relates_to"] = {"rel_type": "m.reference", "event_id": handle.reply.thread_id}
-        elif schedule is not None and not write.placeholder_only:
+        elif schedule and not write.placeholder_only:
             content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
         return content
 
@@ -2788,6 +2788,10 @@ class DeliveryGateway:
     def _quiet_progress_content(self, handle: SpanHandle) -> dict[str, Any]:
         schedule = handle.silent_schedule
         assert schedule is not None
+        if not schedule:
+            # Follow-ups only need an identity for the quiet-reference wire format.
+            source_id = handle.span.sources.logical_source_event_ids[0]
+            schedule = {"task_id": source_id, "trigger_event_id": source_id}
         metadata: dict[str, Any] = {
             "version": 1,
             "outcome": "running",

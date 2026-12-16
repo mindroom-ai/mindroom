@@ -568,14 +568,16 @@ class LockedTurns:
         A process shutdown raises, and so does a cancellation of this task, after which the caller still settles the
         turn as cancelled.
         """
+        public_event_id = existing_event_id(request)
         try:
             # The attempt runs against the event the turn already adopted.
             attempt = await self._run_cancellable_response(
                 target=target,
                 response_function=response_function,
-                existing_event_id=existing_event_id(request),
+                existing_event_id=public_event_id,
                 user_id=request.progress_requester_id,
-                show_stop_button=request.progress_allowed,
+                # Silent continuations attach Stop to their quiet reference, not the public event they adopted.
+                show_stop_button=request.progress_allowed and not (request.quiet and public_event_id is not None),
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:

@@ -1014,15 +1014,14 @@ class ApprovalContinuationRunner:
         if quiet:
             handle = current_span()
             assert handle is not None
-            source_id = request.response_envelope.source_event_id
-            handle.silent_schedule = request.silent_schedule or {"task_id": source_id, "trigger_event_id": source_id}
+            handle.silent_schedule = request.silent_schedule or {}
             progress_event_id = await self.deps.delivery_gateway.send_reply_placeholder(
                 handle,
                 target,
                 handle.base.placeholder,
                 notice=True,
             )
-            self.locked.start_stop_button(request, progress_event_id or claimed.response_event_id)
+            self.locked.start_stop_button(request, progress_event_id)
         # A quiet resume keeps the public pause intact, even while its live reference shows updates.
         progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(

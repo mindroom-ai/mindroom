@@ -837,7 +837,7 @@ class ResponseRunner:
                     span,
                     error_text=error_text,
                     error_info=error_info,
-                    silent_schedule=handle.silent_schedule,
+                    silent_schedule=handle.silent_schedule or None,
                     now_ns=now_ns,
                 ),
             )
@@ -885,8 +885,7 @@ class ResponseRunner:
             return Owned()
         slot.handle = handle
         if request.response_envelope.origin.silent and request.progress_allowed:
-            source_id = request.response_envelope.source_event_id
-            handle.silent_schedule = request.silent_schedule or {"task_id": source_id, "trigger_event_id": source_id}
+            handle.silent_schedule = request.silent_schedule or {}
             if handle.reply.event_id is None and handle.span.kind is rl.SpanKind.REPLAY:
                 # Work from a retired quiet reference was never part of a public answer.
                 handle.base = replace(handle.base, segments=(), ai_run=None)

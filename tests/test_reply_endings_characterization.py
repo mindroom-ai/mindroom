@@ -112,8 +112,9 @@ from mindroom.reply_presentation import (
     decode_presentation,
     render_body,
 )
-from mindroom.reply_scope import ReplyRuntime
+from mindroom.reply_scope import ReplyRuntime, SpanHandle, current_span
 from mindroom.reply_turn.locked_turn import LockedTurns
+from mindroom.response_attempt import ResponseAttemptRunner
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import (
@@ -185,6 +186,7 @@ if TYPE_CHECKING:
     from mindroom.live_frames.frames import LiveDocs
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_attempt import ResponseAttemptRequest
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.turns.facts import IngressFacts
@@ -1348,6 +1350,12 @@ def _auditable_schedule(request: ResponseRequest, *, visible: bool = False) -> R
         response_envelope=replace(request.response_envelope, origin=origin),
         silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}),
     )
+
+
+def _silent_job_follow_up(request: ResponseRequest) -> ResponseRequest:
+    envelope = request.response_envelope
+    origin = replace(envelope.origin, intent=TurnIntent.JOB_FOLLOW_UP, silent=True)
+    return replace(request, response_envelope=replace(envelope, origin=origin))
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -2783,13 +2791,17 @@ async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visibl
     assert not turn.homeserver.writes
 
 
-async def test_silent_schedule_dispatch_error_keeps_attribution_when_the_owed_note_is_recovered(
+@pytest.mark.parametrize("schedule", [True, False], ids=["schedule", "job-follow-up"])
+async def test_a_silent_dispatch_error_keeps_only_real_attribution_when_the_owed_note_is_recovered(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    schedule: bool,
 ) -> None:
     """A source can settle before its error is written; the owed note keeps the schedule attribution."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": []})
-    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    request = _plain_request(MessageTarget.resolve(_ROOM, None, None))
+    request = _auditable_schedule(request) if schedule else _silent_job_follow_up(request)
     with (
         patch.object(LockedTurns, "refresh_model_history", side_effect=RuntimeError("History unavailable")),
         patch.object(DeliveryGateway, "settle_reply_debt", return_value=False),
@@ -2801,7 +2813,10 @@ async def test_silent_schedule_dispatch_error_keeps_attribution_when_the_owed_no
 
     assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
     [content] = turn.homeserver.writes
-    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
+    if schedule:
+        assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
+    else:
+        assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in content
     assert "History unavailable" in _body(content)
     assert "m.relates_to" not in content
     assert not turn.homeserver.audits
@@ -2831,6 +2846,35 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
 ) -> None:
     """The approved tool remains inspectable without intermediate writes on the public pause."""
     running = asyncio.Event()
+    watched_waiting_message = asyncio.Event()
+    send_placeholder = DeliveryGateway.send_reply_placeholder
+    reply_event_while_running = ResponseAttemptRunner._reply_event_while_running
+
+    async def observe_waiting_message(
+        runner: ResponseAttemptRunner,
+        request: ResponseAttemptRequest,
+        task: asyncio.Task[Any],
+    ) -> str | None:
+        event_id = await reply_event_while_running(runner, request, task)
+        if (handle := current_span()) is not None and handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
+            watched_waiting_message.set()
+        return event_id
+
+    async def send_placeholder_after_watcher(
+        gateway: DeliveryGateway,
+        handle: SpanHandle,
+        target: MessageTarget,
+        text: str,
+        *,
+        notice: bool,
+    ) -> str | None:
+        # Model a slow quiet create, so the watcher has a chance to act on the already acknowledged public pause.
+        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
+            await watched_waiting_message.wait()
+        return await send_placeholder(gateway, handle, target, text, notice=notice)
+
+    monkeypatch.setattr(ResponseAttemptRunner, "_reply_event_while_running", observe_waiting_message)
+    monkeypatch.setattr(DeliveryGateway, "send_reply_placeholder", send_placeholder_after_watcher)
 
     async def echo(_self: _EchoTools, text: str) -> str:
         """Hold the approved call until Stop cancels it."""
@@ -2867,6 +2911,12 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         if not response.done():
             response.cancel()
             await asyncio.gather(response, return_exceptions=True)
+    stop_targets = {
+        call.kwargs["content"]["m.relates_to"]["event_id"]
+        for call in turn.bot.client.room_send.await_args_list
+        if call.kwargs.get("message_type") == "m.reaction" and call.kwargs["content"]["m.relates_to"]["key"] == "🛑"
+    }
+    assert stop_targets == {"$live0", live}
     assert turn.hooks.tools_shown == [False]
     ended = await turn.reply()
     assert ended.state is rl.ReplyState.CANCELLED
@@ -2875,6 +2925,33 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
     assert len(turn.homeserver.writes) == 2
     assert turn.homeserver.writes[1]["m.relates_to"]["event_id"] == reply.event_id
     assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_a_silent_job_follow_up_public_approval_pause_has_no_schedule_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Running references keep their wire identity without attributing the approval to a schedule."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "approve", text="sample")), answer("A finding.")]},
+    )
+    await _respond_auto_approved(turn, _silent_job_follow_up(_plain_request(_target())))
+
+    [pause, final] = turn.homeserver.writes
+    assert pause[STREAM_STATUS_KEY] == "pending"
+    assert "A finding." in _body(final)
+    assert all(SILENT_SCHEDULE_RUN_CONTENT_KEY not in visible_content_from_content(write) for write in (pause, final))
+    assert len(turn.homeserver.live_writes) == 2  # Start and resume each have a quiet reference.
+    assert all(
+        write[SILENT_SCHEDULE_RUN_CONTENT_KEY]["trigger_event_id"] == _SOURCE
+        for write in turn.homeserver.live_writes.values()
+    )
+    assert not turn.homeserver.audit_attempts
 
 
 @pytest.mark.usefixtures("echo_tool")

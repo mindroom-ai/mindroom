@@ -127,6 +127,7 @@ class SpanHandle:
     # Live provisional, status-less io.mindroom.ai_run progress for this span's writes.
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
+    # None has no quiet progress; an empty mapping has quiet progress but no schedule attribution.
     silent_schedule: dict[str, str] | None = None
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
     replayed_approval: bool = False
