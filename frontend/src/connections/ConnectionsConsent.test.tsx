@@ -60,7 +60,7 @@ function setup({
               agentName: "Research assistant",
               serviceName: "Calendar",
               audience:
-                "Only you can use this account, across agents that use this personal connection.",
+                "This is your personal connection across agents that use it.",
             }).then(accepted, rejected);
           }}
         >
@@ -189,7 +189,7 @@ it("hides on Escape and resumes the same sign-in without abandoning the code or 
   await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
   expect(code()).toHaveValue("example-receipt");
   expect(screen.getByRole("dialog")).toHaveTextContent(
-    "across agents that use this personal connection",
+    "This is your personal connection across agents that use it.",
   );
   submit();
   await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));

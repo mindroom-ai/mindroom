@@ -556,7 +556,9 @@ it("reviews the real audience of each service in a group and sends exactly those
     await screen.findByRole("button", { name: /Connect all Office services/ }),
   );
   const dialog = screen.getByRole("dialog");
-  expect(dialog).toHaveTextContent(/Notes: Only you.*across agents/);
+  expect(dialog).toHaveTextContent(
+    /Notes: This is your personal connection across agents that use it/,
+  );
   expect(dialog).toHaveTextContent(
     /Files: Anyone using an agent without a scope/,
   );

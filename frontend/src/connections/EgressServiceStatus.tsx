@@ -2,6 +2,7 @@ import {
   accountAudience,
   personalAccountRefusal,
   personalSandboxRefusal,
+  SHARED_WORKER_WARNING,
 } from "./accountCopy";
 import {
   refusedReadOnly,
@@ -93,8 +94,7 @@ export function ServiceStatus({
       )}
       {oauth?.shared_worker_opt_in && (
         <span className="text-xs text-amber-600 dark:text-amber-400">
-          Everyone using this agent can act with the connected account until its
-          access expires
+          {SHARED_WORKER_WARNING}
         </span>
       )}
     </>

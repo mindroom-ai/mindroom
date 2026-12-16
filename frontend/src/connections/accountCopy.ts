@@ -11,6 +11,9 @@ export function formatList(items: readonly string[]): string {
 export const REOPEN_CONNECTIONS =
   "Account access changed. Reopen Connections and review who can use this account.";
 
+export const SHARED_WORKER_WARNING =
+  "Everyone using this agent can act with the connected account until its access expires";
+
 /** Who can use the resolved account, not who manages the selected agent. */
 export function accountAudience(
   scope: EgressScope | null | undefined,
@@ -22,7 +25,7 @@ export function accountAudience(
     case "unscoped":
       return "Anyone using an agent without a scope can use this account where this connection is available.";
     case "user":
-      return "Only you can use this account, across agents that use this personal connection.";
+      return "This is your personal connection across agents that use it.";
     case "user_agent":
       return `Only you can use this account, and only on ${agent}.`;
   }
@@ -83,6 +86,7 @@ export function accountReuseDescription({
   readOnly,
   oneAgent,
   audience,
+  warning,
 }: {
   provider: string;
   account: string;
@@ -92,17 +96,18 @@ export function accountReuseDescription({
   readOnly: boolean;
   oneAgent: boolean;
   audience?: string;
+  warning?: string;
 }): string {
   const access = readOnly ? "read-only access" : "its full access";
   const actsAs = `Commands this agent runs (shell, python) will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
-  if (audience) return `${actsAs} ${audience}`;
-  if (oneAgent) return actsAs;
-  const who = !sharedAgent
-    ? `This covers each of your agents whose ${service} service uses this account.`
-    : unscoped
-      ? "Every agent without a scope gets this."
-      : `Everyone using ${sharedAgent} gets this.`;
-  return `${actsAs} ${who}`;
+  const who = oneAgent
+    ? undefined
+    : !sharedAgent
+      ? `This covers each of your agents whose ${service} service uses this account.`
+      : unscoped
+        ? "Every agent without a scope gets this."
+        : `Everyone using ${sharedAgent} gets this.`;
+  return [actsAs, audience ?? who, warning].filter(Boolean).join(" ");
 }
 
 /**

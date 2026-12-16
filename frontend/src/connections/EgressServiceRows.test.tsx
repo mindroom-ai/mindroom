@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -18,7 +19,11 @@ import {
   ruleSummaries,
   wholeText,
 } from "@/test/egressServiceTestKit";
+import { useConnectionsConsent } from "./ConnectionsConsent";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { EgressServiceRowGroup } from "./EgressServiceRowGroup";
 import { githubRepositoryRules } from "./githubRepositoryRules";
+import { requestSameOrigin } from "./request";
 import type { RowAgent, ServiceEditing } from "./egressRowText";
 import { EgressServiceRows as Rows } from "./EgressServiceRows";
 import { EgressServiceTable } from "./EgressServiceTable";
@@ -99,6 +104,11 @@ const authorization = {
   auth_url: "https://github.com/login/oauth/authorize?state=abc",
   completion_origin: "https://portal.example.com",
 };
+
+const personalAccountCopy =
+  "This is your personal connection across agents that use it.";
+const sharedWorkerWarning =
+  "Everyone using this agent can act with the connected account until its access expires";
 
 const noContent = () => new Response(null, { status: 204 });
 const json = (value: unknown, status = 200) =>
@@ -1485,9 +1495,7 @@ describe("connected accounts", () => {
     });
     fireEvent.click(await rowAction("Disconnect for GitHub", row("GitHub")));
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent(
-      "across agents that use this personal connection",
-    );
+    expect(dialog).toHaveTextContent(personalAccountCopy);
     expect(dialog).toHaveTextContent("Reports");
     expect(dialog).not.toHaveTextContent(
       /Other account|Not reusing|Explicit key/,
@@ -1532,10 +1540,13 @@ describe("connected accounts", () => {
     expect(dialog).not.toHaveTextContent(/tools lose|Stop using/i);
   });
 
-  it("fences allowing reuse and starting sign-in for a personal account on a shared agent", async () => {
+  it("fences reuse and sign-in for an opted-in personal account on a shared agent", async () => {
     fakePopup();
     const services = [
-      withAccount({ reuse_enabled: false }, { account_scope: "user" }),
+      withAccount(
+        { reuse_enabled: false, shared_worker_opt_in: true },
+        { account_scope: "user" },
+      ),
     ];
     renderRows(services, {
       agent: {
@@ -1554,7 +1565,8 @@ describe("connected accounts", () => {
       }),
     );
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("Only you can use this account");
+    expect(dialog).toHaveTextContent(sharedWorkerWarning);
+    expect(dialog).toHaveTextContent(personalAccountCopy);
     expect(dialog).not.toHaveTextContent("Everyone using Team assistant");
     await pressInDialog("Continue");
     await waitFor(() =>
@@ -1582,6 +1594,80 @@ describe("connected accounts", () => {
       ],
       ["connect", "POST", { expected_account }],
     ]);
+  });
+
+  it("keeps the shared-worker warning in fresh and resumed browser consent for an opted-in personal account", async () => {
+    const user = userEvent.setup();
+    const services = [
+      withAccount({ shared_worker_opt_in: true }, { account_scope: "user" }),
+    ];
+    vi.mocked(fetch).mockResolvedValueOnce(
+      json({
+        ...authorization,
+        auth_url: "https://auth.example.test/sign-in",
+        flow_id: "example-flow",
+        completion_secret: "example-proof",
+      }),
+    );
+    function EmbeddedRows() {
+      const { connect, dialog } = useConnectionsConsent(
+        requestSameOrigin,
+        (event) => event.preventDefault(),
+      );
+      return (
+        <ConnectionsHostContext
+          value={{
+            request: requestSameOrigin,
+            connect,
+            embedded: {
+              navigate: vi.fn(),
+              loadAvatar: async () => null,
+              keysEnabled: true,
+            },
+          }}
+        >
+          <EgressServiceTable label="Services">
+            <EgressServiceRowGroup
+              agentName="team"
+              agent={{
+                displayName: "Team assistant",
+                shared: true,
+                scope: "shared",
+                services,
+              }}
+              services={services}
+              onChanged={vi.fn()}
+              serviceEditing={editing()}
+            />
+          </EgressServiceTable>
+          {dialog}
+        </ConnectionsHostContext>
+      );
+    }
+    render(<EmbeddedRows />);
+    await user.click(
+      screen.getByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    );
+    const review = screen.getByRole("dialog", {
+      name: "Review who can use this account",
+    });
+    expect.soft(review).toHaveTextContent(sharedWorkerWarning);
+    fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
+    const link = await screen.findByRole("link", {
+      name: "Continue in browser",
+    });
+    expect
+      .soft(screen.getByRole("dialog"))
+      .toHaveTextContent(sharedWorkerWarning);
+    await user.click(link);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(sharedWorkerWarning);
+    expect(dialog).toHaveTextContent(personalAccountCopy);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("says Agent Keys cannot use a shared service account and offers no connect action", () => {
@@ -1897,18 +1983,27 @@ describe("rows with an agent's wording", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 
-    it("does not call that account shared with everyone either", () => {
+    it("distinguishes an opted-in personal account from a shared account in status", () => {
       const optedIn = withAccount(
         {
           connected: true,
           account_label: "octocat",
           shared_worker_opt_in: true,
         },
-        { is_shared: true, configured: true, active_source: "oauth" },
+        {
+          is_shared: true,
+          configured: true,
+          active_source: "oauth",
+          account_scope: "user",
+        },
       );
       renderRows([optedIn], { agent: agent({ services: [optedIn] }) });
-      expect(within(row("GitHub")).getByText("octocat")).toBeVisible();
-      expect(screen.queryByText(/shared with everyone/i)).toBeNull();
+      const status = within(row("GitHub"));
+      expect(status.getByText("octocat")).toBeVisible();
+      expect(status.queryByText(/Only you can use this account/i)).toBeNull();
+      expect(status.getByText(personalAccountCopy)).toBeVisible();
+      expect(status.getAllByText(sharedWorkerWarning)).toHaveLength(1);
+      expect(status.queryByText(/shared with everyone/i)).toBeNull();
     });
 
     it("does not ask on a personal agent", async () => {

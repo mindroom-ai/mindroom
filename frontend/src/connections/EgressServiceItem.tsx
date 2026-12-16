@@ -10,7 +10,11 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { accountAudience, accountReuseDescription } from "./accountCopy";
+import {
+  accountAudience,
+  accountReuseDescription,
+  SHARED_WORKER_WARNING,
+} from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   canEdit,
@@ -158,7 +162,7 @@ export function EgressServiceItem({
   >(null);
   const operation = useRef<AbortController | null>(null);
   const keyLabel = `${service.display_name} API key`;
-  const oauth = service.oauth;
+  const { oauth, account_scope: scope } = service;
   // A service with its own account or a GitHub App uses only that, so it takes no key.
   const canManageKey =
     service.can_manage &&
@@ -207,8 +211,12 @@ export function EgressServiceItem({
       limit.rules.map((rule) => rule.host),
       agent.services,
     );
-  const scope = service.account_scope;
   const audience = accountAudience(scope, agent.displayName);
+  const warning = oauth?.shared_worker_opt_in
+    ? SHARED_WORKER_WARNING
+    : undefined;
+  const consentAudience =
+    [audience, warning].filter(Boolean).join(" ") || undefined;
   const asksAboutSharedAccount = scope
     ? scope === "shared" || scope === "unscoped"
     : sharesAccount(agent, oauth);
@@ -330,7 +338,7 @@ export function EgressServiceItem({
             {
               agentName: agent.displayName,
               serviceName: service.display_name,
-              ...(audience ? { audience } : {}),
+              ...(consentAudience ? { audience: consentAudience } : {}),
             },
             pendingScope,
           );
@@ -747,7 +755,7 @@ export function EgressServiceItem({
             open={confirm === "shared"}
             agent={agent.displayName}
             provider={oauth.display_name}
-            audience={audience}
+            audience={consentAudience}
             shared={asksAboutSharedAccount}
             onCancel={() => setConfirm(null)}
             onContinue={() => {
@@ -776,6 +784,7 @@ export function EgressServiceItem({
                 : `the ${oauth.display_name} account you connect`,
               service: name,
               audience,
+              warning,
               sharedAgent: asksAboutSharedAccount ? agent.displayName : null,
               unscoped: agent.scope === "unscoped",
               readOnly: readOnlyOffered && access === "read",
