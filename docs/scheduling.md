@@ -219,7 +219,7 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler.
+Before upgrading the scheduler, upgrade Chat to a version that reads both schedule event types and shows a legacy schedule and its matching slot as one schedule.
 Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
 On startup and when restoring a room, MindRoom automatically moves pending schedules from dedicated state keys to slots when it can write the slot state. No manual migration is needed.
