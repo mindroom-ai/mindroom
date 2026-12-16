@@ -167,6 +167,33 @@ def test_a_failed_member_shows_its_redacted_reason_in_the_team_document(source: 
     assert "example-secret" not in document
 
 
+def test_quiet_team_progress_hides_split_no_report_markers_before_rendering_labels() -> None:
+    presentation = TeamStreamPresentation.new(["writer"], ["Writer"], show_tool_calls=False)
+    attempt = TeamAttempt(
+        run_id="team-run",
+        members=resolved_members({"writer": "Writer"}),
+        team=team_spec("squad", "Squad", scripted("leader-model"), "You lead the squad.", ()),
+        presentation=presentation,
+        team_name="squad",
+        configured_team_name=None,
+        runtime_model_name="default",
+        prepared_history=None,
+    )
+    empty_state = presentation.to_state()
+    for delta, raw in [("NO_RE", "NO_RE"), ("PLY", "NO_REPLY")]:
+        attempt.apply(MemberEvent("writer", "Writer", "writer-run", TextDelta(delta)))
+        attempt.apply(TextDelta(delta))
+        chunk = attempt.chunk(finished=False, quiet=True)
+        assert chunk.content == ""
+        assert chunk.presentation_state == empty_state
+        assert presentation.per_member["writer"] == presentation.consensus == raw
+        if raw == "NO_RE":
+            assert "**Writer**: NO_RE" in attempt.chunk(finished=True, quiet=True).content
+
+    attempt.apply(MemberEvent("writer", "Writer", "writer-run", TextDelta("\nNo")))
+    assert "**Writer**: No" in attempt.chunk(finished=False, quiet=True).content
+
+
 def test_hidden_tool_calls_separate_the_text_that_follows_them_and_survive_the_snapshot() -> None:
     """With tool calls hidden, text after a member's tool call starts a new paragraph; the snapshot restores that."""
     presentation = _presentation(show_tool_calls=False)

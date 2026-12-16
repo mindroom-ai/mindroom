@@ -194,9 +194,9 @@ class TeamAttempt:
         """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
         shown = self.presentation.document(progress=not finished)
         if quiet:
-            # The pause restores this snapshot, including the paragraph break after each pending tool.
+            # Keep the raw slots and their paragraph breaks for a pause.
             shown = copy(shown)
-            shown.hide_no_report_lines()
+            shown.hide_no_report_lines(progress=not finished)
         return StructuredStreamChunk(
             content=shown.render_body(finished=finished, provisional_tools=self.hold_no_reply),
             tool_trace=shown.tool_trace.copy(),

@@ -73,6 +73,7 @@ __all__ = [
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
+    "quiet_progress_text",
     "without_no_report_lines",
 ]
 
@@ -141,6 +142,14 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 def without_no_report_lines(text: str) -> str:
     """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
+
+
+def quiet_progress_text(text: str) -> str:
+    """Hide no-report lines and hold a token-shaped trailing fragment, but not ordinary narration such as "No"."""
+    previous_lines, _, last_line = text.rpartition("\n")
+    if "_" in last_line and is_no_reply_prefix(last_line):
+        text = previous_lines
+    return without_no_report_lines(text)
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"

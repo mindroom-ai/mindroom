@@ -40,9 +40,8 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
-    is_no_reply_prefix,
     is_standalone_no_reply,
-    without_no_report_lines,
+    quiet_progress_text,
 )
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
@@ -603,13 +602,8 @@ class _StreamingResponse:
 
     def _visible_span(self, span: Segment) -> Segment:
         if self.quiet_progress is not None:
-            text = span.text
-            previous_lines, _, last_line = text.rpartition("\n")
-            # Hold a token-shaped trailing fragment, but not ordinary narration such as "No".
-            if "_" in last_line and is_no_reply_prefix(last_line):
-                text = previous_lines
-            span = replace(span, text=without_no_report_lines(text))
-        # Team snapshots already hold prefixes in each member's and the leader's text.
+            span = replace(span, text=quiet_progress_text(span.text))
+        # Team snapshots already project each slot before its label is rendered.
         return project_answer(
             span,
             hold_no_reply=("marker" if self.quiet_progress is not None else "prefix")

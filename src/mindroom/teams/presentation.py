@@ -17,7 +17,7 @@ from mindroom.delegation.state import member_slot_id
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
-from mindroom.matrix_content_keys import is_standalone_no_reply, without_no_report_lines
+from mindroom.matrix_content_keys import is_standalone_no_reply, quiet_progress_text, without_no_report_lines
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
@@ -354,10 +354,11 @@ class TeamStreamPresentation:
                 if not markers:
                     self.separate_next_slots.discard(slot)
 
-    def hide_no_report_lines(self) -> None:
-        """Remove quiet schedules' marker lines from a display document, not the provider's run."""
-        self.consensus = without_no_report_lines(self.consensus)
-        self.per_member = {member_id: without_no_report_lines(text) for member_id, text in self.per_member.items()}
+    def hide_no_report_lines(self, *, progress: bool = False) -> None:
+        """Remove quiet schedules' marker lines, including trailing fragments during progress."""
+        project = quiet_progress_text if progress else without_no_report_lines
+        self.consensus = project(self.consensus)
+        self.per_member = {member_id: project(text) for member_id, text in self.per_member.items()}
         self.separate_next_slots = {slot for slot in self.separate_next_slots if self._slot_text(slot)}
 
     def document(self, *, progress: bool) -> TeamStreamPresentation:
