@@ -569,6 +569,69 @@ async def test_external_presence_expires_from_persisted_heartbeat_across_restart
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("personal_only", [False, True], ids=["shared", "private"])
+@pytest.mark.parametrize("last_activity", ["speech", "pause"])
+async def test_interrupted_external_capture_keeps_turn_offsets_after_expiry(
+    world: World,
+    *,
+    personal_only: bool,
+    last_activity: str,
+) -> None:
+    """Only authorized, active app requests advance the persisted end time used for turn offsets."""
+    if personal_only:
+        world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+    await world.settled()
+    world.clock.advance(10)
+    await world.say(call.id, ANN)
+    world.clock.advance(10)
+    await world.service.speech(call.id, ANN, audio=_wav(), started_at=world.clock() - 3, speaker_role="remote")
+    if last_activity == "pause":
+        world.clock.advance(5)
+        await world.service.pause(call.id, ANN, paused=True)
+    last_heard = world.clock()
+
+    world.clock.advance(1)
+    await _refused(
+        "not-found" if personal_only else "forbidden",
+        lambda: world.service.pause(call.id, BOB, paused=True),
+    )
+    world.restart()
+    world.clock.advance(60)
+    await _refused("forbidden", lambda: world.service.pause(call.id, ANN, paused=False))
+    await world.tick()
+
+    [message] = world.room.transcripts
+    assert [turn.offset_seconds for turn in message.transcript.turns] == [7, 17]
+    assert message.transcript.duration_seconds == last_heard - START
+    assert (ended := world.store.call(call.id)) is not None
+    assert ended.ended_at == last_heard
+    assert set(world.store.presence(call.id)) == {ANN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True], ids=["left", "revoked"])
+async def test_inactive_private_capture_cannot_refresh_presence(world: World, *, revoked: bool) -> None:
+    """Leaving ends the owner's presence, and a failing privacy check does not renew it."""
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=True)
+    await world.settled()
+    world.clock.advance(5)
+    if revoked:
+        world.room.pending_invite = True
+        await _refused("forbidden", lambda: world.service.pause(call.id, ANN, paused=True))
+        assert world.store.presence(call.id)[ANN].present_at == START
+    else:
+        await world.service.leave(call.id, ANN)
+        assert world.store.presence(call.id)[ANN].left
+    presence = world.store.presence(call.id)
+    world.clock.advance(5)
+    await _refused("not-found" if revoked else "forbidden", lambda: world.service.pause(call.id, ANN, paused=True))
+    assert world.store.presence(call.id) == presence
+    await world.settled()
+
+
+@pytest.mark.asyncio
 async def test_a_room_that_cannot_be_read_for_a_while_ends_no_call(world: World) -> None:
     """Heartbeats from people in the call count while the room cannot be read, though they answer unavailable."""
     call = await world.service.join(ROOM, ANN)

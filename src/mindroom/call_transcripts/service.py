@@ -1067,8 +1067,7 @@ class CallTranscriptService:
             await self._require_member(call.room_id, user_id, access.NO_SUCH_CALL, call=call)
         elif user_id == call.owner_user_id:
             call = await self._external.require(call)
-            if call.private_assistant_user_id is None:
-                await self._check_in(call, user_id)
+            await self._check_in(call, user_id)
         else:
             if call.private_assistant_user_id is not None:
                 raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
