@@ -47,6 +47,7 @@ __all__ = [
     "acknowledged_quiet_target",
     "claim",
     "claim_active_delivery_ownership",
+    "delivery_identity",
     "delivery_ownership",
     "enqueue",
     "event_belongs_to_membership",
@@ -114,7 +115,7 @@ def _canonical_json(value: Mapping[str, object]) -> str:
     return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
-def _delivery_identity(content: Mapping[str, object] | None) -> tuple[str, str, DeliveryStage] | None:
+def delivery_identity(content: Mapping[str, object] | None) -> tuple[str, str, DeliveryStage] | None:
     """Return the stable outbox identity carried by one Matrix payload."""
     if content is None:
         return None
@@ -796,10 +797,10 @@ def event_belongs_to_membership(
 ) -> bool:
     """Return whether a delivery event belongs to this room membership."""
     delivery: Row | None = None
-    delivery_identity = _delivery_identity(content)
+    identity = delivery_identity(content)
     sender_owns_principal = matrix_user_of_principal(principal_id) == sender
-    if delivery_identity is not None and sender_owns_principal:
-        marked_principal, delivery_id, stage = delivery_identity
+    if identity is not None and sender_owns_principal:
+        marked_principal, delivery_id, stage = identity
         if marked_principal == principal_id:
             delivery = transaction.fetchone(
                 """

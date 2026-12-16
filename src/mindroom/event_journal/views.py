@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         UnreadableMatrixDelivery,
     )
     from .projection import ProjectedEvent
-    from .replies import AppliedTransition, Decide, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
+    from .replies import AppliedTransition, Decide, PostCommitEffect, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
 
 _DEFAULT_PENDING_LIMIT = 256
 _DEFAULT_UNACKNOWLEDGED_LIMIT = 256
@@ -758,6 +758,13 @@ class MatrixDeliveryView(_MembershipEpochView):
             room_id=room_id,
             membership_epoch=membership_epoch,
         )
+
+    async def acknowledge_quiet_stop_target(
+        self,
+        event: ProjectedEvent,
+    ) -> tuple[str, tuple[PostCommitEffect, ...]] | None:
+        """Resolve a parked Stop using its verified Matrix target, without replaying the send."""
+        return await self._write(matrix_delivery_rows.acknowledge_quiet_stop_target, event)
 
     async def acknowledge_matrix_delivery(
         self,

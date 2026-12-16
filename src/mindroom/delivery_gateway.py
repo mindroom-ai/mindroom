@@ -16,6 +16,7 @@ from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
 import nio
+from aiohttp import ClientError
 
 from mindroom import interactive, run_metadata_keys
 from mindroom import matrix_content_keys as content_keys
@@ -1756,9 +1757,9 @@ class DeliveryGateway:
     async def stop_reply(self, event_id: str, receipt_order: int, *, room_id: str, may_wait: bool) -> bool:
         """Record a Stop on the reply it reaches and run what it left, cancelling the span or owing the note.
 
-        A Stop on an event no reply is bound to yet, while a reply create in
-        its room is unresolved, waits for that create, whose acknowledgement
-        applies it. Returns whether a reply took the Stop or it waits for one.
+        An unbound Stop waits for an unresolved create in its room. A verified
+        quiet target supplies the missing acknowledgement without waiting for a retry.
+        Returns whether a reply took the Stop or it waits for one.
         """
         recorded = await self.deps.outbox.replies.record_stop(
             event_id,
@@ -1768,9 +1769,24 @@ class DeliveryGateway:
             now_ns=time.time_ns(),
         )
         if isinstance(recorded, bool):
+            if recorded:
+                await self._acknowledge_quiet_stop_target(room_id, event_id)
             return recorded
         await self.after_reply_commit(recorded)
         return True
+
+    async def _acknowledge_quiet_stop_target(self, room_id: str, event_id: str) -> None:
+        """Resolve a parked Stop from its actual Matrix event, never from the reaction's content."""
+        try:
+            async with asyncio.timeout(3):
+                event = await self._observe_matrix_event(room_id=room_id, event_id=event_id)
+        except (ClientError, OSError, TimeoutError, _DeliveryObservationError):
+            return  # A failed read leaves the exact-ACK fallback intact.
+        if event is not None and (resolved := await self.deps.outbox.acknowledge_quiet_stop_target(event)) is not None:
+            reply_id, effects = resolved
+            await self._run_reply_effects(effects)
+            if self.deps.reply_row_resolved is not None:
+                self.deps.reply_row_resolved(reply_id)
 
     async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
         """Stop a running reply; superseding an edit preserves the goal."""

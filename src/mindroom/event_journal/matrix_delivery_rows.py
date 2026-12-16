@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ReplyRowRefusedError",
     "acknowledge_delivery",
+    "acknowledge_quiet_stop_target",
     "acknowledged_response_outcomes",
     "enqueue_delivery",
     "enqueue_final_answer",
@@ -402,6 +403,42 @@ def acknowledged_response_outcomes(
     return outcomes
 
 
+def acknowledge_quiet_stop_target(
+    transaction: Transaction,
+    principal_id: str,
+    event: ProjectedEvent,
+) -> tuple[str, tuple[PostCommitEffect, ...]] | None:
+    """Use a verified target as the missing ACK, letting it apply the exact parked Stop."""
+    identity = outbox.delivery_identity(event.content)
+    if event.event_type != SILENT_SCHEDULE_RUN_EVENT_TYPE or identity is None:
+        return None
+    owner, delivery_id, stage = identity
+    if owner != principal_id or stage is not DeliveryStage.INITIAL:
+        return None
+    row = outbox.load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
+    if (
+        row is None
+        or not row.attempted
+        or row.resolved
+        or row.reply_id is None
+        or row.event_type != event.event_type
+        or row.room_id != event.room_id
+        or row.payload != event.content
+    ):
+        return None
+    ack = acknowledge_delivery(
+        transaction,
+        principal_id,
+        delivery_id=delivery_id,
+        stage=stage,
+        event_id=event.event_id,
+        delivered_projections=(),
+        terminal_response_event_id=None,
+        require_current_membership=True,
+    )
+    return (row.reply_id, ack.reply_effects) if ack.settled_event_id == event.event_id else None
+
+
 def acknowledge_delivery(
     transaction: Transaction,
     principal_id: str,
@@ -411,6 +448,7 @@ def acknowledge_delivery(
     event_id: str,
     delivered_projections: tuple[ProjectedEvent, ...],
     terminal_response_event_id: str | None,
+    require_current_membership: bool = False,
 ) -> DeliveryAcknowledgement:
     """Record the Matrix event one claimed delivery produced, with what it projects and completes, if nothing else has."""
     ownership = outbox.claim_active_delivery_ownership(
@@ -419,6 +457,8 @@ def acknowledge_delivery(
         delivery_id=delivery_id,
         stage=stage,
     )
+    if require_current_membership and ownership is None:
+        return DeliveryAcknowledgement(settled_event_id=None)
     bound = outbox.acknowledge(
         transaction,
         principal_id,
