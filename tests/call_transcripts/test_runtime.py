@@ -987,17 +987,33 @@ def _assert_capture_posted_once(store: CallTranscriptStore, call_id: str, poster
     )
 
 
+def _assert_capture_revoked_without_post(store: CallTranscriptStore, call_id: str, poster: MagicMock) -> None:
+    revoked = store.call(call_id)
+    assert revoked is not None
+    assert revoked.privacy_revoked
+    assert store.lines(call_id) == []
+    poster.client.room_send.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("lost_power", "fallback_power", "startup"),
     [
         (False, 0, "syncing"),
         (True, 0, "syncing"),
+        (True, 50, "syncing"),
         (False, 50, "syncing"),
         (False, 50, "retryable"),
         (False, 50, "disabled"),
     ],
-    ids=["read-only-fallback", "confirmed-power-loss", "writable-fallback", "retryable", "disabled"],
+    ids=[
+        "read-only-fallback",
+        "power-loss-read-only-fallback",
+        "power-loss-writable-fallback",
+        "writable-fallback",
+        "retryable",
+        "disabled",
+    ],
 )
 @pytest.mark.parametrize("has_router", [True, False], ids=["owner-precedence", "matrix-id-precedence"])
 async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_restart(
@@ -1008,7 +1024,7 @@ async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_r
     startup: str,
     has_router: bool,
 ) -> None:
-    """A fallback cannot decide the external sender while a higher-priority writable poster is still syncing."""
+    """Verify the preferred poster's power after election settles, not the fallback's power during sync."""
     paths, config, clock = test_runtime_paths(tmp_path), _config(enabled=True), FakeClock()
     preferred_name = ROUTER_AGENT_NAME if has_router else "agent"
     preferred_id = "@mindroom_z:example.org" if has_router else "@mindroom_a:example.org"
@@ -1056,17 +1072,18 @@ async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_r
         pending = store.call(call_id)
         assert pending is not None
         fallback.client.room_send.assert_not_called()
-        assert pending.privacy_revoked is lost_power
+        assert not pending.privacy_revoked
+        assert [line.text for line in store.lines(call_id)] == ["Hello there"]
+        assert pending.retry_at is not None
+        clock.advance(pending.retry_at - clock())
+        preferred.client.rooms[ROOM] = nio.MatrixRoom(ROOM, preferred_id)
+        preferred.running = preferred.first_sync_complete = True
+        assert service._room.poster(ROOM) is preferred.client
+        await _settle_capture(service)
+        fallback.client.room_send.assert_not_called()
         if lost_power:
-            assert store.lines(call_id) == []
+            _assert_capture_revoked_without_post(store, call_id, preferred)
         else:
-            assert pending.transcript_done_at is None
-            assert [line.text for line in store.lines(call_id)] == ["Hello there"]
-            assert pending.retry_at is not None
-            clock.advance(pending.retry_at - clock())
-            preferred.client.rooms[ROOM] = nio.MatrixRoom(ROOM, preferred_id)
-            preferred.running = preferred.first_sync_complete = True
-            await _settle_capture(service)
             _assert_capture_posted_once(store, call_id, preferred)
     finally:
         await after.stop()
