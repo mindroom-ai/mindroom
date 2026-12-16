@@ -37,12 +37,14 @@ Do not move a prepared delivery between accounts or devices.
 Reuse the existing room admission, owner lifecycle, state writer and runners.
 A writer is not necessarily an executor.
 A validated inline join is positive evidence for that bot; reported joins still require retention and the current journal epoch.
-The restore scan supplies the legacy address and expected owner only. Under their shared lock the exact paired generation wins; otherwise elect, publish, and restore from the current pending source, including an edit that won the lock first.
+The restore scan supplies the legacy address and expected owner only. Under their shared lock the exact paired generation wins; otherwise elect and restore from the current pending source, including an edit that won the lock first.
+Register its runner after admission and before publishing; its first state read waits for the same lock and follows any observed pair.
+A shutdown or membership change can revoke cleanup permission without hiding an already-admitted task from removal settlement.
 Only commit router succession to an eligible live agent or team with positive retention evidence, never to a joined account that failed startup.
 For cron and due one-shots, wait for the original room election's first candidate without starting a fallback; its account may own an unacknowledged delivery.
 Only future one-shots may skip an unavailable candidate. Changes to membership or send power can still change the historical election; the bridge does not search for or move old delivery state.
 An unavailable writer, ambiguous read or unresolved owner must not discard the only copy.
-Do not republish while a legacy-address runner is active; an unconverted fallback can stay there until it ends or a cold restore can write the slot.
+Do not republish on a subsequent restore while the source-address runner is active; it follows the current address until it ends or a cold restore reads the schedule again.
 
 ## Removal condition
 

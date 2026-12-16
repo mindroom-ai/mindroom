@@ -54,12 +54,12 @@ async def upgrade_scheduled_task(  # noqa: C901
     snapshot: ScheduledTaskRecord,
     paths: RuntimePaths,
     *,
-    choose_owner: Callable[[ScheduledTaskRecord], Awaitable[str | None]],
+    adopt_source: Callable[[ScheduledTaskRecord], Awaitable[str | None]],
     writer: nio.AsyncClient | None,
     publish: bool,
     admitted: Callable[[], Awaitable[bool]],
 ) -> ScheduledTaskRecord | None:
-    """Try the move under the paired lock; a runner can follow the logical task even if the move fails."""
+    """Move an admitted source under the paired lock, after runtime takes responsibility for it."""
     room_id, legacy_id = snapshot.room_id, snapshot.task_id
     slot_id = migrated_slot_id(room_id, legacy_id)
 
@@ -84,9 +84,7 @@ async def upgrade_scheduled_task(  # noqa: C901
             snapshot.owner_id,
         ):
             return None
-        owner_id = await choose_owner(task)
-        if not await admitted():
-            return None
+        owner_id = await adopt_source(task)
         if not publish or occupied or writer is None or owner_id is None:
             return task
         assert source is not None

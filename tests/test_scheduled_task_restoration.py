@@ -185,7 +185,7 @@ async def test_listed_join_upgrades_only_after_canonical_validation(
     client.room_get_state_event = AsyncMock(side_effect=get_state_event)
     await bot._room_lifecycle._join_listed_room(parent, child)
     if canonical:
-        assert set(runtime._runners) == {converted}
+        assert set(runtime._runners) == {"older"}
         assert store.task("older")["content"] == {}
         leave.assert_not_awaited()
     else:
@@ -254,7 +254,7 @@ async def test_startup_recovers_native_reminder_only_in_confirmed_leftover(
     assert sorted(scans) == sorted([outgoing, unknown, kept, kept])  # DM probe, then the detached scan.
     runners = bot.orchestrator.scheduled_tasks._runners
     converted = migrated_slot_id(kept, "older")
-    assert set(runners) == {NATIVE_SLOT_ID, "older" if publication_refused else converted}
+    assert set(runners) == {NATIVE_SLOT_ID, "older"}
     assert {(runner.room_id, runner.owner) for runner, _ in runners.values()} == {(kept, "general")}
     if publication_refused:
         assert store.task("older")["content"]["status"] == "pending"
@@ -334,7 +334,7 @@ async def test_first_frame_rejoin_recovers_only_positively_kept_native_reminder(
         assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
     assert [call.args[0] for call in client.room_get_state.await_args_list] == [kept, kept]
     converted = migrated_slot_id(kept, "older")
-    assert set(runtime._runners) == {NATIVE_SLOT_ID, converted}
+    assert set(runtime._runners) == {NATIVE_SLOT_ID, "older"}
     assert {runner.room_id for runner, _ in runtime._runners.values()} == {kept}
     assert store.task("older")["content"] == {}
     assert store.task(converted)["content"]["legacy_id"] == "older"

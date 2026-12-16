@@ -145,8 +145,8 @@ def _legacy_tx_id(workflow: ScheduledWorkflow) -> str:
 
 @pytest.mark.parametrize("cut", ["refused", "not-confirmed", "accepted"])
 @pytest.mark.asyncio
-async def test_reconcile_publication_before_starting_either_generation(fleet: _ScheduleRoom, cut: str) -> None:
-    """An observed trusted slot wins; otherwise the runner follows current state from the legacy address."""
+async def test_admitted_source_runner_follows_publication(fleet: _ScheduleRoom, cut: str) -> None:
+    """The same source runner survives the move or its failure, resolving the slot when it exists."""
     fleet.seed()
     owner, steward = fleet.bots["general"], fleet.bots["steward"]
     write = steward.client.room_put_state.side_effect
@@ -164,7 +164,7 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
     with patch.object(steward.client, "room_put_state", AsyncMock(side_effect=cut_publication)):
         await runtime.restore_room(owner, _ROOM)
     assert (await fleet.read()).task_id == (_SLOT if cut == "accepted" else _OLD)
-    assert list(runtime._runners) == ([_SLOT] if cut == "accepted" else [_OLD])
+    assert list(runtime._runners) == [_OLD]
     if cut != "accepted":
         # An already active fallback keeps running through a subsequent recovery, rather than being preempted.
         original = runtime._runners[_OLD]
@@ -184,9 +184,12 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
         assert schedule_address(_SLOT) not in fleet.room.events
         await runtime.stop()
         runtime = fleet.boot()
-    await runtime.restore_room(owner, _ROOM)
-    assert list(runtime._runners) == [_SLOT]
+        assert await runtime.restore_room(owner, _ROOM) == 1
+    original = runtime._runners[_OLD]
+    assert await runtime.restore_room(owner, _ROOM) == 0
+    assert runtime._runners == {_OLD: original}
     assert fleet.room.task(_OLD)["content"] == {}
+    assert (await fleet.read()).task_id == _SLOT
 
 
 @pytest.mark.parametrize(
@@ -201,6 +204,7 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
         "departed",
         "ancient",
         "ancient-moved",
+        "ancient-unobserved",
     ],
 )
 @pytest.mark.asyncio
@@ -221,7 +225,14 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
     sending, finish = asyncio.Event(), asyncio.Event()
     publications: list[dict[str, object]] = []
     failure_at = schedule_address(_OLD if cut in {"preflight-source", "ancient"} else _SLOT)
-    fail_read = cut in {"acknowledged", "preflight-source", "preflight-slot", "lost-ack", "ancient"}
+    fail_read = cut in {
+        "acknowledged",
+        "preflight-source",
+        "preflight-slot",
+        "lost-ack",
+        "ancient",
+        "ancient-unobserved",
+    }
 
     async def put(**kwargs: object) -> nio.Response:
         content = kwargs["content"]
@@ -247,7 +258,7 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
         if (
             fail_read
             and (kwargs["event_type"], kwargs["state_key"]) == failure_at
-            and (publications or cut.startswith("preflight-") or ancient)
+            and (publications or cut.startswith("preflight-") or cut == "ancient")
         ):
             fail_read = False
             return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", room_id=_ROOM, http_status=503)
@@ -264,7 +275,7 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
         patch.object(client, "room_get_state_event", AsyncMock(side_effect=get)),
         patch.object(client, "room_send", AsyncMock(side_effect=send)) as delivery,
     ):
-        assert await runtime.restore_room(owner, _ROOM) == (0 if cut == "ancient-moved" else 1)
+        assert await runtime.restore_room(owner, _ROOM) == int(not ancient)
         runners = [running for _, running in runtime._runners.values()]
         if cut == "delayed":
             await asyncio.wait_for(sending.wait(), timeout=2)
@@ -371,7 +382,7 @@ async def test_only_live_retained_heir_is_pinned_regardless_of_restore_order(fle
     assert await runtime.restore_room(fleet.bots[second], _ROOM) == 0
     assert (await fleet.read()).owner_id == fleet.ids["general"]
     assert fleet.room.task(_SLOT)["sender"] == fleet.ids["steward"]
-    assert runtime._runners[_SLOT][0].owner == "general"
+    assert runtime._runners[_OLD][0].owner == "general"
     assert not fleet.bots["general"].client.room_put_state.await_count
 
 
@@ -405,21 +416,27 @@ async def test_cold_restore_settles_with_snapshot_steward(fleet: _ScheduleRoom, 
         assert fleet.room.task(_OLD)["content"] == {}
 
 
+@pytest.mark.parametrize("restore", ["other-inline", "same-inline", "same-reported"])
 @pytest.mark.asyncio
-async def test_router_handoff_drains_with_elected_executor(fleet: _ScheduleRoom) -> None:
-    """Reload must see the exact heir's runner even if another bot publishes and restores it."""
+async def test_router_handoff_drains_with_elected_executor(fleet: _ScheduleRoom, restore: str) -> None:
+    """Removal must settle the elected heir's task even if its own restore cannot finish the move."""
     fleet.seed(router_owned=True, message="@general check the nursery", execute_at=datetime.now(UTC), new_thread=True)
     executor, steward = fleet.bots["general"], fleet.bots["steward"]
+    same_bot = restore != "other-inline"
+    restorer = executor if same_bot else steward
     executor.client.room_send.return_value = nio.RoomSendResponse("$notice", _ROOM)
     runtime = fleet.boot()
     writing, finish, releasing = asyncio.Event(), asyncio.Event(), asyncio.Event()
     write = steward.client.room_put_state.side_effect
 
     async def put(**kwargs: object) -> nio.Response:
-        if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE and not writing.is_set():
-            writing.set()
-            await finish.wait()
-        return await write(**kwargs)
+        if kwargs["event_type"] != SCHEDULED_SLOT_EVENT_TYPE or writing.is_set():
+            return await write(**kwargs)
+        # For the same restorer, Matrix has accepted the slot but release can fence or cancel the caller before ACK.
+        response = await write(**kwargs) if same_bot else None
+        writing.set()
+        await finish.wait()
+        return response if response is not None else await write(**kwargs)
 
     async def remove() -> None:
         releasing.set()
@@ -429,16 +446,28 @@ async def test_router_handoff_drains_with_elected_executor(fleet: _ScheduleRoom)
 
     with patch.object(steward.client, "room_put_state", AsyncMock(side_effect=put)) as writes:
         async with asyncio.timeout(2), asyncio.TaskGroup() as group:
-            group.create_task(runtime.restore_room(steward, _ROOM))
+            recovery = (
+                _reported_restore(runtime, restorer)
+                if restore == "same-reported"
+                else runtime.restore_room(restorer, _ROOM)
+            )
+            restoring = group.create_task(recovery)
             await writing.wait()
+            if same_bot:
+                assert fleet.room.task(_SLOT)["content"]["status"] == "pending"
             group.create_task(remove())
             await releasing.wait()
             finish.set()
-    assert not runtime._runners
-    assert fleet.room.task(_OLD)["content"] == {}
+    assert restoring.cancelled() is (restore == "same-reported")
     assert fleet.room.task(_SLOT)["content"]["status"] == "failed"
     assert fleet.room.task(_SLOT)["content"]["owner"] == fleet.ids["general"]
-    assert [call.kwargs["content"].get("status") for call in writes.await_args_list] == ["pending", None, "failed"]
+    assert not runtime._runners
+    assert not runtime._recoveries
+    source = fleet.room.task(_OLD)["content"]
+    assert source["status"] == "pending" if same_bot else not source
+    assert [call.kwargs["content"].get("status") for call in writes.await_args_list] == (
+        ["pending", "failed"] if same_bot else ["pending", None, "failed"]
+    )
     executor.client.room_send.assert_awaited_once()
     assert (
         "Schedule failed because its agent was removed"

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -301,26 +301,32 @@ class ScheduledTaskRuntime:
         legacy = schedule_address(task_id)[0] == SCHEDULED_TASK_EVENT_TYPE
         ancient = not legacy and _ancient(snapshot.workflow)
         task = snapshot
-        executor: AgentBot | None = None
-        async with (
-            scheduled_task_state_lock(client, room_id, task_id) if legacy or ancient else nullcontext(),
-            AsyncExitStack() as loans,
-        ):
-            router = owner_matrix_id(self.runtime_paths) if legacy else None
+        async with scheduled_task_state_lock(client, room_id, task_id) if legacy or ancient else nullcontext():
             if legacy:
+                router = owner_matrix_id(self.runtime_paths)
+                started = False
+                executor: AgentBot | None = None
 
-                async def choose_owner(current: ScheduledTaskRecord) -> str | None:
-                    nonlocal executor
-                    owner_id = current.owner_id or ""
-                    if owner_id != router:
-                        return owner_id if registry.current_entity_name_for_user_id(owner_id) is not None else None
-                    executor = await self._router_heir(bot, room, current, registry)
-                    if executor is None:
+                async def adopt_source(current: ScheduledTaskRecord) -> str | None:
+                    nonlocal started, executor
+                    handoff = current.owner_id == router
+                    owner = registry.current_entity_name_for_user_id(current.owner_id or "")
+                    candidate = (
+                        await self._router_heir(bot, room, current, registry)
+                        if handoff
+                        else await self._retained_executor(owner, room_id, bot)
+                    )
+                    if candidate is None or not await admitted():
                         return None
-                    # Removal drains this exact executor before enumerating its runners, not just the writer.
-                    loans.enter_context(self._tracked(executor))
+                    if not self._live_executor(candidate) or candidate in self._fenced:
+                        return None
+                    executor = candidate
                     assert executor.client is not None
-                    return executor.client.user_id
+                    # The source is authoritative now. Removal must see its runner even if publication is cancelled.
+                    if _ancient(current.workflow):
+                        return executor.client.user_id
+                    started = self._restore_runner(executor.agent_name, current, handoff=handoff)
+                    return executor.client.user_id if started else None
 
                 running = self._runners.get(task_id)
                 with self.lend_client(room_id, client, snapshot=room) as writer:
@@ -328,54 +334,42 @@ class ScheduledTaskRuntime:
                         client,
                         snapshot,
                         self.runtime_paths,
-                        choose_owner=choose_owner,
+                        adopt_source=adopt_source,
                         writer=writer,
                         publish=running is None or running[1].done() or running[0].room_id != room_id,
                         admitted=admitted,
                     )
-                if current is None or current.status != "pending":
-                    return False
+                if started or current is None or current.status != "pending":
+                    return started
                 task = current
+                if executor is not None and _ancient(task.workflow):
+                    if task.task_id == task_id:
+                        # An unobserved PUT can already have moved the task. Fail only freshly verified current state.
+                        latest = await get_scheduled_task(client, room_id, task_id, self.runtime_paths)
+                        if latest is None or latest.status != "pending":
+                            return False
+                        if not _same_task_version(task, latest) or not await admitted():
+                            return False
+                        task = latest
+                    await self._fail_ancient(client, room, task)
+                    return False
             elif ancient:
                 current = await _get_pending_task_record(client, room_id, task_id, self.runtime_paths)
                 if current is None:
                     return False
                 task = current
 
-            at_source = legacy and task.task_id == task_id
-            handoff = at_source and task.owner_id == router
             owner_id = task.owner_id or ""
-            if handoff and executor is None:
-                return False
-            named_owner = registry.current_entity_name_for_user_id(owner_id)
-            owner = executor.agent_name if handoff and executor is not None else named_owner
+            owner = registry.current_entity_name_for_user_id(owner_id)
             if owner is not None:
-                if executor is not None and owner == executor.agent_name:
-                    # A fenced executor still needs a runner for removal settlement, unless teardown won the bound.
-                    if not self._live_executor(executor):
-                        return False
-                elif owner != bot.agent_name and (
-                    not legacy or at_source or await self._retained_executor(owner, room_id) is None
-                ):
+                if legacy and task.task_id == task_id:
+                    return False  # Only adopt_source can start an unclaimed legacy task.
+                if owner != bot.agent_name and (not legacy or await self._retained_executor(owner, room_id) is None):
                     return False
-                if not at_source and (ancient or legacy) and _ancient(task.workflow):
+                if (ancient or legacy) and _ancient(task.workflow):
                     await self._fail_ancient(client, room, task)
                     return False
-                if not (
-                    task.workflow.execute_at if task.workflow.schedule_type == "once" else task.workflow.cron_schedule
-                ):
-                    logger.warning("skipping_incomplete_scheduled_task", task_id=task_id)
-                    return False
-                if task.workflow.execute_at is not None and task.workflow.execute_at <= datetime.now(UTC):
-                    logger.warning("Restored missed one-time task", task_id=task.task_id)
-                return self._start_runner(
-                    owner,
-                    task.task_id,
-                    task.workflow,
-                    handoff=handoff,
-                    legacy_id=task.legacy_id,
-                    source_owner=task.owner_id if at_source else None,
-                )
+                return self._restore_runner(owner, task)
 
         await self._fail_owner_removed_task(
             bot,
@@ -386,6 +380,22 @@ class ScheduledTaskRuntime:
             snapshot=room,
         )
         return False
+
+    def _restore_runner(self, owner: str, task: ScheduledTaskRecord, *, handoff: bool = False) -> bool:
+        workflow = task.workflow
+        if not (workflow.execute_at if workflow.schedule_type == "once" else workflow.cron_schedule):
+            logger.warning("skipping_incomplete_scheduled_task", task_id=task.task_id)
+            return False
+        if workflow.execute_at is not None and workflow.execute_at <= datetime.now(UTC):
+            logger.warning("Restored missed one-time task", task_id=task.task_id)
+        return self._start_runner(
+            owner,
+            task.task_id,
+            workflow,
+            handoff=handoff,
+            legacy_id=task.legacy_id,
+            source_owner=task.owner_id if schedule_address(task.task_id)[0] == SCHEDULED_TASK_EVENT_TYPE else None,
+        )
 
     async def _fail_ancient(self, client: nio.AsyncClient, room: nio.MatrixRoom, task: ScheduledTaskRecord) -> None:
         room_id, task_id = task.room_id, task.task_id
@@ -682,8 +692,16 @@ class _TaskRunner:
         task: ScheduledTaskRecord | None = None
         while True:
             try:
+                first_source_read = self.source_owner is not None and not self.used_owner
                 async with self._operation() as (_bot, client):
-                    task = await self._pending_task(client)
+                    # A source runner is registered inside the converter's lock; read only after it releases it.
+                    lock = (
+                        scheduled_task_state_lock(client, self.room_id, self.task_id)
+                        if first_source_read
+                        else nullcontext()
+                    )
+                    async with lock:
+                        task = await self._pending_task(client)
                     if task is None:
                         return None
                     if departed_task is None or not _same_task_version(departed_task, task):

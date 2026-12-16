@@ -647,11 +647,11 @@ async def test_restore_by_a_bot_that_does_not_own_the_task_starts_no_runner(tmp_
 
     start.assert_called_once_with(
         "general",
-        migrated_slot_id(ROOM_ID, TASK_ID),
+        TASK_ID,
         workflow,
         handoff=False,
-        legacy_id=TASK_ID,
-        source_owner=None,
+        legacy_id=None,
+        source_owner=ids["general"],
     )
 
 
@@ -889,7 +889,7 @@ async def test_restore_waits_for_an_edit_still_rescheduling_an_overdue_task(
             finish_edit.set()
 
     converted = migrated_slot_id(ROOM_ID, TASK_ID)
-    assert list(runtime._runners) == [converted]
+    assert list(runtime._runners) == [TASK_ID]
     assert room.task(TASK_ID)["content"] == {}
     slot = room.task(converted)["content"]
     assert slot["workflow"] == updated.model_dump_json()
@@ -915,11 +915,11 @@ async def test_restore_keeps_the_stored_owner_when_the_room_would_now_pick_anoth
     assert room.task(migrated_slot_id(ROOM_ID, TASK_ID))["content"]["owner"] == ids["general"]
     start.assert_called_once_with(
         "general",
-        migrated_slot_id(ROOM_ID, TASK_ID),
+        TASK_ID,
         workflow,
         handoff=False,
-        legacy_id=TASK_ID,
-        source_owner=None,
+        legacy_id=None,
+        source_owner=ids["general"],
     )
 
 
@@ -1002,7 +1002,7 @@ async def test_restore_reowns_router_task_and_fires_through_new_owner(tmp_path: 
         restored = [await runtime.restore_room(bot, ROOM_ID) for bot in (general, helper)]
         # The first bot to restore the room starts the heir's runner; the heir's own restore finds it running.
         assert restored == [1, 0]
-        await asyncio.wait_for(runtime._runners[converted][1], timeout=2)
+        await asyncio.wait_for(runtime._runners[TASK_ID][1], timeout=2)
 
     execute.assert_awaited_once()
     assert execute.await_args.args[0] is helper.client
@@ -1033,8 +1033,9 @@ async def test_restores_that_straddle_a_power_change_start_one_runner_for_a_rout
     assert await runtime.restore_room(helper, ROOM_ID) == 0
 
     assert [(task_id, runner.owner) for task_id, (runner, _task) in runtime._runners.items()] == [
-        (migrated_slot_id(ROOM_ID, TASK_ID), "helper"),
+        (TASK_ID, "helper"),
     ]
+    assert room.task(migrated_slot_id(ROOM_ID, TASK_ID))["content"]["owner"] == ids["helper"]
     await runtime.stop()
 
 
