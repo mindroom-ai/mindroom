@@ -5,19 +5,20 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.session_storage import lanes
 from mindroom.session_storage.lanes import _lane, run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore
+from tests.support.common import gc_paused
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-_REQUEST = contextvars.ContextVar[str]("request", default="none")
 
 
 def _store(tmp_path: Path, name: str = "code") -> ConversationStore:
@@ -157,12 +158,77 @@ async def test_a_cancelled_caller_waits_for_its_started_operation(tmp_path: Path
     assert log[-1] == "end"
 
 
-@pytest.mark.asyncio
-async def test_operations_see_the_callers_context(tmp_path: Path) -> None:
-    """Context variables such as request logging reach the operation."""
-    _REQUEST.set("request-1")
+class _Referent:
+    """A payload whose lifetime can be checked without keeping it alive."""
 
-    assert (
-        await run_session_storage_operation(lambda: _store(tmp_path), lambda _conversation: _REQUEST.get())
-        == "request-1"
-    )
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offload", ["open_store", "sqlite", "postgres"])
+@pytest.mark.parametrize("fails", [False, True], ids=["return", "raise"])
+async def test_offload_releases_captured_references_at_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    offload: str,
+    fails: bool,
+) -> None:
+    """A settled work item no longer owns the copied context or submitted closure."""
+    store = _store(tmp_path)
+    request = contextvars.ContextVar[_Referent]("request")
+    event_loop_thread = threading.get_ident()
+    target = "open_store" if offload == "open_store" else "operation"
+    failure = "storage call failed"
+    seen: list[str] = []
+
+    async def exercise() -> tuple[weakref.ReferenceType[_Referent], weakref.ReferenceType[_Referent]]:
+        context_payload, closure_payload = _Referent(), _Referent()
+        context_ref, closure_ref = weakref.ref(context_payload), weakref.ref(closure_payload)
+
+        def checked[Result](stage: str, result: Result) -> Callable[..., Result]:
+            captured = closure_payload if stage == target else None
+
+            def call(*_args: object) -> Result:
+                assert request.get() is context_ref()
+                assert threading.get_ident() != event_loop_thread
+                seen.append(stage)
+                if captured is not None and fails:
+                    raise RuntimeError(failure)
+                return result
+
+            return call
+
+        open_store, operation = checked("open_store", store), checked("operation", "ran")
+        token = request.set(context_payload)
+        try:
+            assert await run_session_storage_operation(open_store, operation) == "ran"
+            assert not fails
+        except RuntimeError as error:
+            if not fails or str(error) != failure:
+                raise
+            # The handled traceback owns the call frames. Drop it to isolate the work item's ownership.
+            error.__traceback__ = None
+        finally:
+            request.reset(token)
+        return context_ref, closure_ref
+
+    with ThreadPoolExecutor(max_workers=1) as executor, gc_paused():
+        submit = executor.submit
+        retained: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+
+        def retain[Result](fn: Callable[..., Result], /, *args: object) -> Future[Result]:
+            # Model a worker suspended after settling its future, but before dropping its work item.
+            retained.append((fn, args))
+            return submit(fn, *args)
+
+        monkeypatch.setattr(executor, "submit", retain)
+        if offload == "open_store":
+            asyncio.get_running_loop().set_default_executor(executor)
+        elif offload == "sqlite":
+            monkeypatch.setattr(lanes, "_lane", lambda _store: executor)
+        else:
+            monkeypatch.setattr(ConversationStore, "is_postgres", property(lambda _store: True))
+            monkeypatch.setattr(lanes, "_PG_EXECUTOR", executor)
+
+        context_ref, closure_ref = await exercise()
+        assert seen == (["open_store"] if fails and offload == "open_store" else ["open_store", "operation"])
+        assert len(retained) == 1
+        assert (context_ref(), closure_ref()) == (None, None)
