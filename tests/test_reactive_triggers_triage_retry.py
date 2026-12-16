@@ -410,14 +410,22 @@ async def test_interruption_during_post_triage_access_check_cannot_settle(
         return rejection
 
     monkeypatch.setattr(drainer, access_check, check)
-    async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(service._process_firing(firing))
-        await asyncio.wait_for(entered.wait(), 5)
-        if interruption.startswith("disable"):
-            _publish_reactive_disabled(service, monkeypatch)
-        else:
-            service.begin_shutdown()
-        release.set()
+    with capture_logs() as logs:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(service._process_firing(firing))
+            await asyncio.wait_for(entered.wait(), 5)
+            if interruption.startswith("disable"):
+                _publish_reactive_disabled(service, monkeypatch)
+            else:
+                service.begin_shutdown()
+            release.set()
+    failures = [entry for entry in logs if entry["event"] == "Reactive trigger firing processing failed"]
+    if raises:
+        (failure,) = failures
+        assert (failure["firing_id"], failure["trigger_id"]) == (firing.id, firing.trigger_id)
+        assert failure["exc_info"] is True
+    else:
+        assert not failures
     dispatch.assert_not_awaited()
     assert _saved(store, firing) == firing
     rule = store.get_trigger(firing.trigger_id)

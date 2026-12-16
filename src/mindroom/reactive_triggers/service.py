@@ -1540,13 +1540,13 @@ class ReactiveTriggerService:
             # Let the commit and its projection finish together if the drainer is stopped during settlement.
             await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
         except Exception as exc:  # Cancellation propagates without settling.
-            if firing.status == "pending" and self._live_reactive_config() is None:
-                return
             logger.exception(
                 "Reactive trigger firing processing failed",
                 firing_id=firing.id,
                 trigger_id=firing.trigger_id,
             )
+            if firing.status == "pending" and self._live_reactive_config() is None:
+                return
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
             if rule is not None and firing.status in ("claimed", "pending"):
