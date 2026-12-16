@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
@@ -139,6 +140,79 @@ async def test_triage_recovery_clears_retry_state(
     await service._process_firing(_due_retry(store, deferred))
     saved = _saved(store, firing)
     assert (saved.status, saved.error_message, saved.next_retry_at) == (status, None, None)
+
+
+def _publish_reactive_disabled(service: drainer.ReactiveTriggerService, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = service.config_provider()
+    triggers = config.triggers.model_copy(update={"reactive_enabled": False})
+    disabled = config.model_copy(update={"triggers": triggers})
+    monkeypatch.setattr(service, "config_provider", lambda: disabled)
+
+
+async def test_due_retry_waits_while_disabled(pending: _Pending, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A drainer still running before sync must not settle due work while disabled."""
+    service, store, firing = pending
+    model = ScriptedModel([[Await(_timeout)], answer('{"decision": true}')])
+    install_model_providers(monkeypatch, {"default": model})
+    send = AsyncMock(return_value=DispatchResult("delivered", matrix_event_id="$sent"))
+    monkeypatch.setattr(drainer, "dispatch_reactive_trigger", send)
+    await service._drain_due_firings_once()
+    deferred = _saved(store, firing)
+    _assert_disposition(deferred, "timeout", retryable=True)
+    due = _due_retry(store, deferred)
+    monkeypatch.setattr(store, "list_due_firings", partial(store.list_due_firings, now=due.next_retry_at))
+
+    with monkeypatch.context() as disabled:
+        _publish_reactive_disabled(service, disabled)
+        await service._drain_due_firings_once()
+    assert _saved(store, firing) == deferred
+    send.assert_not_awaited()
+
+    await service._drain_due_firings_once()
+    send.assert_awaited_once()
+    assert _saved(store, firing).status == "delivered"
+
+
+@pytest.mark.parametrize("times_out", [False, True], ids=["yes", "last-attempt-timeout"])
+async def test_disabling_during_triage_preserves_firing(
+    pending: _Pending,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    times_out: bool,
+) -> None:
+    """A disabled runtime must neither consume a yes nor exhaust a retry that finishes mid-reload."""
+    service, store, firing = pending
+    if times_out:
+        now = time.time() - 600
+        for _ in range(4):
+            assert store.defer_pending_firing(firing.id, "prior_timeout", now=now) == "retrying"
+        firing = _saved(store, firing)
+        assert firing.attempt_count == 4
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked() -> None:
+        entered.set()
+        await release.wait()
+        if times_out:
+            raise TimeoutError
+
+    yes = answer('{"decision": true}')
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(blocked), *yes], yes])})
+    send = AsyncMock(return_value=DispatchResult("delivered", matrix_event_id="$sent"))
+    monkeypatch.setattr(drainer, "dispatch_reactive_trigger", send)
+
+    with monkeypatch.context() as disabled:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(service._drain_due_firings_once())
+            await asyncio.wait_for(entered.wait(), 5)
+            _publish_reactive_disabled(service, disabled)
+            release.set()
+    assert _saved(store, firing) == firing
+    send.assert_not_awaited()
+
+    await service._drain_due_firings_once()
+    send.assert_awaited_once()
+    assert _saved(store, firing).status == "delivered"
 
 
 async def test_triage_exhaustion_does_not_claim(pending: _Pending, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -299,6 +373,8 @@ async def test_triage_interruption_leaves_firing_unchanged(
         pytest.param("check_reactive_source_access", DispatchResult("retry"), "shutdown", id="source-retry"),
         pytest.param("check_reactive_source_access", None, "shutdown-error", id="shutdown-error"),
         pytest.param("check_reactive_source_access", None, "disable", id="reload-disables"),
+        pytest.param("check_reactive_target_access", DispatchResult("skipped"), "disable", id="reload-target-no"),
+        pytest.param("check_reactive_source_access", None, "disable-error", id="reload-error"),
     ],
 )
 async def test_interruption_during_post_triage_access_check_cannot_settle(
@@ -310,7 +386,7 @@ async def test_interruption_during_post_triage_access_check_cannot_settle(
 ) -> None:
     """An interrupted access recheck can neither claim, skip, nor defer a firing."""
     service, store, firing = pending
-    raises = interruption == "shutdown-error"
+    raises = interruption.endswith("-error")
     if raises:
         for _ in range(4):
             assert store.defer_pending_firing(firing.id, "prior_timeout") == "retrying"
@@ -337,11 +413,8 @@ async def test_interruption_during_post_triage_access_check_cannot_settle(
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(service._process_firing(firing))
         await asyncio.wait_for(entered.wait(), 5)
-        if interruption == "disable":
-            config = service.config_provider()
-            triggers = config.triggers.model_copy(update={"reactive_enabled": False})
-            disabled = config.model_copy(update={"triggers": triggers})
-            monkeypatch.setattr(service, "config_provider", lambda: disabled)
+        if interruption.startswith("disable"):
+            _publish_reactive_disabled(service, monkeypatch)
         else:
             service.begin_shutdown()
         release.set()

@@ -1508,11 +1508,7 @@ class ReactiveTriggerService:
 
             triage_reason = firing.triage_reason
             if firing.status == "pending":
-                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(
-                    firing=firing,
-                    rule=rule,
-                    config=config,
-                )
+                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(firing=firing, rule=rule)
                 if not claimed_ok:
                     return
                 firing = firing.model_copy(update={"status": "claimed"})
@@ -1544,7 +1540,7 @@ class ReactiveTriggerService:
             # Let the commit and its projection finish together if the drainer is stopped during settlement.
             await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
         except Exception as exc:  # Cancellation propagates without settling.
-            if firing.status == "pending" and self._process_shutting_down:
+            if firing.status == "pending" and self._live_reactive_config() is None:
                 return
             logger.exception(
                 "Reactive trigger firing processing failed",
@@ -1613,6 +1609,13 @@ class ReactiveTriggerService:
             self._project_firing_activity(firing, rule, config, "failed")
         return retry
 
+    def _live_reactive_config(self) -> Config | None:
+        """Return the live config while reactive triggers remain active and the process is not shutting down."""
+        if self._process_shutting_down:
+            return None
+        config = self.config_provider()
+        return config if config.triggers.is_reactive_active else None
+
     async def _check_pending_access(  # noqa: PLR0911 - stop before mutating after each awaited access check
         self,
         *,
@@ -1624,8 +1627,7 @@ class ReactiveTriggerService:
         """Return True when policy, rule state, target/source access, and optional claim guards allow proceeding."""
         assert self._store is not None
         store = self._store
-        if not config.triggers.is_reactive_active:
-            await self._skip_firing(firing, rule, config, "reactive_triggers_disabled")
+        if self._live_reactive_config() is None:
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
             await self._skip_firing(firing, rule, config, "disabled_or_expired")
@@ -1641,7 +1643,7 @@ class ReactiveTriggerService:
             memberships=self.memberships,
             room_states=room_states,
         )
-        if self._process_shutting_down:
+        if self._live_reactive_config() is None:
             return False
         if target_rejection is not None:
             await self._apply_pending_rejection(
@@ -1660,7 +1662,7 @@ class ReactiveTriggerService:
                 firing.id,
                 policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
-            if self._process_shutting_down or guard_status == "missing":
+            if self._live_reactive_config() is None or guard_status == "missing":
                 return False
             if guard_status != "ok":
                 await self._skip_firing(firing, rule, config, guard_status)
@@ -1677,7 +1679,7 @@ class ReactiveTriggerService:
             known_room_states=room_states,
             event_sources=self.event_sources,
         )
-        if self._process_shutting_down:
+        if self._live_reactive_config() is None:
             return False
         if source_rejection is not None:
             await self._apply_pending_rejection(
@@ -1696,15 +1698,14 @@ class ReactiveTriggerService:
         *,
         firing: FiringRecord,
         rule: ReactiveTriggerRecord,
-        config: Config,
     ) -> tuple[bool, str | None]:
         """Validate policy/target/guards/source access, run optional triage, recheck config, and atomically claim."""
         assert self._store is not None
         store = self._store
-        if self._process_shutting_down or not await self._check_pending_access(
+        if (live_config := self._live_reactive_config()) is None or not await self._check_pending_access(
             firing=firing,
             rule=rule,
-            config=config,
+            config=live_config,
             check_claim_guards=True,
         ):
             return False, None
@@ -1713,7 +1714,7 @@ class ReactiveTriggerService:
         if rule.triage is not None:
             with judgment_observation(
                 self._hook_bindings() if self._hook_bindings is not None else None,
-                config,
+                live_config,
                 self.runtime_paths,
                 owner=self,
                 agent_name=rule.target.agent,
@@ -1723,17 +1724,16 @@ class ReactiveTriggerService:
                 outcome = await evaluate_triage(
                     rule,
                     firing.event,
-                    config=config,
+                    config=live_config,
                     runtime_paths=self.runtime_paths,
                 )
-            # Cancellation propagates from triage, but shutdown can begin before the loop is cancelled.
-            if self._process_shutting_down:
+            if (live_config := self._live_reactive_config()) is None:
                 return False, None
             if not outcome.act:
                 failure = outcome.failure
                 if outcome.retryable and failure is not None:
                     retry = await run_coroutine_until_complete(
-                        self._record_pending_retry(firing, rule, config, failure),
+                        self._record_pending_retry(firing, rule, live_config, failure),
                     )
                     if retry is not None:
                         logger.info(
@@ -1748,12 +1748,15 @@ class ReactiveTriggerService:
                     await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
                 return False, None
             triage_reason = outcome.reason
-            config = self.config_provider()
-            if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=False):
+            if not await self._check_pending_access(
+                firing=firing,
+                rule=rule,
+                config=live_config,
+                check_claim_guards=False,
+            ):
                 return False, None
 
-        live_config = self.config_provider()
-        if self._process_shutting_down or not live_config.triggers.is_reactive_active:
+        if (live_config := self._live_reactive_config()) is None:
             return False, None
         claim_status = await asyncio.to_thread(
             store.claim_firing,
