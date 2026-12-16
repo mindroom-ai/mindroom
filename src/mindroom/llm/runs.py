@@ -434,7 +434,14 @@ class _RunRecordCommon:
         return usage
 
     def _history_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"messages": [message.to_dict() for message in self.messages]}
+        # Recovery can close a paused run without running the loop that normally drops this evidence.
+        result: dict[str, Any] = {
+            "messages": [
+                message.to_dict()
+                for message in self.messages
+                if self.status is RunStatus.paused or message.meta.graph_recall_scope is None
+            ],
+        }
         if self.metadata is not None:
             result["metadata"] = self.metadata
         return result

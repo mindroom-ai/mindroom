@@ -67,10 +67,7 @@ class _GraphFactIndex:
 
     async def asearch(self, query: str, *, limit: int) -> list[SearchHit]:
         facts = await search_graph_facts(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            self.execution_identity,
+            graph_scope(self.agent_name, self.config, self.runtime_paths, self.execution_identity),
             query,
             limit,
         )

@@ -24,7 +24,8 @@ Pool bounded writer and graph candidates once, using the providers' own within-s
 Select at most five entries within the file recall token budget; an opted-in turn can make one reranker pass on the pool, under its existing policy and deadline, rather than running a file reranker first.
 Graph search gets the same short latency budget and supplies current facts with their provenance; superseded facts remain available through explicit lookup.
 File entrypoint framing and caching remain separate from retrieval, and a graph outage must not erase the writer's recall or its degradation signal.
-Automatic graph evidence is ephemeral model input, not a tool result or a history message that can be replayed into a later restricted turn or reused as new graph evidence.
+Automatic graph evidence is turn-local model input. A paused run saves the selected pool only for its own continuation, which keeps it in place after rechecking graph access and scope.
+Finished runs do not store the raw evidence or replay it into later turns. They mark the replies that saw it so ingestion can keep human statements and tool observations without treating the model's prose as new evidence.
 Do not add a graph database lifecycle, indexing path, or enterprise access layer.
 
 ## Verification

@@ -24,7 +24,7 @@ from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY, HOOK_SOURCE_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -271,7 +271,13 @@ def _episode_items(
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
     if episode_kind == "conversation":
-        spoken = [(speaker(said.sender), said.unredacted) for said in utterances(run)]
+        recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+        # The model can paraphrase or combine recalled facts. Do not let its own prose vouch for them again.
+        spoken = [
+            (speaker(said.sender), said.unredacted)
+            for said in utterances(run)
+            if not recalled or said.kind != "reply" or said.message.meta.own_thread_message
+        ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [(f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by) for by, text in spoken]
     executions = [execution for execution in run.tools or [] if is_evidence(execution)]

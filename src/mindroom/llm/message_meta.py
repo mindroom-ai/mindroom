@@ -91,6 +91,7 @@ class MessageMeta:
     compaction_summary_follows: bool = False
     thread_context_note: bool = False
     own_thread_message: bool = False
+    graph_recall_scope: str | None = None
     request_identity: str | None = None
     cache_routing: str | None = None
     portable_replay: bool | None = None
@@ -139,6 +140,7 @@ class MessageMeta:
             compaction_summary_follows=_pop_true(pd, "mindroom_compaction_summary_follows"),
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
+            graph_recall_scope=_pop_str(pd, "mindroom_graph_recall_scope"),
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
             portable_replay=_pop_bool(pd, "mindroom_portable_replay"),
@@ -168,6 +170,7 @@ class MessageMeta:
                 ("mindroom_compaction_summary_follows", True if self.compaction_summary_follows else None),
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
+                ("mindroom_graph_recall_scope", self.graph_recall_scope),
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
                 ("mindroom_portable_replay", self.portable_replay),

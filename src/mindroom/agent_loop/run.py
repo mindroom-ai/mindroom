@@ -540,14 +540,15 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
     again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
-    Context meters and compaction status notices also stay so replay keeps the sent prefix.
+    Context meters and compaction status notices also stay so replay keeps the sent prefix. Scoped graph recall
+    is ephemeral except in a pause, where only the same turn may read it again after reauthorization.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
         message.for_history()
         for message in messages
         if not message.from_history
-        and not message.ephemeral
+        and (not message.ephemeral or (status is RunStatus.paused and message.meta.graph_recall_scope is not None))
         and (
             not message.is_turn_context
             or not stopped

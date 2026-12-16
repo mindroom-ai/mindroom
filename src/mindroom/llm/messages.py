@@ -191,7 +191,7 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
-    # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
+    # Not replayed into later turns. Only scoped graph recall may be stored for resuming its own paused turn.
     ephemeral: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
@@ -343,6 +343,7 @@ class Message:
             created_at=created_at if isinstance(created_at, int) else _now(),
             from_history=data.get("from_history", False),
             is_turn_context=not data.get("add_to_agent_memory", True),
+            ephemeral=meta.graph_recall_scope is not None,
         )
 
 

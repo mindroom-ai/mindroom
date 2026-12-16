@@ -4,25 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import knowledge_graph_store
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-    from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
+    from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.knowledge_graph.store import GraphFact
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["render_fact", "search_graph_facts"]
 
 
 async def search_graph_facts(
-    agent_name: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    identity: ToolExecutionIdentity | None,
+    scope: GraphScope,
     query: str,
     limit: int,
 ) -> list[GraphFact]:
@@ -31,11 +25,7 @@ async def search_graph_facts(
     if store is None:
         msg = "The knowledge graph is not running"
         raise RuntimeError(msg)
-    return await store.search_facts(graph_scope(agent_name, config, runtime_paths, identity), query, limit)
-
-
-def _date(value: datetime | None) -> str:
-    return value.date().isoformat() if value is not None else "unknown"
+    return await store.search_facts(scope, query, limit)
 
 
 def _date(value: datetime | None) -> str:

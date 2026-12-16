@@ -17,11 +17,18 @@ from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRo
 from mindroom.config.resolution import memory_backend, team_memory_backend
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.worker_projection import worker_config_data
+from mindroom.knowledge_graph.episodes import render_episodes
+from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import set_knowledge_graph_store
+from mindroom.llm.runs import RunStatus
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts, search_agent_memories
-from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.fakes.scripted_model import ScriptedModel, answer
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.session_ids import create_session_id
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
+from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 from tests.support.turn_mocks import install_model_providers, make_turn_context
@@ -33,7 +40,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge_graph.store import EpisodeKind
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.session_storage.store import LoggedRun
 
 _MODELS = {"default": {"provider": "openai", "id": "test-model"}}
 _GRAPH_TEXT = "The Atlas observatory is operational."
@@ -201,7 +210,7 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     persist_entity_accounts(config, paths)
     ctx = replace(_turn(paths), supports_native_tool_approval=True)
     await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=ctx.execution_identity)
-    model = ScriptedModel([answer("I checked."), answer("Done.")])
+    model = ScriptedModel([answer(_GRAPH_TEXT), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
 
     result = await ai_response(ctx, paths, config)
@@ -220,6 +229,12 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert FACT_ID not in content
     assert {tool.name for tool in first.tools} >= {"knowledge_graph", "search_knowledge_base", "memory"}
 
+    store = create_session_storage("mind", config, paths, ctx.execution_identity)
+    assert ctx.session_id is not None
+    conversation = _episode_text(config, store.logged_runs(ctx.session_id), "conversation")
+    assert _QUERY in conversation
+    assert _GRAPH_TEXT not in conversation
+
     reload = config.authored_model_dump()
     reload["agents"]["mind"]["memory_backend"] = "file"
     updated = Config.model_validate(reload)
@@ -227,9 +242,98 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert replayed.completed is not None, replayed.text
     graph_search.assert_awaited_once()
     second = model.requests[-1]
-    assert not any(_GRAPH_TEXT in str(message.content) for message in second.messages)
+    assert not any(m.is_turn_context and _GRAPH_TEXT in m.get_content_string() for m in second.messages)
     writer = await search_agent_memories(_QUERY, "mind", updated, paths, execution_identity=ctx.execution_identity)
     assert [row["memory"] for row in writer.results] == [_FILE_TEXT]
+
+
+@pytest.mark.parametrize("reload", [None, "approval", "generation"])
+@pytest.mark.asyncio
+async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    reload: str | None,
+) -> None:
+    """An unrelated approval resumes the selected pool, not a new search or an old graph after revocation."""
+    paths = make_runtime_paths(tmp_path)
+    rule = {"match": "calculate", "action": "require_approval"}
+    config = _config(
+        "file+knowledge_graph",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
+        tool_approval={"rules": [rule]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    room_id, thread_id = "!room:example.test", "$root"
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="mind",
+        requester_id="@alice:example.test",
+        room_id=room_id,
+        thread_id=thread_id,
+        resolved_thread_id=thread_id,
+        session_id=create_session_id(room_id, thread_id),
+    )
+    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    prompt = f"{_QUERY}: our new dome arrived today. Also, add 1 and 2."
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer(_GRAPH_TEXT)])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    sent = next(message for message in model.requests[0].messages if _GRAPH_TEXT in message.get_content_string())
+    assert _FILE_TEXT in sent.get_content_string()
+    store = create_session_storage("mind", config, paths, identity)
+    saved = store.get_run(paused.run_id)
+    assert saved is not None
+    assert any(message.id == sent.id and message.ephemeral for message in saved.messages)
+    assert all(message["id"] != sent.id for message in replace(saved, status=RunStatus.cancelled).to_dict()["messages"])
+
+    data = config.authored_model_dump()
+    if reload == "approval":
+        data["tool_approval"]["rules"].append({"match": "knowledge_graph", "action": "require_approval"})
+    elif reload == "generation":
+        data["knowledge_graph"]["generation"] = 1
+    current = Config.model_validate(data)
+    result = await resume(
+        approval_executor(current, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=current,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=prompt,
+    )
+    assert isinstance(result, CompletedApprovalRun), result
+    graph_search.assert_awaited_once()
+    replayed = [message for message in model.requests[1].messages if _GRAPH_TEXT in message.get_content_string()]
+    assert [(message.id, message.content) for message in replayed] == (
+        [(sent.id, sent.content)] if reload is None else []
+    )
+    finished = store.get_run(paused.run_id)
+    assert finished is not None
+    assert all(message.id != sent.id for message in finished.messages)
+    turns = store.logged_runs(paused.session_id)
+    assert "our new dome arrived today" in _episode_text(config, turns, "conversation")
+    assert '"result": 3.0' in _episode_text(config, turns, "tool_results")
+    assert _GRAPH_TEXT not in _episode_text(config, turns, "conversation")
+
+
+def _episode_text(config: Config, turns: list[LoggedRun], kind: EpisodeKind) -> str:
+    return "\n".join(
+        item.episode.body
+        for item in render_episodes(
+            turns,
+            thread_kind="conversation",
+            episode_kind=kind,
+            agent_name="mind",
+            settings=config.knowledge_graph.ingest,
+            names=entity_names(config, {}),
+            display_names={},
+        )
+    )
 
 
 @pytest.mark.parametrize("restriction", ["legacy", "approval_search", "approval_index", "filter", "narrowed"])

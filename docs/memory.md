@@ -75,6 +75,7 @@ agents:
 Use a [private agent](configuration/agents.md#private-instances) when requesters' evidence must stay separate.
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources, and uses the configured reranker once if present unless `memory.search.rerank` is `false` for the agent.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
+If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph; later turns do not replay the raw evidence.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
 ## Memory Scopes

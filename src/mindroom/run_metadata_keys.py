@@ -8,6 +8,7 @@ __all__ = [
     "CONTINUED_RUNS_METADATA_KEY",
     "DIRECT_CHILD_RUNS_KEY",
     "GOAL_START_INVOCATION_METADATA_KEY",
+    "GRAPH_RECALL_RUN_METADATA_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
     "LEGACY_COST_ID",
     "MATRIX_EVENT_ID_METADATA_KEY",
@@ -38,6 +39,8 @@ AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
+# The model read graph evidence; its reply is not an independent source for graph ingestion.
+GRAPH_RECALL_RUN_METADATA_KEY = "mindroom_recalled_graph"
 # Exact delivery and revision on which the goal proposal was offered.
 GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
 

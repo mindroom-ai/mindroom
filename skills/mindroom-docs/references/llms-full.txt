@@ -1852,8 +1852,8 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string or null | `null` | `mem0`, `file`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
-| `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
+| `memory_backend` | string or null | `null` | [Memory backend selector](https://docs.mindroom.chat/memory/#choosing-a-backend), including graph recall; `null` inherits `memory.backend` |
+| `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file` or `file+knowledge_graph`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
 | `context_files` | list | `[]` | Workspace files preloaded into the prompt; see [File-Based Context Loading](#file-based-context-loading) |
@@ -1919,7 +1919,7 @@ How a private agent behaves:
 - The template directory is copied into each new private root, and template files added later are copied in without overwriting requester edits.
 - The private root is created even without a template.
 - `private.context_files` load from the private root; agent-level `context_files` still load from the shared agent workspace.
-- With `memory_backend: file`, the private root is the requester's file-memory root; with any other backend, private files exist but are not file memory, and `none` turns memory off.
+- With `memory_backend: file` or `file+knowledge_graph`, the private root is the requester's file-memory root. Other backends do not use it for file memory.
 - Nothing is enabled implicitly: set `memory_backend`, `private.context_files`, and `private.knowledge` explicitly for whatever the template provides; the file names are up to you.
 - Because `private.per` sets the agent's worker scope, configuring both `private` and `worker_scope` fails with `Private agents derive their execution scope from private.per; configure private or worker_scope, not both`.
 - Private agents cannot be configured as team members, and a shared team member cannot reach one through `delegate_to`.
@@ -4262,6 +4262,7 @@ agents:
 Use a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) when requesters' evidence must stay separate.
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources, and uses the configured reranker once if present unless `memory.search.rerank` is `false` for the agent.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
+If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph; later turns do not replay the raw evidence.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
 ## Memory Scopes
@@ -5265,6 +5266,7 @@ Replies and voice calls already running when you raise the generation keep readi
 ## What Goes Into the Graph
 
 - Every finished turn of the agent's Matrix conversations: what people said, what the agent answered, and the tool calls it made with their results.
+  When an answer used [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall), the graph leaves out the agent's answer so a repeated fact does not gain a new source. It still reads what people said and independent tool results.
 - From [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) threads, tasks another agent delegated to it, and an automation's turn inside an ordinary conversation, only the tool calls and their results, never the agent's own summary.
 
 Not added: threads started by other automations such as `dreaming`, graph lookups and edits, including those through a shell, the graph facts that `search_knowledge_base` returns, knowledge searches through a shell, the `reasoning` tool's thoughts, answers from subagents, workflows, and Claude Code, results collected from background jobs, conversations through the OpenAI-compatible API, team conversations, and context that hooks attach to messages, such as location.
@@ -21111,7 +21113,8 @@ Do not report or "fix" these; they are deliberate.
   The terminal toolkit's typing rule above follows from the same limit.
 - A plugin's `tool:environment` hook decides which variables a tool call's `shell` commands receive, in the primary or a worker, including values it passes through from the primary's process environment; plugins already run with the primary's full trust, the variables travel only with that call's request, except that a terminal a `terminal_write(action="open")` call starts keeps them in its shell, and other code in the same worker can read them, as with the CLI grant.
 - A shared agent's knowledge graph holds facts from every requester's conversations and tool results, and any requester of that agent can query it, like shared-agent memory; private agents get one graph per requester.
-  Automatic graph recall makes those same facts available to standard replies without a tool call only on opted-in agents whose graph read needs no approval or tool hook; the raw recalled evidence is not kept in run history.
+  Automatic graph recall makes those same facts available to standard replies without a tool call only on opted-in agents whose graph read needs no approval or tool hook.
+  Raw recalled evidence is saved only while the turn awaits tool approval; it is available to that turn's resume if the same graph is still allowed, and does not replay as conversation history.
 - A shared agent's later turns in a conversation replay each earlier turn's context, including another requester's `persist=False` hook items such as a location, so it can repeat them to anyone in that conversation, like persisted items; private agents keep each requester's conversations apart.
 - Unless `knowledge_graph_edits` is off, any requester of a shared agent, or a tool result that steers it, can have it delete facts and entities from the shared graph, merge its entities, or rewrite their summaries, as with any write tool; the edits reach only that agent's own graph.
 - Redacting a message does not remove facts the knowledge graph already extracted from it; ingestion skips turns derived from messages redacted before it reached them, so raising `knowledge_graph.generation` rebuilds the graphs without them; replies and voice calls already running finish on the old graphs, which stay stored until `knowledge_graph/` is deleted with MindRoom stopped; an `exploration` prompt can still list a redacted turn's tool calls until the agent next replies in that conversation.

@@ -82,6 +82,7 @@ class MemoryPromptParts:
     session_preamble: str = ""
     transient_turn_context: str = ""
     ephemeral_recall: str = ""
+    graph_recall_scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -514,10 +515,10 @@ async def build_memory_prompt_parts(
     anywhere in a file within its preload limit, and its prompt cache may be warm.
     """
     logger.debug("Building enhanced prompt", agent=agent_name)
-    graph, graph_notice = (
+    graph, graph_notice, graph_name = (
         await graph_recall_candidates(prompt, agent_name, config, runtime_paths, execution_identity)
         if recall_graph and prompt.strip() and recalls_knowledge_graph(config, agent_name)
-        else ([], "")
+        else ([], "", None)
     )
     search_outcome = MemorySearchOutcome(results=[])
     label = session_preamble = ""
@@ -548,7 +549,7 @@ async def build_memory_prompt_parts(
             "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
         )
     if graph:
-        evidence = await render_pooled_recall(
+        evidence, has_graph = await render_pooled_recall(
             prompt,
             graph,
             search_outcome.results,
@@ -557,7 +558,12 @@ async def build_memory_prompt_parts(
             runtime_paths=runtime_paths,
             agent_name=agent_name,
         )
-        return MemoryPromptParts(session_preamble, degradation_notice, evidence)
+        if has_graph:
+            return MemoryPromptParts(session_preamble, degradation_notice, evidence, graph_name)
+        return MemoryPromptParts(
+            session_preamble,
+            "\n\n".join(part for part in (degradation_notice, evidence) if part),
+        )
     memory_context = (
         format_memories_as_context(
             search_outcome.results,

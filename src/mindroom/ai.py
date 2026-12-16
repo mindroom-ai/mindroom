@@ -28,9 +28,7 @@ from mindroom.ai_run_metadata import (
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
 from mindroom.approval.resume import resume_from_session
-from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import memory_backend as agent_memory_backend
-from mindroom.config.resolution import recalls_knowledge_graph
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import delegation_call_job, drive_delegation_stream
@@ -66,10 +64,9 @@ from mindroom.hooks.enrichment import (
     render_system_enrichment_block,
     render_transient_context,
 )
-from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
@@ -85,6 +82,7 @@ from mindroom.memory.functions import (
     memory_capabilities,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
+from mindroom.memory.recall_policy import allows_graph_recall, graph_recall_turn, reauthorize_paused_recall
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
@@ -122,7 +120,7 @@ from mindroom.response_turn import (
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
-from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
+from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY, GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.run_storage import (
     RunStorage,
     TerminalRecord,
@@ -145,15 +143,11 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import (
     current_plugins,
     detached_tool_scope,
-    live_runtime_config,
     tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import ToolGate
-from mindroom.tool_system.tool_hooks import implicit_tool_read_allowed
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.usage.turn import with_prior_usage
-from mindroom.workspaces import runs_in_sandbox_runner
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -780,6 +774,13 @@ class _TurnRunContinuation:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
         prepared = self.run_context.prepared_run
+        paused = reauthorize_paused_recall(
+            paused,
+            prepared.build,
+            self.run_context.config,
+            self.run_context.runtime_paths,
+            self.run_context.turn.execution_identity,
+        )
         return resume_from_session(
             self.spec,
             paused,
@@ -919,53 +920,6 @@ def _with_prompt_hold(
         return build
     path = prompt_hold_path(scope_context.storage.path, scope_context.session_id)
     return replace(build, request_template=replace(build.request_template, prompt_hold=path))
-
-
-def _graph_recall_turn(ctx: ResponseTurnContext, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """Only unrestricted, standard primary agent turns can read automatically."""
-    return (
-        recalls_knowledge_graph(config, ctx.entity_label)
-        and ctx.agent_mode == "standard"
-        and ctx.persona is None
-        and ctx.worker_sandbox is None
-        and ctx.tool_names is None
-        and ctx.tool_function_filter is None
-        and ctx.usage_kind is None
-        and not runs_in_sandbox_runner(runtime_paths)
-    )
-
-
-def _allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """An implicit read must not bypass a restricted, replaced or approval-gated graph search."""
-    reader = build.spec.model_functions.get("knowledge_graph")
-    if (
-        reader is None
-        or reader.registered_toolkit != "knowledge_graph"
-        or reader.require_explicit_approval
-        or reader.gate is ToolGate.CONFIRM
-    ):
-        return False
-    live = live_runtime_config()
-    for policy in (config,) if live is None or live is config else (config, live):
-        if (
-            not recalls_knowledge_graph(policy, build.spec.id)
-            or tool_may_require_approval(
-                policy,
-                reader.name,
-                agent_name=build.spec.id,
-                fixed_arguments={"action": "search"},
-            )
-            or tool_may_require_approval(policy, KNOWLEDGE_SEARCH_TOOL_NAME, agent_name=build.spec.id)
-        ):
-            return False
-    return implicit_tool_read_allowed(
-        reader,
-        config,
-        runtime_paths,
-        detached_registry=build.tool_hook_registry,
-        live=live,
-        provider_facing=True,
-    )
 
 
 async def _prepare_turn_memory(
@@ -1155,7 +1109,7 @@ async def _prepare_agent_and_prompt(
 
     memory_backend = agent_memory_backend(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    graph_recall = _graph_recall_turn(ctx, config, runtime_paths)
+    graph_recall = graph_recall_turn(ctx, config, runtime_paths)
     parallel_branches, serial_reason = await _prompt_branch_overlap(
         ctx,
         config,
@@ -1178,7 +1132,7 @@ async def _prepare_agent_and_prompt(
             config,
             runtime_paths,
             memory_conversation,
-            recall_graph=_allows_graph_recall(build, config, runtime_paths),
+            recall_graph=allows_graph_recall(build, config, runtime_paths),
         )
     elif parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
@@ -1237,6 +1191,19 @@ async def _prepare_agent_and_prompt(
             {},
         )
     recall = render_transient_context((prompt_parts.ephemeral_recall,))
+    recall_messages = (
+        (
+            Message(
+                role="user",
+                content=recall,
+                is_turn_context=True,
+                ephemeral=True,
+                meta=MessageMeta(graph_recall_scope=prompt_parts.graph_recall_scope),
+            ),
+        )
+        if recall
+        else ()
+    )
     prepared_execution = await prepare_agent_execution_context(
         ctx,
         scope_context=scope_context,
@@ -1246,7 +1213,7 @@ async def _prepare_agent_and_prompt(
         prompt=current_turn_prompt,
         transient_context_messages=(
             *owner_effects.context_messages(),
-            *((Message(role="user", content=recall, is_turn_context=True, ephemeral=True),) if recall else ()),
+            *recall_messages,
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         thread_history=ctx.thread_history,
@@ -1397,6 +1364,9 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    metadata.pop(GRAPH_RECALL_RUN_METADATA_KEY, None)
+    if any(message.meta.graph_recall_scope is not None for message in prepared_run.turn.transient):
+        metadata[GRAPH_RECALL_RUN_METADATA_KEY] = True
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
