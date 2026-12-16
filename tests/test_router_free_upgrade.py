@@ -124,9 +124,12 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
         bot.retains_joined_room.return_value = True
         bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$fired", ROOM_ID))
     # The first bot to restore the room starts the heir's runner.
-    assert [await restore_schedules(schedules, bot, ROOM_ID) for bot in (general, helper)] == [1, 0]
+    await restore_schedules(schedules, general, ROOM_ID)
     if running := schedules._runners.get(slot_id):
         await asyncio.wait_for(running[1], timeout=2)
+    helper.client.room_send.assert_awaited_once()
+    await restore_schedules(schedules, helper, ROOM_ID)
+    assert slot_id not in schedules._runners
     general.client.room_send.assert_not_awaited()
     helper.client.room_send.assert_awaited_once()
     sent = helper.client.room_send.await_args.kwargs

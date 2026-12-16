@@ -1410,7 +1410,7 @@ async def test_retention_recovers_create_before_local_receipt(tmp_path: Path, mo
     with pytest.raises(OSError, match="interrupted"):
         await router._personal_room_lifecycle._onboard("@alice:localhost", "!lobby:localhost")
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=list(server.state)))
-    leaving, kept = await target._room_lifecycle._room_cleanup_plan()
+    leaving, kept = await target._room_lifecycle._room_cleanup_plan(None)
     assert not leaving
     assert not kept.intersection(server.state)
     # Alias resolution protects cleanup, but a missing room receipt cannot authorize a join.

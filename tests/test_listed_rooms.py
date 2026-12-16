@@ -476,7 +476,10 @@ async def test_a_room_taken_out_of_the_config_that_is_still_listed_is_kept(tmp_p
             observing = group.create_task(bot.lifecycle.retains_joined_room(ROOM))
             await checking.wait()
             try:
-                assert await bot.lifecycle.leave_unconfigured_rooms({ROOM}) == {ROOM}
+                assert await bot.lifecycle.leave_unconfigured_rooms(
+                    joined_at_setup={ROOM, PARENT, OTHER_ROOM},
+                    handled={PARENT, OTHER_ROOM},
+                ) == {ROOM}
             finally:
                 resume.set()
             assert await observing
