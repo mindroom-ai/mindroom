@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
+    "acknowledged_quiet_target",
     "claim",
     "claim_active_delivery_ownership",
     "delivery_ownership",
@@ -837,6 +838,26 @@ def event_belongs_to_membership(
         expected_room_id=room_id,
     )
     return owner == (room_id, membership_epoch)
+
+
+def acknowledged_quiet_target(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    event_id: str,
+    room_id: str,
+) -> tuple[str, str] | None:
+    """Return the reply and span that created this exact quiet event, even after its redaction."""
+    row = transaction.fetchone(
+        """
+        SELECT reply_id, span_id FROM matrix_delivery_outbox
+        WHERE principal_id = ? AND room_id = ? AND acknowledged_event_id = ?
+          AND event_type = ? AND stage = 'initial' AND reply_id IS NOT NULL AND span_id IS NOT NULL
+        LIMIT 1
+        """,
+        (principal_id, room_id, event_id, SILENT_SCHEDULE_RUN_EVENT_TYPE),
+    )
+    return (str(row["reply_id"]), str(row["span_id"])) if row is not None else None
 
 
 def unacknowledged(

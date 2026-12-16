@@ -491,7 +491,7 @@ class MatrixDeliveryWorker:
         if pending is None or pending.attempted or pending.resolved or pending.response_intent is None:
             return None
         if pending.membership_epoch != await self.store.membership_epoch(
-            pending.room_id
+            pending.room_id,
         ) or await self._provisional_outlived_span(pending):
             retired = await self.store.retire_unattempted_intent(pending)
             if retired:
@@ -614,7 +614,7 @@ class MatrixDeliveryWorker:
         if row.reply_id is None or row.event_type != SILENT_SCHEDULE_RUN_EVENT_TYPE:
             return False
         reply = await self.store.replies.load(row.reply_id)
-        return reply is None or reply.current_span_id != row.span_id or not reply.running or reply.event_id is not None
+        return reply is None or reply.current_span_id != row.span_id or not reply.running
 
     async def _flush_current_delivery(
         self,

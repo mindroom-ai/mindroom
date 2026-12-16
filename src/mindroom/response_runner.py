@@ -20,7 +20,6 @@ from mindroom.ai_run_metadata import (
     ai_run_extra_content_from_metadata,
     build_streaming_ai_run_metadata_content,
     model_payload,
-    streaming_ai_run_content,
 )
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.response import continuation_response_kind, continuation_target
@@ -63,13 +62,11 @@ from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
-    STREAM_STATUS_KEY,
-    STREAM_STATUS_PENDING,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
@@ -79,16 +76,14 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER
 from mindroom.reply_scope import (
     ClaimRefused,
-    ReplyWriteRefusedError,
     SpanHandle,
     current_reply_event_id,
     current_slot,
     current_span,
     current_span_stopped,
-    initial_write,
     release_decision,
     suppress_decision,
     terminal_source_decision,
@@ -1643,7 +1638,7 @@ class ResponseRunner:
         target = request.response_envelope.target
         if (
             placeholder_message is None
-            or existing_event_id(request) is not None
+            or (existing_event_id(request) is not None and not request.response_envelope.origin.silent)
             or (
                 request.silent_schedule is None
                 and not request.response_envelope.origin.silent
@@ -1653,36 +1648,12 @@ class ResponseRunner:
             return None
         handle = current_span()
         assert handle is not None, "a placeholder is its reply's create"
-        extra_content: dict[str, Any] = {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
-        if request.silent_schedule is not None:
-            extra_content["msgtype"] = "m.notice"
-        if handle.reply_model is not None:
-            extra_content.update(streaming_ai_run_content(handle.reply_model))
-        try:
-            placeholder_event_id = await self.deps.delivery_gateway.send_text(
-                SendTextRequest(
-                    provenance=TurnOutput(handle.base.turn_restrictions),
-                    target=target,
-                    response_text=placeholder_message,
-                    extra_content=extra_content,
-                    # A streamed answer creates its visible message here and
-                    # only edits it afterwards, so this send is the one a crash
-                    # could duplicate into two answers in the room.
-                    reply_write=initial_write(
-                        handle,
-                        Presentation(
-                            placeholder=placeholder_message,
-                            show_tool_calls=handle.base.show_tool_calls,
-                            turn_restrictions=handle.base.turn_restrictions,
-                        ),
-                        placeholder_only=True,
-                    ),
-                ),
-            )
-        except ReplyWriteRefusedError:
-            # The reply's rule wrote no create, as after a Stop or once the reply's event is already bound; the rule
-            # decided the reply, and the turn goes on without a placeholder.
-            return None
+        placeholder_event_id = await self.deps.delivery_gateway.send_reply_placeholder(
+            handle,
+            target,
+            placeholder_message,
+            notice=request.silent_schedule is not None,
+        )
         if placeholder_event_id is not None and request.pipeline_timing is not None:
             request.pipeline_timing.mark("placeholder_sent")
             request.pipeline_timing.mark_first_visible_reply("placeholder")
@@ -2400,12 +2371,7 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        # An existing public approval stays quiet until it can be settled in place.
-        if (
-            turn.collect_only
-            or not request.progress_allowed
-            or (request.response_envelope.origin.silent and existing_event_id(request) is not None)
-        ):
+        if turn.collect_only or not request.progress_allowed:
             use_streaming = False
         elif request.silent_schedule is None and _has_stopped_work():
             use_streaming = True
@@ -2426,16 +2392,22 @@ class ResponseRunner:
         if (
             use_streaming
             and (handle := current_span()) is not None
-            and (request.silent_schedule is not None or handle.silent_schedule is not None)
-            and handle.reply.placeholder_only
-            and handle.reply.event_id is None
-            and handle.reply.live_event_id is None
+            and (
+                (handle.silent_schedule is not None and handle.reply.live_event_id is None)
+                or (
+                    request.silent_schedule is not None
+                    and handle.reply.placeholder_only
+                    and handle.reply.event_id is None
+                )
+            )
             and request.participation is None
         ):
             # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
             if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
                 handle.note_reply(reply)
-            use_streaming = (handle.reply.live_event_id or handle.reply.event_id) is not None
+            use_streaming = (
+                handle.reply.live_event_id if handle.silent_schedule is not None else handle.reply.event_id
+            ) is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",

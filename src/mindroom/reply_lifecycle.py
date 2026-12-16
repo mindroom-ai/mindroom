@@ -499,11 +499,12 @@ def _row(
     span: Span,
     stage: WriteStage,
     *,
-    shown: str,
+    shown: str | None,
 ) -> tuple[Reply, _RowIntent]:
     """Allocate the next write sequence for one durable row and record what it may show."""
     reply, sequence = _next_sequence(reply)
-    reply = replace(reply, possibly_shown=shown)
+    if shown is not None:
+        reply = replace(reply, possibly_shown=shown)
     return reply, _RowIntent(stage=stage, sequence=sequence, span_id=span.span_id)
 
 
@@ -898,14 +899,14 @@ def confirm_progress(reply: Reply, confirmation: ProgressConfirmation | None) ->
     """Record that the latest direct edit landed, as the next write-ahead or durable transition does."""
     if confirmation is None or reply.reply_sequence == 0:
         return reply
-    updated = replace(
-        reply,
-        confirmed_seq=max(reply.confirmed_seq or 0, reply.reply_sequence),
+    updated = replace(reply, confirmed_seq=max(reply.confirmed_seq or 0, reply.reply_sequence))
+    if confirmation.event_id == reply.live_event_id:
+        return updated
+    return replace(
+        updated,
+        event_id=reply.event_id or confirmation.event_id,
         placeholder_only=confirmation.placeholder_only,
     )
-    if updated.event_id is None and confirmation.event_id != updated.live_event_id:
-        updated = replace(updated, event_id=confirmation.event_id)
-    return updated
 
 
 def write_ahead(
@@ -936,7 +937,8 @@ def write_ahead(
     if durable_write_debt:
         return _unchanged(Outcome.DEFERRED, reply)
     updated, _ = _next_sequence(confirm_progress(reply, previous))
-    updated = _touch(updated, now_ns, possibly_shown=shown)
+    # Quiet checkpoints are inspectable progress, not a public answer or anything a public note should retain.
+    updated = _touch(updated, now_ns, possibly_shown=shown if reply.live_event_id is None else reply.possibly_shown)
     return Transition(outcome=Outcome.APPLIED, reply=updated)
 
 
@@ -954,16 +956,35 @@ def enqueue_initial(
     stale = _stale_span(reply, span)
     if stale is not None:
         return stale
-    if reply.event_id is not None:
+    if provisional:
+        if reply.unapplied_stop:
+            return _unchanged(Outcome.STOPPED, reply)
+    elif reply.event_id is not None:
         return _unmodeled(reply, span, reason="second_initial_row", now_ns=now_ns)
-    if provisional and reply.unapplied_stop:
-        return _unchanged(Outcome.STOPPED, reply)
     recompute = _check_revision(reply, prepared_revision)
     if recompute is not None:
         return recompute
-    updated, row = _row(reply, span, WriteStage.INITIAL, shown=shown)
-    updated = _touch(updated, now_ns, placeholder_only=placeholder_only)
+    updated, row = _row(reply, span, WriteStage.INITIAL, shown=None if provisional else shown)
+    updated = _touch(updated, now_ns, placeholder_only=reply.placeholder_only if provisional else placeholder_only)
     return Transition(outcome=Outcome.APPLIED, reply=updated, row=row)
+
+
+def _live_reference_acknowledged(
+    reply: Reply,
+    span_id: str,
+    *,
+    event_id: str,
+    membership_current: bool,
+    now_ns: int,
+) -> Transition:
+    """Bind a quiet target only to the span that sent it; otherwise retire the late arrival."""
+    if not membership_current:
+        return _unchanged(Outcome.STALE, reply)
+    if span_id != reply.current_span_id or not reply.running or reply.live_event_id not in {None, event_id}:
+        updated = _with_redactions(reply, event_id)
+    else:
+        updated = replace(reply, live_event_id=event_id)
+    return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns))
 
 
 def write_acknowledged(
@@ -976,19 +997,15 @@ def write_acknowledged(
 ) -> Transition:
     """Apply Matrix's acknowledgement of one durable row."""
     if write.provisional_span_id is not None:
-        if not membership_current:
-            return _unchanged(Outcome.STALE, reply)
-        if (
-            write.provisional_span_id != reply.current_span_id
-            or not reply.running
-            or reply.event_id is not None
-            or reply.live_event_id not in {None, event_id}
-        ):
-            return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))
-        updated = replace(reply, live_event_id=event_id)
-    else:
-        updated = reply
-    if write.creates_event and write.provisional_span_id is None:
+        return _live_reference_acknowledged(
+            reply,
+            write.provisional_span_id,
+            event_id=event_id,
+            membership_current=membership_current,
+            now_ns=now_ns,
+        )
+    updated = reply
+    if write.creates_event:
         if reply.event_id is not None and reply.event_id != event_id:
             # Two creates of one reply: the first binding stands and the stray event goes.
             stray = _touch(_with_redactions(reply, event_id), now_ns)
@@ -996,7 +1013,7 @@ def write_acknowledged(
         if reply.event_id is None:
             redact_late_create = reply.state is ReplyState.GONE and membership_current
             if not redact_late_create or not write.placeholder_only:
-                updated = replace(_retire_live_reference(updated), event_id=event_id)
+                updated = replace(updated, event_id=event_id)
             if redact_late_create:
                 # A late event must be removed, without binding a retired placeholder as an answer.
                 updated = _with_redactions(updated, event_id)

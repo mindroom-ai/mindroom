@@ -544,11 +544,11 @@ class _StreamingResponse:
     @property
     def tool_trace(self) -> list[ToolTraceEntry]:
         """The span-local trace that can appear in progress."""
-        return self._presentation.tool_trace if self.show_tool_calls else []
+        return [] if self.quiet_progress is not None and not self.show_tool_calls else self._presentation.tool_trace
 
     @tool_trace.setter
     def tool_trace(self, trace: list[ToolTraceEntry]) -> None:
-        if self.show_tool_calls:
+        if self.quiet_progress is None or self.show_tool_calls:
             self._presentation.tool_trace = trace
 
     @property
@@ -567,7 +567,9 @@ class _StreamingResponse:
 
     @property
     def _tool_trace_version(self) -> int:
-        return self._presentation.tool_trace_version if self.show_tool_calls else 0
+        return (
+            0 if self.quiet_progress is not None and not self.show_tool_calls else self._presentation.tool_trace_version
+        )
 
     @property
     def _tool_progress_version(self) -> int:
@@ -2157,8 +2159,14 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except StreamingLifecycleSuspensionError as exc:
             _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id)
-            if streaming.quiet_progress is not None and streaming.replaces_text:
-                # A team's public approval uses its canonical pause, not its filtered quiet snapshot.
+            if streaming.quiet_progress is not None:
+                # A public pause does not depend on delivery of the quiet checkpoint. A team already
+                # hands over its canonical document; an agent hands over the ordered stream and tool markers.
+                if not streaming.replaces_text:
+                    span = streaming._span_answer()
+                    exc.capture_presentation(
+                        StreamingPresentation(response_text=span.text.rstrip(), tool_trace=span.tool_trace),
+                    )
                 raise
             if (delivery_error := task_errors[1]) is not None:
                 raise PausePresentationError(delivery_error) from delivery_error
@@ -2201,6 +2209,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     event_id: str,
     show_tool_calls: bool,
     hold_no_reply: bool = False,
+    quiet_progress: Mapping[str, Any] | None = None,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     provenance: TurnOutput,
@@ -2242,6 +2251,8 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         max_idle=stream_config.max_idle,
         show_tool_calls=show_tool_calls,
         hold_no_reply=hold_no_reply,
+        quiet_progress=quiet_progress,
+        placeholder_progress_sent=quiet_progress is not None,
         provenance=provenance,
         extra_content=extra_content,
         active_model=active_model,
@@ -2252,6 +2263,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         progress_write_ahead=progress_write_ahead,
         progress_delivered=progress_delivered,
     )
+    streaming._shows_stream = quiet_progress is not None
     published = False
 
     worker_progress_queue: asyncio.Queue[WorkerProgressEvent] = asyncio.Queue()
@@ -2274,7 +2286,11 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
                 streaming._presentation.replace_tool_progress(chunk.tool_progress)
             # Callers keep mutating their trace entries; hold an owned copy of the published state.
             trace = chunk.tool_trace
-            trace_changed = trace is not None and streaming._presentation.replace_tool_trace(trace)
+            trace_changed = (
+                trace is not None
+                and (quiet_progress is None or show_tool_calls)
+                and streaming._presentation.replace_tool_trace(trace)
+            )
             if not published:
                 published = True
                 streaming.accumulated_text = chunk.content

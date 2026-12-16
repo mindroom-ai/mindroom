@@ -48,8 +48,9 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
 - A silent span has a separate provisional `live_event_id` for discovery, progress, and exact Stop. It does not project an answer or occupy the public initial create slot.
-  When a public write binds or the span ends, the reply clears its live target and queues it and its Stop reaction for redaction. An acknowledged create for a retired span can only add redaction debt.
-  The pending Stop receipt can match a quiet create before it is acknowledged, but a receipt for an earlier span cannot stop its successor.
+  Quiet checkpoints do not change what the public reply may show. A public approval and the resumed span's quiet reference can coexist; the terminal edit targets the approval, not the reference.
+  When the span ends, the reply clears its live target and queues it and its Stop reaction for redaction. A late create for a retired span can only add redaction debt.
+  A Stop receipt can match a quiet create before acknowledgement. After takeover the acknowledged row still identifies the interrupted span until a successor claims it. Neither path can stop the successor.
 - No progress edit is written ahead once a Stop is committed, so only an edit already in flight may land before the Stop's note; what live frames already showed is still recorded, for that note to keep.
 - A span's rows, and the Matrix transaction IDs derived from them, are named by every message of the turn it answers, not by its newest message, because a retry can answer a coalesced turn's messages one by one and a one-message turn must never resolve to the rows the coalesced turn wrote (4).
   Naming every reply's rows by the reply was rejected because it renames every reply's rows for this one path, and renaming only the later reply's rows depends on the earlier reply's records still being kept.

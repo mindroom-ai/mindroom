@@ -35,10 +35,12 @@ A pending Stop must survive the initial acknowledgement race; a stale one must n
 Keep a nullable live target on the reply, separate from its public event ID.
 The latter identifies one public create and determines the target of deferred edits; binding a quiet event there would cause findings to become invisible edits or be rejected as duplicate creates.
 A late provisional acknowledgement after settlement is a redaction obligation, not a new binding.
+An already acknowledged outbox row still identifies the exact interrupted span for a replayed Stop after takeover, until another span claims the reply.
 Retire it and its Stop control through the existing durable delivery and redaction machinery, including after restart.
 A successful no-report result keeps the existing grouped audit, not a second completed progress message.
 Preserve the distinct standalone and final-line no-report rules, suppression hooks, receipts and already-shown answers.
 A finding, approval, error or visible cancellation uses the ordinary message path once, with its usual notification policy, rather than an edit of a hidden event.
+An approved continuation can stream into a quiet reference without changing the public waiting message before settlement.
 A missing state permission or optional live transport must not lose the reply or leak the wake.
 
 ## Alternatives and verification

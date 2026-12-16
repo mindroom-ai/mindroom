@@ -921,6 +921,7 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.matrix_content_keys",
     "mindroom.reply_lifecycle",
 ]
 visibility = [

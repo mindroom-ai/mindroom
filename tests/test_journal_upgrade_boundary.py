@@ -113,7 +113,9 @@ async def test_reply_live_target_upgrade_keeps_the_public_binding(legacy_databas
         store = legacy_database.open()
         try:
             reply = await store.principal(_ACCOUNT).replies.for_event("$public")
-            assert reply is not None and reply.event_id == "$public" and reply.live_event_id is None
+            assert reply is not None
+            assert reply.event_id == "$public"
+            assert reply.live_event_id is None
         finally:
             await store.close()
 

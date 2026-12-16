@@ -401,7 +401,7 @@ class ApprovalContinuationRunner:
             extra_content={STREAM_STATUS_KEY: STREAM_STATUS_APPROVAL_PENDING},
         )
 
-    async def suspend_for_approval(
+    async def suspend_for_approval(  # noqa: C901
         self,
         paused: PausedAttempt,
         *,
@@ -558,6 +558,12 @@ class ApprovalContinuationRunner:
                 target=target,
                 failure_reason="Approval card creation failed",
             )
+            if (
+                request.response_envelope.origin.silent
+                and paused.cli_call is not None
+                and shown.handle.reply.live_event_id is None
+            ):
+                self.locked.start_stop_button(request, response_event_id)
             return FinalDeliveryOutcome(
                 ending=AwaitingApproval(),
                 event_id=response_event_id,
@@ -1003,19 +1009,33 @@ class ApprovalContinuationRunner:
             provisional_ai_run = streaming_ai_run_content(model)
             if (handle := current_span()) is not None:
                 handle.set_reply_model(model)
-        # Streaming requesters watch the resumed work in the reply it continues, unless delivery is collected.
-        # Progress closes before any terminal edit, which stays owned below.
+        quiet = request.response_envelope.origin.silent
+        progress_event_id: str | None = claimed.response_event_id
+        if quiet:
+            handle = current_span()
+            assert handle is not None
+            source_id = request.response_envelope.source_event_id
+            handle.silent_schedule = request.silent_schedule or {"task_id": source_id, "trigger_event_id": source_id}
+            progress_event_id = await self.deps.delivery_gateway.send_reply_placeholder(
+                handle,
+                target,
+                handle.base.placeholder,
+                notice=True,
+            )
+            self.locked.start_stop_button(request, progress_event_id or claimed.response_event_id)
+        # A quiet resume keeps the public pause intact, even while its live reference shows updates.
         progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(
                 target=target,
-                event_id=claimed.response_event_id,
+                event_id=progress_event_id,
                 identity=identity,
                 show_tool_calls=claimed.show_tool_calls,
                 extra_content=merge_response_extra_content(provisional_ai_run, claimed.attachment_ids),
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.quiet
+            if progress_event_id is not None
+            and request.progress_allowed
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1055,7 +1075,7 @@ class ApprovalContinuationRunner:
                         tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
+                    live_checkpoint=progress.live_checkpoint if progress is not None and not quiet else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                     run_succeeded=True,
                 ),
@@ -1547,12 +1567,11 @@ class ApprovalContinuationRunner:
         if tool_context.execution_identity != execution_identity:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
-        # Silent resumes keep the public approval message whole rather than publishing quiet tool progress there.
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
+            tool_calls_shown=continuation.show_tool_calls and request.progress_allowed,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
         if on_tool_context is not None:

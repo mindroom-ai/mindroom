@@ -2178,7 +2178,7 @@ class TestAgentBot(AgentBotTestBase):
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, False),
         ],
     )
-    async def test_silent_schedule_agent_retires_live_reference_and_creates_finding_or_audit(
+    async def test_silent_schedule_agent_retires_live_reference_and_creates_finding_or_audit(  # noqa: PLR0915
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
@@ -2237,7 +2237,8 @@ class TestAgentBot(AgentBotTestBase):
 
         assert fate == Owned()
         reply = await bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None and reply.terminal
+        assert reply is not None
+        assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
         initial, *updates = [

@@ -20,7 +20,11 @@ import nio
 from mindroom import interactive, run_metadata_keys
 from mindroom import matrix_content_keys as content_keys
 from mindroom import reply_lifecycle as rl
-from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
+from mindroom.ai_run_metadata import (
+    build_terminal_note_ai_run_metadata_content,
+    model_payload,
+    streaming_ai_run_content,
+)
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
 from mindroom.constants import SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
@@ -1156,6 +1160,20 @@ class DeliveryGateway:
             else PreparedReplyRow(response_intent=intent, result=result)
         )
 
+    def _reply_write_content(self, write: ReplyWrite, content: dict[str, Any]) -> dict[str, Any]:
+        """Use reference metadata for quiet progress and retain attribution on public answers."""
+        handle = write.handle
+        schedule = handle.silent_schedule if handle is not None else write.silent_schedule
+        if write.provisional:
+            assert handle is not None
+            content = {**content, **self._quiet_progress_content(handle)}
+            content.pop("m.relates_to", None)
+            if handle.reply.thread_id is not None:
+                content["m.relates_to"] = {"rel_type": "m.reference", "event_id": handle.reply.thread_id}
+        elif schedule is not None and not write.placeholder_only:
+            content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
+        return content
+
     async def _deliver_reply_write(  # noqa: C901, PLR0912
         self,
         write: ReplyWrite,
@@ -1174,16 +1192,7 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
-        handle = write.handle
-        schedule = handle.silent_schedule if handle is not None else write.silent_schedule
-        if write.provisional:
-            assert handle is not None and schedule is not None
-            content = {**content, **self._quiet_progress_content(handle)}
-            content.pop("m.relates_to", None)
-            if handle.reply.thread_id is not None:
-                content["m.relates_to"] = {"rel_type": "m.reference", "event_id": handle.reply.thread_id}
-        elif schedule is not None and not write.placeholder_only:
-            content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
+        content = self._reply_write_content(write, content)
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1242,7 +1251,7 @@ class DeliveryGateway:
         if delivery.event_id is None:
             return refused_failure or (preparation_failures[-1] if preparation_failures else None)
         reply = None if write.handle is None else write.handle.reply
-        if reply is None or reply.event_id is None:
+        if write.provisional or reply is None or reply.event_id is None:
             # The reply's create bound its event when Matrix acknowledged it; the span reads it from here on.
             reply = await self.deps.outbox.replies.load(write.reply_id)
             if reply is not None and write.handle is not None:
@@ -1903,6 +1912,36 @@ class DeliveryGateway:
         remaining = None if cleared is None else cleared.transition.reply
         return None if remaining is None or remaining.owed_write is None else failure
 
+    async def send_reply_placeholder(
+        self, handle: SpanHandle, target: MessageTarget, text: str, *, notice: bool,
+    ) -> str | None:
+        """Create this span's progress target through the ordered initial writer."""
+        extra_content: dict[str, Any] = {content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_PENDING}
+        if notice:
+            extra_content["msgtype"] = "m.notice"
+        if handle.reply_model is not None:
+            extra_content.update(streaming_ai_run_content(handle.reply_model))
+        try:
+            return await self.send_text(
+                SendTextRequest(
+                    provenance=TurnOutput(handle.base.turn_restrictions),
+                    target=target,
+                    response_text=text,
+                    extra_content=extra_content,
+                    reply_write=initial_write(
+                        handle,
+                        Presentation(
+                            placeholder=text,
+                            show_tool_calls=handle.base.show_tool_calls,
+                            turn_restrictions=handle.base.turn_restrictions,
+                        ),
+                        placeholder_only=True,
+                    ),
+                ),
+            )
+        except ReplyWriteRefusedError:
+            return None
+
     async def send_text(self, request: SendTextRequest) -> str | None:
         """Send one response message to a room."""
         delivered = await self._send_text(request)
@@ -2186,7 +2225,7 @@ class DeliveryGateway:
         if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
             await stream.record_live_presentation()
 
-    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
+    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
         edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
@@ -2753,7 +2792,7 @@ class DeliveryGateway:
             "task_id": schedule["task_id"],
             "trigger_event_id": schedule["trigger_event_id"],
             "agent_name": self.deps.agent_name,
-            "started_at_ms": handle.reply.created_at_ns // 1_000_000,
+            "started_at_ms": handle.span.claimed_at_ns // 1_000_000,
         }
         if handle.reply.thread_id is not None:
             metadata["thread_id"] = handle.reply.thread_id
@@ -2785,13 +2824,7 @@ class DeliveryGateway:
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         provenance = self._reply_provenance(request.identity, handle)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
-        provisional = handle.silent_schedule is not None and handle.reply.event_id is None
-
-        membership_current = self._stream_transport_gate(delivery_turn_id, request.target.room_id)
-
-        async def transport_is_current() -> bool:
-            # An in-place approval can publish a public reply while this progress task is still alive.
-            return (not provisional or handle.reply.event_id is None) and await membership_current()
+        provisional = handle.silent_schedule is not None
 
         async def initial_send(
             _client: nio.AsyncClient,
@@ -2825,10 +2858,12 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply=request.identity.silent_schedule is not None,
+            hold_no_reply=request.identity.silent_schedule is not None or provisional,
             quiet_progress=self._quiet_progress_content(handle) if provisional else None,
-            existing_event_id=handle.reply.live_event_id or request.existing_event_id,
-            adopt_existing_placeholder=handle.reply.live_event_id is not None or request.adopt_existing_placeholder,
+            existing_event_id=handle.reply.live_event_id if provisional else request.existing_event_id,
+            adopt_existing_placeholder=(
+                handle.reply.live_event_id is not None if provisional else request.adopt_existing_placeholder
+            ),
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             provenance=provenance,
             extra_content=request.extra_content,
@@ -2840,7 +2875,7 @@ class DeliveryGateway:
             visible_progress_callback=request.visible_progress_callback,
             pending_mid_turn_callback=request.pending_mid_turn_callback,
             latest_thread_event_id=latest_thread_event_id,
-            transport_is_current=transport_is_current,
+            transport_is_current=self._stream_transport_gate(delivery_turn_id, request.target.room_id),
             placeholder_ready=request.placeholder_ready,
             resolved_in_turn=request.resolved_in_turn,
             # The streamer composes this reply base with its span-local answer.
@@ -2888,7 +2923,10 @@ class DeliveryGateway:
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         provenance = TurnOutput(handle.base.turn_restrictions)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
-        hold_no_reply = identity.silent_schedule is not None and identity.response_kind != "team"
+        quiet_progress = self._quiet_progress_content(handle) if handle.silent_schedule is not None else None
+        hold_no_reply = (
+            identity.silent_schedule is not None or quiet_progress is not None
+        ) and identity.response_kind != "team"
         return stream_progress_edits(
             self._ready_client(),
             target,
@@ -2899,6 +2937,7 @@ class DeliveryGateway:
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,
+            quiet_progress=quiet_progress,
             extra_content=dict(extra_content) if extra_content is not None else None,
             provenance=provenance,
             active_model=lambda: handle.reply_model,
