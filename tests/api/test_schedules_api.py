@@ -28,7 +28,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPES
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
-from mindroom.scheduling.slots import migrated_slot_id
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import SCHEDULE_CANCELLED_REASON, CronSchedule, ScheduledTaskRecord, ScheduledWorkflow
 from tests.api.conftest import make_api_app, publish_api_config
 from tests.runtime_fakes import bind_test_embedded_runtime, ready_runtime
@@ -782,7 +782,8 @@ def test_cancel_schedule_success(test_client: TestClient) -> None:
     assert cancel_mock.await_args.kwargs["room_id"] == "test_room"
 
 
-def test_dashboard_cancels_unconverted_router_schedule_without_a_responder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("malformed", [False, True])
+def test_dashboard_cancels_unconverted_router_schedule_without_a_responder(tmp_path: Path, malformed: bool) -> None:
     """Removing the last responder does not take away Dashboard cancellation."""
     paths = test_runtime_paths(tmp_path)
     config = Config(rooms={"test_room": RoomConfig()})
@@ -797,7 +798,7 @@ def test_dashboard_cancels_unconverted_router_schedule_without_a_responder(tmp_p
     source = SCHEDULED_TASK_EVENT_TYPE, old_id
     workflow = _task(old_id, execute_at=datetime(2026, 2, 10, 9, 0, tzinfo=UTC)).workflow
     workflow = workflow.model_copy(update={"room_id": room.room_id, "pre_approved_call": True})
-    payload = {"workflow": workflow.model_dump_json()}
+    payload = {"workflow": "{not json" if malformed else workflow.model_dump_json()}
     room._put(*source, payload, SCHEDULE_WRITER_ID)
 
     runtime = ready_runtime(config, paths)
@@ -805,17 +806,27 @@ def test_dashboard_cancels_unconverted_router_schedule_without_a_responder(tmp_p
     main.bind_embedded_runtime(api_app, runtime.embedded_runtime())
     try:
         with patch("mindroom.scheduling.tasks.withdraw_scheduled_call", new_callable=AsyncMock) as withdraw:
-            response = TestClient(api_app).delete(f"/api/schedules/{old_id}", params={"room_id": room.room_id})
+            dashboard = TestClient(api_app)
+            response = dashboard.delete(f"/api/schedules/{old_id}", params={"room_id": room.room_id})
+            if malformed:
+                assert response.status_code == 200, response.json()
+                repeat = dashboard.delete(f"/api/schedules/{old_id}", params={"room_id": room.room_id})
+                assert repeat.status_code == 404
     finally:
         asyncio.run(runtime._workflow_runtime.close_store())
 
     assert response.status_code == 200, response.json()
     assert response.json()["success"] is True
     withdraw.assert_awaited_once_with(old_id, reason=SCHEDULE_CANCELLED_REASON)
-    slot = room.task(migrated_slot_id(room.room_id, old_id))["content"]
-    assert (slot["status"], slot["owner"], slot["legacy_id"]) == ("cancelled", SCHEDULE_WRITER_ID, old_id)
-    assert slot["revision"] == room.events[source]["event_id"]
-    assert room.events[source]["content"] == payload
+    slot_id = migrated_slot_id(room.room_id, old_id)
+    if malformed:
+        assert schedule_address(slot_id) not in room.events
+        assert room.events[source]["content"] == {}
+    else:
+        slot = room.task(slot_id)["content"]
+        assert (slot["status"], slot["owner"], slot["legacy_id"]) == ("cancelled", SCHEDULE_WRITER_ID, old_id)
+        assert slot["revision"] == room.events[source]["event_id"]
+        assert room.events[source]["content"] == payload
     client.room_put_state.assert_awaited_once()
 
 

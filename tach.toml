@@ -8094,6 +8094,7 @@ visibility = [
     "mindroom.orchestration.runtime",
     "mindroom.room_steward",
     "mindroom.scheduling.legacy_upgrade",
+    "mindroom.scheduling.tasks",
 ]
 
 [[modules]]
@@ -10113,6 +10114,7 @@ path = "mindroom.scheduling.tasks"
 depends_on = [
     "mindroom.scheduling.slots",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.client_session",
     "mindroom.config.models",
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
@@ -12709,7 +12711,12 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms", "mindroom.scheduling.legacy_upgrade"]
+visibility = [
+    "mindroom.matrix.large_messages",
+    "mindroom.matrix.personal_rooms",
+    "mindroom.scheduling.legacy_upgrade",
+    "mindroom.scheduling.tasks",
+]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]

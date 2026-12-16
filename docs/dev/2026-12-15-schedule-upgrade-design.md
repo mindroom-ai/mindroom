@@ -24,6 +24,7 @@ After an interrupted move, a matching trusted generation wins over the source, i
 An explicit cancellation of a usable unresolved source can publish a cancelled slot when the exact destination is absent, under the same slot lock.
 It preserves the original owner and execution identity, withdraws any bound approval, and writes no pending state or legacy state.
 The cancelled slot masks the source immediately, and a later restore retires the source without starting a runner.
+An explicit cancellation by old key (including bulk cancellation) can also retire a trusted pending source whose workflow cannot be used. With both address locks held and the slot provably absent, withdraw approval by the old key, then recheck the destination and the exact old event before writing empty source content. A source known to belong to another room is not eligible. This creates no slot or cancellation history; another cancellation by the same key returns not found (HTTP 404).
 A different occupant is not free space.
 Never reconstruct pending work over it.
 Publication uses the Matrix client’s configured retries for explicit rate-limit refusals.

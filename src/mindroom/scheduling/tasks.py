@@ -8,7 +8,7 @@ import json
 import typing
 import uuid
 from collections import Counter
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -36,6 +36,7 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.config.validation import validate_timezone_name
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.client_visible_messages import has_redaction_marker
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
@@ -621,7 +622,7 @@ def task_records(
     include_non_pending: bool = False,
     *,
     include_unresolved_legacy: bool = False,
-    invalid_legacy_ids: set[str] | None = None,
+    unusable_legacy_ids: set[str] | None = None,
 ) -> list[ScheduledTaskRecord]:
     """Read slots and opt-in legacy views; bulk cancellation can also collect unresolved invalid IDs."""
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
@@ -660,8 +661,8 @@ def task_records(
             logger.info("scheduled_task_state_ignored_unmanaged_author", room_id=room_id, sender=sender, count=count)
     # Decode only the sources that are not already represented by a verified slot.
     unresolved = {key: decode_legacy_pending(room_id, key, source) for key, source in sources.items()}
-    if invalid_legacy_ids is not None:
-        invalid_legacy_ids.update(key for key, record in unresolved.items() if record is None)
+    if unusable_legacy_ids is not None:
+        unusable_legacy_ids.update(key for key, record in unresolved.items() if record is None)
     tasks.extend(record for record in unresolved.values() if record is not None)
     return tasks if include_non_pending else [task for task in tasks if task.status == "pending"]
 
@@ -901,8 +902,9 @@ async def _read_scheduled_task_state(
     runtime_paths: RuntimePaths,
     *,
     include_unresolved: bool = False,
-) -> tuple[ScheduledTaskRecord, dict[str, object]] | None:
-    """Return the exact generation and its event, or opt into diagnosis of an unmoved source."""
+    cancel_locks: AsyncExitStack | None = None,
+) -> tuple[ScheduledTaskRecord | None, dict[str, object]] | None:
+    """Return the exact generation and event; only cancellation can receive an unusable source."""
     slot_id = slot_id_for_handle(room_id, task_id)
     event = await read_schedule_event(client, room_id, schedule_address(slot_id))
     authors = persisted_bot_user_ids(runtime_paths)
@@ -914,11 +916,15 @@ async def _read_scheduled_task_state(
         return record, event
     if not include_unresolved or slot_id == task_id:
         return None
-    source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, task_id))
+    address = SCHEDULED_TASK_EVENT_TYPE, task_id
+    if cancel_locks is not None and event is None:
+        # Only an unresolved candidate needs both locks, always slot then source.
+        await cancel_locks.enter_async_context(schedule_state_address_lock(client, room_id, address))
+    source = await read_schedule_event(client, room_id, address)
     if source is None or _trusted_legacy_key(room_id, source, authors, pending=True) is None:
         return None
     task = decode_legacy_pending(room_id, task_id, source)
-    if task is None:
+    if task is None and cancel_locks is None:
         raise ScheduledTaskInvalidLegacyError(task_id)
     if event is not None:
         raise ScheduledTaskUpgradePendingError(task_id)
@@ -941,14 +947,14 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
         async with scheduled_task_state_lock(client, room_id, candidate.task_id):
             try:
                 current = await _read_scheduled_task_state(client, room_id, candidate.task_id, paths)
-                if current is None or not _reusable_slot(current[0], client.user_id):
+                if current is None or (record := current[0]) is None or not _reusable_slot(record, client.user_id):
                     continue
                 # LEGACY_COMPAT: Only the migrated generation can retire its old source.
                 # Legacy format: com.mindroom.scheduled.task with the old task ID as the state key.
                 # Last legacy release: v2026.12.457 wrote per-task state; v2026.12.458 added slots for new tasks.
                 # Handling: Reuse a settled migrated slot only after a fresh read proves the source is empty or absent.
                 # Coverage: tests/test_schedule_upgrade.py::test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup.
-                if (old_id := current[0].legacy_id) is not None:
+                if (old_id := record.legacy_id) is not None:
                     async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                         source = await read_schedule_event(client, room_id, (SCHEDULED_TASK_EVENT_TYPE, old_id))
                     if source is not None and source["content"] != {}:
@@ -994,9 +1000,11 @@ async def require_scheduled_task(
         stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, include_unresolved=True)
     if stored is None:
         raise ScheduledTaskNotFoundError(task_id)
-    if not is_slot_task_id(stored[0].task_id):
+    record, _ = stored
+    assert record is not None  # Only explicit cancellation accepts a source without a record.
+    if not is_slot_task_id(record.task_id):
         raise ScheduledTaskUpgradePendingError(task_id)
-    return stored[0]
+    return record
 
 
 async def put_schedule_state(
@@ -1691,28 +1699,83 @@ async def list_scheduled_tasks(  # noqa: C901
     return "\n".join(lines)
 
 
+async def _retire_unusable_source(
+    client: nio.AsyncClient,
+    room_id: str,
+    task_id: str,
+    source: dict[str, object],
+    runtime_paths: RuntimePaths,
+    task_runtime: ScheduledTaskRuntime | None,
+) -> None:
+    """Under both address locks, withdraw by the old key and clear only that exact source."""
+    content = source["content"]
+    assert isinstance(content, dict)
+    workflow = content.get("workflow")
+    if isinstance(workflow, str):
+        with suppress(json.JSONDecodeError):
+            workflow = json.loads(workflow)
+    event_id = source.get("event_id")
+    if (
+        not isinstance(event_id, str)
+        or not event_id.startswith("$")
+        or len(event_id) == 1
+        or (isinstance(workflow, dict) and workflow.get("room_id") not in (None, "", room_id))
+    ):
+        raise ScheduledTaskInvalidLegacyError(task_id)
+
+    await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
+    with single_attempt_transport():
+        if await read_schedule_event(client, room_id, schedule_address(migrated_slot_id(room_id, task_id))) is not None:
+            raise ScheduledTaskUpgradePendingError(task_id)
+        address = SCHEDULED_TASK_EVENT_TYPE, task_id
+        current = await read_schedule_event(client, room_id, address)
+        if (
+            current is None
+            or any(current[key] != source[key] for key in ("sender", "content"))
+            or (
+                current.get("event_id") != event_id
+                or _trusted_legacy_key(room_id, current, persisted_bot_user_ids(runtime_paths), pending=True) != task_id
+            )
+        ):
+            msg = f"Legacy source for task `{task_id}` changed during cancellation; it was not retired."
+            raise ScheduledTaskStorageError(msg)
+        await put_schedule_state(client, room_id, address, {}, task_runtime)
+
+
 async def _cancel_pending_task(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
     runtime_paths: RuntimePaths,
     task_runtime: ScheduledTaskRuntime | None,
-) -> ScheduledTaskRecord | None:
-    """Read and cancel a pending task under its slot lock; return its prior record."""
+    *,
+    bulk: bool = False,
+) -> bool | None:
+    """Cancel under the slot lock; return whether approval was withdrawn, or None if no task was cancelled."""
     slot_id = slot_id_for_handle(room_id, task_id)
-    async with scheduled_task_state_lock(client, room_id, slot_id):
-        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths, include_unresolved=True)
+    async with scheduled_task_state_lock(client, room_id, slot_id), AsyncExitStack() as locks:
+        stored = await _read_scheduled_task_state(
+            client,
+            room_id,
+            task_id,
+            runtime_paths,
+            include_unresolved=True,
+            cancel_locks=locks,
+        )
         if stored is None:
             return None
         record, event = stored
-        if record.status != "pending":
-            return record
-        if record.task_id == slot_id:
-            content = event["content"]
-            assert isinstance(content, dict)
-        else:
-            content = migrated_slot_content(record, event, slot_id)
         try:
+            if record is None:
+                await _retire_unusable_source(client, room_id, task_id, event, runtime_paths, task_runtime)
+                return True
+            if record.status != "pending":
+                if bulk:
+                    return None
+                msg = f"Task `{task_id}` cannot be cancelled because it is `{record.status}`."
+                raise SchedulingError(msg)
+            content = event["content"] if record.task_id == slot_id else migrated_slot_content(record, event, slot_id)
+            assert isinstance(content, dict)
             # Withdraw first: an interruption must not leave a working approval for a cancelled task.
             if record.workflow.pre_approved_call:
                 await withdraw_scheduled_call(record.execution_id, reason=SCHEDULE_CANCELLED_REASON)
@@ -1728,7 +1791,7 @@ async def _cancel_pending_task(
             raise ScheduledTaskStorageError(msg) from e
         if task_runtime is not None:
             task_runtime.cancel_runner(slot_id)
-        return record
+        return record.workflow.pre_approved_call
 
 
 async def cancel_scheduled_task(
@@ -1744,13 +1807,10 @@ async def cancel_scheduled_task(
         SchedulingError: Why the task was not cancelled; ScheduledTaskNotFoundError when the room does not store it.
 
     """
-    record = await _cancel_pending_task(client, room_id, task_id, runtime_paths, task_runtime)
-    if record is None:
+    withdrew = await _cancel_pending_task(client, room_id, task_id, runtime_paths, task_runtime)
+    if withdrew is None:
         raise ScheduledTaskNotFoundError(task_id)
-    if record.status != "pending":
-        msg = f"Task `{task_id}` cannot be cancelled because it is `{record.status}`."
-        raise SchedulingError(msg)
-    if record.workflow.pre_approved_call:
+    if withdrew:
         return f"✅ Cancelled task `{task_id}`; any approval given for its scheduled call is withdrawn."
     return f"✅ Cancelled task `{task_id}`"
 
@@ -1768,24 +1828,20 @@ async def cancel_all_scheduled_tasks(
 
     """
     response = await _room_state_for_tasks(client, room_id, SCHEDULED_TASK_EVENT_TYPES)
-    invalid_ids: set[str] = set()
+    unusable_ids: set[str] = set()
     tasks = task_records(
         room_id,
         response,
         runtime_paths,
         include_unresolved_legacy=True,
-        invalid_legacy_ids=invalid_ids,
+        unusable_legacy_ids=unusable_ids,
     )
-    # Malformed snapshot entries are diagnostic only; do not read them again or attempt a mutation.
-    invalid_upgrades = len(invalid_ids)
-    cancelled_count = pending_upgrades = 0
+    cancelled_count = pending_upgrades = invalid_upgrades = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
 
-    for task in tasks:
-        task_id = task.task_id
+    for task_id in [*(task.task_id for task in tasks), *sorted(unusable_ids)]:
         try:
-            prior = await _cancel_pending_task(client, room_id, task_id, runtime_paths, task_runtime)
-            if prior is None or prior.status != "pending":
+            if await _cancel_pending_task(client, room_id, task_id, runtime_paths, task_runtime, bulk=True) is None:
                 continue
             cancelled_count += 1
             logger.info("scheduled_task_cancelled", task_id=task_id)

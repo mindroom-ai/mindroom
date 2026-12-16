@@ -28,7 +28,7 @@ from mindroom.matrix_content_keys import (
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling import runtime as scheduling_runtime
-from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
+from mindroom.scheduling.errors import ScheduledTaskNotFoundError, ScheduledTaskStorageError, SchedulingError
 from mindroom.scheduling.recurring_schedule import (
     complete_recurring_occurrence,
     plan_recurring_occurrence,
@@ -36,6 +36,7 @@ from mindroom.scheduling.recurring_schedule import (
 )
 from mindroom.scheduling.slots import migrated_slot_id, new_slot_task_id, schedule_address
 from mindroom.scheduling.tasks import (
+    SCHEDULE_CANCELLED_REASON,
     CronSchedule,
     ScheduledTaskRecord,
     ScheduledWorkflow,
@@ -589,7 +590,9 @@ async def test_a_sole_uncached_owner_can_settle_an_ancient_migrated_schedule(sol
 @pytest.mark.parametrize(
     ("blocked", "error"),
     [
-        ("malformed source", "invalid .*repair"),
+        ("wrong room", "invalid .*repair"),
+        ("no event ID", "invalid .*repair"),
+        ("settled source", "not found"),
         ("forged source", "not found"),
         ("malformed slot", "upgrade"),
         ("unreadable slot", "Failed to get scheduled task"),
@@ -608,9 +611,15 @@ async def test_legacy_cancellation_leaves_blocked_state_untouched(
     payload = {"workflow": make_workflow(due=False).model_dump_json()}
     source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
-    if blocked == "malformed source":
+    if blocked in {"no event ID", "settled source", "forged source"}:
         payload["workflow"] = "invalid JSON"
+    if blocked == "wrong room":
+        payload["workflow"] = '{"room_id": "!foreign:localhost"}'
+    if blocked == "settled source":
+        payload["status"] = "cancelled"
     room._put(*source, payload, "@other:localhost" if blocked == "forged source" else client.user_id)
+    if blocked == "no event ID":
+        del room.events[source]["event_id"]
     if blocked == "unreadable slot":
         client.room_get_state_event.side_effect = None
         client.room_get_state_event.return_value = nio.RoomGetStateEventError(
@@ -629,10 +638,74 @@ async def test_legacy_cancellation_leaves_blocked_state_untouched(
         room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_SLOT_EVENT_TYPE: 101}
 
     before = dict(room.events)
-    with pytest.raises(SchedulingError, match=error):
+    with (
+        patch("mindroom.scheduling.tasks.withdraw_scheduled_call", new_callable=AsyncMock) as withdraw,
+        pytest.raises(SchedulingError, match=error),
+    ):
         await cancel_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
+    withdraw.assert_not_awaited()
     assert room.events == before
     assert client.room_put_state.await_count == (1 if blocked == "refused" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption",
+    ["none", "source replaced", "source redacted", "slot occupied", "withdrawal failed", "write refused"],
+)
+async def test_explicit_cancel_can_retire_only_the_exact_unusable_source(
+    sole_owner: _SoleOwner,
+    interruption: str,
+) -> None:
+    """Only a fresh, trusted old address can be retired, after withdrawal by its key."""
+    room, _, client, runtime = sole_owner
+    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+    destination = schedule_address(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID))
+    payload = {"workflow": "invalid JSON", "task_id": "not-the-key", "legacy_id": "not-the-key-either"}
+    room._put(*source, payload, client.user_id)
+    if interruption == "write refused":
+        room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_TASK_EVENT_TYPE: 101}
+
+    async def withdraw(task_id: str, *, reason: str) -> None:
+        assert (task_id, reason) == (LEGACY_TASK_ID, SCHEDULE_CANCELLED_REASON)
+        client.room_put_state.assert_not_awaited()
+        if interruption == "source replaced":
+            room._put(*source, payload, client.user_id)  # Same bytes, different generation.
+        if interruption == "source redacted":
+            room.events[source]["unsigned"] = {"redacted_because": {"event_id": "$redaction"}}
+        if interruption == "slot occupied":
+            room._put(*destination, {}, client.user_id)
+        if interruption == "withdrawal failed":
+            raise ScheduledTaskStorageError(interruption)
+
+    cancel = cancel_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
+    with patch("mindroom.scheduling.tasks.withdraw_scheduled_call", side_effect=withdraw) as withdrawal:
+        if interruption == "none":
+            assert "Cancelled" in await cancel
+        else:
+            with pytest.raises(
+                SchedulingError,
+                match={
+                    "source replaced": "changed during cancellation",
+                    "source redacted": "changed during cancellation",
+                    "slot occupied": "pending a schedule upgrade",
+                    "withdrawal failed": "withdrawal failed",
+                    "write refused": "moderator rights",
+                }[interruption],
+            ):
+                await cancel
+    withdrawal.assert_awaited_once()
+    if interruption in {"none", "write refused"}:
+        client.room_put_state.assert_awaited_once_with(
+            room_id=ROOM_ID,
+            event_type=source[0],
+            state_key=source[1],
+            content={},
+        )
+    else:
+        client.room_put_state.assert_not_awaited()
+    assert room.events[source]["content"] == ({} if interruption == "none" else payload)
+    assert (destination in room.events) == (interruption == "slot occupied")
 
 
 @pytest.mark.asyncio
@@ -644,9 +717,10 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
     await save_task(runtime, client, workflow)
     payload = {"workflow": workflow.model_dump_json()}
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, client.user_id)
-    room._put(SCHEDULED_TASK_EVENT_TYPE, "blocked", payload, client.user_id)
-    room._put(*schedule_address(migrated_slot_id(ROOM_ID, "blocked")), {}, "@other:localhost")
     invalid = {"workflow": "invalid JSON", "status": "pending"}
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "blocked", invalid, client.user_id)
+    room._put(*schedule_address(migrated_slot_id(ROOM_ID, "blocked")), {}, "@other:localhost")
+    room._put(SCHEDULED_TASK_EVENT_TYPE, "foreign", {"workflow": '{"room_id": "!foreign:localhost"}'}, client.user_id)
     room._put(SCHEDULED_TASK_EVENT_TYPE, "malformed", invalid, client.user_id)
     room._put(SCHEDULED_TASK_EVENT_TYPE, "forged", invalid, "@unmanaged:localhost")
     room._put(SCHEDULED_TASK_EVENT_TYPE, "empty", {}, client.user_id)
@@ -660,19 +734,25 @@ async def test_cancel_all_reports_partial_success_with_a_blocked_upgrade(sole_ow
         client.user_id,
     )
 
-    result = await cancel_all_scheduled_tasks(client, ROOM_ID, paths)
+    with patch("mindroom.scheduling.tasks.withdraw_scheduled_call", new_callable=AsyncMock) as withdraw:
+        result = await cancel_all_scheduled_tasks(client, ROOM_ID, paths)
+    withdraw.assert_awaited_once_with("malformed", reason=SCHEDULE_CANCELLED_REASON)
 
     assert result == (
-        "✅ Cancelled 2 scheduled task(s)\n⚠️ 1 legacy task(s) not cancelled: schedule upgrade pending. Try again later."
+        "✅ Cancelled 3 scheduled task(s)\n⚠️ 1 legacy task(s) not cancelled: schedule upgrade pending. Try again later."
         "\n⚠️ 1 legacy task(s) not cancelled: invalid legacy source; repair required."
     )
     assert room.task()["content"]["status"] == "cancelled"
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == payload
-    assert room.events[SCHEDULED_TASK_EVENT_TYPE, "malformed"]["content"] == invalid
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, "malformed"]["content"] == {}
+    assert room.events[SCHEDULED_TASK_EVENT_TYPE, "blocked"]["content"] == invalid
     assert room.task(slot)["content"]["status"] == "completed"
     client.room_get_state.assert_awaited_once_with(ROOM_ID)
-    assert [c.kwargs["event_type"] for c in client.room_put_state.await_args_list] == [SCHEDULED_SLOT_EVENT_TYPE] * 3
-    assert [task.task_id for task in await get_scheduled_tasks_for_room(client, ROOM_ID, paths)] == ["blocked"]
+    assert [c.kwargs["event_type"] for c in client.room_put_state.await_args_list] == [
+        *[SCHEDULED_SLOT_EVENT_TYPE] * 3,
+        SCHEDULED_TASK_EVENT_TYPE,
+    ]
+    assert not await get_scheduled_tasks_for_room(client, ROOM_ID, paths)
     assert await restore_schedules(runtime, bot, ROOM_ID) == 0
     assert not runtime._runners
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"] == {}
