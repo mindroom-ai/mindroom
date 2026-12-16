@@ -2224,6 +2224,7 @@ class DeliveryGateway:
     async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
+        silent = request.identity.response_envelope.origin.silent
         edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
         if (
             edited_event_id is None
@@ -2234,7 +2235,7 @@ class DeliveryGateway:
         handle = current_span()
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
-        if stream is not None and request.identity.response_envelope.origin.silent:
+        if stream is not None and silent:
             edited_event_id = handle.reply.event_id or request.existing_event_id
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
@@ -2243,11 +2244,7 @@ class DeliveryGateway:
         terminal = stream.answer() if stream is not None else None
         text = request.response_text if terminal is None else terminal.text or ""
         # Quiet progress was never a public answer. Retain whole-answer hooks and the final-line no-report rule.
-        streamed_answer = (
-            terminal is not None
-            and not request.identity.response_envelope.origin.silent
-            and terminal.transforms_stream(handle.can_retire_progress)
-        )
+        streamed_answer = terminal is not None and not silent and terminal.transforms_stream(handle.can_retire_progress)
         if stream is not None and streamed_answer:
             answer = await self._prepare_streamed_answer(request, handle, stream, text=text)
         elif (
@@ -2258,7 +2255,7 @@ class DeliveryGateway:
             or (
                 stream.failed_reply is None
                 and request.run_succeeded
-                and (request.identity.silent_schedule is not None or request.identity.response_envelope.origin.silent)
+                and (request.identity.silent_schedule is not None or silent)
             )
         ):
             prepared = await self._prepare_whole_answer(request, handle, text=text)
@@ -2339,9 +2336,8 @@ class DeliveryGateway:
             if _answer_owed(handle):
                 # Once recorded, only the outbox retries the frozen payload with the same transaction ID.
                 return FinalDeliveryOutcome(ending=Owed())
-            quiet = request.identity.response_envelope.origin.silent
-            visible = stream is not None and not quiet and stream.acknowledged_visible_state == "visible_body"
-            preserved_event = edited_event_id if stream is None or quiet or visible else None
+            visible = stream is not None and not silent and stream.acknowledged_visible_state == "visible_body"
+            preserved_event = edited_event_id if stream is None or silent or visible else None
             return FinalDeliveryOutcome(
                 ending=Failed(FailureCause.DELIVERY_FAILED),
                 event_id=preserved_event,

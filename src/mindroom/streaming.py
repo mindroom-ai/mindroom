@@ -543,13 +543,17 @@ class _StreamingResponse:
         self._presentation.response_text = text
 
     @property
+    def _hides_tool_trace(self) -> bool:
+        return self.quiet_progress is not None and not self.show_tool_calls
+
+    @property
     def tool_trace(self) -> list[ToolTraceEntry]:
         """The span-local trace that can appear in progress."""
-        return [] if self.quiet_progress is not None and not self.show_tool_calls else self._presentation.tool_trace
+        return [] if self._hides_tool_trace else self._presentation.tool_trace
 
     @tool_trace.setter
     def tool_trace(self, trace: list[ToolTraceEntry]) -> None:
-        if self.quiet_progress is None or self.show_tool_calls:
+        if not self._hides_tool_trace:
             self._presentation.tool_trace = trace
 
     @property
@@ -568,9 +572,7 @@ class _StreamingResponse:
 
     @property
     def _tool_trace_version(self) -> int:
-        return (
-            0 if self.quiet_progress is not None and not self.show_tool_calls else self._presentation.tool_trace_version
-        )
+        return 0 if self._hides_tool_trace else self._presentation.tool_trace_version
 
     @property
     def _tool_progress_version(self) -> int:
@@ -1256,11 +1258,7 @@ class _StreamingResponse:
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
             failed_reply=self._failed_reply,
             record_live_presentation=self.record_live_presentation if self.live is not None else None,
-            audit_tool_trace=(
-                tuple(self._presentation.tool_trace)
-                if self.quiet_progress is not None and not self.show_tool_calls
-                else ()
-            ),
+            audit_tool_trace=tuple(self._presentation.tool_trace) if self._hides_tool_trace else (),
         )
 
     async def _prepare_delivery_async(
@@ -2314,7 +2312,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
             trace = chunk.tool_trace
             trace_changed = (
                 trace is not None
-                and (quiet_progress is None or show_tool_calls)
+                and not streaming._hides_tool_trace
                 and streaming._presentation.replace_tool_trace(trace)
             )
             if not published:
