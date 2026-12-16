@@ -225,6 +225,8 @@ It suppresses todo auto-pokes only in the room's main timeline or the existing t
 Schedules with invalid workflows are not listed and do not suppress auto-pokes.
 You can cancel a valid schedule before it moves, even without a responder, if MindRoom has write power and no state event exists at the destination.
 An event with empty content still occupies the destination.
+An authorized cancellation by old ID or a room-wide bulk cancellation can also clear trusted pending state with an unusable workflow, provided its slot is absent and the exact legacy source still matches after approval is withdrawn.
+That clears the old state without creating a slot or a cancelled history entry; cancelling the same ID again returns not found (HTTP 404).
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.

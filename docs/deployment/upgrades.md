@@ -61,6 +61,9 @@ An operator-linked `agents/` directory must point to a disjoint directory outsid
 
 Rollback is unsafe as soon as relocation starts, even if the v1 stamp is still present. Do not use `helm upgrade --atomic` for this transition: an automatic rollback can start an older primary against partially relocated storage. To roll back, stop all writers and restore a coordinated pre-upgrade backup of the affected volumes and databases. Swapping individual `.pre-storage-v2` files cannot undo relocation.
 
+### Upgrading pending Matrix schedules
+
+Check the [Chat compatibility and room permissions](../scheduling.md#persistence-and-missed-runs) before upgrading.
 Restoring local volumes does not undo schedule changes written to Matrix during an upgrade. Stop old schedule writers before starting the new release. Do not run mixed versions or downgrade once the bridge has published schedule slots or retired legacy state.
 
 ### Running a bridge release

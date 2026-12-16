@@ -39,20 +39,12 @@ Immutable Matrix events, unrecoverable compaction provenance, and multi-GB histo
 ## Matrix room state
 
 Pending schedules converge when a joined room is restored, not when the local storage stamp changes.
-The [schedule bridge](../dev/2026-12-15-schedule-upgrade-design.md) publishes a reusable slot before retiring its old state, because the homeserver cannot atomically replace two keys.
-Retire this converter only after deployments have booted the bridge and a room-state check finds no unresolved pending sources or old writers; an installation's local format stamp cannot prove either.
-Existing slots recover on the normal owner-only joined-room path, including slots with legacy IDs; removed-owner settlement still applies.
-The bot-owned scheduler scan checks the room join before and after reading state, and detaches conversion of pending candidates from that same snapshot.
-Shutdown drains both scans and conversion before the owning client closes.
-Only a verified slot with an exact pending source can be started by the bridge on another live, joined owner's behalf, and the room lifecycle must positively expect to keep that owner.
-Router-owned work uses the same retention check to elect an heir.
-Without an eligible heir, the source stays pending for another validated room restore.
-Remove this nomination, delegated admission and `scheduling/legacy_upgrade.py` with the converter, not the joined-room restore.
-Until then, schedule lists, thread workflow and todo-poke suppression read both event types in one snapshot.
-They keep a trusted unresolved source visible as pending without making it executable or editable; a matching verified slot, even if settled, hides the old source.
-Cancellation can publish a terminal slot for a valid unresolved source without electing an heir or writing to the old key.
-At retirement, remove the cancellation-only legacy fallback and the read-only `include_unresolved_legacy` projection, and drop the old event type from ordinary observational filters.
-Opt-in settled history is independent of that cutoff.
+The [schedule bridge design](../dev/2026-12-15-schedule-upgrade-design.md) records the exact room, source, slot and owner guards.
+Retire the bridge only after deployments have booted it and a room-state check finds no unresolved pending sources or old writers; the local format stamp cannot prove either.
+
+- Remove conversion nomination, delegated admission, the temporary source-before-slot-reuse guard, and `scheduling/legacy_upgrade.py`, but keep joined-room restore, sender readiness, and removed-owner settlement.
+- Remove the cancellation-only legacy fallback and `include_unresolved_legacy`; drop the old type from ordinary list, thread workflow and todo-poke observations.
+- Keep existing migrated execution IDs and exact old-handle resolution, which must not alias a later slot occupant. Keep opt-in settled history independently of conversion.
 
 ## Dependency-owned migrations
 

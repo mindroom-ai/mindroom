@@ -24,7 +24,10 @@ After an interrupted move, a matching trusted generation wins over the source, i
 An explicit cancellation of a usable unresolved source can publish a cancelled slot when the exact destination is absent, under the same slot lock.
 It preserves the original owner and execution identity, withdraws any bound approval, and writes no pending state or legacy state.
 The cancelled slot masks the source immediately, and a later restore retires the source without starting a runner.
-An explicit cancellation by old key (including bulk cancellation) can also retire a trusted pending source whose workflow cannot be used. With both address locks held and the slot provably absent, withdraw approval by the old key, then recheck the destination and the exact old event before writing empty source content. A source known to belong to another room is not eligible. This creates no slot or cancellation history; another cancellation by the same key returns not found (HTTP 404).
+An explicit cancellation by old key (including bulk cancellation) can also retire a trusted pending source whose workflow cannot be used.
+With both address locks held and the slot provably absent, withdraw approval by the old key, then recheck the destination and the exact old event before writing empty source content.
+A source known to belong to another room is not eligible.
+This creates no slot or cancellation history; another cancellation by the same key returns not found (HTTP 404).
 A different occupant is not free space.
 Never reconstruct pending work over it.
 Publication uses the Matrix client’s configured retries for explicit rate-limit refusals.
@@ -51,10 +54,9 @@ Only slots are runnable. The remaining old event during an interrupted handoff m
 
 During the bridge, lists, thread workflow facts and todo-poke suppression use the same single room snapshot of both event types as before the upgrade.
 A usable trusted source with no verified matching slot is visible as pending work, not as a second runnable or editable task.
-A matching slot wins even when edited or settled and the source could not be cleared; ordinary lists need only parse settlements that could mask a pending source.
-When retiring the bridge, remove the cancellation-only legacy fallback and the `include_unresolved_legacy` projection, and return observational reads to slot-only filters (apart from opt-in history).
+Ordinary lists need only parse settlements that could mask a pending source.
 
-Keep the old-state converter isolated beside scheduling. After deployments have booted the bridge, check for unresolved pending sources and old writers before retiring it. A local storage version alone cannot certify remote rooms. Read-only historical display is independent of this cutoff. Do not roll back to a scheduler that treats a partially moved pair as two live schedules.
+Keep the old-state converter isolated beside scheduling. See the [Matrix room-state retirement checklist](../architecture/migrations.md#matrix-room-state) for when and what to remove. Do not roll back to a scheduler that treats a partially moved pair as two live schedules.
 
 ## Evidence required
 
