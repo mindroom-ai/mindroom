@@ -19,7 +19,7 @@ export interface ConnectionService {
   description: string;
   icon: string | null;
   tools: string[];
-  /** The service family; the agent state names the compatible sign-in members. */
+  /** The service family to check for a possible group sign-in. */
   consent_group: ConnectionConsentGroup | null;
 }
 
@@ -42,8 +42,6 @@ export interface AgentConnections {
    * Filled in from the agent's state; absent until it loads.
    */
   egress_services?: EgressCredentialService[] | null;
-  /** Compatible provider IDs by group; filled in from the agent's state. */
-  consent_groups?: AgentState["consent_groups"];
   /** Set by the page when the agent's state could not load and none loaded before, so nothing is known yet. */
   state_unavailable?: boolean;
 }
@@ -52,7 +50,6 @@ export interface AgentConnections {
 export interface AgentState {
   /** Whether each of the agent's services is connected, by provider. */
   connected: Record<string, boolean>;
-  consent_groups: Record<string, string[]>;
   egress_services: EgressCredentialService[] | null;
 }
 

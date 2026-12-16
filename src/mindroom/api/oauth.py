@@ -1957,7 +1957,7 @@ async def connection_status(
     """Load connection state after the caller has authorized the credential target.
 
     `refresh=False` skips token refresh and access verification and does not create a credential store.
-    Only an explicit Connect may bootstrap a client, including consent-group Connect with `bootstrap_client=True`.
+    Only an explicit sign-in action may bootstrap a client, including consent-group Prepare and Connect.
     `offer_client_setup` lets views offer Connect without provisioning a client during a status read.
     """
     provider, runtime_paths = context.provider, context.runtime_paths

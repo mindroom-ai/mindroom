@@ -648,6 +648,7 @@ const groupedServices = ["notes", "files"].map(
   (provider): ConnectionService => ({
     provider,
     display_name: provider === "notes" ? "Notes" : "Files",
+    account_scope: "user_agent",
     can_manage: true,
     is_shared: false,
     description: "",
@@ -672,9 +673,22 @@ const groupedAgent = {
 const groupedState = (granted = false) =>
   json({
     connected: { notes: granted, files: false },
-    consent_groups: granted ? {} : { docs: ["notes", "files"] },
     egress_services: null,
   });
+
+const groupReview = () =>
+  json({ providers: { notes: "user_agent", files: "user_agent" } });
+
+async function reviewGroup() {
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Check Example docs sign-in options for Reader agent",
+    }),
+  );
+  const review = await screen.findByRole("dialog");
+  expect(review).toHaveTextContent("Notes and Files for Reader agent");
+  fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
+}
 
 function mockReturnChannel() {
   const receiver = new EventTarget();
@@ -744,10 +758,10 @@ it("discards a late receipt when search removes the sign-in action, not when sea
   await act(async () =>
     fireEvent.change(search, { target: { value: "Notes" } }),
   );
-  // The group remains available and still needs the off-filter Files status.
+  // The family check stays available without a hidden Files status row.
   expect(
     screen.getByRole("button", {
-      name: "Connect all Example docs services for Reader agent",
+      name: "Check Example docs sign-in options for Reader agent",
     }),
   ).toBeEnabled();
   expect(
@@ -853,6 +867,7 @@ it("ends a rejected grouped sign-in and leaves individual Connect actions availa
             can_connect: true,
             reset_required: false,
           });
+        if (path.endsWith("/prepare")) return groupReview();
         if (init.method === "POST") return start(path);
         return baseResponse(path);
       })}
@@ -861,8 +876,8 @@ it("ends a rejected grouped sign-in and leaves individual Connect actions availa
   fireEvent.click(
     await screen.findByRole("button", { name: "Expand Reader agent" }),
   );
-  const group = { name: "Connect all Example docs services for Reader agent" };
-  fireEvent.click(await screen.findByRole("button", group));
+  const group = { name: "Check Example docs sign-in options for Reader agent" };
+  await reviewGroup();
   const dialog = within(await screen.findByRole("dialog"));
   expect(await dialog.findByRole("alert")).toHaveTextContent(detail);
   expect(
@@ -897,6 +912,7 @@ it("completes the original grouped consent after resizing the default Agents pan
         service_account: false,
       });
     }
+    if (path.endsWith("/prepare")) return groupReview();
     if (path.endsWith("/consent-groups/docs/connect")) {
       groupRequest = init.body;
       return json({
@@ -932,15 +948,12 @@ it("completes the original grouped consent after resizing the default Agents pan
   fireEvent.click(
     await screen.findByRole("button", { name: "Expand Reader agent" }),
   );
-  fireEvent.click(
-    await screen.findByRole("button", {
-      name: "Connect all Example docs services for Reader agent",
-    }),
-  );
+  await reviewGroup();
   const dialog = within(await screen.findByRole("dialog"));
   const input = await dialog.findByRole("textbox", { name: "Return code" });
   expect(JSON.parse(groupRequest!)).toEqual({
     expected_providers: ["notes", "files"],
+    expected_account_scopes: { notes: "user_agent", files: "user_agent" },
   });
   const browser = dialog.getByRole("link", { name: "Continue in browser" });
   expect(browser).toHaveAttribute("href", "https://auth.example.test/consent");

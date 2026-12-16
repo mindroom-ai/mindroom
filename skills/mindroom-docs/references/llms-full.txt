@@ -20131,8 +20131,9 @@ The workspace covers every agent the user may use, private or shared, and the sh
 Services come from each agent's tools, including deferred tools and plugin or MCP OAuth providers; tools that need no browser sign-in are listed too, and room-dependent tools are marked **MindRoom only**.
 The agent list shows at once, and each agent's counts of connected accounts and set keys fill in as they load.
 Each service's status loads independently, so one failing or unconnected service does not block the others.
-When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services that can share a sign-in, a grouped button above its tools offers them together.
-If some services need a different OAuth client, the button offers only the compatible services shown by name and leaves the others to their own **Connect** buttons.
+When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, choose **Check sign-in options** above its tools to see whether they can share a sign-in.
+MindRoom may set up the OAuth client at that point, but it does not start sign-in or grant access.
+Review the exact services and who can use the connection before continuing, or use their individual **Connect** buttons.
 Google Cloud, Gmail, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in on MindRoom's provisioned client that asks for Google Cloud or Gmail access and Microsoft refuses one that needs administrator consent.
 Services whose access the user does not grant on the consent screen stay unconnected, and the result page names them.
 Using an agent requires a matching `access.users` grant, administrator authority, or membership in a configured grant room; `access.current_room_members` does not apply because browser requests have no current room.
@@ -20617,7 +20618,7 @@ A service can also take its secret from an OAuth account that a user connected (
 The broker uses such an account for a service only after someone allowed Agent Keys to use it, an opt-in kept primary-only beside the connection, so connecting an account for its tools, whose writes may ask for approval, never by itself lets an agent's commands act as it.
 A user's own service on a personal agent can instead have an account of its own (`oauth_separate_account`), stored and allowed the same way beside the tools' connection, which the provider's tools never use.
 An opt-in allowed read only, for a service that declares `read_only`, gets the token only for `GET`, `HEAD`, and `POST` to the service's listed read paths, and never for a WebSocket upgrade or a request with a method-override header; that limit holds only as far as the upstream API keeps its writes off those methods and paths.
-A group sign-in on the Connections portal (**Connect all**) stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
+A group sign-in on the Connections portal stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
 The primary fetches and refreshes those access tokens through the OAuth credential lifecycle and the broker injects them as the matched rule's auth type; workers never receive an OAuth access token or a refresh token, only the proxy token and placeholder values, and the broker's logs and audit records never contain them.
 Account scope follows each provider's own policy: GitHub and Atlassian are requester-scoped, so a worker's requests use the requester named in its verified proxy token, while the Google providers, and Atlassian connections registered with `requester_scoped=False`, follow the agent's worker scope.
 The broker uses a requester-scoped account only on `user` and `user_agent` workers that run on a dedicated (Docker or Kubernetes) worker backend by default.

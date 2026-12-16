@@ -38,7 +38,7 @@ const ISSUE_LABEL: Record<ConnectionIssue, string> = {
   destination_mismatch: "Destination unavailable",
 };
 
-export function hasExistingConnection(status: ConnectionStatus): boolean {
+function hasExistingConnection(status: ConnectionStatus): boolean {
   return (
     status.connected ||
     status.issue === "temporarily_unavailable" ||
@@ -78,7 +78,6 @@ export function ConnectionServiceRows({
   agentLabel,
   service,
   byService,
-  inspectOnly,
   mcp,
   refreshVersion,
   onConnectionChange,
@@ -88,7 +87,6 @@ export function ConnectionServiceRows({
   agentLabel: string;
   service: ConnectionService;
   byService: boolean;
-  inspectOnly: boolean;
   mcp: McpSelectionState;
   refreshVersion: number;
   onConnectionChange: () => void;
@@ -224,8 +222,6 @@ export function ConnectionServiceRows({
       requestConnection(`${basePath}/disconnect`, signal, "POST", body),
     );
   };
-
-  if (inspectOnly) return null;
 
   const tools = agent.tools.filter(
     (tool) => tool.provider === service.provider,

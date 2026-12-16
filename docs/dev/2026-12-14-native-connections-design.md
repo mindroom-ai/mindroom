@@ -34,15 +34,17 @@ The standalone portal and protected report handoff keep their browser sessions.
 - Account audience expectations are optional in both hosts and only compare against the authorized target; they cannot select targets or grant access.
   OAuth `account_scope` is `user` for requester-scoped providers and otherwise follows the effective worker scope, with no worker scope represented as `unscoped`.
   For tool connect and disconnect (reset), clients can send the advertised scope as `expected_account_scope`.
-  A group start can send `expected_account_scopes` (provider ID to advertised scope); every server-selected member must be present and match when the map is supplied.
-  Both workspace hosts send the exact provider set as a separate precondition; the standalone endpoint still accepts legacy `{}`.
+  For a group sign-in both hosts explicitly prepare the group, review its exact member IDs and scopes, and send both the exact ID set and the matching `expected_account_scopes` map on Connect.
+  The standalone endpoint still accepts legacy `{}`.
   For personal Agent Keys OAuth connect, disconnect and reuse (`PUT`), clients can send `expected_account` with `provider`, `scope`, `separate_account` and `agent_scope` when the scope is advertised.
   After permission checks, a stale audience or target expectation returns 412 before a challenge, reset or reuse allowance; reopen Connections and review who can use the account before making a fresh decision instead of retrying the stale action.
 
 ## Browser return for Chat consent
 
 1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
-   Both hosts send `expected_providers` (the provider IDs shown for the group) on a consent-group start.
+   Both hosts call `POST /api/connections/agents/{agent_name}/consent-groups/{group}/prepare` only after the user chooses to check sign-in options.
+   Prepare resolves the actual compatible services, provisioning an OAuth client if needed, and returns only provider IDs and account scopes without starting sign-in.
+   On Continue both hosts send `expected_providers` (the provider IDs reviewed for the group) and `expected_account_scopes`.
    If that set differs from the server-selected members, the server returns 409 before issuing an OAuth challenge and directs the user to connect individually.
    In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
    Only its digest is retained in the opaque state.

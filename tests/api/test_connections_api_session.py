@@ -685,8 +685,11 @@ def test_bearer_account_actions_require_the_reviewed_audience_after_reload(
             stale["acknowledge_approval_bypass"] = fresh["acknowledge_approval_bypass"] = True
     elif area == "group":
         base = "/api/connections/agents/research/consent-groups/workspace"
-        providers = ["google_drive", "google_calendar"]
-        stale = {"expected_providers": providers, "expected_account_scopes": dict.fromkeys(providers, "user")}
+        prepared = client.post(f"{base}/prepare", headers=headers, json={})
+        assert prepared.status_code == 200, prepared.text
+        scopes = {"google_drive": "user", "google_calendar": "user"}
+        assert prepared.json() == {"providers": scopes}
+        stale = {"expected_providers": list(scopes), "expected_account_scopes": scopes}
         fresh = {**stale, "expected_account_scopes": {"google_drive": "shared", "google_calendar": "user"}}
     else:
         base = "/api/connections/agents/research/google_drive"

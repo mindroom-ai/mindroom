@@ -7,10 +7,7 @@ import {
   accountSignInAudience,
   formatList,
 } from "./accountCopy";
-import {
-  accountScopeChanged,
-  hasExistingConnection,
-} from "./ConnectionServiceRows";
+import { accountScopeChanged } from "./ConnectionServiceRows";
 import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
 import { PreconditionFailedError } from "./request";
@@ -20,13 +17,8 @@ import type {
   ConnectionConsentGroup,
   ConnectionService,
   ConnectionStatus,
+  EgressScope,
 } from "./types";
-
-interface ConnectableGroup {
-  group: ConnectionConsentGroup;
-  /** What this page displays; the server still selects the authorized members and lead. */
-  candidates: ConnectionService[];
-}
 
 /** The Google logo for `google` and every `google_` group (each additional Google workspace), the Microsoft logo for `microsoft`, else none. */
 function GroupLogo({ groupKey }: { groupKey: string }) {
@@ -41,34 +33,21 @@ function GroupLogo({ groupKey }: { groupKey: string }) {
   return null;
 }
 
-/** Wait for the whole offer; individual status can hide it, never shrink it. */
-function connectableGroups(
+type ReviewedService = ConnectionService & { account_scope: EgressScope };
+
+function findReviewedService(
   agent: AgentConnections,
-  statuses: Readonly<Partial<Record<string, ConnectionStatus>>>,
-): ConnectableGroup[] {
-  return Object.entries(agent.consent_groups ?? {}).flatMap(
-    ([key, providers]) => {
-      const candidates = agent.services.filter(({ provider }) =>
-        providers.includes(provider),
-      );
-      const group = candidates[0]?.consent_group;
-      return group &&
-        candidates.length > 1 &&
-        candidates.length === providers.length &&
-        candidates.every((service) => {
-          const status = statuses[service.provider];
-          return (
-            service.consent_group?.key === key &&
-            service.can_manage &&
-            status?.can_connect &&
-            !status.reset_required &&
-            !hasExistingConnection(status) &&
-            !accountScopeChanged(service, status)
-          );
-        })
-        ? [{ group, candidates }]
-        : [];
-    },
+  group: string,
+  provider: string,
+  scope: EgressScope,
+) {
+  return agent.services.find(
+    (service): service is ReviewedService =>
+      service.provider === provider &&
+      service.consent_group?.key === group &&
+      service.can_manage &&
+      service.account_scope !== undefined &&
+      service.account_scope === scope,
   );
 }
 
@@ -76,102 +55,141 @@ function ConsentGroupRow({
   agent,
   agentLabel,
   group,
-  candidates,
   onConnectionChange,
-}: ConnectableGroup & {
+}: {
   agent: AgentConnections;
   agentLabel: string;
+  group: ConnectionConsentGroup;
   onConnectionChange: () => void;
 }) {
-  const {
-    request: requestConnection,
-    connect: authorizeConnect,
-    authFlow,
-  } = useConnectionsHost();
-  const [busy, setBusy] = useState(false);
+  const { request, connect: authorizeConnect, authFlow } = useConnectionsHost();
+  const [pending, setPending] = useState<"checking" | "connecting" | null>(
+    null,
+  );
   const [error, setError] = useState<Error | null>(null);
-  const [sharedOpen, setSharedOpen] = useState(false);
+  const [review, setReview] = useState<ReviewedService[] | null>(null);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
   const agentPath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}`;
-
-  const serviceName = formatList(
-    candidates.map((service) => service.display_name),
-  );
-  const total = agent.services.filter(
-    ({ consent_group }) => consent_group?.key === group.key,
-  ).length;
-  const label = `Connect ${candidates.length === total ? "all" : candidates.length} ${group.display_name} services`;
-  const shared = candidates.some((service) => service.is_shared);
-  const firstScope = candidates[0].account_scope;
-  const audience = candidates.every(
-    (service) => service.account_scope === firstScope,
-  )
-    ? accountAudience(firstScope, agentLabel)
-    : candidates
-        .flatMap((service) => {
-          const reach = accountAudience(service.account_scope, agentLabel);
-          return reach ? [`${service.display_name}: ${reach}`] : [];
-        })
-        .join(" ") || undefined;
-  const consentAudience = accountSignInAudience(
-    audience,
-    candidates.some((service) => service.account_scope === "user"),
-  );
+  const groupPath = `${agentPath}/consent-groups/${encodeURIComponent(group.key)}`;
   const stale = error instanceof PreconditionFailedError;
+  const staleReview = () =>
+    new PreconditionFailedError(
+      "Account access changed. Reopen Connections and review the services.",
+    );
 
-  /** Reload results, except when the advertised audience itself must be reviewed. */
-  const connect = async () => {
-    if (stale) return;
-    operation.current?.abort();
+  async function run(
+    action: "checking" | "connecting",
+    task: (signal: AbortSignal) => Promise<void>,
+  ) {
+    if (operation.current || stale) return;
     const controller = new AbortController();
     const { signal } = controller;
     operation.current = controller;
-    setBusy(true);
     setError(null);
-    const candidateProviders = candidates.map((service) => service.provider);
-    const expectedScopes = Object.fromEntries(
-      candidates.flatMap(({ provider, account_scope }) =>
-        account_scope ? [[provider, account_scope]] : [],
-      ),
-    );
+    setPending(action);
     try {
-      // The server picks the leading service, which the page may not know yet.
+      await task(signal);
+      if (!signal.aborted && action === "connecting") onConnectionChange();
+    } catch (cause) {
+      if (signal.aborted) return;
+      setError(
+        cause instanceof Error
+          ? cause
+          : new Error(
+              action === "checking"
+                ? "Could not check sign-in options."
+                : "Could not connect.",
+            ),
+      );
+      if (
+        action === "connecting" &&
+        !(cause instanceof PreconditionFailedError)
+      )
+        onConnectionChange();
+    } finally {
+      if (!signal.aborted) {
+        operation.current = null;
+        setPending(null);
+      }
+    }
+  }
+
+  const prepare = () =>
+    void run("checking", async (signal) => {
+      const result = await request<{ providers: Record<string, EgressScope> }>(
+        `${groupPath}/prepare`,
+        signal,
+        "POST",
+      );
+      if (signal.aborted) return;
+      const members: ReviewedService[] = [];
+      for (const [provider, scope] of Object.entries(result?.providers ?? {})) {
+        const service = findReviewedService(agent, group.key, provider, scope);
+        if (!service) throw staleReview();
+        members.push(service);
+      }
+      if (members.length < 2) throw staleReview();
+      setReview(members);
+    });
+
+  const services = review ?? [];
+  const serviceName = formatList(
+    services.map(({ display_name }) => display_name),
+  );
+  const shared = services.some((service) => service.is_shared);
+  const firstScope = services[0]?.account_scope;
+  const audience = accountSignInAudience(
+    services.every((service) => service.account_scope === firstScope)
+      ? accountAudience(firstScope, agentLabel)
+      : services
+          .map(
+            (service) =>
+              `${service.display_name}: ${accountAudience(service.account_scope, agentLabel)}`,
+          )
+          .join(" "),
+    services.some((service) => service.account_scope === "user"),
+  );
+
+  const connect = () => {
+    if (!review) return;
+    setReview(null);
+    // Invoke the host in the Continue click, before awaiting anything, for popup activation.
+    void run("connecting", async (signal) => {
+      if (
+        review.some(
+          ({ provider, account_scope }) =>
+            !findReviewedService(agent, group.key, provider, account_scope),
+        )
+      )
+        throw staleReview();
       await authorizeConnect(
         null,
         () =>
-          requestConnection<OAuthAuthorization>(
-            `${agentPath}/consent-groups/${encodeURIComponent(group.key)}/connect`,
+          request<OAuthAuthorization>(
+            `${groupPath}/connect`,
             signal,
             "POST",
             {
-              expected_providers: candidateProviders,
-              ...(Object.keys(expectedScopes).length
-                ? { expected_account_scopes: expectedScopes }
-                : {}),
+              expected_providers: review.map(({ provider }) => provider),
+              expected_account_scopes: Object.fromEntries(
+                review.map(({ provider, account_scope }) => [
+                  provider,
+                  account_scope,
+                ]),
+              ),
             },
             { preconditionOnConflict: true },
           ),
         signal,
-        // The lead may have been skipped while another member was granted.
-        async (lead) => {
-          const providers = [
-            lead,
-            ...candidateProviders.filter((provider) => provider !== lead),
-          ];
-          for (const provider of providers) {
+        async () => {
+          for (const service of review) {
             if (signal.aborted) return false;
-            const status = await requestConnection<ConnectionStatus>(
-              `${agentPath}/${encodeURIComponent(provider)}/status`,
+            const status = await request<ConnectionStatus>(
+              `${agentPath}/${encodeURIComponent(service.provider)}/status`,
               signal,
             ).catch(() => null);
-            const candidate = candidates.find(
-              (service) => service.provider === provider,
-            );
-            if (
-              status?.connected &&
-              (!candidate || !accountScopeChanged(candidate, status))
-            )
+            if (status?.connected && !accountScopeChanged(service, status))
               return true;
           }
           return false;
@@ -179,63 +197,44 @@ function ConsentGroupRow({
         {
           agentName: agentLabel,
           serviceName,
-          ...(consentAudience ? { audience: consentAudience } : {}),
+          ...(audience ? { audience } : {}),
         },
       );
-      if (!signal.aborted) onConnectionChange();
-    } catch (cause) {
-      if (!signal.aborted) {
-        setError(
-          cause instanceof Error
-            ? cause
-            : new Error("Could not connect. Try again."),
-        );
-        if (!(cause instanceof PreconditionFailedError)) onConnectionChange();
-      }
-    } finally {
-      if (!signal.aborted) setBusy(false);
-    }
+    });
   };
 
+  const label = `Check ${group.display_name} sign-in options`;
   return (
     <div className="border-t border-border/60 bg-primary/5 px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          <span className="block font-medium text-foreground">
-            One sign-in for {agentLabel}
-          </span>
-          {serviceName}
-          {audience && <span className="block">{audience}</span>}
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          className="h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
+          aria-label={`${label} for ${agentLabel}`}
+          disabled={pending !== null || review !== null || stale}
+          onClick={prepare}
+        >
+          <GroupLogo groupKey={group.key} />
+          {pending === "checking"
+            ? "Checking…"
+            : pending === "connecting"
+              ? "Connecting…"
+              : label}
+        </Button>
+        {(pending === "checking" ||
+          (pending === "connecting" && authFlow === "popup")) && (
           <Button
             size="sm"
-            className="h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
-            aria-label={`${label} for ${agentLabel}`}
-            disabled={busy || stale}
-            onClick={() =>
-              shared ||
-              candidates.some((service) => service.account_scope === "user")
-                ? setSharedOpen(true)
-                : void connect()
-            }
+            variant="ghost"
+            onClick={() => {
+              operation.current?.abort();
+              operation.current = null;
+              setPending(null);
+            }}
           >
-            <GroupLogo groupKey={group.key} />
-            {busy ? "Connecting…" : label}
+            Cancel
           </Button>
-          {authFlow === "popup" && busy && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                operation.current?.abort();
-                setBusy(false);
-              }}
-            >
-              Cancel
-            </Button>
-          )}
-        </div>
+        )}
       </div>
       {error && (
         <Alert variant="destructive" className="mt-2 p-2">
@@ -243,61 +242,54 @@ function ConsentGroupRow({
         </Alert>
       )}
       <SharedAccountDialog
-        open={sharedOpen}
+        open={review !== null}
         agent={agentLabel}
-        provider={audience ? serviceName : group.display_name}
-        audience={consentAudience}
+        provider={serviceName}
+        audience={audience}
         shared={shared}
-        onCancel={() => setSharedOpen(false)}
-        onContinue={() => {
-          setSharedOpen(false);
-          void connect();
-        }}
+        onCancel={() => setReview(null)}
+        onContinue={connect}
       />
     </div>
   );
 }
 
-/**
- * One offer per consent group, for the services of an agent that one
- * sign-in can connect together; it stays out until two of them are waiting.
- */
+/** Catalog families suggest a check, not an offer. No clients are resolved until the user asks. */
 export function ConsentGroupConnect({
   agent,
   agentLabel = agent.agent_display_name,
   relevantProviders,
-  statuses,
   onConnectionChange,
 }: {
   agent: AgentConnections;
   agentLabel?: string;
   relevantProviders?: ReadonlySet<string>;
-  /** A detailed status can veto the whole offer if one member is no longer eligible. */
-  statuses: Readonly<Partial<Record<string, ConnectionStatus>>>;
   onConnectionChange: () => void;
 }) {
-  return (
-    <>
-      {connectableGroups(agent, statuses)
-        .filter(
-          ({ candidates }) =>
-            !relevantProviders ||
-            candidates.some((service) =>
-              relevantProviders.has(service.provider),
-            ),
-        )
-        .map((entry) => (
-          <ConsentGroupRow
-            key={JSON.stringify([
-              entry.group.key,
-              entry.candidates.map(({ provider }) => provider),
-            ])}
-            agent={agent}
-            agentLabel={agentLabel}
-            onConnectionChange={onConnectionChange}
-            {...entry}
-          />
-        ))}
-    </>
+  const plausible = agent.services.filter(
+    (service) => service.can_manage && service.connected !== true,
   );
+  const groups = new Map(
+    plausible.flatMap(({ consent_group }) =>
+      consent_group ? [[consent_group.key, consent_group] as const] : [],
+    ),
+  );
+  return [...groups.values()].map((group) => {
+    const members = plausible.filter(
+      (service) => service.consent_group?.key === group.key,
+    );
+    return (
+      members.length > 1 &&
+      (!relevantProviders ||
+        members.some(({ provider }) => relevantProviders.has(provider))) && (
+        <ConsentGroupRow
+          key={group.key}
+          agent={agent}
+          agentLabel={agentLabel}
+          group={group}
+          onConnectionChange={onConnectionChange}
+        />
+      )
+    );
+  });
 }

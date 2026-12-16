@@ -54,6 +54,7 @@ _GOOGLE_AUTHORIZATION_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105
 _GOOGLE_SHARED_OAUTH_CLIENT_SERVICE = "google_oauth_client"
 _GOOGLE_PROVISIONING_PATH = "/v1/local-mindroom/oauth/google-client"
+_GOOGLE_CONSENT_GROUP = OAuthConsentGroup("google", "Google")
 _GOOGLE_PROVISIONED_CLIENT_FETCHED_AT_KEY = "_oauth_client_runtime_bootstrap_fetched_at"
 _GOOGLE_PROVISIONED_CLIENT_TTL_SECONDS = 60 * 60
 _GOOGLE_IDENTITY_VERIFICATION_TIMEOUT_SECONDS = 20.0
@@ -431,18 +432,6 @@ def _google_domain_env_names(provider_id: str, suffix: str) -> tuple[str, ...]:
     """Return provider-specific environment variable names for Google domain settings."""
     prefix = provider_id.upper()
     return (f"{prefix}_{suffix}", f"MINDROOM_OAUTH_{prefix}_{suffix}")
-
-
-def _google_group_endpoints(
-    provider: OAuthProvider,
-    _paths: RuntimePaths,
-    resolution: OAuthClientConfigResolution | None,
-) -> tuple[str, str]:
-    token_url = resolution.bound_token_url if resolution is not None else None
-    return provider.authorization_url, token_url or provider.token_url
-
-
-_GOOGLE_CONSENT_GROUP = OAuthConsentGroup("google", "Google", offline_endpoints=_google_group_endpoints)
 
 
 def google_oauth_provider(provider_id: str) -> OAuthProvider:

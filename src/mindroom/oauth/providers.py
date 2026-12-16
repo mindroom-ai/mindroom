@@ -705,10 +705,6 @@ class OAuthConsentGroup:
 
     key: str
     display_name: str
-    # Dynamic providers may advertise endpoints without running their bootstrapper on a read.
-    offline_endpoints: (
-        Callable[[OAuthProvider, RuntimePaths, OAuthClientConfigResolution | None], tuple[str, str]] | None
-    ) = None
 
     def __post_init__(self) -> None:
         """Validate the group key and name."""

@@ -1198,7 +1198,7 @@ describe("connections", () => {
     await waitFor(() => expect(popup.close).toHaveBeenCalledOnce());
   });
 
-  it("connects the compatible unconnected Google services and drops the offer once they are connected", async () => {
+  it("reviews the compatible Google services before opening a popup", async () => {
     const popup = {
       closed: false,
       close: vi.fn(),
@@ -1233,9 +1233,6 @@ describe("connections", () => {
             google_drive: connected,
             google_sheets: connected,
           },
-          consent_groups: connected
-            ? {}
-            : { google: ["google_drive", "google_sheets"] },
           egress_services: null,
         }),
       "/api/connections/agents/personal/google_calendar/status": async () =>
@@ -1244,6 +1241,14 @@ describe("connections", () => {
         groupStatus("google_drive"),
       "/api/connections/agents/personal/google_sheets/status":
         groupStatus("google_sheets"),
+      "/api/connections/agents/personal/consent-groups/google/prepare":
+        async () =>
+          json({
+            providers: {
+              google_drive: "user_agent",
+              google_sheets: "user_agent",
+            },
+          }),
       "/api/connections/agents/personal/consent-groups/google/connect":
         async () =>
           json({
@@ -1254,17 +1259,22 @@ describe("connections", () => {
     });
     render(<StandaloneConnectionsHost />);
     await expandAgent();
-    const group = await screen.findByRole("button", {
-      name: /^Connect 2 Google services for /,
-    });
-    const offer = screen.getByText("Google Drive and Google Sheets");
-    expect(offer).toBeVisible();
-    expect(
-      within(offer).getByText(
-        "Only you can use this account, and only on Personal assistant.",
-      ),
-    ).toBeVisible();
-    fireEvent.click(group);
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Check Google sign-in options for Personal assistant",
+      }),
+    );
+    const review = await screen.findByRole("dialog");
+    expect(review).toHaveTextContent(
+      "Google Drive and Google Sheets for Personal assistant",
+    );
+    expect(review).toHaveTextContent(
+      "Only you can use this account, and only on Personal assistant.",
+    );
+    expect(review).not.toHaveTextContent("Google Calendar");
+    expect(window.open).not.toHaveBeenCalled();
+    fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
+    expect(window.open).toHaveBeenCalledOnce();
     await waitFor(() =>
       expect(popup.location.href).toBe("https://auth.example.com/start"),
     );
@@ -1300,7 +1310,7 @@ describe("connections", () => {
       }),
     ).toBeEnabled();
     expect(
-      screen.queryByRole("button", { name: /^Connect 2 Google services for / }),
+      screen.queryByRole("button", { name: /^Check Google sign-in options/ }),
     ).not.toBeInTheDocument();
   });
 });

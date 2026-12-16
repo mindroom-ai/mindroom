@@ -128,7 +128,6 @@ function renderTable({
               )!;
               return {
                 egress_services: current.egress_services,
-                consent_groups: current.consent_groups ?? {},
                 connected: Object.fromEntries(
                   current.services.map(({ provider, connected }) => [
                     provider,
@@ -144,6 +143,19 @@ function renderTable({
               );
               if (!statuses[key]) throw new Error("Unexpected status request");
               return statuses[key] as T;
+            }
+            if (path.endsWith("/office/prepare")) {
+              const services = agents.find(
+                (item) => item.agent_name === "pilot",
+              )!.services;
+              return {
+                providers: Object.fromEntries(
+                  services.map(({ provider, account_scope }) => [
+                    provider,
+                    account_scope,
+                  ]),
+                ),
+              } as T;
             }
             if (path.endsWith("/connect")) starts.push(path);
             if (method === "POST") mutations.push({ path, body });
@@ -187,10 +199,16 @@ const managedService = (
 });
 const office = {
   ...pilot,
-  consent_groups: { office: ["notes", "files"] },
   services: [
-    { ...managedService("notes", "Notes"), tools: ["notes", "write_notes"] },
-    managedService("files", "Files"),
+    {
+      ...managedService("notes", "Notes"),
+      account_scope: "user_agent" as const,
+      tools: ["notes", "write_notes"],
+    },
+    {
+      ...managedService("files", "Files"),
+      account_scope: "user_agent" as const,
+    },
   ],
   tools: [
     { ...agent.tools[0], display_name: "Notes" },
@@ -358,6 +376,7 @@ it("filters grants by service and toolkit without retargeting a managed action",
   expect(connect.mock.calls[0][4]).toEqual({
     agentName: "Scribe (pilot)",
     serviceName: "Notes",
+    audience: "Only you can use this account, and only on Scribe (pilot).",
   });
   await waitFor(() => expect(action).toBeEnabled());
 
@@ -489,7 +508,7 @@ it.each(["agent", "service"])(
     );
     search("Write notes");
     const group = await screen.findByRole("button", {
-      name: "Connect all Office services for Pilot",
+      name: "Check Office sign-in options for Pilot",
     });
     const single = screen.getByRole("button", {
       name: "Connect Notes for Pilot",
@@ -505,12 +524,16 @@ it.each(["agent", "service"])(
       group.compareDocumentPosition(single) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     fireEvent.click(group);
+    const review = await screen.findByRole("dialog");
+    expect(starts).toEqual([]);
+    fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
     expect(starts).toEqual([
       "/api/connections/agents/pilot/consent-groups/office/connect",
     ]);
     expect(connect.mock.calls[0][4]).toEqual({
       agentName: "Pilot",
       serviceName: "Notes and Files",
+      audience: "Only you can use this account, and only on Pilot.",
     });
     await waitFor(() => expect(group).toBeEnabled());
   },
@@ -556,9 +579,9 @@ it("reviews the real audience of each service in a group and sends exactly those
   });
   fireEvent.click(await screen.findByRole("button", { name: "Expand Pilot" }));
   fireEvent.click(
-    await screen.findByRole("button", { name: /Connect all Office services/ }),
+    await screen.findByRole("button", { name: /Check Office sign-in options/ }),
   );
-  const dialog = screen.getByRole("dialog");
+  const dialog = await screen.findByRole("dialog");
   expect(dialog).toHaveTextContent(
     /Notes: This is your personal connection across agents that use it/,
   );
@@ -593,7 +616,7 @@ it("reviews the real audience of each service in a group and sends exactly those
   );
 });
 
-it("does not combine a newly scoped status with an old row or grouped action", async () => {
+it("does not combine a newly scoped status with an old row", async () => {
   const notes = { ...office.services[0], account_scope: "user" as const };
   const changed = {
     ...officeStatuses["/pilot/notes"],
@@ -613,6 +636,6 @@ it("does not combine a newly scoped status with an old row or grouped action", a
   ).toBeVisible();
   expect(screen.queryByText("Changed account")).not.toBeInTheDocument();
   expect(
-    screen.queryByRole("button", { name: /Connect Notes|Connect all Office/ }),
+    screen.queryByRole("button", { name: /^Connect Notes/ }),
   ).not.toBeInTheDocument();
 });

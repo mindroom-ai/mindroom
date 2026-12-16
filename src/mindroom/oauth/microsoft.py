@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth.providers import OAuthClientConfigResolution
 
 __all__ = [
     "microsoft_oauth_provider",
@@ -32,6 +31,7 @@ _IDENTITY_SCOPES = ("User.Read", "offline_access")
 # A tenant is a GUID, a verified domain, or organizations, common, or consumers; it becomes a URL path segment.
 _TENANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
+_CONSENT_GROUP = OAuthConsentGroup("microsoft", "Microsoft 365")
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,23 +136,11 @@ def microsoft_token_url(runtime_paths: RuntimePaths) -> str:
     return _endpoint(_microsoft_tenant(runtime_paths), "token")
 
 
-def _microsoft_group_endpoints(
-    _provider: OAuthProvider,
-    runtime_paths: RuntimePaths,
-    _resolution: OAuthClientConfigResolution | None,
-) -> tuple[str, str]:
-    tenant = _microsoft_tenant(runtime_paths)
-    return _endpoint(tenant, "authorize"), _endpoint(tenant, "token")
-
-
-_CONSENT_GROUP = OAuthConsentGroup("microsoft", "Microsoft 365", offline_endpoints=_microsoft_group_endpoints)
-
-
 async def _microsoft_runtime_endpoints(provider: OAuthProvider, runtime_paths: RuntimePaths) -> OAuthRuntimeEndpoints:
-    authorization_url, token_url = _microsoft_group_endpoints(provider, runtime_paths, None)
+    tenant = _microsoft_tenant(runtime_paths)
     return OAuthRuntimeEndpoints(
-        authorization_url=authorization_url,
-        token_url=token_url,
+        authorization_url=_endpoint(tenant, "authorize"),
+        token_url=_endpoint(tenant, "token"),
         token_endpoint_auth_method=provider.token_endpoint_auth_method,
     )
 

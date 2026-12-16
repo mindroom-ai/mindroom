@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { ConnectionServiceRows } from "./ConnectionServiceRows";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
@@ -14,7 +14,7 @@ export interface AgentToolsProps {
   agent: AgentConnections;
   agentLabel: string;
   byService?: boolean;
-  /** Omitted for a full list. Checks may include other members of a displayed consent group. */
+  /** Omitted for a full list. */
   visibleProviders?: ReadonlySet<string>;
   mcp: McpSelectionState;
   refreshVersion: number;
@@ -86,53 +86,29 @@ export function AgentTools({
   onConnectionChange,
   onAccountStatus,
 }: AgentToolsProps) {
-  const [statuses, setStatuses] = useState<
-    Partial<Record<string, ConnectionStatus>>
-  >({});
-  // Stable, because each service reloads its status whenever this changes.
-  const onStatus = useCallback(
-    (agentName: string, provider: string, status: ConnectionStatus | null) => {
-      setStatuses((known) => ({ ...known, [provider]: status ?? undefined }));
-      onAccountStatus?.(agentName, provider, status);
-    },
-    [onAccountStatus],
-  );
   const other =
     !byService && agent.tools.filter((tool) => tool.provider === null);
-  const visible = (provider: string) =>
-    !visibleProviders || visibleProviders.has(provider);
-  const groupedProviders = new Set(
-    Object.values(agent.consent_groups ?? {})
-      .filter((members) => members.some(visible))
-      .flat(),
-  );
   const services = agent.services.filter(
-    ({ provider }) => visible(provider) || groupedProviders.has(provider),
+    ({ provider }) => !visibleProviders || visibleProviders.has(provider),
   );
-  const accounts = services.map((service) => {
-    const inspectOnly = !visible(service.provider);
-    return (
-      <ConnectionServiceRows
-        // Keep checking grouped status without keeping a hidden action alive.
-        key={`${service.provider}:${inspectOnly ? "status" : "action"}`}
-        agent={agent}
-        agentLabel={agentLabel}
-        service={service}
-        byService={byService}
-        inspectOnly={inspectOnly}
-        mcp={mcp}
-        refreshVersion={refreshVersion}
-        onConnectionChange={onConnectionChange}
-        onStatus={onStatus}
-      />
-    );
-  });
+  const accounts = services.map((service) => (
+    <ConnectionServiceRows
+      key={service.provider}
+      agent={agent}
+      agentLabel={agentLabel}
+      service={service}
+      byService={byService}
+      mcp={mcp}
+      refreshVersion={refreshVersion}
+      onConnectionChange={onConnectionChange}
+      onStatus={onAccountStatus}
+    />
+  ));
   const groupConnect = (
     <ConsentGroupConnect
       agent={agent}
       agentLabel={agentLabel}
       relevantProviders={visibleProviders}
-      statuses={statuses}
       onConnectionChange={onConnectionChange}
     />
   );

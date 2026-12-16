@@ -1159,7 +1159,6 @@ def test_state_says_whether_each_service_is_connected_for_the_viewer(portal: dic
     with patch.object(oauth, "refresh_oauth_credentials", refresh):
         assert _agent_state(portal, "alice", "personal") == {
             "connected": {"google_drive": False},
-            "consent_groups": {},
             "egress_services": None,
         }
     _connect_account(portal, "alice", "personal")
@@ -1504,7 +1503,20 @@ def _group_connect(
     return portal["client"].post(
         f"/api/connections/agents/{agent}/consent-groups/{group}/connect",
         headers=portal["headers"][user],
-        json={} if expected_providers is None else {"expected_providers": expected_providers},
+        json={}
+        if expected_providers is None
+        else {
+            "expected_providers": expected_providers,
+            "expected_account_scopes": dict.fromkeys(expected_providers, "user_agent"),
+        },
+    )
+
+
+def _prepare_group(portal: dict[str, Any], user: str = "alice") -> httpx.Response:
+    return portal["client"].post(
+        "/api/connections/agents/personal/consent-groups/google/prepare",
+        headers=portal["headers"][user],
+        json={},
     )
 
 
@@ -1598,9 +1610,12 @@ def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
 
     state = _agent_state(portal, "alice", "personal")
     assert state["connected"] == {drive.id: False, sheets.id: False}
-    assert state["consent_groups"] == {"google": [drive.id, sheets.id]}
+    assert "consent_groups" not in state
     assert drive.client_config(paths) is None
     fetch_client.assert_not_awaited()
+    prepared = _prepare_group(portal)
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json() == {"providers": {drive.id: "user_agent", sheets.id: "user_agent"}}
 
     query = _auth_query(_group_connect(portal, "alice"))
     assert query["client_id"] == ["paired-google-client"]
@@ -1617,6 +1632,9 @@ def test_group_connect_requires_same_origin_and_rejects_unexpected_fields(google
     no_origin = {key: value for key, value in headers.items() if key != "Origin"}
     assert client.post(url, headers=no_origin, json={}).status_code == 403
     assert client.post(url, headers=headers, json={"provider": "google_sheets"}).status_code == 422
+    prepare = url.removesuffix("connect") + "prepare"
+    assert client.post(prepare, headers={**headers, "Origin": "https://evil.example.org"}, json={}).status_code == 403
+    assert client.post(prepare, headers=no_origin, json={}).status_code == 403
 
 
 def test_group_connect_checks_expected_providers_before_start(
@@ -1629,6 +1647,15 @@ def test_group_connect_checks_expected_providers_before_start(
     response = _group_connect(google_group_portal, "alice", expected_providers=["google_drive"])
     assert response.status_code == 409, response.text
     assert "Connect each service individually" in response.json()["detail"]
+    start_group.assert_not_awaited()
+
+    portal = google_group_portal
+    missing = portal["client"].post(
+        "/api/connections/agents/personal/consent-groups/google/connect",
+        headers=portal["headers"]["alice"],
+        json={"expected_providers": ["google_drive", "google_sheets"]},
+    )
+    assert missing.status_code == 412, missing.text
     start_group.assert_not_awaited()
 
     response = _group_connect(google_group_portal, "alice", expected_providers=["google_sheets", "google_drive"])
@@ -1893,11 +1920,11 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
     assert "Connect each service individually" in response.json()["detail"]
 
 
-def test_group_state_offers_the_compatible_pair_after_a_singleton_client(
+def test_group_prepare_offers_the_compatible_pair_after_a_singleton_client(
     google_group_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The offline offer and authoritative start agree, regardless of a leading singleton."""
+    """Review and start agree, regardless of a leading singleton; a changed bucket is refused."""
     portal = google_group_portal
     calendar = _google_member("google_calendar", "Test Calendar", "calendar.scope")
     portal["payload"]["agents"]["personal"]["tools"].insert(0, calendar.id)
@@ -1908,8 +1935,11 @@ def test_group_state_offers_the_compatible_pair_after_a_singleton_client(
         {"client_id": "other-client", "client_secret": "other-secret"},
     )
 
-    offered = _agent_state(portal, "alice", "personal")["consent_groups"]["google"]
-    assert offered == ["google_drive", "google_sheets"]
+    prepared = _prepare_group(portal)
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.headers["cache-control"] == "private, no-store"
+    assert prepared.json() == {"providers": {"google_drive": "user_agent", "google_sheets": "user_agent"}}
+    offered = list(prepared.json()["providers"])
     assert _requested_scopes(_group_connect(portal, "alice", expected_providers=offered)) == {
         "drive.scope",
         "sheets.scope",
@@ -2041,8 +2071,10 @@ def test_relay_connect_all_requests_only_allowlisted_providers_using_the_relay(
             {"client_id": "relay-client", "client_secret": "custom-secret"},
         )
     client_factory = httpx.AsyncClient
+    metadata_reads = []
 
     def issue_metadata(request: httpx.Request) -> httpx.Response:
+        metadata_reads.append(request.url)
         assert str(request.url) == f"{relay}/client"
         return httpx.Response(200, json={"client_id": "relay-client", "allowed_providers": [sheets.id, docs.id]})
 
@@ -2052,10 +2084,27 @@ def test_relay_connect_all_requests_only_allowlisted_providers_using_the_relay(
     )
     portal["client"] = TestClient(main.app, base_url=origin)
     portal["headers"]["alice"]["Origin"] = origin
-    response = _group_connect(portal, "alice")
+    start_group = AsyncMock(wraps=oauth.start_group_connect)
+    monkeypatch.setattr(oauth, "start_group_connect", start_group)
+    assert "consent_groups" not in _agent_state(portal, "alice", "personal")
+    assert metadata_reads == []
+    prepared = _prepare_group(portal)
+    assert len(metadata_reads) == 1
+    start_group.assert_not_awaited()
+    if custom_docs_client:
+        assert prepared.status_code == 409, prepared.text
+        assert "individually" in prepared.json()["detail"]
+        response = _group_connect(portal, "alice")
+    else:
+        assert prepared.status_code == 200, prepared.text
+        scopes = {sheets.id: "user_agent", docs.id: "user_agent"}
+        assert prepared.json() == {"providers": scopes}
+        response = portal["client"].post(
+            "/api/connections/agents/personal/consent-groups/google/connect",
+            headers=portal["headers"]["alice"],
+            json={"expected_providers": list(scopes), "expected_account_scopes": scopes},
+        )
     assert _requested_scopes(response) == (
         set(sheets.scopes) if custom_docs_client else set(sheets.scopes + docs.scopes)
     )
     assert _auth_query(response)["redirect_uri"] == [f"{relay}/callback"]
-    groups = _agent_state(portal, "alice", "personal")["consent_groups"]
-    assert groups == ({} if custom_docs_client else {"google": [sheets.id, docs.id]})
