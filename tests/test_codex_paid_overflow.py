@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import UserDict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -107,6 +108,7 @@ def test_paid_overflow_normalizes_only_the_loaded_config(
 ) -> None:
     models = _models()
     models["broker2"] = models["broker"] | {"api_key": "other-fake"}
+    models["direct"]["extra_kwargs"] = {"request_params": UserDict({"extra_body": UserDict({"temperature": 0.3})})}
     guarded = ModelConfig.model_validate(models["default"])
     assert guarded.extra_kwargs is not None
     guarded.extra_kwargs["paid_overflow"] = authored
@@ -179,6 +181,7 @@ def test_top_level_null_disables_paid_overflow(tmp_path: Path, settings: dict[st
         ),
         ("direct", {"extra_kwargs": {"client_params": {"base_url": "https://api.openai.com.example.org/v1"}}}),
         ("direct", {"extra_kwargs": {"client_params": {"provider": {"base_url": "https://example.org"}}}}),
+        ("direct", {"api": "chat_completions", "extra_kwargs": {"request_params": [["model", "other"]]}}),
         *(
             pytest.param(name, {"extra_kwargs": extra | override}, id=f"{name}-model-override-{layer}")
             for name, extra in (("default", _EXTRA | {"paid_overflow": _PAID}), ("direct", {}))
@@ -186,10 +189,15 @@ def test_top_level_null_disables_paid_overflow(tmp_path: Path, settings: dict[st
                 ("params", {"request_params": {"model": "other"}}),
                 ("body", {"extra_body": {"model": "other"}}),
                 ("params-body", {"request_params": {"extra_body": {"model": "other"}}}),
+                ("invalid-body", {"extra_body": []}),
+                ("invalid-params-body", {"request_params": {"extra_body": []}}),
             )
         ),
         ("broker", {"id": "other/gpt-5.6-sol"}),
         ("broker", {"extra_kwargs": {"request_params": {"route": "fallback"}}}),
+        ("broker", {"extra_kwargs": {"request_params": UserDict({"route": "fallback"})}}),
+        ("broker", {"extra_kwargs": {"extra_body": UserDict({"route": "fallback"})}}),
+        ("broker", {"extra_kwargs": {"request_params": UserDict({"extra_body": UserDict({"route": "fallback"})})}}),
         ("broker", {"extra_kwargs": {"extra_body": {"provider": {"only": ["other"]}}}}),
     ],
 )

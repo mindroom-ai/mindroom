@@ -460,7 +460,9 @@ The check does not change billing or reserve usage: a single large request or si
 ### Use a paid API after verified Codex exhaustion
 
 Set `extra_kwargs.paid_overflow` to a nonempty ordered list of distinct configured model aliases on a model protected by `require_included_usage`; omit it to stop when the subscription is exhausted.
-Aliases must not name the guarded model itself or include a `@level` suffix; each uses its configured credentials and inherits the selected reasoning level if it supports it.
+Aliases must not name the guarded model itself or include an `@level` suffix; each uses its configured credentials.
+If you select `codex_alias@level`, MindRoom uses `paid_alias@level` for each paid alias that supports that level, and the paid alias's own default otherwise.
+If you select the bare Codex alias, Codex and each paid alias use their own defaults.
 For example, this tries OpenRouter first, then direct OpenAI, then a second OpenRouter alias with its own credentials:
 
 ```yaml

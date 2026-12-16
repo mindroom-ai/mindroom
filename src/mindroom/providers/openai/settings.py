@@ -66,11 +66,17 @@ def validate_paid_model_overrides(model: ModelConfig, field: str) -> None:
     """Keep authored request options from changing the selected wire model or routing it dynamically."""
     extra = model.extra_kwargs or {}
     params = extra.get("request_params")
-    layers = (extra, extra.get("extra_body"), params, params.get("extra_body") if isinstance(params, dict) else None)
+    if params is not None and not isinstance(params, Mapping):
+        msg = f"{field} requires extra_kwargs.request_params to be a mapping"
+        raise ValueError(msg)
+    bodies = (extra.get("extra_body"), params.get("extra_body") if params is not None else None)
+    if any(body is not None and not isinstance(body, Mapping) for body in bodies):
+        msg = f"{field} requires extra_body to be a mapping"
+        raise ValueError(msg)
     forbidden = {"model"}
     if provider_route(model.provider) == "openrouter":
         forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks", "provider"}
-    if any(isinstance(layer, dict) and forbidden.intersection(layer) for layer in layers):
+    if any(layer is not None and forbidden.intersection(layer) for layer in (extra, params, *bodies)):
         msg = f"{field} cannot override the configured model or use dynamic routing"
         raise ValueError(msg)
 
