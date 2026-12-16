@@ -85,6 +85,7 @@ from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.placement import primary_owns_tool_settings
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import LatestProgress
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import serialize_tool_validation_snapshot
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolValue
@@ -8696,13 +8697,33 @@ def _direct_shell_env(
 def test_shell_direct_supervised_dispatch_decodes_result_after_progress(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Direct supervised shell dispatch reads the final result even when progress arrives first."""
+    release = tmp_path / "progress-consumed"
+    take = LatestProgress.take
+
+    def take_and_release(progress: LatestProgress) -> str | None:
+        text = take(progress)
+        if text == "started":
+            release.touch()
+        return text
+
     responses: list[httpx.Response] = []
-    runner_client.event_hooks["response"].append(responses.append)
-    with _direct_shell_env(runner_client, monkeypatch, "subprocess") as post_shell:
-        # Leave the shell running past the supervisor's 0.5s progress interval.
-        result = post_shell("printf started; sleep 1.5; printf done")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(LatestProgress, "take", take_and_release)
+        # Keep the unrelated keep-alive timer outside the shell's release window.
+        scoped.setattr(sandbox_runner_module, "EXECUTE_KEEPALIVE_SECONDS", 30)
+        hooks = runner_client.event_hooks
+        scoped.setitem(hooks, "response", [*hooks["response"], responses.append])
+        with _direct_shell_env(runner_client, scoped, "subprocess") as post_shell:
+            result = post_shell(
+                "SECONDS=0; printf started; "
+                f"while [[ ! -f {release.name} ]]; do "
+                "(( SECONDS < 10 )) || { echo 'timed out waiting for progress' >&2; exit 1; }; "
+                "sleep 0.05; done; printf done",
+                base_dir=str(tmp_path),
+            )
 
     assert json.loads(responses[0].content.partition(b"\n")[0]) == {"progress": "started"}
     assert result["ok"] is True
