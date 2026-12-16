@@ -1114,9 +1114,8 @@ class LocalDesktopProvider:
             before = None  # Observe again at actual clipboard delivery.
             if recipient is target:
                 recipient = self._paste_recipient(target)
-            if recipient.process_id is None:
-                # Foreground paste requires keystrokes; refuse before overwriting unsavable clipboard data.
-                self._check_macos_keyboard_safety()
+            # Even background menu paste can fall back to keystrokes after staging the clipboard.
+            self._check_macos_keyboard_safety(background_pid=recipient.process_id)
             try:
                 macos_paste.paste_with_clipboard(
                     text=text,

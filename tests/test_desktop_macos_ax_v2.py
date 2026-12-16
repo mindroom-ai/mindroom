@@ -18,7 +18,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_imageio, macos_input, macos_paste, macos_skylight
+from mindroom.desktop import macos_imageio, macos_input, macos_paste, macos_secure_input, macos_skylight
 from mindroom.desktop import provider as desktop_provider
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
@@ -44,7 +44,7 @@ from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_co
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
 from mindroom.desktop.macos_ax_helpers import read_element_attributes
-from mindroom.desktop.os_safety import DisplaySleepAssertion, UserInterruptedError
+from mindroom.desktop.os_safety import DesktopGUIError, DisplaySleepAssertion, UserInterruptedError
 from mindroom.desktop.protocol import (
     _MAX_BATCH_TOTAL_WAIT_MS,
     DesktopProtocolError,
@@ -2304,11 +2304,8 @@ def test_inactive_editor_markdown_paste_and_undo(
     previous = workspace.frontmostApplication()
     saved = pb.items[0]._data.copy()
     services.attributes["paste"]["enabled"] = result != "disabled"
-    monkeypatch.setattr(
-        LocalDesktopProvider,
-        "_check_macos_keyboard_safety",
-        lambda *_a, **_kw: pytest.fail("AX menu activation is not keyboard input"),
-    )
+    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=7)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
 
     def press_paste() -> None:
         assert workspace.frontmostApplication() is previous
@@ -2683,6 +2680,45 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[LocalDesktopProvi
 
 
 @pytest.mark.usefixtures("paste_clock")
+@pytest.mark.parametrize("owner_pid", [778, 42, None], ids=["recipient", "host", "unknown"])
+def test_xpc_clipboard_paste_preflights_resolved_secure_input_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    xpc_paste_editor: tuple[LocalDesktopProvider, _BatchedMacServices, str],
+    owner_pid: int | None,
+) -> None:
+    """Refuse before opening a concealed clipboard only when Secure Input belongs to the resolved recipient."""
+    provider, services, state_id = xpc_paste_editor
+    saved = {"public.utf8-plain-text": b"original"}
+    if owner_pid == 778:
+        saved["org.nspasteboard.ConcealedType"] = b""
+    item = _FakePasteboardItem(saved)
+    pb = _FakePasteboard([item])
+    _install_fake_pasteboard(monkeypatch, pb)
+    open_pasteboard = Mock(return_value=pb)
+    monkeypatch.setattr(sys.modules["AppKit"].NSPasteboard, "generalPasteboard", open_pasteboard)
+    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=owner_pid)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
+
+    def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+        assert (pid, wid, keys) == (778, 81441, ("command", "v"))
+        before_deliver()
+        services.attributes["filename"]["value"] = "new name"
+
+    monkeypatch.setattr(macos_input, "keypress_background", paste_key)
+    destination = InputDestination(APP_ID, state_id)
+    if owner_pid == 778:
+        with pytest.raises(DesktopGUIError, match=r"Secure Event Input.*PID 778"):
+            provider.paste(destination=destination, text="new name")
+        open_pasteboard.assert_not_called()
+        assert pb.items == [item]
+    else:
+        provider.paste(destination=destination, text="new name")
+        open_pasteboard.assert_called_once_with()
+        assert services.attributes["filename"]["value"] == "new name"
+        assert pb.items[0]._data == saved
+
+
+@pytest.mark.usefixtures("paste_clock")
 @pytest.mark.parametrize("delivery", ["clipboard", "no-edit", "native"])
 def test_xpc_paste_verifies_only_the_recipient_editor(
     monkeypatch: pytest.MonkeyPatch,
@@ -2693,6 +2729,8 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
     provider, services, state_id = xpc_paste_editor
     if delivery == "native":
         services.settable_attributes["filename"] = {"AXSelectedText"}
+        secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=778)
+        monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
 
     def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
         assert (pid, wid, keys) == (778, 81441, ("command", "v"))

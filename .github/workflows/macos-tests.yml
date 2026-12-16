@@ -8,6 +8,7 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_event_source.py"
       - "tests/test_desktop_macos_input.py"
       - "tests/test_desktop_macos_keycodes.py"
       - "tests/test_desktop_macos_secure_input.py"
@@ -22,6 +23,7 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_event_source.py"
       - "tests/test_desktop_macos_input.py"
       - "tests/test_desktop_macos_keycodes.py"
       - "tests/test_desktop_macos_secure_input.py"
@@ -60,6 +62,7 @@ jobs:
       - name: Test native desktop input
         run: >-
           uv run --extra desktop pytest -q
+          tests/test_desktop_macos_event_source.py
           tests/test_desktop_macos_input.py
           tests/test_desktop_macos_keycodes.py
           tests/test_desktop_macos_secure_input.py
