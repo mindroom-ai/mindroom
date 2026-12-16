@@ -112,9 +112,8 @@ from mindroom.reply_presentation import (
     decode_presentation,
     render_body,
 )
-from mindroom.reply_scope import ReplyRuntime, SpanHandle, current_span
+from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import LockedTurns
-from mindroom.response_attempt import ResponseAttemptRunner
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.response_turn import PausedAttempt
 from mindroom.run_metadata_keys import (
@@ -186,7 +185,6 @@ if TYPE_CHECKING:
     from mindroom.live_frames.frames import LiveDocs
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
-    from mindroom.response_attempt import ResponseAttemptRequest
     from mindroom.response_runner import ResponseRunner
     from mindroom.teams.presentation import TeamStreamPresentation
     from mindroom.turns.facts import IngressFacts
@@ -1361,28 +1359,21 @@ def _silent_job_follow_up(request: ResponseRequest) -> ResponseRequest:
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize(
-    ("in_tool", "show_tool_calls"),
-    [
-        pytest.param(False, False, id="before-provider-output"),
-        pytest.param(True, False, id="tool-hidden"),
-        pytest.param(True, True, id="tool-in-quiet-progress"),
-    ],
-)
-async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_public_note(
+@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tool-hidden", "tool-in-quiet-progress"])
+async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_separately(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    in_tool: bool,
     show_tool_calls: bool,
 ) -> None:
-    """The regular Stop reconciler cancels a running silent span, not its thread or the next span."""
+    """The durable checkpoint is inspectable during a tool call, but is never the finding."""
     running = asyncio.Event()
+    release = asyncio.Event()
 
     async def echo(_self: _EchoTools, text: str) -> str:
-        """Wait for cancellation after the tool has begun."""
+        """Keep the call active until its quiet checkpoint is inspectable."""
         running.set()
-        await asyncio.Event().wait()
+        await release.wait()
         return text
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
@@ -1396,35 +1387,41 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
         tools=[_ECHO_TOOL],
         scripts={
             "default": [
-                calls(tool_call("echo", "call", text="Hidden arguments"), content="Checking the sample.")
-                if in_tool
-                else [_blocks(running)],
+                calls(tool_call("echo", "call", text="Sensitive arguments"), content="Checking the sample."),
+                answer("Disk full."),
             ],
         },
     )
+    turn.bot.config.defaults.show_stop_button = False
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
     response = asyncio.create_task(turn.runner.generate_response(request))
     try:
         await asyncio.wait_for(running.wait(), timeout=10)
-        live = (await turn.reply()).live_event_id
+        reply = await turn.reply()
+        live = reply.live_event_id
         assert live == "$live0"
-        if in_tool:
-            ready = turn.homeserver.live_echo_checkpoint(live) if show_tool_calls else turn.homeserver.live_checkpoint
-            await asyncio.wait_for(ready.wait(), timeout=10)
-            checkpoint = next(
-                content
-                for content in turn.homeserver.live_writes.values()
-                if "m.new_content" in content and (not show_tool_calls or _trace_events(content))
-            )
-            assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
-            replacement = checkpoint["m.new_content"]
-            body_text = _body(replacement)
-            assert body_text.split("\n\n", maxsplit=1)[0] == "Checking the sample."
-            assert show_tool_calls or body_text == "Checking the sample."
-            assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
-            assert checkpoint[SILENT_SCHEDULE_CLEARTEXT_KEY] is replacement[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
+        initial = turn.homeserver.live_writes[live]
+        assert initial["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$thread"}
+        assert "show_stop_button" not in initial[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+        ready = turn.homeserver.live_echo_checkpoint(live) if show_tool_calls else turn.homeserver.live_checkpoint
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        checkpoint = next(
+            content
+            for content in turn.homeserver.live_writes.values()
+            if "m.new_content" in content and (not show_tool_calls or _trace_events(content))
+        )
+        assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
+        replacement = checkpoint["m.new_content"]
+        body = _body(replacement)
+        assert body.split("\n\n", maxsplit=1)[0] == "Checking the sample."
+        assert show_tool_calls or body == "Checking the sample."
+        assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
+        assert checkpoint[SILENT_SCHEDULE_CLEARTEXT_KEY] is replacement[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
         assert not turn.homeserver.writes
-        assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
+        assert reply.event_id is None
+        assert reply.possibly_shown is None
+        assert not await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
+        release.set()
         assert await asyncio.wait_for(response, timeout=10) == Owned()
     finally:
         if not response.done():
@@ -1432,17 +1429,16 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
             await asyncio.gather(response, return_exceptions=True)
 
     reply = await turn.reply()
-    assert reply.state is rl.ReplyState.CANCELLED
+    assert reply.state is rl.ReplyState.COMPLETED
     assert reply.live_event_id is None
     assert reply.event_id not in {None, live}
-    [cancelled] = turn.homeserver.writes
-    assert cancelled[STREAM_STATUS_KEY] == "cancelled"
-    assert _body(cancelled).endswith(_CANCEL_NOTE)
-    assert cancelled["m.relates_to"]["rel_type"] == "m.thread"
+    [finding] = turn.homeserver.writes
+    assert _body(finding).endswith("Disk full.")
+    assert finding["m.relates_to"]["rel_type"] == "m.thread"
+    assert not finding.get(SUPPRESS_PUSH_KEY)
     assert any(_trace_events(content) for content in turn.homeserver.live_writes.values()) is show_tool_calls
-    assert turn.hooks.tools_shown == ([False] if in_tool else [])
+    assert turn.hooks.tools_shown == [False]
     assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
-    assert not await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
     assert not turn.homeserver.audits
 
 
@@ -2842,46 +2838,18 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
 
 
 @pytest.mark.usefixtures("echo_tool")
-async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_reference(
+async def test_silent_approved_tool_streams_on_a_new_reference_without_editing_the_pause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The approved tool remains inspectable without intermediate writes on the public pause."""
     running = asyncio.Event()
-    watched_waiting_message = asyncio.Event()
-    send_placeholder = DeliveryGateway.send_reply_placeholder
-    reply_event_while_running = ResponseAttemptRunner._reply_event_while_running
-
-    async def observe_waiting_message(
-        runner: ResponseAttemptRunner,
-        request: ResponseAttemptRequest,
-        task: asyncio.Task[Any],
-    ) -> str | None:
-        event_id = await reply_event_while_running(runner, request, task)
-        if (handle := current_span()) is not None and handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
-            watched_waiting_message.set()
-        return event_id
-
-    async def send_placeholder_after_watcher(
-        gateway: DeliveryGateway,
-        handle: SpanHandle,
-        target: MessageTarget,
-        text: str,
-        *,
-        notice: bool,
-    ) -> str | None:
-        # Model a slow quiet create, so the watcher has a chance to act on the already acknowledged public pause.
-        if handle.span.kind is rl.SpanKind.APPROVAL_RESUME:
-            await watched_waiting_message.wait()
-        return await send_placeholder(gateway, handle, target, text, notice=notice)
-
-    monkeypatch.setattr(ResponseAttemptRunner, "_reply_event_while_running", observe_waiting_message)
-    monkeypatch.setattr(DeliveryGateway, "send_reply_placeholder", send_placeholder_after_watcher)
+    release = asyncio.Event()
 
     async def echo(_self: _EchoTools, text: str) -> str:
-        """Hold the approved call until Stop cancels it."""
+        """Hold the approved call while quiet progress is visible."""
         running.set()
-        await asyncio.Event().wait()
+        await release.wait()
         return text
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
@@ -2892,7 +2860,7 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         before_response=False,
         track_tools_shown=True,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("Done.")]},
+        scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("A finding.")]},
     )
 
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
@@ -2901,31 +2869,32 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         await asyncio.wait_for(running.wait(), timeout=10)
         reply = await turn.reply()
         live = reply.live_event_id
-        assert live not in {None, "$live0", reply.event_id}
+        assert live is not None and live not in {"$live0", reply.event_id}
         assert turn.homeserver.live_writes["$live0"][STREAM_STATUS_KEY] == "pending"
         assert "$live0" in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
-        assert not await turn.bot._delivery_gateway.accepts_reply_stop("$live0", _ROOM)
         await asyncio.wait_for(turn.homeserver.live_echo_checkpoint(live).wait(), timeout=10)
         assert turn.homeserver.statuses == ["pending"]
-        assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
+        assert reply.event_id is not None
+        assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
+        assert not await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
+        release.set()
         await asyncio.wait_for(response, timeout=10)
     finally:
         if not response.done():
             response.cancel()
             await asyncio.gather(response, return_exceptions=True)
-    stop_targets = {
-        call.kwargs["content"]["m.relates_to"]["event_id"]
+    assert not any(
+        call.kwargs.get("message_type") == "m.reaction" and call.kwargs["content"]["m.relates_to"]["key"] == "🛑"
         for call in turn.bot.client.room_send.await_args_list
-        if call.kwargs.get("message_type") == "m.reaction" and call.kwargs["content"]["m.relates_to"]["key"] == "🛑"
-    }
-    assert stop_targets == {"$live0", live}
+    )
     assert turn.hooks.tools_shown == [False]
     ended = await turn.reply()
-    assert ended.state is rl.ReplyState.CANCELLED
+    assert ended.state is rl.ReplyState.COMPLETED
     assert ended.live_event_id is None
     assert ended.event_id == reply.event_id
-    assert len(turn.homeserver.writes) == 2
-    assert turn.homeserver.writes[1]["m.relates_to"]["event_id"] == reply.event_id
+    _, final = turn.homeserver.writes
+    assert final["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
+    assert _body(final).endswith("A finding.")
     assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
 
 
@@ -3979,14 +3948,11 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
         assert turn.homeserver.bodies == ["Public summary."]
 
 
-@pytest.mark.parametrize("stop", [False, True], ids=["complete", "stop"])
 async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_enabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    stop: bool,
 ) -> None:
-    """A live registry update holds new frames, checkpoints and Stop's snapshot without interrupting the run."""
+    """A live registry update holds new frames and checkpoints without interrupting the run."""
     draft = "Private text after hook activation."
     started = asyncio.Event()
     running = asyncio.Event()
@@ -4009,8 +3975,8 @@ async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_en
         on_tick: Callable[[], None],
         on_stopped: Callable[[], None],  # noqa: ARG001
     ) -> None:
-        # The live placeholder already has a frame not covered by a checkpoint. Stop must not write the new buffer
-        # as though a later frame showed it.
+        # The live placeholder already has a frame not covered by a checkpoint. Do not record the new
+        # buffer as if a later frame had shown it.
         assert current() is not None
         publisher.seq = 0
         started.set()
@@ -4041,10 +4007,7 @@ async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_en
         await asyncio.wait_for(checked_frame.wait(), timeout=10)
         live = (await turn.reply()).live_event_id
         assert live is not None
-        if stop:
-            assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
-        else:
-            release.set()
+        release.set()
         assert await asyncio.wait_for(response, timeout=10) == Owned()
     finally:
         if not response.done():
@@ -4056,9 +4019,8 @@ async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_en
     assert all(draft not in body for body in turn.homeserver.bodies)
     assert not any(call.kwargs.get("shown_live") for call in write_ahead.await_args_list)
     assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
-    if not stop:
-        assert turn.hooks.payload("before")["text"] == draft
-        assert turn.homeserver.bodies == ["Public summary."]
+    assert turn.hooks.payload("before")["text"] == draft
+    assert turn.homeserver.bodies == ["Public summary."]
 
 
 async def test_a_quiet_checkpoint_rechecks_hook_privacy_after_matrix_preparation(

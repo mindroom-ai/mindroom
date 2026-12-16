@@ -401,7 +401,7 @@ class ApprovalContinuationRunner:
             extra_content={STREAM_STATUS_KEY: STREAM_STATUS_APPROVAL_PENDING},
         )
 
-    async def suspend_for_approval(  # noqa: C901
+    async def suspend_for_approval(
         self,
         paused: PausedAttempt,
         *,
@@ -558,12 +558,6 @@ class ApprovalContinuationRunner:
                 target=target,
                 failure_reason="Approval card creation failed",
             )
-            if (
-                request.response_envelope.origin.silent
-                and paused.cli_call is not None
-                and shown.handle.reply.live_event_id is None
-            ):
-                self.locked.start_stop_button(request, response_event_id)
             return FinalDeliveryOutcome(
                 ending=AwaitingApproval(),
                 event_id=response_event_id,
@@ -1021,7 +1015,6 @@ class ApprovalContinuationRunner:
                 handle.base.placeholder,
                 notice=True,
             )
-            self.locked.start_stop_button(request, progress_event_id)
         # A quiet resume keeps the public pause intact, even while its live reference shows updates.
         progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(

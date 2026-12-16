@@ -20,7 +20,7 @@ Agent workers and sandbox runners do not receive the control state path.
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
 A silent wake does not post a wake message or show a typing indicator.
-While it runs, MindRoom Chat can show the same [collapsed progress and optional Stop control](https://docs.mindroom.chat/scheduling/#silent-delivery) as for a silent schedule.
+While it runs, MindRoom Chat can show the same [collapsed progress](https://docs.mindroom.chat/scheduling/#silent-delivery) as for a silent schedule.
 As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.

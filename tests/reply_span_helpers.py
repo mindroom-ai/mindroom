@@ -357,7 +357,6 @@ async def pause_shown_reply(
     span: rl.Span,
     *,
     text: str = "",
-    in_place: bool = False,
 ) -> ApprovalContinuation | None:
     """Pause the reply ``span`` shows for ``continuation``, in the transaction that creates the continuation.
 
@@ -381,7 +380,7 @@ async def pause_shown_reply(
                     prepared_revision=reply.revision,
                     stage=stage,
                 ),
-                in_place=in_place,
+                in_place=False,
                 now_ns=time.time_ns(),
             ),
         ),

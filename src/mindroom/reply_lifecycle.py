@@ -273,6 +273,7 @@ class Reply:
     created_at_ns: int
     updated_at_ns: int
     event_id: str | None = None
+    # Separate reference for quiet progress, retained so the span can retire it durably.
     live_event_id: str | None = None
     current_span_id: str | None = None
     possibly_shown: str | None = None
@@ -444,14 +445,10 @@ def _with_redactions(reply: Reply, *event_ids: str | None) -> Reply:
 
 
 def _retire_live_reference(reply: Reply) -> Reply:
-    """Forget the provisional target and queue it and its Stop button for redaction."""
+    """Forget the provisional reference and queue it for redaction."""
     if reply.live_event_id is None:
         return reply
-    return replace(
-        _with_redactions(reply, reply.live_event_id, reply.stop_button_event_id),
-        live_event_id=None,
-        stop_button_event_id=None,
-    )
+    return replace(_with_redactions(reply, reply.live_event_id), live_event_id=None)
 
 
 def _leaves_active(reply: Reply, new_state: ReplyState) -> Reply:
@@ -1891,23 +1888,14 @@ def redactions_done(reply: Reply, event_ids: tuple[str, ...], *, now_ns: int) ->
     return Transition(outcome=Outcome.APPLIED, reply=_touch(reply, now_ns, redaction_pending=remaining))
 
 
-def record_stop_button(
-    reply: Reply,
-    *,
-    event_id: str,
-    target_event_id: str | None = None,
-    membership_current: bool,
-    now_ns: int,
-) -> Transition:
+def record_stop_button(reply: Reply, *, event_id: str, membership_current: bool, now_ns: int) -> Transition:
     """Record the Stop button reaction sent for a running reply, or queue it for removal (I8).
 
     A reply shows one button: one it already recorded is queued for removal.
     A button the room was left before it landed stays, as everything owed to
     that room is dropped.
     """
-    if not reply.running or (
-        target_event_id is not None and target_event_id not in {reply.event_id, reply.live_event_id}
-    ):
+    if not reply.running:
         if not membership_current:
             return _unchanged(Outcome.DUPLICATE, reply)
         return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))

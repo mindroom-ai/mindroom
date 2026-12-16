@@ -489,45 +489,6 @@ async def halt_goal(
     return await store.backend.write(write)
 
 
-def _interrupted_quiet_target(reply: Reply, span_id: str, *, span_live: bool) -> bool:
-    """A retired quiet reference reaches only unreclaimed work, including an orphaned approval resume."""
-    return (
-        not span_live
-        and reply.current_span_id in {None, span_id}
-        and reply.last_span_id == span_id
-        and (
-            reply.state is rl.ReplyState.ACTIVE
-            or (reply.state is rl.ReplyState.PAUSED and reply.approval_id is not None)
-        )
-    )
-
-
-def _quiet_stop_reply(
-    transaction: Transaction,
-    principal_id: str,
-    event_id: str,
-    room_id: str,
-    *,
-    lock: bool = False,
-) -> Reply | None:
-    """Find a running reference or its durable owner between takeover and the next claim."""
-    live = reply_messages.for_live_event(transaction, principal_id, event_id)
-    if live is not None and lock:
-        live = reply_messages.lock(transaction, principal_id, live.reply_id)
-    if live is not None and live.live_event_id == event_id and live.room_id == room_id and live.running:
-        return live
-    owner = outbox.acknowledged_quiet_target(transaction, principal_id, event_id=event_id, room_id=room_id)
-    if owner is None:
-        return None
-    reply_id, span_id = owner
-    load = reply_messages.lock if lock else reply_messages.load
-    reply = load(transaction, principal_id, reply_id)
-    if reply is None:
-        return None
-    span_live = _runs_here(transaction, principal_id, reply, reply_spans.load(transaction, principal_id, span_id))
-    return reply if _interrupted_quiet_target(reply, span_id, span_live=span_live) else None
-
-
 def _record_stop(
     transaction: Transaction,
     principal_id: str,
@@ -545,8 +506,6 @@ def _record_stop(
     says whether it waits.
     """
     found = reply_messages.for_event(transaction, principal_id, event_id)
-    if found is None:
-        found = _quiet_stop_reply(transaction, principal_id, event_id, room_id, lock=True)
     if found is None:
         if not may_wait or not reply_messages.has_unresolved_create(transaction, principal_id, room_id):
             return False
@@ -891,16 +850,12 @@ def acknowledge_row(
     bound = applied.transition.reply or reply
     if delivery.edits_event_id is not None:
         return applied
-    # The last span can have lost its owner before recovering its pre-ACK Stop. Once a newer span
-    # owns the reply, an acknowledgement of the old reference can only retire it, never stop the new span.
-    reaches_interrupted_span = (
-        membership_current
-        and facts.provisional_span_id is not None
-        and _interrupted_quiet_target(bound, delivery.span_id, span_live=span_live)
+    # A Stop reaction in another room never reaches this reply, whatever event it names.
+    receipt_order = (
+        reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
+        if bound.event_id == event_id
+        else None
     )
-    receipt_order = reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
-    if not reaches_interrupted_span and event_id not in {bound.event_id, bound.live_event_id}:
-        receipt_order = None
     reply_messages.drop_unbindable_stops(transaction, principal_id, bound.room_id)
     if receipt_order is None:
         return applied
@@ -1009,7 +964,6 @@ def _record_stop_button(
     event_id: str,
     *,
     now_ns: int,
-    target_event_id: str | None = None,
 ) -> AppliedTransition | None:
     """Record the Stop button sent for a reply, in the membership the reply was written in."""
     reply = reply_messages.lock(transaction, principal_id, reply_id)
@@ -1024,13 +978,7 @@ def _record_stop_button(
     return apply(
         transaction,
         principal_id,
-        rl.record_stop_button(
-            reply,
-            event_id=event_id,
-            membership_current=membership_current,
-            target_event_id=target_event_id,
-            now_ns=now_ns,
-        ),
+        rl.record_stop_button(reply, event_id=event_id, membership_current=membership_current, now_ns=now_ns),
     )
 
 
@@ -1039,9 +987,7 @@ def _accepts_stop(transaction: Transaction, principal_id: str, event_id: str, ro
     found = reply_messages.for_event(transaction, principal_id, event_id)
     if found is not None:
         return found.room_id == room_id and not found.terminal
-    return _quiet_stop_reply(transaction, principal_id, event_id, room_id) is not None or (
-        reply_messages.has_unresolved_create(transaction, principal_id, room_id)
-    )
+    return reply_messages.has_unresolved_create(transaction, principal_id, room_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1163,22 +1109,9 @@ class ReplyStore(PrincipalRows):
         """Apply one reply-only rule to the locked reply, in a transaction of its own."""
         return await self._write(_update, reply_id, decide)
 
-    async def record_stop_button(
-        self,
-        reply_id: str,
-        event_id: str,
-        *,
-        now_ns: int,
-        target_event_id: str | None = None,
-    ) -> AppliedTransition | None:
+    async def record_stop_button(self, reply_id: str, event_id: str, *, now_ns: int) -> AppliedTransition | None:
         """Record the Stop button sent for a reply, in the membership the reply was written in."""
-        return await self._write(
-            _record_stop_button,
-            reply_id,
-            event_id,
-            now_ns=now_ns,
-            target_event_id=target_event_id,
-        )
+        return await self._write(_record_stop_button, reply_id, event_id, now_ns=now_ns)
 
     async def owner_lost(self, active_generation: str, *, now_ns: int) -> tuple[AppliedTransition, ...]:
         """End what an older bot instance left running on these replies; see ``_owner_lost``."""

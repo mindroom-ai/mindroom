@@ -117,8 +117,8 @@ Findings, failures, and messages that tools send explicitly remain visible.
 A running silent check appears as collapsed progress when you open its conversation, without typing, an unread message, or a notification.
 On a fresh open, MindRoom Chat looks up progress linked to a thread by its reference.
 In room mode, older running entries may not appear until normal room history has loaded far enough back.
-Expand it to inspect the progress the agent is allowed to show, or select Stop to cancel that run when the control is enabled.
-The progress entry goes away when the run ends. A finding or visible cancellation is posted as a regular message.
+Expand the display-only entry to inspect the progress the agent is allowed to show.
+The progress entry goes away when the run ends, and a finding is delivered separately.
 A silent run paused for a foreground [tool approval](https://docs.mindroom.chat/tool-approval/) is not active work: MindRoom Chat shows **Needs you** with approval controls for the approver instead of **Working**.
 **Working** returns when the run actually resumes.
 If the resumed run has nothing to report, it finishes the waiting message with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and posts no new message.

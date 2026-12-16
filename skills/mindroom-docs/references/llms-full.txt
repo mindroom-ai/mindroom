@@ -5705,8 +5705,8 @@ Findings, failures, and messages that tools send explicitly remain visible.
 A running silent check appears as collapsed progress when you open its conversation, without typing, an unread message, or a notification.
 On a fresh open, MindRoom Chat looks up progress linked to a thread by its reference.
 In room mode, older running entries may not appear until normal room history has loaded far enough back.
-Expand it to inspect the progress the agent is allowed to show, or select Stop to cancel that run when the control is enabled.
-The progress entry goes away when the run ends. A finding or visible cancellation is posted as a regular message.
+Expand the display-only entry to inspect the progress the agent is allowed to show.
+The progress entry goes away when the run ends, and a finding is delivered separately.
 A silent run paused for a foreground [tool approval](https://docs.mindroom.chat/tool-approval/) is not active work: MindRoom Chat shows **Needs you** with approval controls for the approver instead of **Working**.
 **Working** returns when the run actually resumes.
 If the resumed run has nothing to report, it finishes the waiting message with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and posts no new message.
@@ -6227,7 +6227,7 @@ A reply that already showed findings keeps them across restarts or [tool approva
 An approval with no findings also finishes in place.
 
 [Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) show Working while active, without a typing indicator, and use a temporary, collapsed progress entry rather than a room message.
-Stop is available from that entry when enabled, including for replies delivered whole; permitted streaming and tool updates appear when you expand it.
+Expand that entry to see permitted streaming and tool updates.
 A finding becomes a regular message, not an edit to the temporary entry.
 When work resumes after approval, you can inspect quiet progress while the visible waiting message stays unchanged until settlement.
 Silent wakes use the final-line `NO_REPLY` rule.
@@ -24463,7 +24463,7 @@ Custom events default to 1000 ms.
   Once a streamed reply is visible it cannot be suppressed; use `message:final_response_transform` for one text-only replacement after a streamed reply succeeds.
   `message:final_response_transform` cannot suppress, redact, or delete the reply, or change its metadata.
   A reply resumed after a tool approval runs `message:before_response` on its final text, not `message:final_response_transform`; an ordinary reply's resumed text can show before that hook runs.
-  With any `message:before_response` hook registered, silent replies and their approval resumes keep Working and Stop but collect the draft without streaming it before the hook.
+  With any `message:before_response` hook registered, silent replies and their approval resumes still show Working but collect the draft without streaming it before the hook.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
 - **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.
   The first valid proposal wins as a whole; explicit models, saved model choices, and explicit `/mode` pins take precedence, and budget fallback still applies.
@@ -25025,7 +25025,7 @@ Agent workers and sandbox runners do not receive the control state path.
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
 A silent wake does not post a wake message or show a typing indicator.
-While it runs, MindRoom Chat can show the same [collapsed progress and optional Stop control](https://docs.mindroom.chat/scheduling/#silent-delivery) as for a silent schedule.
+While it runs, MindRoom Chat can show the same [collapsed progress](https://docs.mindroom.chat/scheduling/#silent-delivery) as for a silent schedule.
 As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
 The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
 Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.

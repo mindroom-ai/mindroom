@@ -104,7 +104,8 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
 
 # LEGACY_COMPAT: Reply records predate provisional quiet references.
 # Legacy format: reply_messages has only the public event_id; all pre-live-silent releases used this format.
-# Handling: add a nullable live target before creating its index; preserve every public binding.
+# Last legacy release: schema-based upgrade for reply journals without live_event_id.
+# Handling: add a nullable live reference for retirement; preserve every public binding.
 # Coverage: tests/test_journal_upgrade_boundary.py::test_reply_live_target_upgrade_keeps_the_public_binding.
 def _upgrade_reply_live_target(transaction: Transaction, inspector: SchemaInspector) -> None:
     columns = inspector.columns("reply_messages")

@@ -95,7 +95,7 @@ def legacy_database(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[
 
 @pytest.mark.asyncio
 async def test_reply_live_target_upgrade_keeps_the_public_binding(legacy_database: _LegacyDatabase) -> None:
-    """Add a nullable live target and its index to a populated reply table, including on repeat startup."""
+    """Add a nullable live reference to a populated reply table, including on repeat startup."""
     store = legacy_database.open()
     try:
         await seed_finished_reply(
@@ -107,7 +107,7 @@ async def test_reply_live_target_upgrade_keeps_the_public_binding(legacy_databas
         )
     finally:
         await store.close()
-    legacy_database.execute("DROP INDEX reply_live_event; ALTER TABLE reply_messages DROP COLUMN live_event_id")
+    legacy_database.execute("ALTER TABLE reply_messages DROP COLUMN live_event_id")
 
     for _ in range(2):
         store = legacy_database.open()

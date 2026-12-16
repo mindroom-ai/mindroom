@@ -581,7 +581,6 @@ _TABLES = (
         UNIQUE (principal_id, event_id)
     )
     """,
-    "CREATE UNIQUE INDEX IF NOT EXISTS reply_live_event ON reply_messages(principal_id, live_event_id)",
     """
     CREATE TABLE IF NOT EXISTS reply_spans (
         -- One claim on a reply by one executor, with a write-once outcome.

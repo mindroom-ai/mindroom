@@ -1633,7 +1633,7 @@ class ResponseRunner:
         execution_identity: ToolExecutionIdentity,
         placeholder_message: str | None,
     ) -> str | None:
-        """Create the eager placeholder; automated checks can be stopped during compaction."""
+        """Show progress before compaction on automated checks, whether visible or silent."""
         target = request.response_envelope.target
         if (
             placeholder_message is None

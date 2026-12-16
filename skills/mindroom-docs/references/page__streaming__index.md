@@ -85,7 +85,7 @@ A reply that already showed findings keeps them across restarts or [tool approva
 An approval with no findings also finishes in place.
 
 [Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) show Working while active, without a typing indicator, and use a temporary, collapsed progress entry rather than a room message.
-Stop is available from that entry when enabled, including for replies delivered whole; permitted streaming and tool updates appear when you expand it.
+Expand that entry to see permitted streaming and tool updates.
 A finding becomes a regular message, not an edit to the temporary entry.
 When work resumes after approval, you can inspect quiet progress while the visible waiting message stays unchanged until settlement.
 Silent wakes use the final-line `NO_REPLY` rule.

@@ -430,350 +430,86 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             extra_content=None,
         )
 
-    @pytest.mark.parametrize("resumed", [False, True], ids=["first-span", "approval-resume"])
-    async def test_a_stop_before_a_silent_live_create_acknowledges_binds_only_that_target(
+    async def test_stop_reaction_on_quiet_reference_is_not_accepted_or_parked(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        *,
-        resumed: bool,
     ) -> None:
-        """A pending quiet INITIAL can take an exact Stop, with or without an already visible approval."""
-        reply_effects = AsyncMock()
+        """A quiet create, whether in flight or acknowledged, is not a Stop target."""
         gateway = _gateway(tmp_path, alice)
-        gateway = replace(gateway, deps=replace(gateway.deps, reply_effects=reply_effects))
-        public = "$waiting" if resumed else None
-        async with (
-            reply_span(
-                alice,
-                room_id=_ROOM_ID,
-                thread_id="$root",
-                source_event_id="$cause",
-                placeholder_event_id=public,
-            ) as first,
-            first.runtime.span_scope() as resume_slot,
-        ):
-            handle = first
-            if public is not None:
-                paused = await pause_shown_reply(
-                    alice,
-                    approval_continuation(
-                        room_id=_ROOM_ID,
-                        thread_id="$root",
-                        response_event_id=public,
-                        sources=first.span.sources,
-                    ),
-                    first.span,
-                )
-                assert paused is not None
-                _claimed, successor = await first.runtime.claim_approval_resume(paused, placeholder="Thinking...")
-                assert successor is not None
-                resume_slot.handle = handle = successor
-                assert handle.span.kind is rl.SpanKind.APPROVAL_RESUME
-                assert await gateway.accepts_reply_stop(public, _ROOM_ID)
-            assert not await gateway.accepts_reply_stop("$live", _ROOM_ID)
-            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause", "thread_id": "$root"}
+        reaction = nio.ReactionEvent.from_dict(
+            {
+                "event_id": "$stop",
+                "type": "m.reaction",
+                "sender": "@user:localhost",
+                "origin_server_ts": 2,
+                "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$live", "key": "🛑"}},
+            },
+        )
+        assert isinstance(reaction, nio.ReactionEvent)
 
-            async def accept_before_ack(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
-                assert not await gateway.accepts_reply_stop("$live", "!other:localhost")
-                assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
-                assert await gateway.stop_reply("$not-this-run", 21, room_id=_ROOM_ID, may_wait=True)
-                assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
-                return DeliveredMatrixEvent("$live", {})
+        async def reject_stop() -> None:
+            assert not await gateway.accepts_reply_stop(reaction.reacts_to, _ROOM_ID)
+            assert not await gateway.stop_reply(reaction.reacts_to, 20, room_id=_ROOM_ID, may_wait=True)
 
-            send = AsyncMock(side_effect=accept_before_ack)
-            with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
-                await gateway.send_text(
-                    SendTextRequest(
-                        MessageTarget.resolve(_ROOM_ID, "$root", "$cause"),
-                        "Thinking...",
-                        provenance=SYSTEM_OUTPUT,
-                        reply_write=initial_write(handle, handle.base, placeholder_only=True),
-                    ),
-                )
-            row = await _turn_row(alice, DeliveryStage.INITIAL, f"{handle.span.delivery_id}:live:{handle.span_id}")
-            assert row.event_type == "io.mindroom.scheduled.run"
+        async def acknowledge(*_args: object, **_kwargs: object) -> nio.RoomSendResponse:
+            await reject_stop()
+            return nio.RoomSendResponse("$live", _ROOM_ID)
+
+        target = MessageTarget.resolve(_ROOM_ID, "$root", "$cause")
+        async with reply_span(alice, room_id=_ROOM_ID, thread_id="$root", source_event_id="$cause") as handle:
+            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+            gateway.deps.runtime.client.room_send.side_effect = acknowledge
+            assert await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True) == "$live"
+            await reject_stop()
             reply = await alice.replies.load(handle.reply_id)
             assert reply is not None
-            assert reply.unapplied_stop
-            assert reply.stop_receipt_order == 20
-            assert reply.event_id == public
             assert reply.live_event_id == "$live"
-            assert any(
-                rl.CancelSpan(handle.span_id, by_stop=True) in commit.args[0]
-                for commit in reply_effects.await_args_list
-            )
-            assert not await gateway.accepts_reply_stop("$not-this-run", _ROOM_ID)
+            assert reply.event_id is None
+            assert reply.possibly_shown is None
+            assert reply.stop_receipt_order is None
 
-    @pytest.mark.parametrize(
-        "proof",
-        [
-            "verified",
-            "effect-error",
-            "wrong-marker",
-            "copied-marker",
-            "other-bot",
-            "other-room",
-            "unavailable",
-            "departed",
-            "final-won",
-        ],
-    )
-    async def test_a_stop_after_a_lost_quiet_create_ack_uses_the_matrix_event(  # noqa: PLR0915
+    async def test_takeover_retires_an_acknowledged_quiet_reference(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        proof: str,
     ) -> None:
-        """A server-accepted quiet create need not be retried before its exact Stop cancels the span."""
-        effects = AsyncMock(side_effect=RuntimeError("post-commit effect failed") if proof == "effect-error" else None)
-        resolved = MagicMock()
-        gateway = _gateway(tmp_path, alice)
-        gateway = replace(gateway, deps=replace(gateway.deps, reply_effects=effects, reply_row_resolved=resolved))
-        client = gateway.deps.runtime.client
-        target = MessageTarget.resolve(_ROOM_ID, "$root", "$cause")
-        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", thread_id="$root") as handle:
-            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            client.room_send.return_value = nio.RoomSendError("ACK lost", room_id=_ROOM_ID, http_status=503)
-            assert await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True) is None
-            row_id = f"{handle.span.delivery_id}:live:{handle.span_id}"
-            pending = await _turn_row(alice, DeliveryStage.INITIAL, row_id)
-            assert pending.attempted
-            assert pending.acknowledged_event_id is None
-
-            content = dict(client.room_send.await_args.kwargs["content"])
-            if proof == "wrong-marker":
-                content[DURABLE_DELIVERY_ID_KEY] = {**content[DURABLE_DELIVERY_ID_KEY], "stage": "final"}
-            if proof == "copied-marker":
-                content["body"] = "Not the frozen event"
-            observed_room = "!other:localhost" if proof == "other-room" else _ROOM_ID
-            observed = _delivered_event_response(observed_room, "$live", content=content)
-            observed.event.source["type"] = "io.mindroom.scheduled.run"
-            if proof == "other-bot":
-                observed.event.sender = "@other:localhost"
-
-            async def observe(_room_id: str, _event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
-                if proof == "departed":
-                    await admit_room_membership(alice, _ROOM_ID, "leave")
-                if proof == "final-won":
-                    final = terminal_write(handle, Presentation(), state=rl.ReplyState.COMPLETED)
-                    assert (
-                        await alice.enqueue_reply_row(
-                            ReplyRowRequest(
-                                handle.reply_id,
-                                handle.span_id,
-                                decide=final.decide,
-                                stage=DeliveryStage.FINAL,
-                            ),
-                            PreparedReplyRow(payload={"msgtype": "m.text", "body": "Finding"}),
-                        )
-                        is not None
-                    )
-                return nio.RoomGetEventError("offline") if proof == "unavailable" else observed
-
-            client.room_get_event.side_effect = observe
-            if proof == "effect-error":
-                with pytest.raises(RuntimeError, match="post-commit effect failed"):
-                    await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
-            else:
-                assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
-            stored = await alice.replies.load(handle.reply_id)
-            assert stored is not None
-            current = await _turn_row(alice, DeliveryStage.INITIAL, row_id)
-            if proof in {"verified", "effect-error"}:
-                assert stored.stop_receipt_order == 20
-                assert current.acknowledged_event_id == "$live"
-                resolved.assert_called_once_with(handle.reply_id)
-                assert any(
-                    rl.CancelSpan(handle.span_id, by_stop=True) in args.args[0] for args in effects.await_args_list
-                )
-            elif proof == "final-won":
-                assert stored.state is rl.ReplyState.COMPLETED
-                assert stored.live_event_id is None
-                assert "$live" in stored.redaction_pending
-                assert current.acknowledged_event_id == "$live"
-                effects.assert_not_awaited()
-            else:
-                assert stored.stop_receipt_order is None
-                assert current.acknowledged_event_id is None
-                effects.assert_not_awaited()
-            client.room_send.assert_awaited_once()
-
-    @pytest.mark.parametrize("reclaimed", [False, True], ids=["before-reclaim", "after-reclaim"])
-    async def test_silent_acknowledged_target_keeps_its_stop_through_takeover(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-        reclaimed: bool,
-    ) -> None:
-        """An acknowledged quiet create has no unresolved row to which a replayed Stop can fall back."""
+        """Restart retires a still-running reference without turning it into a reply."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
+        client.room_send.return_value = nio.RoomSendResponse("$old-live", _ROOM_ID)
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
             old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            with patch(
-                "mindroom.delivery_gateway.send_frozen_outcome",
-                return_value=DeliveredMatrixEvent("$old-live", {}),
-            ):
-                assert (
-                    await gateway.send_text(
-                        SendTextRequest(
-                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
-                            "Thinking...",
-                            provenance=SYSTEM_OUTPUT,
-                            reply_write=initial_write(old, old.base, placeholder_only=True),
-                        ),
-                    )
-                    == "$old-live"
-                )
+            assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True) == "$old-live"
 
-        reaction = {
-            "event_id": "$stop",
-            "type": "m.reaction",
-            "sender": "@user:localhost",
-            "origin_server_ts": 2,
-            "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$old-live", "key": "🛑"}},
-        }
-        await alice.admit(
-            InboundEvent(
-                event_id="$stop",
-                room_id=_ROOM_ID,
-                thread_id=None,
-                kind=EventKind.REACTION,
-                event_class=EventClass.ACTIONABLE,
-                sender="@user:localhost",
-                origin_server_ts=2,
-                source=reaction,
-            ),
-        )
         old.runtime.generation += "-restarted"
         assert "$cause" in await old.runtime.start()
-        admitted_stop = await alice.load_event("$stop")
-        assert admitted_stop is not None
-        event = nio.ReactionEvent.from_dict(dict(admitted_stop.source))
-        assert isinstance(event, nio.ReactionEvent)
-        if reclaimed:
-            async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime) as new:
-                assert new.span_id != old.span_id
-                assert not await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
-                assert not await gateway.stop_reply(
-                    event.reacts_to,
-                    admitted_stop.receipt_order,
-                    room_id=_ROOM_ID,
-                    may_wait=True,
-                )
-        else:
-            assert await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
-            assert await gateway.stop_reply(
-                event.reacts_to,
-                admitted_stop.receipt_order,
-                room_id=_ROOM_ID,
-                may_wait=True,
-            )
-            reply = await alice.replies.load(old.reply_id)
-            assert reply is not None
-            assert reply.state is rl.ReplyState.CANCELLED
-            assert reply.event_id is None
-            assert not await alice.is_pending("$cause")
-
-    @pytest.mark.parametrize("reclaimed", [False, True], ids=["held-pause", "successor-claimed"])
-    async def test_silent_stop_after_takeover_of_an_in_place_approval_wait(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-        *,
-        reclaimed: bool,
-    ) -> None:
-        """The retired quiet event can fence the exact unreclaimed wait, not a new resume."""
-        gateway = _gateway(tmp_path, alice)
-        target = MessageTarget.resolve(_ROOM_ID, "$root", "$cause")
-        async with reply_span(
-            alice,
-            room_id=_ROOM_ID,
-            thread_id="$root",
-            source_event_id="$cause",
-            placeholder_event_id="$waiting",
-        ) as handle:
-            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=DeliveredMatrixEvent("$live", {})):
-                assert (
-                    await gateway.send_text(
-                        SendTextRequest(
-                            target,
-                            "Thinking...",
-                            provenance=SYSTEM_OUTPUT,
-                            reply_write=initial_write(handle, handle.base, placeholder_only=True),
-                        ),
-                    )
-                    == "$live"
-                )
-            paused = await pause_shown_reply(
-                alice,
-                approval_continuation(
-                    room_id=_ROOM_ID,
-                    thread_id="$root",
-                    response_event_id="$waiting",
-                    sources=handle.span.sources,
-                ),
-                handle.span,
-                in_place=True,
-            )
-            assert paused is not None
-            assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
-
-        runtime = handle.runtime
-        runtime.generation += "-restarted"
-        await runtime.start()
-        reply = await alice.replies.load(handle.reply_id)
+        assert (await gateway.recover_deliveries()).complete
+        client.room_send.assert_awaited_once()
+        assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
+        reply = await alice.replies.load(old.reply_id)
         assert reply is not None
-        assert reply.state is rl.ReplyState.PAUSED
+        assert reply.event_id is None
         assert reply.live_event_id is None
-        assert reply.event_id == "$waiting"
-        assert "$live" in reply.redaction_pending
-        assert await gateway.accepts_reply_stop("$waiting", _ROOM_ID)
+        assert not reply.redaction_pending
+        assert await alice.is_pending("$cause")
 
-        if reclaimed:
-            async with runtime.span_scope() as slot:
-                _claimed, successor = await runtime.claim_approval_resume(paused, placeholder="Thinking...")
-                assert successor is not None
-                slot.handle = successor
-                assert successor.span_id != handle.span_id
-                assert not await gateway.accepts_reply_stop("$live", _ROOM_ID)
-                assert not await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
-        else:
-            assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
-            assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
-        continuation = await alice.approvals.approval_continuation(paused.approval_id)
-        assert continuation is not None
-        assert continuation.state == ("claimed" if reclaimed else "failing")
-
-    @pytest.mark.parametrize("resumed", [False, True], ids=["interrupted", "successor-completed"])
-    async def test_silent_live_ack_recovery_fences_stop_and_retires_the_interrupted_reference(
+    async def test_unresolved_quiet_create_does_not_block_a_finding_after_restart(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        resumed: bool,
     ) -> None:
-        """Recover an accepted create without resending it or stopping the successor."""
+        """After replay finishes, recovery retires the old create if it had reached Matrix."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
             old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
             with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=_failed_delivery()):
-                assert (
-                    await gateway.send_text(
-                        SendTextRequest(
-                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
-                            "Thinking...",
-                            provenance=SYSTEM_OUTPUT,
-                            reply_write=initial_write(old, old.base, placeholder_only=True),
-                        ),
-                    )
-                    is None
-                )
-            assert await gateway.stop_reply("$old-live", 20, room_id=_ROOM_ID, may_wait=True)
+                assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True) is None
 
         old.runtime.generation += "-restarted"
         assert "$cause" in await old.runtime.start()
@@ -788,9 +524,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 return_value="$old-live",
             ),
         ):
-            if resumed:
-                async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime):
-                    assert (await gateway.deliver_final(finding)).ending == Completed()
+            async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime):
+                assert (await gateway.deliver_final(finding)).ending == Completed()
             assert (await gateway.recover_deliveries()).complete
         send.assert_awaited_once()
         assert send.await_args.kwargs["message_type"] == "m.room.message"
@@ -800,8 +535,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert reply is not None
         assert reply.event_id == "$public"
         assert reply.live_event_id is None
-        assert reply.state is (rl.ReplyState.COMPLETED if resumed else rl.ReplyState.CANCELLED)
-        assert not await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
+        assert reply.state is rl.ReplyState.COMPLETED
 
     @pytest.mark.parametrize("arrival", ["missing", "reconciled", "late-ack"])
     async def test_a_quiet_create_cannot_rebind_to_an_approval_resume_from_an_old_generation(
@@ -848,7 +582,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             async def lose_attempt(*_a: object, **_kw: object) -> DeliveredMatrixEvent | MatrixDeliveryFailure:
                 if arrival == "missing":
                     return _failed_delivery()
-                assert await gateway.stop_reply("$old-live", 20, room_id=_ROOM_ID, may_wait=True)
                 if arrival == "late-ack":
                     await take_over()
                     return DeliveredMatrixEvent("$old-live", {})
@@ -890,7 +623,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert reply.live_event_id is None
             if arrival != "missing":
                 assert row.acknowledged_event_id == "$old-live"
-                assert reply.stop_receipt_order == 20
                 assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
 
     @pytest.mark.parametrize(

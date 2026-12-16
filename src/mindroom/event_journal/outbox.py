@@ -44,10 +44,8 @@ if TYPE_CHECKING:
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
-    "acknowledged_quiet_target",
     "claim",
     "claim_active_delivery_ownership",
-    "delivery_identity",
     "delivery_ownership",
     "enqueue",
     "event_belongs_to_membership",
@@ -115,7 +113,7 @@ def _canonical_json(value: Mapping[str, object]) -> str:
     return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
-def delivery_identity(content: Mapping[str, object] | None) -> tuple[str, str, DeliveryStage] | None:
+def _delivery_identity(content: Mapping[str, object] | None) -> tuple[str, str, DeliveryStage] | None:
     """Return the stable outbox identity carried by one Matrix payload."""
     if content is None:
         return None
@@ -797,10 +795,10 @@ def event_belongs_to_membership(
 ) -> bool:
     """Return whether a delivery event belongs to this room membership."""
     delivery: Row | None = None
-    identity = delivery_identity(content)
+    delivery_identity = _delivery_identity(content)
     sender_owns_principal = matrix_user_of_principal(principal_id) == sender
-    if identity is not None and sender_owns_principal:
-        marked_principal, delivery_id, stage = identity
+    if delivery_identity is not None and sender_owns_principal:
+        marked_principal, delivery_id, stage = delivery_identity
         if marked_principal == principal_id:
             delivery = transaction.fetchone(
                 """
@@ -839,26 +837,6 @@ def event_belongs_to_membership(
         expected_room_id=room_id,
     )
     return owner == (room_id, membership_epoch)
-
-
-def acknowledged_quiet_target(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    event_id: str,
-    room_id: str,
-) -> tuple[str, str] | None:
-    """Return the reply and span that created this exact quiet event, even after its redaction."""
-    row = transaction.fetchone(
-        """
-        SELECT reply_id, span_id FROM matrix_delivery_outbox
-        WHERE principal_id = ? AND room_id = ? AND acknowledged_event_id = ?
-          AND event_type = ? AND stage = 'initial' AND reply_id IS NOT NULL AND span_id IS NOT NULL
-        LIMIT 1
-        """,
-        (principal_id, room_id, event_id, SILENT_SCHEDULE_RUN_EVENT_TYPE),
-    )
-    return (str(row["reply_id"]), str(row["span_id"])) if row is not None else None
 
 
 def unacknowledged(
