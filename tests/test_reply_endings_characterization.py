@@ -247,6 +247,7 @@ class _Homeserver:
     live_writes: dict[str, dict[str, Any]] = field(default_factory=dict)
     live_transactions: dict[str, str] = field(default_factory=dict)
     live_checkpoint: asyncio.Event = field(default_factory=asyncio.Event)
+    _live_echo_checkpoints: dict[str, asyncio.Event] = field(default_factory=dict)
     audit_failure: str | None = None
     audit_attempts: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
     hold_text: str | None = None
@@ -260,6 +261,15 @@ class _Homeserver:
     fail_completed: int = 0
     # Text the server refuses in every write that is still streaming, as a homeserver that keeps refusing an edit does.
     refuse_streaming_text: str | None = None
+
+    def live_echo_checkpoint(self, event_id: str) -> asyncio.Event:
+        """Signal once that exact quiet reference has published an echo tool trace."""
+        return self._live_echo_checkpoints.setdefault(event_id, asyncio.Event())
+
+    def _note_live_checkpoint(self, content: dict[str, Any]) -> None:
+        self.live_checkpoint.set()
+        if any(entry["tool_name"] == "echo" for entry in _trace_events(content)):
+            self.live_echo_checkpoint(content["m.relates_to"]["event_id"]).set()
 
     async def room_send(  # noqa: PLR0911
         self,
@@ -291,7 +301,7 @@ class _Homeserver:
                 event_id = self.live_transactions.setdefault(key, f"$live{len(self.live_transactions)}")
                 self.live_writes[event_id] = content
                 if "m.new_content" in content:
-                    self.live_checkpoint.set()
+                    self._note_live_checkpoint(content)
                 return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
             return await self._send_audit(room_id, content, tx_id)
         event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
@@ -1389,11 +1399,18 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
         live = (await turn.reply()).live_event_id
         assert live == "$live0"
         if in_tool:
-            await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
-            checkpoint = next(content for content in turn.homeserver.live_writes.values() if "m.new_content" in content)
+            ready = turn.homeserver.live_echo_checkpoint(live) if show_tool_calls else turn.homeserver.live_checkpoint
+            await asyncio.wait_for(ready.wait(), timeout=10)
+            checkpoint = next(
+                content
+                for content in turn.homeserver.live_writes.values()
+                if "m.new_content" in content and (not show_tool_calls or _trace_events(content))
+            )
             assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
             replacement = checkpoint["m.new_content"]
-            assert _body(replacement).startswith("Checking the sample.")
+            body_text = _body(replacement)
+            assert body_text.split("\n\n", maxsplit=1)[0] == "Checking the sample."
+            assert show_tool_calls or body_text == "Checking the sample."
             assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
             assert checkpoint[SILENT_SCHEDULE_CLEARTEXT_KEY] is replacement[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
         assert not turn.homeserver.writes
@@ -2814,7 +2831,6 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
 ) -> None:
     """The approved tool remains inspectable without intermediate writes on the public pause."""
     running = asyncio.Event()
-    checkpoint = asyncio.Event()
 
     async def echo(_self: _EchoTools, text: str) -> str:
         """Hold the approved call until Stop cancels it."""
@@ -2833,25 +2849,6 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("Done.")]},
     )
 
-    async def observe_checkpoint(
-        *,
-        room_id: str,
-        message_type: str,
-        content: dict[str, Any],
-        **kwargs: object,
-    ) -> nio.RoomSendResponse | nio.RoomSendError:
-        result = await turn.homeserver.room_send(room_id=room_id, message_type=message_type, content=content, **kwargs)
-        relation = content.get("m.relates_to", {})
-        if (
-            message_type == SILENT_SCHEDULE_RUN_EVENT_TYPE
-            and relation.get("rel_type") == "m.replace"
-            and relation.get("event_id") != "$live0"
-            and any(entry["tool_name"] == "echo" for entry in _trace_events(content))
-        ):
-            checkpoint.set()
-        return result
-
-    monkeypatch.setattr(turn.bot.client, "room_send", AsyncMock(side_effect=observe_checkpoint))
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
     response = asyncio.create_task(_respond_auto_approved(turn, request))
     try:
@@ -2862,7 +2859,7 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         assert turn.homeserver.live_writes["$live0"][STREAM_STATUS_KEY] == "pending"
         assert "$live0" in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
         assert not await turn.bot._delivery_gateway.accepts_reply_stop("$live0", _ROOM)
-        await asyncio.wait_for(checkpoint.wait(), timeout=10)
+        await asyncio.wait_for(turn.homeserver.live_echo_checkpoint(live).wait(), timeout=10)
         assert turn.homeserver.statuses == ["pending"]
         assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
         await asyncio.wait_for(response, timeout=10)
