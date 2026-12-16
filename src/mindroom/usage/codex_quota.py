@@ -72,7 +72,8 @@ def _valid(sample: CodexObservation, since: str, until: str) -> bool:
 
 
 def _load(directory: int, generation: str) -> tuple[CodexObservation, ...]:
-    with suppress(OSError, ValueError):
+    # An unreadable checkpoint is not empty. Skip the write on read errors other than absence.
+    with suppress(FileNotFoundError, ValueError):
         with os.fdopen(open_regular_file_at(directory, _FILE), "rb") as file:
             payload = file.read(_MAX_BYTES + 1)
         if len(payload) <= _MAX_BYTES:

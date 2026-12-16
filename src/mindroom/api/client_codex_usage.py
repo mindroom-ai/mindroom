@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from dataclasses import replace
 from typing import Annotated
@@ -20,6 +21,8 @@ __all__ = ["router"]
 
 router = APIRouter(prefix="/api/client/codex-usage", tags=["client-codex-usage"])
 _Client = Annotated[ClientUser, Depends(require_client_user)]
+# Leave room for accounting and transport within Chat's eight-second direct read.
+_LABEL_DISCOVERY_SECONDS = 1.0
 
 
 def _owner(request: Request, user: ClientUser) -> tuple[ApiSnapshot, str | None]:
@@ -43,7 +46,10 @@ async def _codex_usage_available(request: Request, user: _Client) -> dict[str, b
 
 async def _discover_labels(request: Request, user: ClientUser, snapshot: ApiSnapshot) -> dict[str, str]:
     try:
-        discovery = await list_client_agents(request, user)
+        async with asyncio.timeout(_LABEL_DISCOVERY_SECONDS):
+            discovery = await list_client_agents(request, user)
+    except TimeoutError:
+        return {}  # A slow membership refresh must not hold up spend and quota.
     except HTTPException as error:
         if error.status_code not in {403, 503}:
             raise
@@ -80,7 +86,9 @@ async def _codex_usage(request: Request, user: _Client) -> dict[str, object]:
         return {"as_of": None, "pending": False, "accounts": []}
     report = await read_codex_connection_usage(config, snapshot.runtime_paths, owner)
     labels = (
-        await _discover_labels(request, user, snapshot) if any(row.spend.by_agent for row in report.accounts) else {}
+        await _discover_labels(request, user, snapshot)
+        if any(bucket.label is not None for row in report.accounts for bucket in row.spend.by_agent)
+        else {}
     )
     viewer = await require_client_user(request)
     current = rebind_current_request_snapshot(request)

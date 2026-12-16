@@ -41,12 +41,12 @@ class _CompletedScan:
     # Retain identities with the result so a reclaimed Python object ID cannot hit it.
     config: Config
     paths: RuntimePaths
-    scan: CodexUsageScan
+    scan: CodexUsageScan | None  # None is a completed failure, not pending work.
     expires_at: float
     undelivered: bool
 
 
-_IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ScanKey, asyncio.Task[_CompletedScan | None]]] = (
+_IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ScanKey, asyncio.Task[_CompletedScan]]] = (
     WeakKeyDictionary()
 )
 _CACHE: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
@@ -96,26 +96,23 @@ async def _resolve_scan(
     if entry is not None and monotonic() >= entry.expires_at:
         entry = None
     if not wait and entry is not None and entry.undelivered and (flight is None or flight.done()):
-        # Deliver the last validated snapshot to Chat once without rediscovery.
+        # Deliver the completed snapshot or failure to Chat once without rediscovery.
         # Subsequent reads and portal reads recheck admission before reusing spend.
         entry.undelivered = False
         return entry.scan, False
     if key not in flights and len(flights) >= _MAX_SCANS:
         return None, True
 
-    async def run() -> _CompletedScan | None:
+    async def run() -> _CompletedScan:
         cached = entry.scan if entry is not None else None
         try:
             scan = await scan_codex_usage(config, paths, owner, scopes, cached)
         except Exception as error:
-            _CACHE.pop(key, None)
             logger.warning("codex_private_usage_scan_failed", error_type=type(error).__name__)
-            return None
-        expires = (
-            entry.expires_at
-            if entry is not None and scan.report is entry.scan.report
-            else monotonic() + USAGE_SCAN_TTL_SECONDS
-        )
+            scan = None
+        expires = monotonic() + USAGE_SCAN_TTL_SECONDS
+        if entry is not None and cached is not None and scan is not None and scan.report is cached.report:
+            expires = entry.expires_at
         result = _CompletedScan(config, paths, scan, expires, undelivered=not wait)
         put_bounded(_CACHE, key, result, max_entries=16)
         return result
@@ -128,8 +125,6 @@ async def _resolve_scan(
         if not task.done():
             return None, True
         result = task.result()
-    if result is None:
-        return None, False
     if not wait:
         result.undelivered = False
     return result.scan, False

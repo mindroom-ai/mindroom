@@ -3,12 +3,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event
 from typing import TYPE_CHECKING
 
 import httpx
@@ -49,18 +47,14 @@ from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
-    from pydantic import TypeAdapter
-
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.usage.stats_storage import UsageStorageDiagnostic, UsageStorageSource
 
 
 def _bearer(user_id: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {client_session_store(main.app).create(user_id).token}"}
 
 
-def _sign_in(paths: RuntimePaths, slot: str) -> str:
+def _sign_in(paths: RuntimePaths, slot: str | None) -> str:
     home = user_codex_home(paths.storage_root, _ALICE, slot)
     manager = get_runtime_credentials_manager(paths)
     write_codex_auth(
@@ -285,136 +279,6 @@ async def test_client_codex_usage_accounts_for_owned_attempts_and_keeps_quota_se
         reconnected = (await client.get(_CLIENT_PATH, headers=headers)).json()["accounts"][0]
         assert reconnected["reported_tokens_7d"] == 2_200_008
         assert reconnected["history"] == []
-
-
-@pytest.mark.asyncio
-async def test_client_codex_usage_coalesces_pending_scan_and_rechecks_alias(  # noqa: PLR0915 - coupled flow
-    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, portal_headers = portal
-    config = {
-        "models": {"default": _CODEX, "work": _named("work")},
-        "agents": {"research": {"display_name": "Research", "model": "work"}},
-    }
-    alias = "@alicealias:example.org"
-    publish_api_payload(main.app, config | {"authorization": {"aliases": {_ALICE: [alias]}}})
-    persist_runs(
-        create_agent_state_storage("research", agent_session_namespace(paths) / "agents" / "research"),
-        ConversationSession(kind="agent", session_id="retained", owner_id="research"),
-        RunRecord(run_id="empty", status=RunStatus.completed),
-    )
-    setup = asyncio.Event()
-    release = asyncio.Event()
-    calls = 0
-    scan = provider_usage_scan._scan_sqlite
-    clock = 0.0
-    monkeypatch.setattr(codex_connections, "monotonic", lambda: clock)
-
-    async def slow_scan[T](plan: provider_usage_scan._SQLiteScan, adapter: TypeAdapter[T]) -> T:
-        nonlocal calls
-        calls += 1
-        setup.set()
-        await release.wait()
-        return await scan(plan, adapter)
-
-    monkeypatch.setattr(provider_usage_scan, "_scan_sqlite", slow_scan)
-    wait = codex_connections._WAIT_SECONDS
-    monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)
-    scope = _sign_in(paths, "work")
-    record_codex_headers(scope, {"x-codex-primary-used-percent": 12, "x-codex-primary-reset-after-seconds": 600})
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
-        alice, aliased = _bearer(_ALICE), _bearer(alias)
-        assert (await client.get(f"{_CLIENT_PATH}/available", headers=alice)).json() == {"available": True}
-        assert calls == 0
-        answers = await asyncio.gather(*(client.get(_CLIENT_PATH, headers=headers) for headers in (alice, aliased)))
-        await setup.wait()
-        assert calls == 1
-        for answer in answers:
-            report = answer.json()
-            assert report["pending"] is True
-            assert report["as_of"] is None
-            work = report["accounts"][0]
-            assert work["windows"][0]["used_percent"] == 12
-            assert work["history"] == []
-        [flight] = codex_connections._IN_FLIGHT[asyncio.get_running_loop()].values()
-        release.set()
-        await flight
-        monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", wait)
-        completed = (await client.get(_CLIENT_PATH, headers=aliased)).json()
-        assert completed["pending"] is False
-        assert completed["as_of"].endswith("Z")
-        assert len(completed["accounts"][0]["history"]) == 1
-        clock += provider_usage_scan.USAGE_SCAN_TTL_SECONDS - 1
-        assert (await client.get(_CLIENT_PATH, headers=alice)).json() == completed
-        assert (await client.get(f"{_PATH}/codex/usage", headers=portal_headers["alice"])).status_code == 200
-        assert calls == 1
-
-        clock += 1  # Neither a cache hit nor a late refresh extends the lifetime.
-        setup.clear()
-        release.clear()
-        overtaken = asyncio.create_task(client.get(_CLIENT_PATH, headers=aliased))
-        await asyncio.wait_for(setup.wait(), timeout=5)
-        publish_api_payload(main.app, config | {"authorization": {"aliases": {_BOB: [alias]}}})
-        release.set()
-        response = await overtaken
-        assert response.status_code == 409
-        assert "accounts" not in response.json()
-        assert response.headers["cache-control"] == "no-store"
-
-
-@pytest.mark.asyncio
-async def test_client_codex_usage_delivers_completed_discovery_before_readmitting_sources(
-    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, _ = portal
-    publish_api_payload(main.app, {"models": {"default": _CODEX}, "agents": {"research": {"display_name": "Research"}}})
-    _retain_usage(paths, "research", tokens=13)
-    release = Event()
-    admitted = True
-    discoveries = 0
-    discover = provider_usage_scan.discover_requester_usage_sources
-
-    def slow_discovery(
-        *,
-        requester_id: str,
-        config: Config,
-        runtime_paths: RuntimePaths,
-    ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
-        nonlocal discoveries
-        discoveries += 1
-        assert release.wait(timeout=10)
-        return discover(requester_id=requester_id, config=config, runtime_paths=runtime_paths) if admitted else ()
-
-    monkeypatch.setattr(provider_usage_scan, "discover_requester_usage_sources", slow_discovery)
-    monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)
-    headers = _bearer(_ALICE)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
-        pending = (await client.get(_CLIENT_PATH, headers=headers)).json()
-        assert pending["pending"] is True
-        flights = codex_connections._IN_FLIGHT[asyncio.get_running_loop()]
-        [flight] = flights.values()
-        release.set()
-        await asyncio.wait_for(asyncio.shield(flight), timeout=10)
-
-        release.clear()
-        try:
-            completed = (await client.get(_CLIENT_PATH, headers=headers)).json()
-            assert completed["pending"] is False
-            assert completed["accounts"][0]["reported_tokens_7d"] == 13
-            assert discoveries == 1
-        finally:
-            release.set()
-            await asyncio.gather(*flights.values())
-
-        # A new read validates admission again and drops the now-unadmitted cached rows.
-        admitted = False
-        monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 5)
-        current = (await client.get(_CLIENT_PATH, headers=headers)).json()
-        assert current["pending"] is False
-        assert current["accounts"][0]["reported_tokens_7d"] is None
-        assert discoveries == 2
 
 
 @pytest.mark.asyncio

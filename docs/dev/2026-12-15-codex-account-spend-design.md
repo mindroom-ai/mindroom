@@ -15,6 +15,7 @@ Do not accept a requester, path, model, account or connection override.
 Recheck ownership and configuration after long work, return no-store responses, and never expose credential data, generation or scope keys, paths or raw headers.
 Keep Connections authentication and its existing response fields intact, projecting only those fields from the private reader.
 Slot proof is not permission to disclose responder names: apply the current authenticated viewer’s client-agent discovery policy after accounting and combine hidden or ambiguous entities into one anonymous bucket.
+If label discovery exceeds its short deadline, return spend and quota with only anonymous responder attribution.
 Do not widen the administrator RPC or cache private rows with its results: that would couple personal data to privileged discovery and to the shared message size budget.
 Depending on the Connections sign-in portal would instead require a separate session, restrict runtime reach and tie a read-only report to account management.
 
@@ -34,7 +35,7 @@ Use one scan for all slots, not one per account, panel or breakdown.
 Reuse the isolated SQLite scan process and its cancellation handling; PostgreSQL and credential-bearing discovery stay in the parent.
 Bound concurrent work before expensive discovery and coalesce identical work per runtime, configuration, admitted sources and owner.
 Slow scans must leave the reply loop responsive and quota readable; expose pending separately from failure, and reuse the completed result on retry.
-Chat can take an undelivered, validated source snapshot for the same runtime, configuration, owner and aliases without repeating discovery; subsequent reads and Connections recheck source admission.
+Chat can take an undelivered, validated source snapshot or completed failure for the same runtime, configuration, owner and aliases without repeating discovery; subsequent reads and Connections recheck source admission.
 Never start a scan for sidebar discovery or a clock tick.
 
 ## Quota observations

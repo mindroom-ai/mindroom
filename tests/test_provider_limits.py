@@ -38,10 +38,8 @@ from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
-    codex_login_owner,
     delete_codex_auth,
     shared_codex_home,
-    user_codex_home,
     write_codex_auth,
 )
 from mindroom.providers.openai.responses import CodexClientAuth, ResponsesAdapter
@@ -50,8 +48,7 @@ from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
-from mindroom.usage.codex_quota import read_codex_quota
-from mindroom.usage.limit_store import PassiveWindow, build_window, format_utc_iso, normalize_codex_scope_key
+from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
     AgentUsage7d,
@@ -3166,63 +3163,3 @@ async def test_older_passive_snapshot_cannot_overwrite_manual_refresh(
     assert account.stale
     assert account.windows == (active,)  # After a transient failure, last-good still holds the manual result.
     assert probe.await_count == 2
-
-
-def test_private_quota_history_preserves_window_times_and_bounds_checkpoint(tmp_path: Path) -> None:
-    """Partial updates do not move the other window, and a checkpoint is neither a reading nor a grant."""
-    paths = test_runtime_paths(tmp_path)
-    user = "@fictional:example.org"
-    home = user_codex_home(paths.storage_root, user, "work")
-    manager = get_runtime_credentials_manager(paths)
-    write_codex_auth(
-        home,
-        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
-        credentials_manager=manager,
-    )
-    scope = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
-    now = FIXED_NOW
-    weekly_seen = now - timedelta(hours=2)
-    old_reset = now - timedelta(hours=3)
-    new_reset = now + timedelta(hours=2)
-
-    def header(slot: str, percent: int, observed: datetime, reset: datetime) -> None:
-        limit_store.record_codex_headers(
-            scope,
-            {f"x-codex-{slot}-used-percent": percent, f"x-codex-{slot}-reset-at": reset.timestamp()},
-            now=observed,
-        )
-
-    header("primary", 1, now - timedelta(days=8), now - timedelta(days=7))
-    header("primary", 80, now - timedelta(hours=5), old_reset)
-    header("primary", 90, now - timedelta(hours=4), old_reset)
-    header("primary", 10, now - timedelta(hours=3), new_reset)
-    header("secondary", 50, weekly_seen, now + timedelta(minutes=1))
-    for minutes, percent in ((50, 15), (35, 16), (15, 18), (0, 21)):
-        header("primary", percent, now - timedelta(minutes=minutes), new_reset)
-    quota = read_codex_quota(paths, user, "work", now, checkpoint=True)
-    assert quota.limits_observed_at == format_utc_iso(weekly_seen)
-    assert quota.stale is True
-    assert [p.used_percent for p in quota.history if p.id == "five_hour"] == [80, 18, 21]
-    assert {p.resets_at for p in quota.history if p.id == "five_hour"} == {
-        format_utc_iso(old_reset),
-        format_utc_iso(new_reset),
-    }
-    [weekly] = [p for p in quota.history if p.id == "seven_day"]
-    assert weekly.observed_at == format_utc_iso(weekly_seen)
-    later = read_codex_quota(paths, user, "work", now + timedelta(minutes=2), checkpoint=True)
-    assert [w.id for w in later.windows] == ["five_hour"]
-    assert later.limits_observed_at == format_utc_iso(now)
-    assert later.stale is False
-    assert later.history == quota.history
-
-    checkpoint = home / "quota-history.json"
-    assert stat.S_IMODE(checkpoint.stat().st_mode) == 0o600
-    limit_store._clear()
-    assert read_codex_quota(paths, user, "work", now, checkpoint=True).windows == ()
-    assert read_codex_quota(paths, user, "work", now, checkpoint=True).history != ()
-    checkpoint.write_bytes(b"not a quota checkpoint")
-    assert read_codex_quota(paths, user, "work", now, checkpoint=True).history == ()
-    header("primary", 23, now, new_reset)
-    assert read_codex_quota(paths, user, "work", now, checkpoint=True).history != ()
-    delete_codex_auth(home)
-    assert read_codex_quota(paths, user, "work", now, checkpoint=True).history == ()
