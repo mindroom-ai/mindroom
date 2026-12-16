@@ -1231,9 +1231,10 @@ class DeliveryGateway:
             refused_failure = exc.failure
             delivery = ReplyRowDelivery(enqueue=recorded[0] if recorded else None)
         finally:
-            # Once the outbox owns the entry, a later reply must not repeat it, even if Matrix is down.
+            # A later reply must not repeat an entry a public outbox row owns, even if Matrix is down.
             if (
                 write.handle is not None
+                and not write.provisional
                 and not write.placeholder_only
                 and write.handle.compactions.has_pending_acknowledgments()
                 and recorded

@@ -1444,7 +1444,13 @@ class _StreamingResponse:
         )
         if delivered is None and withheld:
             return None
-        if delivered is not None and self.compactions is not None and not progress.placeholder_only:
+        # A quiet checkpoint may show an idle compaction, but only public delivery acknowledges it.
+        if (
+            self.quiet_progress is None
+            and delivered is not None
+            and self.compactions is not None
+            and not progress.placeholder_only
+        ):
             await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
         return delivered is not None
 

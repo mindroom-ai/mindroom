@@ -51,7 +51,7 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
 )
-from mindroom.delivery_gateway import DeliveryGateway
+from mindroom.delivery_gateway import DeliveryGateway, FinalDeliveryRequest, ResponseIdentity, StreamingDeliveryRequest
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     HOOK_DISPATCH_SOURCE_KIND,
@@ -68,8 +68,12 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
+from mindroom.history.reply_compactions import ReplyCompactionLifecycle
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
+from mindroom.history.runtime import _record_pending_idle_compaction
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -90,6 +94,7 @@ from mindroom.matrix.large_messages import fits_one_event, prepare_large_message
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
+    COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
@@ -122,6 +127,7 @@ from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
+from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.teams.resume import continued_team_pause
 from mindroom.tool_system.authoring import Toolkit
@@ -142,7 +148,9 @@ from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
+from tests.history_helpers import seed_pending_idle_compaction
 from tests.journal_helpers import admit_dispatch_event
+from tests.reply_span_helpers import reply_span
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import (
@@ -165,14 +173,13 @@ from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
     from mindroom.config.models import ToolConfigEntry
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import MatrixDelivery
-    from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import (
         AfterResponseContext,
         BeforeResponseContext,
@@ -4161,6 +4168,55 @@ async def test_a_split_no_report_marker_does_not_reach_a_quiet_checkpoint(
     assert any(narration in _body(content) for content in turn.homeserver.live_writes.values())
     assert all("NO_" not in _body(content) for content in turn.homeserver.live_writes.values())
     assert not turn.homeserver.bodies
+
+
+@pytest.mark.parametrize("placeholder", [False, True], ids=["create", "edit"])
+async def test_quiet_no_report_leaves_idle_compaction_for_the_next_public_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    placeholder: bool,
+) -> None:
+    """Neither kind of provisional checkpoint acknowledges a compaction shown only there."""
+    scripts = {"default": [answer("Public answer.")]}
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, before_response=False, scripts=scripts)
+    bot = turn.bot
+    target = _target()
+    storage = bot._conversation_state_writer.create_storage(None, scope=HistoryScope("agent", bot.agent_name))
+    session = ConversationSession(session_id=target.session_id, kind="agent", owner_id=bot.agent_name)
+    pending = seed_pending_idle_compaction(storage, session)
+    wake = _auditable_schedule(_plain_request(target))
+    schedule = wake.silent_schedule
+    identity = ResponseIdentity("ai", wake.response_envelope, _SOURCE, _SOURCE, wake.sources, silent_schedule=schedule)
+    gateway = bot._delivery_gateway
+
+    narration = "Checked the inbox."
+
+    async def draft() -> AsyncIterator[TextDelta]:
+        yield TextDelta(f"{narration}\n\nNO_REPLY")
+
+    principal = bot.journal_principal()
+    async with reply_span(principal, room_id=_ROOM, source_event_id=_SOURCE, runtime=bot._reply_runtime) as handle:
+        handle.silent_schedule = schedule
+        _record_pending_idle_compaction(storage, session, pending, ReplyCompactionLifecycle(handle.compactions, None))
+        if placeholder:
+            assert await gateway.send_reply_placeholder(handle, target, "Thinking...", notice=True) == "$live0"
+        completion = await gateway.deliver_stream(StreamingDeliveryRequest(target, draft(), identity))
+        outcome = await gateway.deliver_final(FinalDeliveryRequest(target, identity, stream_completion=completion))
+
+    assert outcome.ending == Suppressed(Suppression.SILENT_NO_REPORT)
+    assert not turn.homeserver.writes
+    checkpoint = next(content for content in turn.homeserver.live_writes.values() if narration in _body(content))
+    assert ("m.new_content" in checkpoint) is placeholder
+    assert visible_content_from_content(checkpoint)[COMPACTIONS_CONTENT_KEY][0]["id"] == pending.id
+    assert read_scope_state(storage.load_session(target.session_id)).pending_idle_compaction == pending
+
+    public = _plain_request(_target(reply_to_event_id="$public"), source_event_id="$public")
+    assert await turn.runner.generate_response(public) == Owned()
+    reply = turn.homeserver.writes[-1]
+    assert _body(reply) == "Public answer."
+    assert visible_content_from_content(reply)[COMPACTIONS_CONTENT_KEY][0]["id"] == pending.id
+    assert read_scope_state(storage.load_session(target.session_id)).pending_idle_compaction is None
 
 
 async def test_a_run_whose_reply_a_hook_suppressed_still_counts_as_succeeded(
