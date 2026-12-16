@@ -6,6 +6,7 @@ the records the run hands over give its run metadata.
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -193,7 +194,8 @@ class TeamAttempt:
         """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
         shown = self.presentation.document(progress=not finished)
         if quiet:
-            shown = replace(shown)
+            # The pause restores this snapshot, including the paragraph break after each pending tool.
+            shown = copy(shown)
             shown.hide_no_report_lines()
         return StructuredStreamChunk(
             content=shown.render_body(finished=finished, provisional_tools=self.hold_no_reply),

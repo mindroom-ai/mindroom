@@ -378,10 +378,10 @@ class _Hooks:
 
 def _tool_visibility_hook(hooks: _Hooks) -> Callable[[ToolBeforeCallContext], Coroutine[Any, Any, None]]:
     @hook(EVENT_TOOL_BEFORE_CALL)
-    async def before(ctx: ToolBeforeCallContext) -> None:
+    async def tool_before(ctx: ToolBeforeCallContext) -> None:
         hooks.tools_shown.append(ctx.shown)
 
-    return before
+    return tool_before
 
 
 def _hook_registry(
@@ -3869,6 +3869,7 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
         live = (await turn.reply()).live_event_id
         assert live is not None
         assert await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
+        assert "$thread" in turn.bot.active_working_thread_ids_for_room(_ROOM)
         assert not turn.homeserver.live_checkpoint.is_set()
         assert not turn.hooks.names
         release.set()

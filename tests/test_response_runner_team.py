@@ -1372,6 +1372,7 @@ class TestAgentBot(AgentBotTestBase):
         assert config.defaults.show_tool_calls is True
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        await bot._reply_runtime.start()
         unique_room_send_responses(bot.client, prefix="$response")
         team_stream = scripted_team_stream("Finding")
 

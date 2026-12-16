@@ -2127,6 +2127,7 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        await bot._reply_runtime.start()
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         unique_room_send_responses(bot.client, prefix="$response")
         deliver = delivered_turn(
@@ -2199,6 +2200,7 @@ class TestAgentBot(AgentBotTestBase):
         assert config.defaults.show_tool_calls is True
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        await bot._reply_runtime.start()
         unique_room_send_responses(bot.client, prefix="$response")
         schedule = {"task_id": "check", "trigger_event_id": "$event", "thread_id": "$root"}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
