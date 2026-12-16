@@ -22,6 +22,7 @@ from mindroom.contacts.federation import (
 from mindroom.contacts.flow import withdraw_removed_contact_invites
 from mindroom.contacts.parties import agent_party
 from mindroom.contacts.store import contact_room_ids, is_contact_room, remove_kept_contacts
+from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.managed_room_notice import managed_room_join_notice
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, edit_message_outcome
 from mindroom.matrix.client_room_admin import get_joined_rooms, names_canonical_parent
@@ -39,8 +40,9 @@ from mindroom.matrix.invited_rooms_store import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.rooms import leave_non_dm_rooms
+from mindroom.matrix.rooms import is_dm_room, leave_non_dm_rooms
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_protocols import SupportsClientConfigMemberships  # noqa: TC001
@@ -615,6 +617,40 @@ class BotRoomLifecycle:
         if removed:
             self._logger().info("contacts_removed_as_agent_leaves", contact_ids=removed)
 
+    def _retained_contact_rooms(self, config: Config, *, include_pending_outbound: bool = True) -> frozenset[str]:
+        paths, name = self.deps.runtime_paths, self.deps.agent_name
+        if agent_party(config, name) is None:
+            return frozenset()
+        return contact_room_ids(config, paths, name, include_pending_outbound=include_pending_outbound)
+
+    def _has_retained_room_record(self, room_id: str) -> bool:
+        config, name = self._config(), self.deps.agent_name
+        # The bot's setup list can still reflect the old config after an interrupted reload.
+        configured = get_rooms_for_entity(name, config)
+        return (
+            room_id in configured
+            or (bool(configured) and room_id in resolve_room_aliases(configured, self.deps.runtime_paths))
+            or room_id in self.deps.get_retained_room_ids()
+            or room_id in self.invited_room_ids()
+            or room_id in self._retained_contact_rooms(config, include_pending_outbound=False)
+        )
+
+    async def is_room_retained(self, room_id: str) -> bool:
+        """Return positive retention evidence without joining, leaving, or completing a pending invite."""
+        client = self.deps.runtime.client
+        if client is None:
+            return False
+        if self.deps.agent_name == ROUTER_AGENT_NAME:
+            return True  # The owner stays in every room it joined.
+        try:
+            retained = await asyncio.to_thread(self._has_retained_room_record, room_id)
+        except (OSError, ValueError):
+            return False
+        if not retained:
+            retained = await is_dm_room(client, room_id) is True
+        lock = self._invite_join_locks.get(room_id)
+        return retained and (lock is None or not lock.locked())  # A listed join may still be validating its parent.
+
     async def _room_cleanup_plan(self, joined_at_setup: set[str] | None) -> tuple[list[str], set[str]]:
         """Separate possible departures before DM filtering from positively retained rooms."""
         if self.deps.agent_name == ROUTER_AGENT_NAME:
@@ -627,11 +663,7 @@ class BotRoomLifecycle:
         current_rooms = set(joined_rooms)
         retained = set(self.deps.get_configured_rooms())
         # An active contact keeps its room while the agent has contacts, whatever the agent's invite policy says.
-        config = self._config()
-        if agent_party(config, self.deps.agent_name) is not None:
-            retained.update(
-                await asyncio.to_thread(contact_room_ids, config, self.deps.runtime_paths, self.deps.agent_name),
-            )
+        retained.update(await asyncio.to_thread(self._retained_contact_rooms, self._config()))
 
         # An exclusion can protect an interrupted room create without confirming it. Invites have their own join path.
         protected = (

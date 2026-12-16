@@ -42,7 +42,9 @@ from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
+from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import script_checks as sc_mod
 from mindroom.orchestration.script_checks import build_script_check_tick_runner
@@ -100,6 +102,8 @@ from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStart
 from mindroom.workers.models import WorkerHandle
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import make_test_agent_bot
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -312,6 +316,9 @@ class _FakeBot:
                 config=self.config,
             ),
         )
+
+    async def is_room_retained(self, room_id: str) -> bool:
+        return room_id == _ROOM  # This double represents a configured source room.
 
     async def _room_send(
         self,
@@ -1167,6 +1174,59 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         client.room_get_state.assert_not_awaited()
         assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retention", "expected"),
+    [
+        ("configured", "ok"),
+        ("invited", "ok"),
+        ("dm", "ok"),
+        ("removed", "deferred"),
+        ("reload", "deferred"),
+        ("unknown_dm", "deferred"),
+    ],
+)
+async def test_tick_requires_positive_source_room_retention(tmp_path: Path, retention: str, expected: str) -> None:
+    """A first-synced source must not run just because room cleanup has not removed its stale join yet."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        config = h.ctx.config
+        configured = config.agents["coder"].model_copy(update={"accept_invites": True})
+        unconfigured = configured.model_copy(update={"rooms": []})
+        config.agents["coder"] = configured if retention in {"configured", "reload"} else unconfigured
+        user_id = f"@{retention}:example.org"
+        orchestrator = ready_runtime(config, h.ctx.runtime_paths)
+        bot = make_test_agent_bot(
+            AgentMatrixUser(agent_name="coder", user_id=user_id, display_name="Coder", password=None),
+            orchestrator=orchestrator,
+            rooms=list(config.agents["coder"].rooms),
+        )
+        bot.client = client = h.bot.client
+        client.user_id = user_id  # Keep the DM cache independent across cases.
+        client.rooms = {_ROOM: nio.MatrixRoom(_ROOM, user_id)}
+        bot.running = bot._first_sync_done = True
+        if retention == "reload":
+            config = config.model_copy(update={"agents": {"coder": unconfigured}})
+            orchestrator.config = config  # Published, but room setup has not updated bot.rooms.
+        if retention == "invited":
+            remember_invited_room(invited_rooms_path(h.ctx.runtime_paths, "coder"), _ROOM)
+        if retention == "dm":
+            client.room_get_state.return_value = nio.RoomGetStateResponse(
+                [{"type": "m.room.member", "content": {"is_direct": True}}],
+                _ROOM,
+            )
+        if retention == "unknown_dm":
+            client.room_get_state.return_value = nio.RoomGetStateError("Unavailable", "M_FORBIDDEN", room_id=_ROOM)
+
+        rule = _create_live_rule(h, "sc_retained_room", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        with patch.object(h.runner, "bots", return_value={"coder": bot}):
+            outcome = await h.runner(rule, cp, config, time.time())
+        assert outcome.status == expected
+        if expected == "deferred":
+            assert outcome.error_code == "source_room_retention_unconfirmed"
+            assert h.script_store.list_runs() == []
 
 
 @pytest.mark.asyncio

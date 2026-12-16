@@ -7,7 +7,6 @@ import contextlib
 import hashlib
 import time
 import uuid
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -53,6 +52,7 @@ from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 from mindroom.workers.backend import WorkerStartTimeoutError, worker_startup_timeout_seconds
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
     from typing import Literal
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -324,19 +324,20 @@ class _ScriptCheckRunner:
         agent_bot: AgentBot,
         config: Config,
     ) -> ScriptCheckTickOutcome | None:
+        room_id = source_spec.room_id
         client = agent_bot.client
-        rooms = getattr(client, "rooms", None) if client is not None else None
-        observed_room = rooms.get(source_spec.room_id) if isinstance(rooms, Mapping) else None
-        if observed_room is None or client is None:
+        if client is None or (observed_room := client.rooms.get(room_id)) is None:
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
+        if not await agent_bot.is_room_retained(room_id):
+            return ScriptCheckTickOutcome(status="deferred", error_code="source_room_retention_unconfirmed")
         joined = await read_owner_joined(
             client,
-            source_spec.room_id,
+            room_id,
             owner_user_id=rule.owner_user_id,
             config=config,
             runtime_paths=self.runtime_paths,
         )
-        if joined is None:
+        if joined is None or agent_bot.client is not client or client.rooms.get(room_id) is not observed_room:
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not joined:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="source_room_not_joined")
@@ -345,7 +346,7 @@ class _ScriptCheckRunner:
                 rule.owner_user_id,
                 source_spec.agent,
                 config,
-                source_spec.room_id,
+                room_id,
                 self.runtime_paths,
                 self.memberships,
                 require_resolved_membership=True,

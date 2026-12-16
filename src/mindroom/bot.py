@@ -1819,6 +1819,10 @@ class AgentBot:
         if self._ingestion_session is not None:
             await self._refresh_sliding_subscriptions(self._ingestion_session)
 
+    async def is_room_retained(self, room_id: str) -> bool:
+        """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
+        return await self._room_lifecycle.is_room_retained(room_id)
+
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
         session = self._ingestion_session
