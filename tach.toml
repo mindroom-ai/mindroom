@@ -8489,7 +8489,6 @@ depends_on = [
     "mindroom.desktop.macos_input",
     "mindroom.desktop.macos_capture",
     "mindroom.desktop.macos_paste",
-    "mindroom.desktop.macos_period_guard",
     "mindroom.desktop.macos_secure_input",
     "mindroom.desktop.native_config",
     "mindroom.desktop.os_safety",
@@ -15517,11 +15516,6 @@ depends_on = []
 path = "mindroom.desktop.macos_keycodes"
 depends_on = []
 visibility = ["mindroom.desktop.macos_input"]
-
-[[modules]]
-path = "mindroom.desktop.macos_period_guard"
-depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.desktop.provider"]
 
 [[modules]]
 path = "mindroom.desktop.macos_secure_input"

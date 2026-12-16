@@ -299,12 +299,13 @@ def _post_pid_key(
 
 def keypress(keys: Sequence[str], *, before_deliver: Callable[[], None] | None = None) -> None:
     """Post one normalized chord to the foreground HID tap, pairing every delivered down with an up."""
-    keycode = resolve_macos_keycode(keys[-1]) if keys else None
+    modifiers = keys[:-1]
+    keycode = resolve_macos_keycode(keys[-1], command="command" in modifiers or "cmd" in modifiers) if keys else None
     if keycode is None:
         msg = f"Unsupported macOS key chord: {list(keys)!r}."
         raise ValueError(msg)
     api = _quartz()
-    pairs = _key_chord_events(api, keycode, keys[:-1])
+    pairs = _key_chord_events(api, keycode, modifiers)
     _deliver_key_chord(pairs, partial(api.CGEventPost, api.kCGHIDEventTap), before_deliver=before_deliver)
 
 
@@ -568,7 +569,8 @@ def keypress_background(
     before_deliver: Callable[[], None] | None = None,
 ) -> None:
     """Post one normalized macOS key chord directly to one background PID."""
-    keycode = resolve_macos_keycode(keys[-1]) if keys else None
+    modifiers = keys[:-1]
+    keycode = resolve_macos_keycode(keys[-1], command="command" in modifiers or "cmd" in modifiers) if keys else None
     if keycode is None:
         msg = f"Unsupported macOS background key chord: {list(keys)!r}."
         raise ValueError(msg)
@@ -576,7 +578,7 @@ def keypress_background(
         pid,
         keycode,
         window_id=window_id,
-        modifiers=keys[:-1],
+        modifiers=modifiers,
         focus_window=True,
         before_deliver=before_deliver,
     )

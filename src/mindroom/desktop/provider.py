@@ -7,7 +7,6 @@ import math
 import sys
 import time
 import unicodedata
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
@@ -43,7 +42,6 @@ from mindroom.desktop.input import (
     normalize_key_chord,
 )
 from mindroom.desktop.macos_event_source import create_synthetic_event_source, detect_physical_input_conflict
-from mindroom.desktop.macos_period_guard import PeriodSubstitutionGuard, needs_period_substitution_guard
 from mindroom.desktop.macos_secure_input import ensure_not_secure_input, secure_input_state
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
@@ -398,7 +396,6 @@ class LocalDesktopProvider:
         jpeg_quality: int = 80,
         accessibility_backend: AccessibilityBackend | None = None,
         local_input: _LocalInput | None = None,
-        period_substitution_guard: PeriodSubstitutionGuard | None = None,
     ) -> None:
         if not allowed_app_ids:
             msg = "Desktop provider requires at least one allowed application."
@@ -424,7 +421,6 @@ class LocalDesktopProvider:
             allowed_app_ids,
             self._screen_size,
         )
-        self._period_substitution_guard = period_substitution_guard or PeriodSubstitutionGuard()
 
     def _require_local_input(self) -> _LocalInput:
         if self._local_input is None:
@@ -459,14 +455,8 @@ class LocalDesktopProvider:
         return int(reset()) if callable(reset) else 0
 
     def close(self) -> None:
-        """Release provider-level macOS accessibility and preference state on bridge teardown."""
+        """Release provider-level macOS accessibility enablement state on bridge teardown."""
         self.reset_ax_enablements()
-        self._period_substitution_guard.release(force_all=True)
-
-    def _period_guard_for_text(self, text: str) -> AbstractContextManager[object]:
-        if sys.platform == "darwin" and needs_period_substitution_guard(text):
-            return self._period_substitution_guard
-        return nullcontext()
 
     def _check_macos_keyboard_safety(self, *, background_pid: int | None = None) -> None:
         if sys.platform != "darwin":
@@ -878,14 +868,13 @@ class LocalDesktopProvider:
                 target()
                 verify()
 
-        with self._period_guard_for_text(text):
-            macos_input.type_text_background(
-                target_pid,
-                resolved_window_id,
-                text,
-                before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
-                before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
-            )
+        macos_input.type_text_background(
+            target_pid,
+            resolved_window_id,
+            text,
+            before_chunk=_interruptible_chunk_guard(target, is_interrupted, app_id=app_id, guard=chunk_guard),
+            before_focus=partial(_require_typing_delivery_access, target, is_interrupted, app_id),
+        )
 
     def type_text(
         self,
@@ -933,8 +922,7 @@ class LocalDesktopProvider:
         chunk_guard = _interruptible_chunk_guard(target, is_interrupted, app_id=destination.app_id)
         if sys.platform == "darwin":
             self._check_macos_keyboard_safety(background_pid=None)
-            with self._period_guard_for_text(text):
-                _type_macos_unicode(text, before_chunk=chunk_guard)
+            _type_macos_unicode(text, before_chunk=chunk_guard)
         else:
             self._require_local_input().type_text(text, before_chunk=chunk_guard)
 
@@ -1052,10 +1040,11 @@ class LocalDesktopProvider:
         def send_paste(check_clipboard: Callable[[], None]) -> None:
             def before_deliver() -> None:
                 target()
+                if process_id is None:
+                    self._check_macos_keyboard_safety()
                 check_clipboard()
 
             if process_id is None:
-                self._check_macos_keyboard_safety(background_pid=None)
                 macos_input.keypress(("command", "v"), before_deliver=before_deliver)
             elif not self._accessibility.perform_menu_shortcut(
                 destination.app_id,
@@ -1134,6 +1123,9 @@ class LocalDesktopProvider:
             before = None  # Observe again at actual clipboard delivery.
             if recipient is target:
                 recipient = self._paste_recipient(target)
+            if recipient.process_id is None:
+                # Foreground paste requires keystrokes; refuse before overwriting unsavable clipboard data.
+                self._check_macos_keyboard_safety()
             try:
                 macos_paste.paste_with_clipboard(
                     text=text,
@@ -1254,6 +1246,7 @@ class LocalDesktopProvider:
                     check=bg.check,
                 )
             else:
+                self._check_macos_foreground_pointer_safety()
                 macos_input.move(*point, check=_interruptible_pointer_check(is_interrupted))
         else:
             if is_interrupted is not None and is_interrupted():
@@ -1550,6 +1543,7 @@ class LocalDesktopProvider:
                     on_post=bg.mark_posted,
                 )
             else:
+                self._check_macos_foreground_pointer_safety()
                 macos_input.scroll(
                     x,
                     y,

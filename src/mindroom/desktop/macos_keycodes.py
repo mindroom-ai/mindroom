@@ -17,6 +17,8 @@ _CORESERVICES = "/System/Library/Frameworks/CoreServices.framework/CoreServices"
 _CF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 
 _UC_KEY_ACTION_DOWN = 0
+# UCKeyTranslate takes the high byte of the legacy Carbon modifiers (cmdKey = 1 << 8).
+_UC_KEY_COMMAND_STATE = 1
 _UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK = 1 << 0
 _VIRTUAL_KEYCODE_COUNT = 128
 _MAX_TRANSLATED_CHARS = 4
@@ -107,7 +109,7 @@ _CONST_PATHS: dict[str, tuple[str, ...]] = {
 _libs: dict[str, Any] = {}
 _symbols: dict[str, Any] = {}
 _constants: dict[str, int | None] = {}
-_layout_cache: dict[tuple[bytes, int], dict[str, int]] = {}
+_layout_cache: dict[tuple[bytes, int, bool], dict[str, int]] = {}
 
 
 def _load_library(path: str) -> Any:
@@ -148,22 +150,18 @@ def _const_ptr(name: str) -> int | None:
         lib = _load_library(path)
         if lib is None:
             continue
-        if isinstance(lib, ctypes.CDLL):
-            try:
-                value = c_void_p.in_dll(lib, name).value
-            except ValueError:
-                continue
-        else:
-            raw = getattr(lib, name, None)
-            value = raw.value if isinstance(raw, c_void_p) else raw
-        if isinstance(value, int) and value:
+        try:
+            value = c_void_p.in_dll(lib, name).value
+        except ValueError:
+            continue
+        if value:
             _constants[name] = value
             return value
     _constants[name] = None
     return None
 
 
-def _scan_layout(uc_key_translate: Any, layout_ptr: int, kbd_type: int) -> dict[str, int]:
+def _scan_layout(uc_key_translate: Any, layout_ptr: int, kbd_type: int, *, command: bool) -> dict[str, int]:
     mapping: dict[str, int] = {}
     chars = (c_uint16 * _MAX_TRANSLATED_CHARS)()
     for keycode in range(_VIRTUAL_KEYCODE_COUNT):
@@ -174,7 +172,7 @@ def _scan_layout(uc_key_translate: Any, layout_ptr: int, kbd_type: int) -> dict[
                 c_void_p(layout_ptr),
                 c_uint16(keycode),
                 c_uint16(_UC_KEY_ACTION_DOWN),
-                c_uint32(0),
+                c_uint32(_UC_KEY_COMMAND_STATE if command else 0),
                 c_uint32(kbd_type),
                 c_uint32(_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK),
                 ctypes.byref(dead_key_state),
@@ -191,7 +189,7 @@ def _scan_layout(uc_key_translate: Any, layout_ptr: int, kbd_type: int) -> dict[
     return mapping
 
 
-def _current_layout_letters() -> dict[str, int] | None:
+def _current_layout_letters(*, command: bool) -> dict[str, int] | None:
     fns = _syms(
         "TISCopyCurrentKeyboardLayoutInputSource",
         "TISGetInputSourceProperty",
@@ -218,11 +216,11 @@ def _current_layout_letters() -> dict[str, int] | None:
         if not layout_ptr or layout_len <= 0:
             return None
         kbd_type = int(get_kbd_type())
-        cache_key = (ctypes.string_at(layout_ptr, layout_len), kbd_type)
+        cache_key = (ctypes.string_at(layout_ptr, layout_len), kbd_type, command)
         cached = _layout_cache.get(cache_key)
         if cached is not None:
             return cached
-        mapping = _scan_layout(uc_key_translate, int(layout_ptr), kbd_type)
+        mapping = _scan_layout(uc_key_translate, int(layout_ptr), kbd_type, command=command)
         if len(_layout_cache) >= _MAX_LAYOUT_CACHE:
             _layout_cache.pop(next(iter(_layout_cache)))
         _layout_cache[cache_key] = mapping
@@ -232,8 +230,8 @@ def _current_layout_letters() -> dict[str, int] | None:
         cf_release(c_void_p(source))
 
 
-def resolve_macos_keycode(key: str) -> int | None:
-    """Resolve a normalized key name to a macOS virtual keycode for the active keyboard layout."""
+def resolve_macos_keycode(key: str, *, command: bool = False) -> int | None:
+    """Resolve a base key on the active layout, using the shortcut layer when Command is held."""
     fixed = _FIXED_KEYCODES.get(key)
     if fixed is not None:
         return fixed
@@ -241,7 +239,7 @@ def resolve_macos_keycode(key: str) -> int | None:
         return None
     if sys.platform != "darwin":
         return _US_QWERTY_KEYCODES.get(key)
-    layout = _current_layout_letters()
+    layout = _current_layout_letters(command=command)
     if layout is not None and key in layout:
         return layout[key]
     return _US_QWERTY_KEYCODES.get(key)

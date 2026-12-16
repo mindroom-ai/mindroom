@@ -2146,6 +2146,11 @@ def test_plain_paste_edits_native_selection_in_background_without_clipboard(
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kwargs: pytest.fail("No clipboard access"))
+    monkeypatch.setattr(
+        LocalDesktopProvider,
+        "_check_macos_keyboard_safety",
+        lambda *_a, **_kw: pytest.fail("Native selected-text insertion is not keyboard input"),
+    )
     provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
     services.apply_value_updates = applies_change
@@ -2299,6 +2304,11 @@ def test_inactive_editor_markdown_paste_and_undo(
     previous = workspace.frontmostApplication()
     saved = pb.items[0]._data.copy()
     services.attributes["paste"]["enabled"] = result != "disabled"
+    monkeypatch.setattr(
+        LocalDesktopProvider,
+        "_check_macos_keyboard_safety",
+        lambda *_a, **_kw: pytest.fail("AX menu activation is not keyboard input"),
+    )
 
     def press_paste() -> None:
         assert workspace.frontmostApplication() is previous

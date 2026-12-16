@@ -38,6 +38,7 @@ class _FakeCarbonLayout:
     data_ptr_ref: int = 0x2000
     prop_key: int = 0x3000
     status_by_keycode: dict[int, int] = field(default_factory=dict)
+    command_keycode_to_chars: dict[int, str] = field(default_factory=dict)
     translate_calls: int = 0
     released: list[int | None] = field(default_factory=list)
     get_prop_args: list[tuple[int | None, int | None]] = field(default_factory=list)
@@ -89,7 +90,7 @@ class _FakeCarbonLayout:
     ) -> int:
         assert layout_ptr.value == ctypes.addressof(self.buf)
         assert action.value == 0
-        assert modifiers.value == 0
+        assert modifiers.value in {0, 1}
         assert kbd.value == self.kbd_type
         assert options.value == 1
         assert ctypes.cast(dead_key_state, ctypes.POINTER(ctypes.c_uint32))[0] == 0
@@ -100,7 +101,8 @@ class _FakeCarbonLayout:
         if status != 0:
             return status
 
-        text = self.keycode_to_chars.get(keycode.value, "")
+        layout = self.command_keycode_to_chars if modifiers.value == 1 else self.keycode_to_chars
+        text = layout.get(keycode.value, "")
         actual_out = ctypes.cast(actual_len_ptr, ctypes.POINTER(ctypes.c_ulong))
         chars_out = ctypes.cast(chars_buf, ctypes.POINTER(ctypes.c_uint16))
         actual_out[0] = len(text)
@@ -131,6 +133,7 @@ def _install_fake_carbon_layout(
         prop_key=prop_key,
         status_by_keycode=dict(status_by_keycode or {}),
     )
+    monkeypatch.setattr(macos_keycodes, "_const_ptr", lambda _name: prop_key)
     _install_fake_libs(
         monkeypatch,
         {
@@ -139,7 +142,6 @@ def _install_fake_carbon_layout(
                 TISGetInputSourceProperty=fake.get_property,
                 LMGetKbdType=fake.get_kbd_type,
                 UCKeyTranslate=fake.uc_key_translate,
-                kTISPropertyUnicodeKeyLayoutData=prop_key,
             ),
             macos_keycodes._CF: SimpleNamespace(
                 CFDataGetBytePtr=fake.get_byte_ptr,
@@ -310,11 +312,34 @@ def test_non_latin_layout_falls_back_to_us_qwerty(monkeypatch: pytest.MonkeyPatc
     assert fake.released == [0x7000] * 3
 
 
+def test_dvorak_qwerty_command_uses_separate_modifier_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same layout bytes and keyboard type map shortcuts differently from plain keys."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    fake = _install_fake_carbon_layout(
+        monkeypatch,
+        layout_bytes=b"Dvorak - QWERTY Command",
+        keycode_to_chars={9: "k", 34: "c", 47: "v"},
+    )
+    fake.command_keycode_to_chars = {40: "k", 8: "c", 9: "v"}
+    assert macos_keycodes.resolve_macos_keycode("k") == 9
+    assert macos_keycodes.resolve_macos_keycode("k", command=True) == 40
+    assert macos_keycodes.resolve_macos_keycode("c", command=True) == 8
+    assert macos_keycodes.resolve_macos_keycode("v", command=True) == 9
+    assert macos_keycodes.resolve_macos_keycode("c") == 34
+    assert macos_keycodes.resolve_macos_keycode("v") == 47
+    assert macos_keycodes.resolve_macos_keycode("z", command=True) == 6  # Unmapped: US fallback.
+    assert fake.translate_calls == 256
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS-only live Carbon HIToolbox smoke test")
-def test_live_macos_keycode_lookup_smoke() -> None:
-    """Live macOS lookup returns valid virtual keycodes from the active system keyboard layout."""
-    code = macos_keycodes.resolve_macos_keycode("a")
-    assert isinstance(code, int)
-    assert 0 <= code <= 127
+@pytest.mark.parametrize("command", [False, True])
+def test_live_macos_keycode_lookup_smoke(monkeypatch: pytest.MonkeyPatch, *, command: bool) -> None:
+    """Read the active layout through Carbon; non-Latin layouts need not map any ASCII letters."""
+    layout = macos_keycodes._current_layout_letters(command=command)
+    assert layout is not None
+    monkeypatch.setattr(macos_keycodes, "_US_QWERTY_KEYCODES", {})
+    for key, code in layout.items():
+        assert 0 <= code <= 127
+        assert macos_keycodes.resolve_macos_keycode(key, command=command) == code
     assert macos_keycodes.resolve_macos_keycode("return") == 36
     assert macos_keycodes.resolve_macos_keycode("not-a-key") is None

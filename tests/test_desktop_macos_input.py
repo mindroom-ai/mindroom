@@ -96,7 +96,10 @@ def quartz(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setitem(sys.modules, "Quartz", api)
     monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
-    monkeypatch.setattr("mindroom.desktop.macos_input.resolve_macos_keycode", _US_QWERTY_KEYCODES.get)
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.resolve_macos_keycode",
+        lambda key, **_kwargs: _US_QWERTY_KEYCODES.get(key),
+    )
     return api
 
 
@@ -695,7 +698,10 @@ def test_macos_input_passes_synthetic_event_source_and_layout_keycode(
         "keycode": keycode,
         "down": down,
     }
-    monkeypatch.setattr("mindroom.desktop.macos_input.resolve_macos_keycode", lambda key: 13 if key == "z" else None)
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.resolve_macos_keycode",
+        lambda key, **_kwargs: 13 if key == "z" else None,
+    )
 
     click(10, 20, button="left", count=1)
     scroll(10, 20, clicks=-3, horizontal=False)
@@ -709,3 +715,35 @@ def test_macos_input_passes_synthetic_event_source_and_layout_keycode(
     assert all(event["source"] is not None for event in quartz.posted)
     assert any(event.get("keycode") == 13 and event.get("down") is True for event in quartz.posted)
     assert any(ev.get("keycode") == 13 and ev.get("source") is not None for _, ev, _ in skylight.posts)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_code"),
+    [
+        (("command", "v"), 9),
+        (("cmd", "k"), 40),
+        (("command", "shift", "f"), 3),
+        (("shift", "k"), 9),
+        (("k",), 9),
+    ],
+)
+def test_keypress_uses_command_layout_for_hid_and_pid_routes(
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    keys: tuple[str, ...],
+    expected_code: int,
+) -> None:
+    """Command aliases select the shortcut layer; other modifiers do not change the base key lookup."""
+    command_layout = {"v": 9, "k": 40, "f": 3}
+    plain_layout = {"v": 47, "k": 9, "f": 16}
+    monkeypatch.setattr(
+        "mindroom.desktop.macos_input.resolve_macos_keycode",
+        lambda key, *, command=False: (command_layout if command else plain_layout)[key],
+    )
+
+    keypress(keys)
+    keypress_background(42, 99, keys)
+
+    assert [e["keycode"] for e in quartz.posted if e["down"] and "kind" not in e] == [expected_code]
+    assert [e["keycode"] for _, e, _ in skylight.posts if e["down"] and "kind" not in e] == [expected_code]
