@@ -276,7 +276,8 @@ def _clear_http_rejection(error: APIStatusError, identity: ModelIdentity) -> boo
         or (status != 503 and isinstance(details, ProviderUnavailable))
     ):
         return False
-    return all(
+    # A bare 503 status does not distinguish an admission rejection from a gateway failure.
+    return (status != 503 or bool(names - {"503"})) and all(
         name in allowed
         or (
             status in {402, 429}

@@ -118,10 +118,24 @@ def test_paid_overflow_normalizes_only_the_loaded_config(
     assert guarded.extra_kwargs["paid_overflow"] is authored
 
 
+@pytest.mark.parametrize("settings", [_EXTRA, {}], ids=["guarded", "unguarded"])
+def test_top_level_null_disables_paid_overflow(tmp_path: Path, settings: dict[str, object]) -> None:
+    models = _models()
+    extra = settings | {"paid_overflow": None}
+    authored = ModelConfig.model_validate(models["default"] | {"extra_kwargs": extra})
+
+    config = validate_config_with_runtime({"models": models | {"default": authored}}, _encrypted_paths(tmp_path))
+
+    assert config.paid_overflow_references("default") == []
+    assert config.models["default"].extra_kwargs == (settings or None)
+    assert authored.extra_kwargs == extra
+
+
 @pytest.mark.parametrize(
     ("name", "patch"),
     [
         ("default", {"provider": "openai", "extra_kwargs": {"paid_overflow": _PAID}}),
+        ("direct", {"extra_kwargs": {"paid_overflow": None}}),
         ("default", {"extra_kwargs": _EXTRA | {"require_included_usage": False, "paid_overflow": _BROKER_ONLY}}),
         *(
             ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": paid}})
@@ -305,12 +319,13 @@ def _ordered_models() -> dict[str, dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [402, 429, 503])
+@pytest.mark.parametrize(("status", "code"), [(402, None), (429, None), (503, "service_unavailable")])
 async def test_three_paid_aliases_send_in_order_with_their_own_credentials(
     paths: RuntimePaths,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    code: str | None,
 ) -> None:
     monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 0)
     models = _ordered_models()
@@ -318,7 +333,7 @@ async def test_three_paid_aliases_send_in_order_with_their_own_credentials(
         model["reasoning"] = {"levels": ["medium", "high"], "default": "medium"}
     config = Config.model_validate({"models": models})
     provider = registry.build_model_provider(config, paths, "default@high", execution_identity=_identity(paths))
-    traffic.replies.extend([_reject(status), _reject(402)])
+    traffic.replies.extend([_reject(status, code), _reject(402)])
 
     turn = await complete(provider, _reply_request())
 
@@ -346,11 +361,11 @@ async def test_wrapped_middle_rejection_blocks_the_next_alias(
     models["default"]["extra_kwargs"]["paid_overflow"] = ["broker", "broker2", "direct"]
     models["broker2"]["api"] = api
     # Neither the matching outer 503 nor the final clean 503 settles the upstream's first attempt.
-    wrapped = _reject(503, "503", message="Provider returned error")
+    wrapped = _reject(503, "503", error_type="service_unavailable", message="Provider returned error")
     body = wrapped.json()
     body["error"]["metadata"] = {"raw": '{"error":{"code":504,"message":"Upstream failure"}}'}
     traffic.replies.extend([_reject(402), httpx.Response(503, json=body, headers=wrapped.headers)])
-    traffic.replies.extend(_reject(503) for _ in range(retries))
+    traffic.replies.extend(_reject(503, "service_unavailable") for _ in range(retries))
     provider = _provider(paths, Config.model_validate({"models": models}))
 
     with pytest.raises(ProviderError) as failed:
@@ -362,6 +377,32 @@ async def test_wrapped_middle_rejection_blocks_the_next_alias(
         "Bearer first-fake",
         *["Bearer last-fake"] * (1 + retries),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True], ids=["plain-text", "status-code-only"])
+async def test_broker_gateway_503_blocks_paid_overflow_even_after_clean_retry(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    structured: bool,
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
+    models = _models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = ["broker", "direct"]
+    message = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
+    gateway = (
+        _reject(503, "503", message=message)
+        if structured
+        else httpx.Response(503, text=message, headers={"Retry-After": "0.001"})
+    )
+    traffic.replies.extend([gateway, _reject(402)])
+
+    with pytest.raises(ProviderError) as failed:
+        await complete(_provider(paths, Config.model_validate({"models": models})), _reply_request())
+
+    assert failed.value.status_code == 402
+    assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai"]
 
 
 @pytest.mark.asyncio
@@ -474,7 +515,7 @@ async def test_participation_cannot_charge_paid_overflow(paths: RuntimePaths, tr
     [
         (429, {}),
         (402, {}),
-        (503, {}),
+        (503, {"code": "service_unavailable"}),
         pytest.param(
             503,
             {"error_type": "server_error", "message": "The server is overloaded or not ready yet."},
@@ -540,7 +581,7 @@ async def test_nonqualifying_openai_http_errors_never_authorize_openrouter(
     monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
     traffic.replies.append(_reject(status, **fields))
     if final_status is not None:
-        traffic.replies.append(_reject(final_status))
+        traffic.replies.append(_reject(final_status, "service_unavailable" if final_status == 503 else None))
 
     with pytest.raises(ProviderError) as failed:
         await complete(_provider(paths), _reply_request())
@@ -566,7 +607,7 @@ async def test_statusless_sse_failure_blocks_openrouter_after_http_rejection(
         if api == "responses"
         else _chat_reply({"data": {"error": {"code": "server_error", "message": "Interrupted"}}})
     )
-    traffic.replies.extend([encoded_response(error_stream), _reject(503)])
+    traffic.replies.extend([encoded_response(error_stream), _reject(503, "service_unavailable")])
     provider = _provider(paths, Config.model_validate({"models": models}))
 
     with pytest.raises(ProviderError) as failed:
@@ -986,7 +1027,7 @@ async def test_direct_opened_stream_blocks_openrouter_after_reconnect(
 ) -> None:
     _reconnect_on_drop(monkeypatch)
     traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
-    traffic.replies.extend([httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(503)])
+    traffic.replies.extend([httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(503, "service_unavailable")])
     request = replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True))
 
     with pytest.raises(ProviderError) as failed:

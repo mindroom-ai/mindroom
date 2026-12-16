@@ -607,11 +607,21 @@ class Config(BaseModel):
             if "paid_overflow" not in extra:
                 continue
             field = f"models.{name}.extra_kwargs.paid_overflow"
-            if provider_route(model.provider) != "codex" or not model.requires_included_usage:
+            route = provider_route(model.provider)
+            authored = extra["paid_overflow"]
+            # LEGACY_COMPAT: explicit top-level null disabled paid overflow on Codex.
+            # Legacy format: extra_kwargs.paid_overflow: null; last legacy release: v2026.12.523 (pre-list schema).
+            # Handling: omit the key on the loaded copy only; nested legacy slot validation is unchanged.
+            # Coverage: tests/test_codex_paid_overflow.py::test_top_level_null_disables_paid_overflow.
+            if route == "codex" and authored is None:
+                settings = dict(extra)
+                del settings["paid_overflow"]
+                self.models[name] = model.model_copy(update={"extra_kwargs": settings or None})
+                continue
+            if route != "codex" or not model.requires_included_usage:
                 msg = f"{field} requires a Codex model with require_included_usage: true"
                 raise ValueError(msg)
             validate_paid_model_overrides(model, field)
-            authored = extra["paid_overflow"]
             aliases = _legacy_paid_aliases(authored, self.models, field) if isinstance(authored, dict) else authored
             if not isinstance(aliases, list) or not aliases or not all(isinstance(alias, str) for alias in aliases):
                 msg = f"{field} must be a nonempty list of configured model aliases"
