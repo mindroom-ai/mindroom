@@ -26,12 +26,11 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
-from mindroom.reply_lifecycle import WriteFacts
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
@@ -527,13 +526,6 @@ def record_matrix_delivery_device(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _BoundAcknowledgement:
-    """An ACK winner's reply work, without loading the wire payload."""
-
-    reply_write: tuple[str, WriteFacts] | None = None
-
-
 def acknowledge(
     transaction: Transaction,
     principal_id: str,
@@ -541,10 +533,10 @@ def acknowledge(
     delivery_id: str,
     stage: DeliveryStage,
     event_id: str,
-) -> _BoundAcknowledgement | None:
+) -> MatrixDelivery | None:
     """Record the Matrix event a claimed delivery produced, if nothing else has.
 
-    Returns facts only to the call that bound the row. Acknowledgement is
+    Returns the row only to the call that bound it. Acknowledgement is
     first-writer-wins, so a second caller for the same delivery changes nothing
     here -- and anything it wanted to write *beside* the acknowledgement must
     not be written either. A losing caller that carried on would leave the row
@@ -567,12 +559,12 @@ def acknowledge(
     whether it wrote.
     """
     bound = transaction.fetchone(
-        """
+        f"""
         UPDATE matrix_delivery_outbox
         SET acknowledged_event_id = ?, permanent_failure_reason = NULL
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND acknowledged_event_id IS NULL
-        RETURNING reply_id, span_id, reply_sequence, edits_event_id, reply_row_json
-        """,
+        RETURNING {_OUTBOX_COLUMNS}
+        """,  # noqa: S608 - a fixed column list
         (event_id, principal_id, delivery_id, stage.value),
     )
     if bound is None:
@@ -601,20 +593,7 @@ def acknowledge(
             """,
             (event_id, principal_id, delivery_id, DeliveryStage.FINAL.value),
         )
-    if bound["reply_id"] is None or bound["span_id"] is None or bound["reply_sequence"] is None:
-        return _BoundAcknowledgement()
-    row = None if bound["reply_row_json"] is None else _reply_row(str(bound["reply_row_json"]))
-    return _BoundAcknowledgement(
-        reply_write=(
-            str(bound["reply_id"]),
-            WriteFacts(
-                stage=stage,
-                sequence=int(bound["reply_sequence"]),
-                creates_event=bound["edits_event_id"] is None,
-                placeholder_only=row is not None and row.placeholder_only,
-            ),
-        ),
-    )
+    return _delivery(bound)
 
 
 def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, delivery_id: str, event_id: str) -> None:

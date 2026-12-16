@@ -466,16 +466,12 @@ def acknowledge_delivery(
                 receipt_order=0,
                 membership_epoch=ownership[1],
             )
-    reply_applied = (
-        None
-        if bound.reply_write is None
-        else replies.acknowledge_row(
-            transaction,
-            principal_id,
-            *bound.reply_write,
-            event_id=event_id,
-            membership_current=ownership is not None,
-        )
+    reply_applied = replies.acknowledge_row(
+        transaction,
+        principal_id,
+        bound,
+        event_id=event_id,
+        membership_current=ownership is not None,
     )
     return DeliveryAcknowledgement(
         settled_event_id=event_id,
