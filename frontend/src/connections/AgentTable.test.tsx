@@ -128,6 +128,7 @@ function renderTable({
               )!;
               return {
                 egress_services: current.egress_services,
+                consent_groups: current.consent_groups ?? {},
                 connected: Object.fromEntries(
                   current.services.map(({ provider, connected }) => [
                     provider,
@@ -186,6 +187,7 @@ const managedService = (
 });
 const office = {
   ...pilot,
+  consent_groups: { office: ["notes", "files"] },
   services: [
     { ...managedService("notes", "Notes"), tools: ["notes", "write_notes"] },
     managedService("files", "Files"),

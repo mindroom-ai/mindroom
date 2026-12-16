@@ -14,6 +14,18 @@ import type { ConnectionsIdentity } from "./types";
 const PORTAL = "/connections";
 const NOTICE_KEY = "connections-notice-dismissed:admin-only";
 
+function agentFromHash(hash: string, prefix: string): string | undefined {
+  if (!hash.startsWith(prefix)) return undefined;
+  // Decode only characters that can be part of an agent name; reject every other escape.
+  const name = hash
+    .slice(prefix.length)
+    .replace(/%([\da-f]{2})/gi, (escape, hex: string) => {
+      const character = String.fromCharCode(Number.parseInt(hex, 16));
+      return /[\w-]/.test(character) ? character : escape;
+    });
+  return /^[\w-]+$/.test(name) ? name : undefined;
+}
+
 function readAddress({ pathname, hash }: URL): {
   view: ConnectionsView;
   agentName?: string;
@@ -22,13 +34,13 @@ function readAddress({ pathname, hash }: URL): {
   if (section === "egress")
     return {
       view: "keys",
-      agentName: /^#egress-agent-([\w-]+)$/.exec(hash)?.[1],
+      agentName: agentFromHash(hash, "#egress-agent-"),
     };
   if (section === "contacts") return { view: "contacts" };
   if (section === "apps") return { view: "apps" };
   if (section === "models" || hash === "#model-accounts")
     return { view: "models" };
-  const agentName = /^#agent-([\w-]+)$/.exec(hash)?.[1];
+  const agentName = agentFromHash(hash, "#agent-");
   return agentName ? { view: "agents", agentName } : { view: "overview" };
 }
 

@@ -98,7 +98,7 @@ class ConnectionConsentGroup(BaseModel):
 class ConnectionService(BaseModel):
     """One available account connection, without credential storage details.
 
-    `consent_group` is the group whose unconnected services one sign-in can connect together, if the service has one.
+    `consent_group` names the service family; an agent's state lists the compatible members for a sign-in.
     """
 
     provider: str
@@ -154,12 +154,14 @@ class AgentState(BaseModel):
     `connected` says, by provider, whether each of the agent's services is connected as the status route would report
     it to this viewer, read without refreshing the token, so the portal can count connected accounts before it loads
     each status; a service whose state cannot be read counts as not connected.
+    `consent_groups` lists only the provider IDs of each group sign-in this viewer can be offered.
     `egress_services` is a list for an agent whose egress credentials the user may use, empty when it has no
     services, so the portal can link every such agent to the services page. It is null for any other agent, for
     every agent while the egress broker is off, and for an agent whose egress state cannot be read.
     """
 
     connected: dict[str, bool]
+    consent_groups: dict[str, list[str]]
     egress_services: list[EgressCredentialService] | None
 
 
@@ -363,33 +365,79 @@ async def _connection_status(
         request,
         credential_context,
         refresh=not listing,
-        offer_client_setup=not listing and service.can_manage,
+        offer_client_setup=service.can_manage and (not listing or service.consent_group is not None),
         agent_name=agent_name,
     )
 
 
-async def _service_connected(
+# Client IDs and endpoints are internal comparison keys, never part of the listing.
+type _ConsentClient = tuple[str | tuple[str, ...], str, str, bool]
+type _ConsentMember = tuple[OAuthProvider, _ConsentClient]
+
+
+def _offered_consent_client(
+    provider: OAuthProvider,
+    paths: RuntimePaths,
+    result: oauth.OAuthStatusResponse,
+) -> _ConsentClient | None:
+    group = provider.consent_group
+    if group is None:
+        return None
+    resolution = provider.client_config_resolution(paths) if result.has_client_config else None
+    if resolution is None and not (result.can_provision_client and provider.shared_client_config_services):
+        return None
+    if provider.runtime_bootstrapper is None:
+        urls = provider.authorization_url, provider.token_url
+    elif group.offline_endpoints is not None:
+        urls = group.offline_endpoints(provider, paths, resolution)
+    else:
+        return None
+    # Before the first Google sign-in only the shared client slot is known.
+    client = resolution.config.client_id if resolution else provider.shared_client_config_services
+    return client, *urls, bool(resolution and resolution.platform_relayed)
+
+
+def _can_join_consent_group(view: oauth.PersonalConnectionView) -> bool:
+    return view.can_connect and not view.connected and not view.reset_required
+
+
+def _select_consent_members(candidates: list[_ConsentMember], *, prefer_multiple: bool) -> list[OAuthProvider]:
+    """Use the first compatible multi-member bucket for reviewed offers, else the legacy lead's bucket."""
+    buckets: dict[_ConsentClient, list[OAuthProvider]] = {}
+    for provider, client in candidates:
+        buckets.setdefault(client, []).append(provider)
+    return next(
+        (members for members in buckets.values() if prefer_multiple and len(members) > 1),
+        next(iter(buckets.values()), []),
+    )
+
+
+async def _listed_service_state(
     request: Request,
     context: _Connections,
     agent_name: str,
     service: ConnectionService,
-) -> bool:
-    """Say whether the status route would report the service connected, without refreshing its token.
-
-    Like the expanded row, this never bootstraps an OAuth client: a personal connection without a stored client
-    reads as not connected. Any failure also reads as not connected: one unreadable service must not fail the
-    agent's state.
-    """
+) -> tuple[bool, _ConsentClient | None]:
+    """Read connection and group eligibility without refreshing tokens or provisioning clients."""
     try:
         result = await _connection_status(request, context, agent_name, service, listing=True)
+        view = oauth.personal_connection_view(result, can_manage=service.can_manage)
+        client = None
+        if service.consent_group is not None and _can_join_consent_group(view):
+            client = await asyncio.to_thread(
+                _offered_consent_client,
+                context.providers[service.provider],
+                context.user.runtime_paths,
+                result,
+            )
     except Exception as exc:
         logger.warning(
             "connection_state_status_unavailable",
             provider_id=service.provider,
             error_type=type(exc).__name__,
         )
-        return False
-    return oauth.personal_connection_view(result, can_manage=service.can_manage).connected
+        return False, None
+    return view.connected, client
 
 
 async def _egress_services(
@@ -483,12 +531,23 @@ async def agent_state(agent_name: str, request: Request, context: _ConnectionsCo
     clients; they can offer a separate Connect action to provision a client when eligible.
     """
     agent = _agent(context, agent_name)
-    egress_services, connected = await asyncio.gather(
+    egress_services, states = await asyncio.gather(
         _egress_services(request, context, agent_name),
-        asyncio.gather(*(_service_connected(request, context, agent_name, service) for service in agent.services)),
+        asyncio.gather(*(_listed_service_state(request, context, agent_name, service) for service in agent.services)),
     )
+    connected = {}
+    groups: dict[str, list[_ConsentMember]] = {}
+    for service, (flag, client) in zip(agent.services, states, strict=True):
+        connected[service.provider] = flag
+        if service.consent_group is not None and client is not None:
+            groups.setdefault(service.consent_group.key, []).append((context.providers[service.provider], client))
     return AgentState(
-        connected={service.provider: flag for service, flag in zip(agent.services, connected, strict=True)},
+        connected=connected,
+        consent_groups={
+            group: [provider.id for provider in members]
+            for group, candidates in groups.items()
+            if len(members := _select_consent_members(candidates, prefer_multiple=True)) > 1
+        },
         egress_services=egress_services,
     )
 
@@ -595,16 +654,17 @@ async def _consent_group_members(
     context: _Connections,
     agent: AgentConnections,
     group: str,
+    *,
+    prefer_multiple: bool,
 ) -> list[OAuthProvider]:
-    """Select the services of an agent's consent group that one sign-in may connect, in service order.
+    """Resolve the services that one sign-in may connect, in service order.
 
     A member is a service of the group that this user manages, that no service account serves, and that can connect but
-    is neither connected nor awaiting a reset. It must also sign in with the first member's OAuth client and endpoints,
+    is neither connected nor awaiting a reset. The members must share the same runtime OAuth client and endpoints,
     since every member stores the token of that one sign-in.
     """
     runtime_paths = context.user.runtime_paths
-    members: list[OAuthProvider] = []
-    lead_client_endpoints: tuple[str, str, str, bool] | None = None
+    candidates: list[_ConsentMember] = []
     for service in agent.services:
         provider = context.providers[service.provider]
         if (
@@ -621,24 +681,21 @@ async def _consent_group_members(
             bootstrap_client=True,
         )
         view = oauth.personal_connection_view(status, can_manage=True)
-        if not view.can_connect or view.connected or view.reset_required:
+        if not _can_join_consent_group(view):
             continue
         with oauth.authorization_start_errors(provider):
             endpoints = await provider.runtime_endpoints(runtime_paths)
         resolution = await asyncio.to_thread(provider.client_config_resolution, runtime_paths)
         if resolution is None:
             continue
-        client_endpoints = (
+        client = (
             resolution.config.client_id,
             endpoints.authorization_url,
             endpoints.token_url,
             resolution.platform_relayed,
         )
-        if lead_client_endpoints is None:
-            lead_client_endpoints = client_endpoints
-        if client_endpoints == lead_client_endpoints:
-            members.append(provider)
-    return members
+        candidates.append((provider, client))
+    return _select_consent_members(candidates, prefer_multiple=prefer_multiple)
 
 
 class _ConsentGroupStart(BaseModel):
@@ -659,13 +716,13 @@ async def connect_consent_group(
     """Start one sign-in that connects each service of a consent group this user may connect and has not connected.
 
     The response names the first of those services, whose callback finishes the sign-in, as a per-service connect does.
-    Expectations do not select or authorize members. The provider IDs must match the selected set if provided;
-    a supplied scope map must match every selected member, but may also describe other offered candidates.
+    Reviewed starts prefer the first compatible multi-member bucket, while legacy starts keep the first lead.
+    Expected IDs must exactly match the selection, not select it; a scope map must match every selected member.
     """
     require_connections_api_mutation(request)
     agent = _agent(context, agent_name)
     members = await masked_oauth_call(
-        _consent_group_members(request, context, agent, group),
+        _consent_group_members(request, context, agent, group, prefer_multiple=body.expected_providers is not None),
         "Could not start account connection",
     )
     if body.expected_providers is not None and set(body.expected_providers) != {provider.id for provider in members}:

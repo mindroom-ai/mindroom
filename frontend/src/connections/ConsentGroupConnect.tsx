@@ -41,39 +41,34 @@ function GroupLogo({ groupKey }: { groupKey: string }) {
   return null;
 }
 
-/** The groups with two or more services this user can connect with one sign-in, in the order they first appear. */
+/** Wait for the whole offer; individual status can hide it, never shrink it. */
 function connectableGroups(
   agent: AgentConnections,
   statuses: Readonly<Partial<Record<string, ConnectionStatus>>>,
 ): ConnectableGroup[] {
-  const groups = new Map<string, ConnectableGroup>();
-  const stale = new Set<string>();
-  for (const service of agent.services) {
-    const status = statuses[service.provider];
-    if (
-      service.consent_group &&
-      service.can_manage &&
-      accountScopeChanged(service, status)
-    )
-      stale.add(service.consent_group.key);
-    if (
-      !service.consent_group ||
-      !service.can_manage ||
-      !status ||
-      !status.can_connect ||
-      status.reset_required ||
-      hasExistingConnection(status)
-    )
-      continue;
-    const entry = groups.get(service.consent_group.key) ?? {
-      group: service.consent_group,
-      candidates: [],
-    };
-    entry.candidates.push(service);
-    groups.set(service.consent_group.key, entry);
-  }
-  return [...groups.values()].filter(
-    ({ group, candidates }) => candidates.length > 1 && !stale.has(group.key),
+  return Object.entries(agent.consent_groups ?? {}).flatMap(
+    ([key, providers]) => {
+      const candidates = agent.services.filter(({ provider }) =>
+        providers.includes(provider),
+      );
+      const group = candidates[0]?.consent_group;
+      return group &&
+        candidates.length > 1 &&
+        candidates.length === providers.length &&
+        candidates.every((service) => {
+          const status = statuses[service.provider];
+          return (
+            service.consent_group?.key === key &&
+            service.can_manage &&
+            status?.can_connect &&
+            !status.reset_required &&
+            !hasExistingConnection(status) &&
+            !accountScopeChanged(service, status)
+          );
+        })
+        ? [{ group, candidates }]
+        : [];
+    },
   );
 }
 
@@ -103,7 +98,10 @@ function ConsentGroupRow({
   const serviceName = formatList(
     candidates.map((service) => service.display_name),
   );
-  const label = `Connect all ${group.display_name} services`;
+  const total = agent.services.filter(
+    ({ consent_group }) => consent_group?.key === group.key,
+  ).length;
+  const label = `Connect ${candidates.length === total ? "all" : candidates.length} ${group.display_name} services`;
   const shared = candidates.some((service) => service.is_shared);
   const firstScope = candidates[0].account_scope;
   const audience = candidates.every(
@@ -207,6 +205,7 @@ function ConsentGroupRow({
             One sign-in for {agentLabel}
           </span>
           {serviceName}
+          {audience && <span className="block">{audience}</span>}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -260,7 +259,7 @@ function ConsentGroupRow({
 }
 
 /**
- * One Connect all per consent group, for the services of an agent that one
+ * One offer per consent group, for the services of an agent that one
  * sign-in can connect together; it stays out until two of them are waiting.
  */
 export function ConsentGroupConnect({
@@ -273,7 +272,7 @@ export function ConsentGroupConnect({
   agent: AgentConnections;
   agentLabel?: string;
   relevantProviders?: ReadonlySet<string>;
-  /** Each service's loaded status, by provider; a service whose status has not loaded is left out. */
+  /** A detailed status can veto the whole offer if one member is no longer eligible. */
   statuses: Readonly<Partial<Record<string, ConnectionStatus>>>;
   onConnectionChange: () => void;
 }) {
@@ -289,7 +288,10 @@ export function ConsentGroupConnect({
         )
         .map((entry) => (
           <ConsentGroupRow
-            key={entry.group.key}
+            key={JSON.stringify([
+              entry.group.key,
+              entry.candidates.map(({ provider }) => provider),
+            ])}
             agent={agent}
             agentLabel={agentLabel}
             onConnectionChange={onConnectionChange}

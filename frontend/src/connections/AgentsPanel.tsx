@@ -113,6 +113,7 @@ function useAgentStates(
                   : (state.connected[service.provider] ?? false),
             };
           }),
+          consent_groups: state.consent_groups,
           egress_services: state.egress_services,
         };
       }) ?? null,

@@ -45,6 +45,7 @@ const agentWith = (
   mcp_available: true,
   services,
   tools: [],
+  consent_groups: { google: ["google_drive", "google_sheets"] },
   ...overrides,
 });
 const unconnected = (provider: string): ConnectionStatus => ({
@@ -137,37 +138,23 @@ describe("Connect all", () => {
     expect(screen.queryByRole("button", { name: /Connect all/ })).toBeNull();
   });
 
-  it("offers nothing when the other services cannot be connected here", () => {
-    const agent = agentWith([
-      service("google_drive"),
-      service("google_docs", google, { can_manage: false }),
-      service("google_gmail"),
-      service("google_tasks"),
-      service("google_calendar"),
-      service("mail", null),
-    ]);
-    renderGroup(agent, {
-      ...statusesFor("google_drive", "google_docs", "mail"),
-      google_gmail: { ...unconnected("google_gmail"), reset_required: true },
-      google_tasks: { ...unconnected("google_tasks"), can_connect: false },
-      // google_calendar has no loaded status yet.
-    });
-    expect(screen.queryByRole("button", { name: /Connect all/ })).toBeNull();
-  });
-
-  it("counts only the services that can be connected here", () => {
-    const agent = agentWith([
-      service("google_drive"),
-      service("google_docs", google, { can_manage: false }),
-      service("google_sheets"),
-      service("google_tasks"),
-      service("mail", null),
-    ]);
-    renderGroup(agent, {
-      ...statusesFor("google_drive", "google_docs", "google_sheets", "mail"),
-      google_tasks: { ...unconnected("google_tasks"), reset_required: true },
-    });
-    expect(screen.getByText(/google_drive and google_sheets/)).toBeVisible();
+  it("waits for the whole offer instead of showing a partial sign-in", () => {
+    const agent = agentWith(
+      [
+        service("google_drive"),
+        service("google_sheets"),
+        service("google_calendar"),
+      ],
+      {
+        consent_groups: {
+          google: ["google_drive", "google_sheets", "google_calendar"],
+        },
+      },
+    );
+    renderGroup(agent, statusesFor("google_drive", "google_sheets"));
+    expect(
+      screen.queryByRole("button", { name: /Connect .* Google services/ }),
+    ).toBeNull();
   });
 
   it("counts rejected grants, but not saved grants whose checks failed", () => {
@@ -203,13 +190,21 @@ describe("Connect all", () => {
 
   it("offers one row per consent group", () => {
     const work = { key: "google_work", display_name: "Google Work" };
-    const agent = agentWith([
-      service("google_drive"),
-      service("google_sheets"),
-      service("work_drive", work),
-      service("work_sheets", work),
-      service("work_docs", work),
-    ]);
+    const agent = agentWith(
+      [
+        service("google_drive"),
+        service("google_sheets"),
+        service("work_drive", work),
+        service("work_sheets", work),
+        service("work_docs", work),
+      ],
+      {
+        consent_groups: {
+          google: ["google_drive", "google_sheets"],
+          google_work: ["work_drive", "work_sheets", "work_docs"],
+        },
+      },
+    );
     renderGroup(
       agent,
       statusesFor(
@@ -234,12 +229,20 @@ describe("Connect all", () => {
 
   it("shows a logo only on the button of a built-in group", () => {
     const plugin = { key: "acme", display_name: "Acme" };
-    const agent = agentWith([
-      service("google_drive"),
-      service("google_sheets"),
-      service("acme_files", plugin),
-      service("acme_notes", plugin),
-    ]);
+    const agent = agentWith(
+      [
+        service("google_drive"),
+        service("google_sheets"),
+        service("acme_files", plugin),
+        service("acme_notes", plugin),
+      ],
+      {
+        consent_groups: {
+          google: ["google_drive", "google_sheets"],
+          acme: ["acme_files", "acme_notes"],
+        },
+      },
+    );
     renderGroup(
       agent,
       statusesFor("google_drive", "google_sheets", "acme_files", "acme_notes"),

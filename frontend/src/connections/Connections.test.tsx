@@ -1198,7 +1198,7 @@ describe("connections", () => {
     await waitFor(() => expect(popup.close).toHaveBeenCalledOnce());
   });
 
-  it("connects an agent's unconnected Google services with one sign-in and drops the button once they are connected", async () => {
+  it("connects the compatible unconnected Google services and drops the offer once they are connected", async () => {
     const popup = {
       closed: false,
       close: vi.fn(),
@@ -1212,6 +1212,7 @@ describe("connections", () => {
       display_name,
       tools: [provider],
       consent_group: { key: "google", display_name: "Google" },
+      account_scope: "user_agent" as const,
     });
     let connected = false;
     const groupStatus = (provider: string) => async () =>
@@ -1220,10 +1221,25 @@ describe("connections", () => {
       "/api/connections": async () =>
         json(
           catalog([
+            google("google_calendar", "Google Calendar"),
             google("google_drive", "Google Drive"),
             google("google_sheets", "Google Sheets"),
           ]),
         ),
+      "/api/connections/agents/personal/state": async () =>
+        json({
+          connected: {
+            google_calendar: false,
+            google_drive: connected,
+            google_sheets: connected,
+          },
+          consent_groups: connected
+            ? {}
+            : { google: ["google_drive", "google_sheets"] },
+          egress_services: null,
+        }),
+      "/api/connections/agents/personal/google_calendar/status": async () =>
+        json({ ...status, provider: "google_calendar" }),
       "/api/connections/agents/personal/google_drive/status":
         groupStatus("google_drive"),
       "/api/connections/agents/personal/google_sheets/status":
@@ -1238,15 +1254,32 @@ describe("connections", () => {
     });
     render(<StandaloneConnectionsHost />);
     await expandAgent();
+    const group = await screen.findByRole("button", {
+      name: /^Connect 2 Google services for /,
+    });
+    const offer = screen.getByText("Google Drive and Google Sheets");
+    expect(offer).toBeVisible();
     expect(
-      await screen.findByText("Google Drive and Google Sheets"),
+      within(offer).getByText(
+        "Only you can use this account, and only on Personal assistant.",
+      ),
     ).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("button", { name: /^Connect all Google services for / }),
-    );
+    fireEvent.click(group);
     await waitFor(() =>
       expect(popup.location.href).toBe("https://auth.example.com/start"),
     );
+    const start = vi
+      .mocked(fetch)
+      .mock.calls.find(([path]) =>
+        String(path).endsWith("/consent-groups/google/connect"),
+      );
+    expect(JSON.parse(String(start?.[1]?.body))).toEqual({
+      expected_providers: ["google_drive", "google_sheets"],
+      expected_account_scopes: {
+        google_drive: "user_agent",
+        google_sheets: "user_agent",
+      },
+    });
     connected = true;
     act(() =>
       window.dispatchEvent(
@@ -1267,7 +1300,7 @@ describe("connections", () => {
       }),
     ).toBeEnabled();
     expect(
-      screen.queryByRole("button", { name: /Connect all/ }),
+      screen.queryByRole("button", { name: /^Connect 2 Google services for / }),
     ).not.toBeInTheDocument();
   });
 });

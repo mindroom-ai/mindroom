@@ -101,19 +101,13 @@ export function AgentTools({
     !byService && agent.tools.filter((tool) => tool.provider === null);
   const visible = (provider: string) =>
     !visibleProviders || visibleProviders.has(provider);
-  const groups = new Set(
-    agent.services.flatMap((service) =>
-      visible(service.provider) && service.can_manage && service.consent_group
-        ? [service.consent_group.key]
-        : [],
-    ),
+  const groupedProviders = new Set(
+    Object.values(agent.consent_groups ?? {})
+      .filter((members) => members.some(visible))
+      .flat(),
   );
   const services = agent.services.filter(
-    (service) =>
-      visible(service.provider) ||
-      (service.can_manage &&
-        service.consent_group &&
-        groups.has(service.consent_group.key)),
+    ({ provider }) => visible(provider) || groupedProviders.has(provider),
   );
   const accounts = services.map((service) => {
     const inspectOnly = !visible(service.provider);

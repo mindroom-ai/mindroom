@@ -299,12 +299,25 @@ it("gates the disabled sections and an agent’s Manage services link", async ()
   expect(screen.queryByRole("link", { name: "Dashboard" })).toBeNull();
 });
 
-it("does not open an agent for a malformed Agent Keys anchor", async () => {
-  await loadEntry("/connections/egress#egress-agent-%E0%A4%A");
+it.each([
+  "/connections/#agent-%6Dind",
+  "/connections/egress#egress-agent-%6Dind",
+])("opens the agent named in the encoded anchor %s", async (path) => {
+  await loadEntry(path);
   expect(
-    await screen.findByRole("button", { name: "Expand Mind" }),
+    await screen.findByRole("button", { name: "Collapse Mind" }),
   ).toBeVisible();
 });
+
+it.each(["%E0%A4%A", "%2Fmind", "%256Dind"])(
+  "does not open an agent for unsafe anchor %s",
+  async (suffix) => {
+    await loadEntry(`/connections/egress#egress-agent-${suffix}`);
+    expect(
+      await screen.findByRole("button", { name: "Expand Mind" }),
+    ).toBeVisible();
+  },
+);
 
 it("keeps a dismissible dashboard notice and an administrator dashboard link", async () => {
   identity = () =>

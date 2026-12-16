@@ -669,6 +669,13 @@ const groupedAgent = {
   })),
 };
 
+const groupedState = (granted = false) =>
+  json({
+    connected: { notes: granted, files: false },
+    consent_groups: granted ? {} : { docs: ["notes", "files"] },
+    egress_services: null,
+  });
+
 function mockReturnChannel() {
   const receiver = new EventTarget();
   const close = vi.fn();
@@ -687,6 +694,7 @@ it("discards a late receipt when search removes the sign-in action, not when sea
   const { receiver, close } = mockReturnChannel();
   const answer = vi.fn<Answer>((path, init) => {
     if (path === api) return json({ agents: [groupedAgent] });
+    if (path.endsWith("/state")) return groupedState();
     if (path.endsWith("/status"))
       return json({
         connected: false,
@@ -770,6 +778,7 @@ it("refreshes a real tool row when a hidden return-code exchange is unconfirmed"
   let saved = false;
   const answer = vi.fn<Answer>((path, init) => {
     if (path === api) return json({ agents: [groupedAgent] });
+    if (path.endsWith("/state")) return groupedState();
     if (path.endsWith("/status"))
       return json({
         connected: saved && path.endsWith("/files/status"),
@@ -837,6 +846,7 @@ it("ends a rejected grouped sign-in and leaves individual Connect actions availa
     <ConnectionsWorkspace
       {...workspaceProps((path, init) => {
         if (path === api) return json({ agents: [groupedAgent] });
+        if (path.endsWith("/state")) return groupedState();
         if (path.endsWith("/status"))
           return json({
             connected: false,
@@ -875,11 +885,7 @@ it("completes the original grouped consent after resizing the default Agents pan
   let groupRequest: string | undefined;
   const props = workspaceProps((path, init) => {
     if (path === api) return json({ agents: [groupedAgent] });
-    if (path.endsWith("/state"))
-      return json({
-        connected: { notes: granted, files: false },
-        egress_services: null,
-      });
+    if (path.endsWith("/state")) return groupedState(granted);
     if (path.endsWith("/status")) {
       const provider = path.includes("/notes/") ? "notes" : "files";
       return json({

@@ -1159,6 +1159,7 @@ def test_state_says_whether_each_service_is_connected_for_the_viewer(portal: dic
     with patch.object(oauth, "refresh_oauth_credentials", refresh):
         assert _agent_state(portal, "alice", "personal") == {
             "connected": {"google_drive": False},
+            "consent_groups": {},
             "egress_services": None,
         }
     _connect_account(portal, "alice", "personal")
@@ -1595,7 +1596,9 @@ def test_group_connect_bootstraps_a_paired_google_client_before_any_live_status(
     fetch_client = AsyncMock(return_value=metadata)
     monkeypatch.setattr("mindroom.oauth.google._fetch_paired_desktop_client", fetch_client)
 
-    assert _agent_state(portal, "alice", "personal")["connected"] == {drive.id: False, sheets.id: False}
+    state = _agent_state(portal, "alice", "personal")
+    assert state["connected"] == {drive.id: False, sheets.id: False}
+    assert state["consent_groups"] == {"google": [drive.id, sheets.id]}
     assert drive.client_config(paths) is None
     fetch_client.assert_not_awaited()
 
@@ -1890,6 +1893,36 @@ def test_group_connect_skips_a_member_that_signs_in_elsewhere(
     assert "Connect each service individually" in response.json()["detail"]
 
 
+def test_group_state_offers_the_compatible_pair_after_a_singleton_client(
+    google_group_portal: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The offline offer and authoritative start agree, regardless of a leading singleton."""
+    portal = google_group_portal
+    calendar = _google_member("google_calendar", "Test Calendar", "calendar.scope")
+    portal["payload"]["agents"]["personal"]["tools"].insert(0, calendar.id)
+    _use_providers(portal, monkeypatch, calendar, _drive(), _sheets())
+    manager = get_runtime_credentials_manager(portal["paths"])
+    manager.save_credentials(
+        "google_calendar_oauth_client",
+        {"client_id": "other-client", "client_secret": "other-secret"},
+    )
+
+    offered = _agent_state(portal, "alice", "personal")["consent_groups"]["google"]
+    assert offered == ["google_drive", "google_sheets"]
+    assert _requested_scopes(_group_connect(portal, "alice", expected_providers=offered)) == {
+        "drive.scope",
+        "sheets.scope",
+    }
+    assert _requested_scopes(_group_connect(portal, "alice")) == {"calendar.scope"}
+
+    manager.save_credentials(
+        "google_sheets_oauth_client",
+        {"client_id": "other-client", "client_secret": "other-secret"},
+    )
+    assert _group_connect(portal, "alice", expected_providers=offered).status_code == 409
+
+
 def test_group_connect_masks_endpoint_errors_from_a_provider_with_a_stored_client(
     google_group_portal: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -2024,3 +2057,5 @@ def test_relay_connect_all_requests_only_allowlisted_providers_using_the_relay(
         set(sheets.scopes) if custom_docs_client else set(sheets.scopes + docs.scopes)
     )
     assert _auth_query(response)["redirect_uri"] == [f"{relay}/callback"]
+    groups = _agent_state(portal, "alice", "personal")["consent_groups"]
+    assert groups == ({} if custom_docs_client else {"google": [sheets.id, docs.id]})
