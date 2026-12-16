@@ -24,6 +24,7 @@ from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     ATTACHMENT_IDS_KEY,
     FORK_CONTENT_KEY,
+    HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
@@ -35,13 +36,14 @@ from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOp
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import HOOK_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.event_types import VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
@@ -1574,6 +1576,40 @@ async def test_matrix_message_read_returns_thread_messages() -> None:
 
 
 @pytest.mark.asyncio
+async def test_matrix_message_read_thread_distinguishes_replies_from_continuations() -> None:
+    """The Matrix compatibility fallback is not an explicit reply to another post."""
+    ctx = _make_context(thread_id="$root")
+    serve_conversation_reader(
+        ctx.conversation_reader,
+        [
+            make_visible_message(event_id="$root", timestamp=1, body="Root"),
+            make_visible_message(
+                event_id="$continuation",
+                timestamp=2,
+                body="New thought",
+                thread_id="$root",
+                content={"m.relates_to": build_thread_relation("$root", latest_thread_event_id="$root")},
+            ),
+            make_visible_message(
+                event_id="$reply",
+                timestamp=3,
+                body="Reply to the new thought",
+                thread_id="$root",
+                content={"m.relates_to": build_thread_relation("$root", reply_to_event_id="$continuation")},
+            ),
+        ],
+    )
+
+    with tool_runtime_context(ctx):
+        payload = json.loads(await MatrixMessageTools().matrix_message(action="read"))
+
+    root, continuation, reply = payload["messages"]
+    assert "reply_to_event_id" not in root
+    assert "reply_to_event_id" not in continuation
+    assert reply["reply_to_event_id"] == "$continuation"
+
+
+@pytest.mark.asyncio
 async def test_matrix_message_read_of_a_fork_starts_with_its_parent_up_to_the_fork_point() -> None:
     """Reading a fork returns the parent's messages up to the fork point, then the fork's own."""
     tool = MatrixMessageTools()
@@ -1963,14 +1999,27 @@ async def test_matrix_message_read_room_folds_a_text_edit_onto_the_picture_it_co
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() -> None:
-    """Room reads should derive the trust set once and resolve every message under it."""
+async def test_matrix_message_read_room_preserves_only_trusted_relay_and_hook_attribution() -> None:
+    """Room reads distinguish hook output from relayed user text and ignore forged attribution."""
     tool = MatrixMessageTools()
     ctx = _make_context(thread_id=None)
     user_text = "🔧 `shell` [1]\n\nExample marker syntax."
+    hook = {SOURCE_KIND_KEY: HOOK_SOURCE_KIND, HOOK_SOURCE_KEY: "build:progress"}
     response = nio.RoomMessagesResponse.from_dict(
         {
             "chunk": [
+                {
+                    "type": "m.room.message",
+                    "event_id": "$hook",
+                    "sender": "@mindroom_general:localhost",
+                    "origin_server_ts": 3,
+                    "content": {
+                        "msgtype": "m.text",
+                        "body": "Build complete",
+                        ORIGINAL_SENDER_KEY: "@sender:localhost",
+                        **hook,
+                    },
+                },
                 {
                     "type": "m.room.message",
                     "event_id": "$agent",
@@ -1981,6 +2030,7 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
                         "body": "Answer\n\n⏳ Preparing isolated worker...",
                         STREAM_VISIBLE_BODY_KEY: "Answer",
                         ORIGINAL_SENDER_KEY: "@sender:localhost",
+                        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
                     },
                 },
                 {
@@ -1988,7 +2038,12 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
                     "event_id": "$text",
                     "sender": "@alice:localhost",
                     "origin_server_ts": 1,
-                    "content": {"msgtype": "m.text", "body": user_text, ORIGINAL_SENDER_KEY: "@forged:localhost"},
+                    "content": {
+                        "msgtype": "m.text",
+                        "body": user_text,
+                        ORIGINAL_SENDER_KEY: "@forged:localhost",
+                        **hook,
+                    },
                 },
             ],
             "start": "s",
@@ -2013,12 +2068,17 @@ async def test_matrix_message_read_room_precomputes_trusted_sender_ids_once() ->
     assert [(message["event_id"], message["body"]) for message in payload["messages"]] == [
         ("$text", user_text),
         ("$agent", "Answer"),
+        ("$hook", "Build complete"),
     ]
-    user, relay = payload["messages"]
+    user, relay, hook_row = payload["messages"]
     assert "original_sender" not in user
+    assert "hook_source" not in user
     assert relay["sender"] == ctx.client.user_id
     assert relay["original_sender"] == "@sender:localhost"
+    assert "hook_source" not in relay
     assert "can_edit" not in relay
+    assert hook_row["original_sender"] == "@sender:localhost"
+    assert hook_row["hook_source"] == "build:progress"
     mock_trusted_sender_ids.assert_called_once_with(ctx.config, ctx.runtime_paths)
 
 

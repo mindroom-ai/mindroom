@@ -19,7 +19,7 @@ from mindroom.custom_tools.attachments import (
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
 from mindroom.custom_tools.room_read_history import read_room_history_window
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, hook_source_from_content
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
@@ -30,6 +30,7 @@ from mindroom.matrix.client_visible_messages import (
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -72,21 +73,24 @@ def _message_payload(
 ) -> dict[str, object]:
     """Project a visible message for the agent, with editability only for local thread rows."""
     payload = message.to_dict()
+    reply_to_event_id = message.reply_to_event_id
+    if reply_to_event_id is not None and not EventInfo.from_event(payload).is_thread_fallback:
+        payload["reply_to_event_id"] = reply_to_event_id
     attachment_ids = parse_attachment_ids_from_event_source(payload)
     del payload["content"]
     content = message.content
     payload["body"] = body_without_tool_markers(message.body, content)
     if has_tool_trace(content):
         payload["has_tool_trace"] = True
-    if (reply_to_event_id := message.reply_to_event_id) is not None:
-        payload["reply_to_event_id"] = reply_to_event_id
     if attachment_ids:
         payload["attachment_ids"] = attachment_ids
     if is_matrix_media_msgtype(content.get("msgtype")) and isinstance(filename := content.get("filename"), str):
         payload["filename"] = filename
-    original_sender = content.get(ORIGINAL_SENDER_KEY)
-    if message.sender in trusted_sender_ids and isinstance(original_sender, str) and original_sender:
-        payload["original_sender"] = original_sender
+    if message.sender in trusted_sender_ids:
+        if isinstance(original_sender := content.get(ORIGINAL_SENDER_KEY), str) and original_sender:
+            payload["original_sender"] = original_sender
+        if (hook_source := hook_source_from_content(content)) is not None:
+            payload["hook_source"] = hook_source
     if room_id is not None:
         if message.room_id not in (None, room_id):
             payload["room_id"] = message.room_id
