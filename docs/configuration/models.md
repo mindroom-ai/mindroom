@@ -475,8 +475,10 @@ extra_kwargs:
 
 Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
 Both routes must use their official endpoints without overriding the model or configuring fallback chains.
-OpenRouter aliases can still set [provider preferences](#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
+OpenRouter aliases can still set [provider preferences](https://docs.mindroom.chat/configuration/models/#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
 Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
+Loading a legacy mapping does not rewrite the file, but a structured save can convert it to a list that older versions cannot read.
+Keep a backup and restore the previous mapping or a compatible copy of the configuration before downgrading to a version that does not support lists.
 MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
 MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
 MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
