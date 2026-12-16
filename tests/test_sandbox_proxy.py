@@ -120,6 +120,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
     serialize_tool_execution_identity,
     subagent_worker_key,
+    thread_worker_key,
 )
 from mindroom.tools import apify
 from mindroom.workers import runtime as workers_runtime_module
@@ -5226,6 +5227,105 @@ def test_unplaced_session_routes_to_its_normal_worker(monkeypatch: pytest.Monkey
 
     assert manager.specs == [WorkerSpec(target.worker_key)]
     assert route.worker_key == target.worker_key
+
+
+def _thread_identity(thread_id: str | None = "$thread-a") -> ToolExecutionIdentity:
+    return ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="code",
+        requester_id="@alice:example.org",
+        room_id="!room:example.org",
+        thread_id=thread_id,
+        resolved_thread_id=thread_id,
+        session_id="!room:example.org:$thread-a",
+    )
+
+
+def _thread_route(
+    monkeypatch: pytest.MonkeyPatch,
+    identity: ToolExecutionIdentity,
+    *,
+    thread_workers: bool = True,
+    backend: WorkerBackendKind = WorkerBackendKind.KUBERNETES,
+) -> tuple[ResolvedWorkerTarget, _SpecRecordingWorkerManager, WorkerRoute]:
+    runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url=None, execution_mode=None)
+    monkeypatch.setattr(sandbox_proxy_module, "worker_backend_kind", lambda _paths: backend)
+    config = Config(agents={"code": AgentConfig(display_name="Code", thread_workers=thread_workers)}, models={})
+    target = _worker_target(runtime_paths, "user", "code", identity)
+    manager = _SpecRecordingWorkerManager()
+    route, _handle = sandbox_proxy_module.worker_route(
+        runtime_paths=runtime_paths,
+        runtime_config=config,
+        tool_name="shell",
+        function_name="run_shell_command",
+        worker_target=target,
+        worker_manager=cast("WorkerBackend", manager),
+        base_dir=None,
+    )
+    return target, manager, route
+
+
+@pytest.mark.parametrize("backend", [WorkerBackendKind.KUBERNETES, WorkerBackendKind.DOCKER])
+def test_a_thread_worker_agent_runs_each_thread_in_a_worker_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: WorkerBackendKind,
+) -> None:
+    """Each thread gets its own worker, which serves the normal worker's workspaces and credentials."""
+    target, manager, route = _thread_route(monkeypatch, _thread_identity("$thread-a"), backend=backend)
+    _other, other_manager, _ = _thread_route(monkeypatch, _thread_identity("$thread-b"), backend=backend)
+    assert target.worker_key is not None
+
+    pinned = thread_worker_key(target.worker_key, "!room:example.org", "$thread-a")
+    assert manager.specs == [WorkerSpec(pinned, state_scope_worker_key=target.worker_key)]
+    assert (route.worker_key, route.worker_scope) == (pinned, "user")
+    assert other_manager.specs[0].worker_key not in {pinned, target.worker_key}
+    assert other_manager.specs[0].state_scope_worker_key == target.worker_key
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "thread_workers", "backend"),
+    [
+        (None, True, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", False, WorkerBackendKind.KUBERNETES),
+        ("$thread-a", True, WorkerBackendKind.STATIC_RUNNER),
+    ],
+    ids=["no-thread", "setting-off", "static-runner"],
+)
+def test_a_call_without_a_thread_worker_uses_its_normal_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+    thread_workers: bool,
+    backend: WorkerBackendKind,
+) -> None:
+    """A room-level call, an agent without the setting, and a backend without dedicated workers keep one worker."""
+    if backend is WorkerBackendKind.STATIC_RUNNER:
+        runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url=None, execution_mode=None)
+        target = _worker_target(runtime_paths, "user", "code", _thread_identity(thread_id))
+        config = Config(agents={"code": AgentConfig(display_name="Code", thread_workers=True)}, models={})
+        assert sandbox_proxy_module._thread_worker_location(runtime_paths, config, target) is None
+        return
+    target, manager, route = _thread_route(
+        monkeypatch,
+        _thread_identity(thread_id),
+        thread_workers=thread_workers,
+        backend=backend,
+    )
+
+    assert manager.specs == [WorkerSpec(target.worker_key)]
+    assert route.worker_key == target.worker_key
+
+
+def test_a_dedicated_subagent_placement_wins_over_its_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subagent given a worker of its own runs there, not in its thread's worker."""
+    identity = _thread_identity("$thread-a")
+    session_id = identity.session_id
+    assert session_id is not None
+
+    with dedicated_worker_placement(session_id, DedicatedWorkerPlacement(_PLACED_SUBAGENT_ID)):
+        target, manager, _route = _thread_route(monkeypatch, identity)
+
+    assert target.worker_key is not None
+    assert manager.specs[0].worker_key == subagent_worker_key(target.worker_key, _PLACED_SUBAGENT_ID)
 
 
 def test_proxy_surfaces_runner_http_detail(monkeypatch: pytest.MonkeyPatch) -> None:

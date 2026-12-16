@@ -13164,6 +13164,7 @@ expose = [
     "shared_storage_root",
     "serialize_tool_execution_identity",
     "subagent_worker_key",
+    "thread_worker_key",
     "supports_tool_name_for_worker_scope",
     "unsupported_shared_only_integration_message",
     "unsupported_shared_only_integration_names",

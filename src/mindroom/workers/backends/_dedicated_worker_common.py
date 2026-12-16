@@ -102,8 +102,11 @@ def resolve_state_scope_worker_key(worker_key: str, state_scope_worker_key: str 
 
 
 def subagent_worker_expired(handle: WorkerHandle, idle_timeout_seconds: float, *, now: float) -> bool:
-    """Return whether ``handle`` is a subagent's own worker, running or stopped, unused for the idle timeout."""
-    return pinned_worker_kind(handle.worker_key) == "subagent" and now - handle.last_used_at >= idle_timeout_seconds
+    """Return whether ``handle`` is a subagent's or a thread's own worker, running or stopped, unused for the idle timeout."""
+    return (
+        pinned_worker_kind(handle.worker_key) in {"subagent", "thread"}
+        and now - handle.last_used_at >= idle_timeout_seconds
+    )
 
 
 def retire_pinned_worker(retire_locked: Callable[[str], None], worker_key: str) -> bool:

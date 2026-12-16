@@ -65,6 +65,7 @@ __all__ = [
     "shared_storage_root",
     "subagent_worker_key",
     "supports_tool_name_for_worker_scope",
+    "thread_worker_key",
     "unsupported_shared_only_integration_message",
     "unsupported_shared_only_integration_names",
     "visible_workspace_roots",
@@ -94,8 +95,8 @@ WORKER_SHARED_CREDENTIALS_DIRNAME = ".shared_credentials"
 # Spotify connection. MCP registry tools are supported on every scope: OAuth-backed servers follow the configured
 # worker scope, and non-OAuth servers always execute through the shared server session without requester credentials.
 _SHARED_ONLY_INTEGRATION_NAMES = frozenset({"spotify", "spotify_oauth", "homeassistant"})
-# What a worker of its own is pinned to: one subagent, or one name a reply's calls address.
-_PinnedWorkerKind = Literal["subagent", "named"]
+# What a worker of its own is pinned to: one subagent, one name a reply's calls address, or one conversation thread.
+_PinnedWorkerKind = Literal["subagent", "named", "thread"]
 _PIN_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 _PIN_PATTERN = re.compile(rf"(?P<kind>{'|'.join(get_args(_PinnedWorkerKind))})=[0-9a-f]{{32}}")
 
@@ -686,6 +687,15 @@ def named_worker_key(state_scope_worker_key: str, pin_id: str) -> str:
     ``pin_id`` is the owning reply's digest of the name, so the name itself never reaches a key.
     """
     return _pinned_worker_key("named", state_scope_worker_key, pin_id)
+
+
+def thread_worker_key(state_scope_worker_key: str, room_id: str, thread_id: str) -> str:
+    """Return the key of one conversation thread's worker, which serves its normal worker's workspaces and credentials.
+
+    The pin is a digest of the room and thread, so neither ID reaches a key.
+    """
+    pin_id = hashlib.sha256(f"{room_id}\0{thread_id}".encode()).hexdigest()[:32]
+    return _pinned_worker_key("thread", state_scope_worker_key, pin_id)
 
 
 def pinned_worker_kind(worker_key: str) -> _PinnedWorkerKind | None:

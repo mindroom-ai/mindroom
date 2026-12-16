@@ -536,6 +536,13 @@ class AgentConfig(BaseModel):
             "Let authorized users SSH from the operator's tailnet to the dedicated worker this agent's shell uses"
         ),
     )
+    thread_workers: bool = Field(
+        default=False,
+        description=(
+            "Run this agent's worker tools in a worker of its own per conversation thread on the docker or kubernetes "
+            "worker backend; the thread's subagents share it, and every thread's worker sees the same workspaces"
+        ),
+    )
     named_workers: int = Field(
         default=0,
         ge=0,

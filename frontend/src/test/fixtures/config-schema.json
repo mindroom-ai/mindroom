@@ -790,6 +790,12 @@
           "title": "Tailnet Ssh",
           "type": "boolean"
         },
+        "thread_workers": {
+          "default": false,
+          "description": "Run this agent's worker tools in a worker of its own per conversation thread on the docker or kubernetes worker backend; the thread's subagents share it, and every thread's worker sees the same workspaces",
+          "title": "Thread Workers",
+          "type": "boolean"
+        },
         "named_workers": {
           "default": 0,
           "description": "How many named workers this agent's shell calls may have at once for one requester on the kubernetes worker backend, for an agent whose workers are per requester and agent; 0 turns them off",

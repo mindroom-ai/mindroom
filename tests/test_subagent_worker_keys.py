@@ -18,6 +18,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
     resolve_worker_target,
     subagent_worker_key,
+    thread_worker_key,
     visible_workspace_roots,
     worker_key_agent_name,
 )
@@ -80,6 +81,20 @@ def test_a_subagent_and_a_named_worker_with_one_id_have_keys_of_their_own() -> N
     normal_key = _key("user_agent")
 
     assert subagent_worker_key(normal_key, _SUBAGENT_ID) != named_worker_key(normal_key, _SUBAGENT_ID)
+
+
+@pytest.mark.parametrize("normal_key", _normal_keys())
+def test_a_thread_key_is_pinned_below_its_normal_key_without_naming_the_thread(normal_key: str) -> None:
+    """One thread always gets the same worker, another thread another, and no Matrix ID reaches the key."""
+    pinned = thread_worker_key(normal_key, "!room:example.org", "$thread-a")
+
+    assert pinned_worker_kind(pinned) == "thread"
+    assert pinned_worker_state_scope_key(pinned) == normal_key
+    assert pinned == thread_worker_key(normal_key, "!room:example.org", "$thread-a")
+    assert pinned != thread_worker_key(normal_key, "!room:example.org", "$thread-b")
+    assert pinned != thread_worker_key(normal_key, "!other:example.org", "$thread-a")
+    assert "thread-a" not in pinned
+    assert "room" not in pinned.removeprefix(normal_key.rsplit(":", maxsplit=1)[0])
 
 
 @_PINS

@@ -321,6 +321,14 @@ Use `user_agent` when you need per-agent filesystem isolation.
 Treat `user` as a shared workstation: it mounts every `worker_scope: user` agent's workspace and shared directories, including files other requesters leave there, but never agents on other scopes.
 A `user`-scope tool call whose `base_dir` points at an agent on another scope fails with HTTP 400 (`base_dir must stay inside a visible workspace or the worker root`).
 
+### Thread workers
+
+Set `thread_workers: true` on an agent to give each conversation thread a worker of its own on the Docker or Kubernetes worker backend, so threads that build and test at the same time do not share one worker's CPU, memory, or failures.
+A thread's worker starts with the thread's first worker-tool call, serves every later turn of that thread and the subagents it runs, and is stopped and then removed once it has been idle for the worker idle timeout, like a subagent's own worker.
+It mounts the same workspaces and credentials as the agent's normal worker under its `worker_scope` or `private.per`, so every thread still sees every other thread's files.
+A subagent given a worker of its own with `dedicated_worker` runs there instead, a call outside a thread runs in the agent's normal worker, and the setting has no effect on the static runner.
+As with named and subagent workers, [approved egress](approved-egress.md#requesting-access) grants do not yet reach a thread's own worker.
+
 ### Filesystem isolation and agent data
 
 A non-private agent's workspace, including its context files and file-backed memory, lives in `agents/<name>/workspace/` whatever its `worker_scope`.
