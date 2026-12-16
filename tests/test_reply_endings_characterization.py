@@ -2900,25 +2900,42 @@ async def test_silent_approved_tool_streams_on_a_new_reference_without_editing_t
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("restart", [False, True], ids=["resume", "restart"])
 async def test_a_silent_job_follow_up_public_approval_pause_has_no_schedule_attribution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
 ) -> None:
-    """Running references keep their wire identity without attributing the approval to a schedule."""
+    """A quiet follow-up stays unattributed and honors disabled streaming even after a restart."""
+    running = asyncio.Event()
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
+        before_response=not restart,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "approve", text="sample")), answer("A finding.")]},
+        scripts={
+            "default": [
+                calls(tool_call("echo", "approve", text="sample"), content="Let me check."),
+                *([[_blocks(running)]] if restart else []),
+                answer("A finding."),
+            ],
+        },
     )
-    await _respond_auto_approved(turn, _silent_job_follow_up(_plain_request(_target())))
+    request = _silent_job_follow_up(_plain_request(_target()))
+    if restart:
+        turn.bot.config.defaults.enable_streaming = False
+        await _release_interrupted_approval(turn, request, running)
+        assert await turn.runner.generate_response(request) == Owned()
+    else:
+        await _respond_auto_approved(turn, request)
 
     [pause, final] = turn.homeserver.writes
     assert pause[STREAM_STATUS_KEY] == "pending"
     assert "A finding." in _body(final)
     assert all(SILENT_SCHEDULE_RUN_CONTENT_KEY not in visible_content_from_content(write) for write in (pause, final))
-    assert len(turn.homeserver.live_writes) == 2  # Start and resume each have a quiet reference.
+    assert len(turn.homeserver.live_writes) == (3 if restart else 2)  # One placeholder per span, no progress edits.
     assert all(
         write[SILENT_SCHEDULE_RUN_CONTENT_KEY]["trigger_event_id"] == _SOURCE
         for write in turn.homeserver.live_writes.values()

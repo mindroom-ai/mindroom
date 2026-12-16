@@ -901,7 +901,8 @@ class _TeamTurn:
                 if silent_answer is not None
                 else attempt.chunk(finished=True)
             )
-            if (chunk.content or silent_answer is not None) and chunk.content != shown:
+            # No-report settlement owns the final body even when the latest preview was also empty.
+            if chunk.terminal_only or (chunk.content and chunk.content != shown):
                 shown = chunk.content
                 yield chunk
         yield AttemptResolved(

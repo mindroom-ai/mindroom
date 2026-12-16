@@ -2378,7 +2378,7 @@ class ResponseRunner:
             )
         ):
             use_streaming = False
-        elif request.silent_schedule is None and _has_stopped_work():
+        elif request.silent_schedule is None and not request.response_envelope.origin.silent and _has_stopped_work():
             use_streaming = True
         else:
             streaming_decision = await self._run_cancellable_preparation(

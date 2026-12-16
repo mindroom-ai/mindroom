@@ -1688,16 +1688,24 @@ async def test_rejected_team_regeneration_edits_its_existing_reply_with_the_reas
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "collected"])
+@pytest.mark.parametrize(
+    ("streaming", "split_marker"),
+    [
+        pytest.param(True, False, id="streamed"),
+        pytest.param(False, False, id="collected"),
+        pytest.param(True, True, id="split-member-markers-empty-leader"),
+    ],
+)
 async def test_silent_team_audit_keeps_a_completed_delegation_without_visible_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     streaming: bool,
+    split_marker: bool,
 ) -> None:
-    """When every answer is a single no-report delta, only the audit shows the hidden delegation."""
-    no_report = answer("NO_REPLY", chunk=len("NO_REPLY"))
-    scripts = _team_scripts(consensus=no_report)
+    """Only the audit shows the hidden delegation, even when progress briefly had a marker fragment."""
+    no_report = answer("NO_REPLY", chunk=2 if split_marker else len("NO_REPLY"))
+    scripts = _team_scripts(consensus=answer("") if split_marker else no_report)
     scripts.update({"writer-model": [no_report], "checker-model": [no_report]})
     turn = await _turn(
         tmp_path,
