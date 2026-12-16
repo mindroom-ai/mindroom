@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -115,6 +116,18 @@ async def owned_schedule_source(bot: AgentBot, store_path: Path) -> AsyncIterato
     finally:
         await session.close()
         await client.close()
+
+
+@asynccontextmanager
+async def running_schedule_sync(bot: AgentBot) -> AsyncIterator[None]:
+    """Drive real admission until the test's wire and runner assertions are complete."""
+    sync = asyncio.create_task(bot.sync_forever())
+    try:
+        yield
+    finally:
+        sync.cancel()
+        await asyncio.gather(sync, return_exceptions=True)
+        await bot.orchestrator.scheduled_tasks.stop()
 
 
 def joined_member(*, direct: bool = False) -> dict[str, object]:

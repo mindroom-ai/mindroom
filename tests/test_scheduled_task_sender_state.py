@@ -26,6 +26,7 @@ from tests.scheduled_task_room_fixtures import (
     joined_member,
     native_reminder,
     owned_schedule_source,
+    running_schedule_sync,
 )
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import (
@@ -46,10 +47,11 @@ def _serve_retained_rejoin(
     release: asyncio.Event,
     *,
     capture_first: bool,
+    idle: list[str],
 ) -> None:
     """Serve an off-list rejoin or discover it while setup is still pending."""
     client = session.client
-    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([kept, excluded]))
+    client.joined_rooms = AsyncMock(return_value=nio.JoinedRoomsResponse([kept, excluded, *idle]))
     client.list_direct_rooms = AsyncMock(return_value=nio.DirectRoomsErrorResponse("No m.direct", "M_NOT_FOUND"))
     serve_room_schedule_state(
         client,
@@ -81,9 +83,23 @@ def _serve_retained_rejoin(
     session._transport.request = request
 
 
-async def _leave_before_restart(bot: AgentBot, store: Path, room_id: str, case: str) -> RoomMembershipPosition:
+async def _leave_before_restart(
+    bot: AgentBot,
+    store: Path,
+    room_id: str,
+    case: str,
+    idle: list[str],
+) -> RoomMembershipPosition:
     principal = bot.journal_principal()
     async with owned_schedule_source(bot, store) as previous:
+        if idle:
+            known = {
+                room: json.loads(_retained_room_frame(previous.client.user_id, room, f"$join-{idx}", "seed"))["rooms"][
+                    room
+                ]
+                for idx, room in enumerate(idle[: len(idle) // 2])
+            }
+            await _seed_sliding_frame(bot, previous, json.dumps({"pos": "seed", "rooms": known}).encode())
         if case == "capture-first":
             await _seed_sliding_frame(
                 bot,
@@ -110,6 +126,23 @@ async def _leave_before_restart(bot: AgentBot, store: Path, room_id: str, case: 
     return left
 
 
+def _serve_idle_inventory(session: DurableSync, rooms: list[str]) -> None:
+    if not rooms:
+        return
+    client = session.client
+    for room_id in rooms:
+        client.rooms.setdefault(room_id, nio.MatrixRoom(room_id, client.user_id))
+        session._metadata.setdefault(room_id, {"membership": "join", "baseline": True})
+    read_kept = client.room_get_state
+
+    async def read_state(room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        if room_id in rooms:
+            return nio.RoomGetStateResponse.from_dict([joined_member(direct=True)], room_id=room_id)
+        return await read_kept(room_id)
+
+    client.room_get_state = AsyncMock(side_effect=read_state)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["acked-leave", "replayed-leave", "capture-first"])
 async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(  # noqa: PLR0915 - one rejoin fixture
@@ -124,7 +157,8 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
     bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
     principal = bot.journal_principal()
     kept, other = "!uncached-dm:localhost", "!other:localhost"
-    left = await _leave_before_restart(bot, tmp_path / "retained-source", kept, case)
+    idle = [f"!idle-{index}:localhost" for index in range(60)] if case == "acked-leave" else []
+    left = await _leave_before_restart(bot, tmp_path / "retained-source", kept, case, idle)
     captured, admit, release = (asyncio.Event() for _ in range(3))
     requests: asyncio.Queue[set[str]] = asyncio.Queue()
     frames: asyncio.Queue[None] = asyncio.Queue()
@@ -137,14 +171,15 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
     capture_first = case == "capture-first"
     async with owned_schedule_source(bot, tmp_path / "retained-source") as session, asyncio.timeout(6):
         client = session.client
-        assert not client.rooms
+        assert set(client.rooms) <= set(idle)
         assert await principal.ingestion_membership_position(kept) == left
         excluded = "!unconfirmed:localhost"
         bot._room_lifecycle.deps = replace(
             bot._room_lifecycle.deps,
             get_cleanup_exclusions=AsyncMock(return_value={excluded}),
         )
-        _serve_retained_rejoin(session, kept, excluded, requests, release, capture_first=capture_first)
+        _serve_retained_rejoin(session, kept, excluded, requests, release, capture_first=capture_first, idle=idle)
+        _serve_idle_inventory(session, idle)
         next_batch = session.next_batch
 
         async def hold_join_admission() -> SyncBatch | None:
@@ -156,7 +191,12 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
 
         async def setup() -> None:
             await bot.ensure_rooms()
+            assert set(idle) <= bot._kept_rooms
+            source = session._sliding
+            assert source is not None
+            assert set(idle).isdisjoint(source.config.room_subscriptions)
             assert await wait_for_background_tasks(timeout=1, owner=bot._runtime_view)
+            assert set(idle).isdisjoint(source.config.room_subscriptions)
             assert not runtime._runners  # The stale leave cannot authorize the initial scan.
             assert not bot.first_sync_complete
 
@@ -176,8 +216,7 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
                 assert not replay.receipt_new
                 assert not bot.first_sync_complete
 
-        sync = asyncio.create_task(bot.sync_forever())
-        try:
+        async with running_schedule_sync(bot):
             if capture_first:
                 await captured.wait()
                 assert await session.wait_for_room_ready(kept)
@@ -199,10 +238,6 @@ async def test_retained_rejoin_outside_sliding_discovery_recovers_after_restart(
                 left.membership_epoch,
             )
             assert runtime._runners[NATIVE_SLOT_ID][0].room_id == kept
-        finally:
-            sync.cancel()
-            await asyncio.gather(sync, return_exceptions=True)
-            await runtime.stop()
 
 
 def _retained_room_frame(
@@ -234,6 +269,7 @@ async def _seed_sliding_frame(
     frame: bytes,
     *,
     pending: bytes | None = None,
+    admit_to_bot: bool = False,
 ) -> None:
     """Settle one wire frame; optionally leave the next observation captured but unadmitted."""
     responses = iter((frame, pending))
@@ -255,7 +291,12 @@ async def _seed_sliding_frame(
                 await session.wait_for_work()
                 batch = await session.next_batch()
                 assert batch is not None
-                await _consume_one_ingestion_batch(session, bot.journal_principal(), account_id=session.client.user_id)
+                await _consume_one_ingestion_batch(
+                    session,
+                    bot.journal_principal(),
+                    account_id=session.client.user_id,
+                    after_admission=bot._after_ingestion_admission if admit_to_bot else None,
+                )
                 if batch.completes_sync:
                     break
             if pending is not None:
@@ -265,6 +306,40 @@ async def _seed_sliding_frame(
     finally:
         source.cancel()
         await asyncio.gather(source, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_explicit_sliding_demand_survives_other_requests(native_bot: AgentBot, tmp_path: Path) -> None:
+    """Only current own-join evidence releases an explicit request, not another caller's refresh."""
+    bot = native_bot
+    bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    first, second, configured = "!first:localhost", "!second:localhost", "!configured:localhost"
+    async with owned_schedule_source(bot, tmp_path / "explicit") as session:
+        source = session._sliding
+        assert source is not None
+        with (
+            patch.object(session, "update_sliding_subscriptions", side_effect=nio.LocalProtocolError("uncertain")),
+            pytest.raises(nio.LocalProtocolError, match="uncertain"),
+        ):
+            await bot.ensure_sliding_room_subscription(first)
+        await asyncio.gather(*(bot.ensure_sliding_room_subscription(room) for room in (second, first)))
+        assert set(source.config.room_subscriptions) == {first, second}
+        generation = source.generation
+        for room in (first, second, first):
+            await bot.ensure_sliding_room_subscription(room)
+        assert source.generation == generation
+        bot.rooms = [configured]
+        await bot._refresh_sliding_subscriptions(session)
+        assert set(source.config.room_subscriptions) == {first, second, configured}
+        await _seed_sliding_frame(
+            bot,
+            session,
+            _retained_room_frame(session.client.user_id, first, "$join", "joined"),
+            admit_to_bot=True,
+        )
+        assert set(source.config.room_subscriptions) == {first, second, configured}
+        await bot._refresh_sliding_subscriptions(session)
+        assert set(source.config.room_subscriptions) == {second, configured}
 
 
 async def _seed_retained_checkpoint(bot: AgentBot, store: Path, room_id: str, *, recover: bool) -> None:
@@ -449,8 +524,7 @@ async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: 
             assert NATIVE_SLOT_ID in runtime._runners
         if discovery:
             release.set()
-        sync = asyncio.create_task(bot.sync_forever())
-        try:
+        async with running_schedule_sync(bot):
             if survives:
                 await replayed.wait()
             if discovery:
@@ -470,10 +544,6 @@ async def test_cached_retained_room_waits_for_a_current_sliding_frame(  # noqa: 
             arm.assert_awaited_once()
             send.assert_awaited_once()
             assert session.client.room_put_state.await_args.kwargs["content"]["status"] == "completed"
-        finally:
-            sync.cancel()
-            await asyncio.gather(sync, return_exceptions=True)
-            await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -501,7 +571,7 @@ async def test_due_native_reminder_waits_for_sender_state_before_arming_or_sendi
     if scenario in {"plaintext", "expires", "edit"}:
         client.rooms[room_id] = room
     if scenario == "edit":
-        bot._observed_sliding_rooms.add(room_id)  # This synthetic probe edits after the room was observed.
+        bot._sliding_room_demand[room_id] = "observed"  # This synthetic probe edits after the room was observed.
     runtime = bot.orchestrator.scheduled_tasks
 
     async def deliver(*_args: object, **_kwargs: object) -> ScheduledWorkflowOutcome:
@@ -526,7 +596,7 @@ async def test_due_native_reminder_waits_for_sender_state_before_arming_or_sendi
                     now += timedelta(seconds=86_401)
                 else:
                     client.rooms[room_id] = room
-                    bot._observed_sliding_rooms.add(room_id)
+                    bot._sliding_room_demand[room_id] = "observed"
                     ready.set()
             await runner
 

@@ -51,7 +51,7 @@ async def test_subscriptions_add_each_joined_room_whose_state_nio_still_awaits(m
 
     session.wait_for_room_ready.side_effect = wait_for_room_ready
 
-    await subscribe_sliding_rooms(session, config, ["!configured:example.org", "#alias:example.org"])
+    await subscribe_sliding_rooms(session, config, lambda: ("!configured:example.org", "#alias:example.org"))
 
     if mode == "classic":
         session.update_sliding_subscriptions.assert_not_awaited()
@@ -225,7 +225,9 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
                     "required_state"
                 ]
                 monkeypatch.setattr(
-                    bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set()))
+                    bot._room_lifecycle,
+                    "join_configured_rooms",
+                    AsyncMock(return_value=(set(), set())),
                 )
                 bot.rooms = []
                 await bot.ensure_rooms()

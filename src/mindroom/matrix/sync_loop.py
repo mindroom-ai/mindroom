@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from nio.durable import DurableSyncConfig, SlidingSyncConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from nio.durable import DurableSync
 
@@ -66,7 +66,11 @@ async def probe_initial_room_state(session: DurableSync, room_id: str) -> bool |
     return ready
 
 
-async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids: Iterable[str]) -> None:
+async def subscribe_sliding_rooms(
+    session: DurableSync,
+    config: Config,
+    current_rooms: Callable[[], Iterable[str] | None],
+) -> None:
     """Subscribe a Sliding source to these rooms and to each joined room whose state nio still waits for.
 
     Sliding Sync reports a room only through its room list or a subscription, so a joined room outside the list,
@@ -78,6 +82,10 @@ async def subscribe_sliding_rooms(session: DurableSync, config: Config, room_ids
     awaited = [
         room_id for room_id in tuple(session.client.rooms) if await probe_initial_room_state(session, room_id) is None
     ]
+    # Compose explicit demand after the awaited probes, not from a stale pre-await snapshot.
+    room_ids = current_rooms()
+    if room_ids is None:
+        return
     await session.update_sliding_subscriptions(
         _sliding_sync_room_subscriptions((*room_ids, *awaited), config.matrix_sync.sliding_timeline_limit),
     )

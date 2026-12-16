@@ -159,12 +159,21 @@ class ScheduledTaskRuntime:
         self._recoveries[task] = bot
         task.add_done_callback(self._recoveries.pop)
 
-    def _current_recovery(self, bot: AgentBot, position: RoomMembershipPosition | None, epoch: int | None) -> bool:
+    async def _current_recovery(
+        self,
+        bot: AgentBot,
+        position: RoomMembershipPosition | None,
+        epoch: int | None,
+        *,
+        request_rejoin: str | None = None,
+    ) -> bool:
         if not bot.running or not bot.accepting_work or bot in self._fenced or self._stopping:
             return False
         # Only a room positively kept by cleanup can be recovered without a journal position.
         if position is None:
             return epoch is None
+        if request_rejoin is not None and epoch is None and position.membership == "leave":
+            await bot.ensure_kept_sliding_room_subscription(request_rejoin)
         return position.membership == "join" and (epoch is None or position.membership_epoch == epoch)
 
     async def restore_room(self, bot: AgentBot, room_id: str) -> int:
@@ -195,7 +204,7 @@ class ScheduledTaskRuntime:
                 principal = bot.journal_principal() if native_only else None
                 if principal is not None:
                     position = await principal.ingestion_membership_position(room_id)
-                    if not self._current_recovery(bot, position, epoch):
+                    if not await self._current_recovery(bot, position, epoch, request_rejoin=room_id):
                         return 0
                     if position is not None:
                         epoch = position.membership_epoch
@@ -207,7 +216,7 @@ class ScheduledTaskRuntime:
                 if not isinstance(response, nio.RoomGetStateResponse):
                     logger.warning("scheduled_task_room_state_unread", room_id=room_id, error=str(response))
                     return 0
-                if principal is not None and not self._current_recovery(
+                if principal is not None and not await self._current_recovery(
                     bot,
                     await principal.ingestion_membership_position(room_id),
                     epoch,
