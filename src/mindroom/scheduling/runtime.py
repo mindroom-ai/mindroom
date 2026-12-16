@@ -220,6 +220,7 @@ class ScheduledTaskRuntime:
             self.config_provider,
             self.runtime_paths,
             still_admitted,
+            observe=bot.orchestrator.reactive_triggers.observe_state_event,
             snapshot=snapshot,
         )
         if work is not None:

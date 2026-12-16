@@ -19,7 +19,8 @@ Matrix has no conditional state PUT. Retire old writers first; a concurrent remo
 
 A new Matrix event necessarily has a new server timestamp. Chat uses this clock, not `set_at`, to decide whether news arrived after resolution and which captures were recently resolved. A trusted republication may therefore carry **`io.mindroom.original_ts`**, the original event's server time in integer milliseconds, at the top level of an otherwise ordinary per-tag event’s `content`. Never derive it from the claimed tag date. Only use a valid nonnegative integer no later than the publishing event, from a trusted sender. Ordinary edits do not carry it forward. This is canonical event provenance: it requires no lookup of the old state key. Ship the Chat interpretation before enabling writes.
 
-During the bridge, treat authenticated imports as observations, not new additions, in both live and restored trigger processing. Advance the normal checkpoint so a later genuine removal and re-add still fire. A user-supplied field cannot suppress automation. Do not precommit a fictitious presence to SQLite before a Matrix PUT: a crash or failed write could hide the next genuine addition.
+During the bridge, treat authenticated imports as observations, not new additions, in both live and restored trigger processing. Advance the normal checkpoint so a later genuine removal and re-add still fire. Recovery observes the verified current destination event because a retained room outside the Sliding Sync window may not echo the write.
+A user-supplied field cannot suppress automation. Do not precommit a fictitious presence to SQLite before a Matrix PUT: a crash or failed write could hide the next genuine addition.
 
 ## Verification and retirement
 

@@ -725,7 +725,7 @@ class ReactiveTriggerService:
         return await asyncio.to_thread(self._store.prune_old_firings)
 
     async def observe_state_event(self, room_id: str, source: Mapping[str, object]) -> None:
-        """Observe one live raw Matrix thread tag state event for enabled thread_tag rules."""
+        """Observe one raw Matrix tag event from sync or verified import recovery."""
         if self._store is None:
             return
         config = self.config_provider()

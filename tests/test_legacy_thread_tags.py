@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +13,12 @@ import pytest
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    ThreadCheckpoint,
+    ThreadTagSourceSpec,
+    TriggerTargetSpec,
+)
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags
 from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.journal_membership_helpers import admit_room_membership
@@ -278,6 +285,98 @@ async def test_conversion_does_not_treat_inconclusive_state_as_coverage(native_b
     assert room.content(_ROOT) == legacy
     destinations = [call.kwargs["state_key"] for call in room.matrix_client.room_put_state.await_args_list]
     assert destinations == ([_RESOLVED] if hazard == "legacy-snooze" else [])
+
+
+@pytest.mark.asyncio
+async def test_stale_not_found_cannot_republish_an_observed_tombstone(native_bot: AgentBot) -> None:
+    """A contradiction between full state and an individual key cannot revive the old tag."""
+    room = _Room(native_bot)
+    legacy = {"tags": {"resolved": _metadata()}}
+    tombstone = draft_reopen_tombstone()
+    room.tag(_ROOT, legacy)
+    room.tag(_RESOLVED, tombstone)
+    read = room.matrix_client.room_get_state_event.side_effect
+    send = room.matrix_client._send.side_effect
+    missing = nio.RoomGetStateEventError("missing", "M_NOT_FOUND", http_status=404)
+
+    async def read_key(room_id: str, event_type: str, key: str) -> nio.Response:
+        if key == _RESOLVED and room.content(key) == tombstone:
+            return missing
+        return await read(room_id, event_type, key)
+
+    async def send_full(*args: object, response_data: tuple[str, str, str]) -> nio.Response:
+        if response_data[1] == _RESOLVED and room.content(_RESOLVED) == tombstone:
+            return missing
+        return await send(*args, response_data=response_data)
+
+    room.matrix_client.room_get_state_event.side_effect = read_key
+    room.matrix_client._send.side_effect = send_full
+    await room.recover("inline")
+
+    assert room.content(_RESOLVED) == tombstone
+    assert room.content(_ROOT) == legacy
+    room.matrix_client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot: AgentBot, *, partial: bool) -> None:
+    """Confirmed imports arm removal watchers even if a later tag fails and the room never syncs the write."""
+    room = _Room(native_bot)
+    room.matrix_client.rooms.clear()  # Retained by recovery but outside the client's Sliding window.
+    tags = {"resolved": _metadata()}
+    if partial:
+        tags["waiting"] = _metadata()
+    legacy = {"tags": tags}
+    room.tag(_ROOT, legacy)
+    service = native_bot.orchestrator.reactive_triggers
+    store = service.store
+    assert store is not None
+    now = time.time()
+    for transition in ("added", "removed"):
+        store.create_trigger(
+            ReactiveTriggerRecord(
+                trigger_id=transition,
+                owner_user_id=_HUMAN,
+                source=ThreadTagSourceSpec(room_id=_ROOM, thread_id=_ROOT, tag="resolved", transition=transition),
+                target=TriggerTargetSpec(
+                    agent=native_bot.agent_name,
+                    room_id=_ROOM,
+                    thread_id=_ROOT,
+                    prompt="Check tag",
+                ),
+                once=False,
+                created_at=now,
+                updated_at=now,
+            ),
+            initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=now),
+        )
+    put = room.matrix_client.room_put_state.side_effect
+
+    async def put_with_server_clock(**kwargs: object) -> nio.Response:
+        key = kwargs["state_key"]
+        assert isinstance(key, str)
+        if key == '["$thread","waiting"]':
+            return nio.RoomPutStateError("temporarily unavailable", "M_UNKNOWN", http_status=503)
+        response = await put(**kwargs)
+        room.events[THREAD_TAGS_EVENT_TYPE, key]["origin_server_ts"] = _TS + 1
+        return response
+
+    room.matrix_client.room_put_state.side_effect = put_with_server_clock
+    await room.recover("retained")
+
+    assert room.content(_ROOT) == (legacy if partial else {})
+    published = room.events[THREAD_TAGS_EVENT_TYPE, _RESOLVED]
+    checkpoint = store.get_thread_checkpoint("removed")
+    assert checkpoint is not None
+    assert checkpoint.tag_present
+    assert checkpoint.state_event_id == published["event_id"]
+    assert not store.list_due_firings()
+    room.tag(_RESOLVED, {})
+    removed = room.events[THREAD_TAGS_EVENT_TYPE, _RESOLVED]
+    await service.observe_state_event(_ROOM, removed)
+    await service.observe_state_event(_ROOM, removed)
+    assert [firing.dedupe_key for firing in store.list_due_firings()] == [removed["event_id"]]
 
 
 @pytest.mark.asyncio
