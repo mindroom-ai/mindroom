@@ -1232,9 +1232,7 @@ async def test_extension_background_open_focus_emulation_no_focus_steal_and_expl
     assert rpc_calls[-1] == ("tabs.activate", {"tabId": 7})
 
     # 2. Verify actual background.js behavior (focus emulation on attach, background tabs.create default, no focus steal on Page.bringToFront, explicit tabs.activate).
-    node_bin = shutil.which("node")
-    if node_bin is not None:
-        bg_js = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension/background.js"
+    if shutil.which("node") is not None:
         harness = r"""
 const fs = require("fs"), vm = require("vm");
 const calls = { create: [], updateTab: [], updateWin: [], sendCmd: [] };
@@ -1283,14 +1281,7 @@ const sandbox = {
   console.log(JSON.stringify({ calls, afterBringToFront, bgTabId: bg.tabId, fgTabId: fg.tabId }));
 })();
 """
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            [node_bin, "--experimental-vm-modules", "-e", _RUN_EXTENSION_SCRIPT_JS + harness, str(bg_js)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        out = json.loads(proc.stdout)
+        out = await _run_extension_js_harness(harness)
         assert out["calls"]["create"] == [
             {"url": "https://bg.example", "active": False},
             {"url": "https://fg.example", "active": True},
