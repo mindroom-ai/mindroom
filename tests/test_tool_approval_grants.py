@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
@@ -19,7 +20,7 @@ from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
-from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config
 from mindroom.config.runtime import (
@@ -6330,3 +6331,44 @@ def test_retired_consolidated_approval_error_accepts_single_toolkit_and_renames(
     assert error is not None
     assert "link_pull_request" in error
     assert "pull_requests" in error
+
+
+def test_retired_approval_rule_matching_scales_with_tools_not_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tool needs one rule scan even when several renames, split targets, and agents use it."""
+    from mindroom.config.legacy_fields import retired_consolidated_approval_error  # noqa: PLC0415
+
+    matches_tool = ApprovalRuleConfig.matches_tool
+    calls: Counter[str] = Counter()
+
+    def count_matches(rule: ApprovalRuleConfig, name: str) -> bool:
+        calls[name] += 1
+        return matches_tool(rule, name)
+
+    monkeypatch.setattr(ApprovalRuleConfig, "matches_tool", count_matches)
+    error = retired_consolidated_approval_error(
+        toolkit_name="triggers",
+        rules=[
+            ApprovalRuleConfig(match="*", mcp_read_only=True, action="auto_approve"),
+            ApprovalRuleConfig(
+                match=["list_triggers", "triggers", "triggers_read"],
+                agents="agent_final",
+                action="require_approval",
+            ),
+        ],
+        default="auto_approve",
+        renames={
+            "watch_room": "triggers_write",
+            "watch_thread": "triggers_write",
+            "list_triggers": "triggers_read",
+        },
+        agent_names=tuple(f"agent_{index}" for index in range(12)),
+    )
+    assert error == (
+        "tool_approval.rules[1].match ['list_triggers', 'triggers', 'triggers_read'] decided triggers; "
+        "triggers was split into triggers_read and triggers_write (triggers_write now gets a different approval "
+        "decision); rewrite the rules for triggers_read and triggers_write."
+    )
+    assert calls == dict.fromkeys(
+        ("watch_room", "watch_thread", "list_triggers", "triggers", "triggers_read", "triggers_write"),
+        1,
+    )
