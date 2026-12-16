@@ -68,7 +68,7 @@ _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal ag
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 
 
-def _message_payload(
+def _message_payload(  # noqa: C901 - Keep the compact fields and their visibility checks together.
     message: ResolvedVisibleMessage,
     *,
     trusted_sender_ids: frozenset[str],
