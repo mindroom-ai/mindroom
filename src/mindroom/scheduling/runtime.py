@@ -56,7 +56,6 @@ from mindroom.scheduling.tasks import (
     task_records,
     withdraw_scheduled_call,
 )
-from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
@@ -193,6 +192,39 @@ class ScheduledTaskRuntime:
         self._recoveries[task] = bot
         task.add_done_callback(self._recoveries.pop)
 
+    # LEGACY_COMPAT: Aggregate thread tag state (format and last release in legacy_thread_tags.py).
+    # Handling: Reuse room recovery's cancellation, without adding tag state to schedule reads.
+    # Coverage: tests/test_legacy_thread_tags.py.
+    def queue_thread_tag_upgrade(
+        self,
+        bot: AgentBot,
+        room_id: str,
+        *,
+        snapshot: nio.RoomGetStateResponse | None = None,
+        admitted: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Upgrade from a joined room's snooze snapshot or discover tags off the schedule restore path."""
+        client = bot.client
+        if client is None or self._stopping or bot in self._fenced or not bot.accepting_work:
+            return
+
+        async def still_admitted() -> bool:
+            if admitted is not None:
+                return await admitted() and bot.client is client
+            position = await bot.journal_principal().ingestion_membership_position(room_id)
+            return bot.client is client and await self._current_recovery(bot, position, None)
+
+        work = prepare_thread_tag_upgrade(
+            client,
+            room_id,
+            self.config_provider,
+            self.runtime_paths,
+            still_admitted,
+            snapshot=snapshot,
+        )
+        if work is not None:
+            self._queue_recovery(bot, work, "legacy_thread_tag_upgrade")
+
     async def _current_recovery(
         self,
         bot: AgentBot,
@@ -243,7 +275,6 @@ class ScheduledTaskRuntime:
                         "m.room.power_levels",
                         "m.room.encryption",
                         *SCHEDULED_TASK_EVENT_TYPES,
-                        THREAD_TAGS_EVENT_TYPE,
                     ),
                 )
                 if not isinstance(response, nio.RoomGetStateResponse):
@@ -256,34 +287,21 @@ class ScheduledTaskRuntime:
                 ):
                     return 0
 
-                async def admits_upgrade(*, tags: bool = False) -> bool:
+                async def admits_upgrade() -> bool:
                     try:
                         if detached and not await bot.is_room_retained(room_id):
                             return False
                     except _RESTORE_IO_ERRORS:
                         logger.warning("schedule_upgrade_admission_failed", room_id=room_id, exc_info=True)
                         return False
-                    check = bot.journal_principal() if tags and principal is None else principal
-                    position = await check.ingestion_membership_position(room_id) if check is not None else None
-                    return bot.client is client and await self._current_recovery(bot, position, epoch)
+                    position = await principal.ingestion_membership_position(room_id) if principal is not None else None
+                    return await self._current_recovery(bot, position, epoch)
 
-                # LEGACY_COMPAT: Aggregate thread tag state (format and last release in legacy_thread_tags.py).
-                # Handling: Share admitted-room discovery, not the tag bridge's publication work.
-                # Coverage: tests/test_legacy_thread_tags.py::test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits.
-                async def admits_tags() -> bool:
-                    return await admits_upgrade(tags=True)
-
-                if not self._stopping and bot not in self._fenced and bot.accepting_work:
-                    work = prepare_thread_tag_upgrade(
-                        client,
-                        response,
-                        self.config_provider,
-                        self.runtime_paths,
-                        admits_tags,
-                    )
-                    if work is not None:
-                        self._queue_recovery(bot, work, "legacy_thread_tag_upgrade")
                 restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade)
+                if detached and bot.client is client:
+                    # The strict reader marks its response; a full-state fallback already includes tags.
+                    snapshot = None if getattr(response, "is_strict_filtered_state", False) is True else response
+                    self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=admits_upgrade)
         except Exception:
             logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)
             return 0

@@ -38,6 +38,7 @@ When that requester is an agent and the trigger is visible, the responder the ro
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The legacy thread tag upgrade republishes old tag content only when the room’s shared history covers the original state event and the verified publisher can preserve attribution for the room’s current audience.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.

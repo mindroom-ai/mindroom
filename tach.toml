@@ -10214,7 +10214,6 @@ depends_on = [
 path = "mindroom.scheduling.runtime"
 depends_on = [
     "mindroom.legacy_thread_tags",
-    "mindroom.thread_tags",
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",

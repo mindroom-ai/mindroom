@@ -323,17 +323,41 @@ async def _upgrade(
             logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason=reason)
 
 
-def prepare_thread_tag_upgrade(
+async def _discover_and_upgrade(
     client: nio.AsyncClient,
-    snapshot: nio.RoomGetStateResponse,
+    room_id: str,
     config: Callable[[], Config],
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
+) -> None:
+    if not await admitted():
+        return
+    try:
+        snapshot = await read_filtered_room_state(client, room_id, (THREAD_TAGS_EVENT_TYPE,))
+    except _READ_ERRORS:
+        logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unreadable_tag_state")
+        return
+    if not isinstance(snapshot, nio.RoomGetStateResponse) or snapshot.room_id != room_id or not _ok(snapshot):
+        return
+    if sources := [event for event in snapshot.events if _legacy_source(event)]:
+        await _upgrade(client, snapshot, sources, config, paths, admitted)
+
+
+def prepare_thread_tag_upgrade(
+    client: nio.AsyncClient,
+    room_id: str,
+    config: Callable[[], Config],
+    paths: RuntimePaths,
+    admitted: Callable[[], Awaitable[bool]],
+    *,
+    snapshot: nio.RoomGetStateResponse | None = None,
 ) -> Coroutine[object, object, None] | None:
-    """Reuse recovery's discovery snapshot; only rooms with old state get detached work."""
+    """Reuse an existing tag snapshot when available; otherwise discover legacy keys in the owned task."""
     if not has_agent_username(client.user_id):
         return None
-    sources = [event for event in snapshot.events if _legacy_source(event)]
-    if not sources:
+    if snapshot is None:
+        return _discover_and_upgrade(client, room_id, config, paths, admitted)
+    if snapshot.room_id != room_id or not _ok(snapshot):
         return None
-    return _upgrade(client, snapshot, sources, config, paths, admitted)
+    sources = [event for event in snapshot.events if _legacy_source(event)]
+    return _upgrade(client, snapshot, sources, config, paths, admitted) if sources else None

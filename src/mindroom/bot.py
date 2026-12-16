@@ -1291,9 +1291,11 @@ class AgentBot:
 
     async def _restore_joined_room(self, room_id: str) -> None:
         """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
-        await self.orchestrator.scheduled_tasks.restore_room(self, room_id)
-        await self.orchestrator.thread_snooze.restore_room(self, room_id)
+        schedules = self.orchestrator.scheduled_tasks
+        await schedules.restore_room(self, room_id)
+        tag_snapshot = await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
+        schedules.queue_thread_tag_upgrade(self, room_id, snapshot=tag_snapshot)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.

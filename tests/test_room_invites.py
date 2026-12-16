@@ -2411,11 +2411,15 @@ async def test_owner_does_not_join_a_room_its_saved_invite_record_names(
         config_provider=lambda: config,
         bots=lambda: {ROUTER_AGENT_NAME: bot},
     )
+
+    async def restore_snoozes(room_id: str) -> None:
+        await snoozes.restore_room(bot, room_id)
+
     lifecycle = bot._room_lifecycle
     lifecycle.deps = replace(
         lifecycle.deps,
         change_membership=AsyncMock(return_value=True),
-        on_room_joined=lambda room_id: snoozes.restore_room(bot, room_id),
+        on_room_joined=restore_snoozes,
     )
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
 

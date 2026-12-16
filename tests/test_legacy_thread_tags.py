@@ -10,6 +10,8 @@ import nio
 import pytest
 
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags
 from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.journal_membership_helpers import admit_room_membership
@@ -17,6 +19,8 @@ from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa:
 from tests.scheduling_helpers import SharedScheduleRoom, persist_schedule_writer
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from mindroom.bot import AgentBot
 
 _ROOM = "!room:localhost"
@@ -55,6 +59,12 @@ class _Room(SharedScheduleRoom):
 
         self.matrix_client._send.side_effect = send
 
+    def filtered(self, room_id: str, types: Collection[str]) -> nio.RoomGetStateResponse:
+        events = [event for event in self.events.values() if event["type"] in types]
+        response = nio.RoomGetStateResponse(events, room_id)
+        response.is_strict_filtered_state = True
+        return response
+
     def tag(self, key: str, content: dict[str, Any], *, sender: str = _HUMAN) -> None:
         self._put(THREAD_TAGS_EVENT_TYPE, key, content, sender)
         self.events[THREAD_TAGS_EVENT_TYPE, key]["origin_server_ts"] = _TS
@@ -86,9 +96,91 @@ def _metadata(**fields: object) -> dict[str, object]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["inline", "retained", "reported"])
-async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(native_bot: AgentBot, mode: str) -> None:
+async def test_schedule_recovery_keeps_tag_discovery_out_of_its_state_query(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """An ordinary room's tags use the snooze snapshot or a separate tag-only read, never the schedule read."""
+    room = _Room(native_bot)
+    room.tag(_RESOLVED, _metadata(set_at="2025-12-06T10:11:12Z"))
+    reads: list[set[str]] = []
+
+    async def filtered(_client: nio.AsyncClient, room_id: str, types: Collection[str]) -> nio.RoomGetStateResponse:
+        reads.append(set(types))
+        return room.filtered(room_id, types)
+
+    monkeypatch.setattr(type(room.matrix_client), "room_get_filtered_state", filtered, raising=False)
+    await room.recover(mode)
+
+    assert reads == [
+        {"m.room.create", "m.room.member", "m.room.power_levels", "m.room.encryption", *SCHEDULED_TASK_EVENT_TYPES},
+        {THREAD_TAGS_EVENT_TYPE, ROOM_SETTINGS_EVENT_TYPE} if mode == "inline" else {THREAD_TAGS_EVENT_TYPE},
+    ]
+    room.matrix_client.room_get_state_event.assert_not_awaited()
+    room.matrix_client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_slow_tag_discovery_does_not_hold_up_other_retained_rooms(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked tag-only read neither delays other schedule recovery nor survives release."""
+    room = _Room(native_bot)
+    other_room = "!second:localhost"
+    started, finished, second_room_read = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def filtered(_client: nio.AsyncClient, room_id: str, types: Collection[str]) -> nio.RoomGetStateResponse:
+        if room_id == _ROOM and tuple(types) == (THREAD_TAGS_EVENT_TYPE,):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.set()
+        if room_id == other_room and set(SCHEDULED_TASK_EVENT_TYPES).issubset(types):
+            second_room_read.set()
+        return room.filtered(room_id, types)
+
+    monkeypatch.setattr(type(room.matrix_client), "room_get_filtered_state", filtered, raising=False)
+    for room_id in (_ROOM, other_room):
+        await admit_room_membership(native_bot.journal_principal(), room_id, "join")
+        await native_bot._room_lifecycle._remember_invited_room(room_id)
+    schedules = native_bot.orchestrator.scheduled_tasks
+    schedules.queue_room_recovery(native_bot, {_ROOM, other_room})
+
+    async with asyncio.timeout(3):
+        await started.wait()
+        await second_room_read.wait()
+        await schedules.release({native_bot.agent_name})
+        await finished.wait()
+
+
+@pytest.mark.asyncio
+async def test_retained_recovery_reuses_unfiltered_room_state(native_bot: AgentBot) -> None:
+    """A homeserver without strict filtering need not send the same state twice for discovery."""
+    room = _Room(native_bot)
+    room.tag(_RESOLVED, _metadata(set_at="2025-12-06T10:11:12Z"))
+
+    await room.recover("retained")
+
+    room.matrix_client.room_get_state.assert_awaited_once_with(_ROOM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["inline", "retained", "reported"])
+async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
     """Ordinary readers see the original attribution and dates, without reviving any occupied keys."""
     room = _Room(native_bot)
+
+    async def filtered(_client: nio.AsyncClient, room_id: str, types: Collection[str]) -> nio.RoomGetStateResponse:
+        return room.filtered(room_id, types)
+
+    monkeypatch.setattr(type(room.matrix_client), "room_get_filtered_state", filtered, raising=False)
     room.tag(
         _ROOT,
         {"tags": {"Resolved": _metadata(), "priority": _metadata(), "gone": _metadata(), "reopened": _metadata()}},
