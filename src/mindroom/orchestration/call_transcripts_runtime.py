@@ -52,6 +52,7 @@ class CallTranscriptsRuntimeCoordinator:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     clock: Callable[[], float] = time.time
     """Wall-clock time, which calls are kept by."""
+    entity_is_disabled: Callable[[str], bool] = lambda _: False
     _bound: bool = field(default=False, init=False)
     _service: CallTranscriptService | None = field(default=None, init=False)
     _agent_rooms: dict[str, CallRoom] = field(default_factory=dict, init=False)
@@ -136,7 +137,11 @@ class CallTranscriptsRuntimeCoordinator:
                     retitle=self._retitle,
                     private_assistant=self._private_assistant,
                     has_personal_record=self._has_personal_record,
-                    pending_posters=lambda poster_id: pending_higher_priority_posters(self.bots(), poster_id),
+                    pending_posters=lambda poster_id: pending_higher_priority_posters(
+                        self.bots(),
+                        poster_id,
+                        is_disabled=self.entity_is_disabled,
+                    ),
                 ),
                 SpeechTranscriber(self.config_provider, self.runtime_paths),
                 ModelNotesWriter(self.config_provider, self.runtime_paths),

@@ -6,7 +6,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -28,6 +28,7 @@ from mindroom.matrix.personal_room_store import (
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.startup_errors import PermanentStartupError
 from tests.call_transcripts.test_service import FakeAgentCall, FakeClock, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -841,11 +842,53 @@ async def test_stopped_private_capture_survives_partial_restart_until_assistant_
         await after.stop()
 
 
+async def _restart_shared_capture(
+    paths: RuntimePaths,
+    config: Config,
+    clock: FakeClock,
+    preferred_name: str,
+    preferred: MagicMock,
+    fallback: MagicMock,
+    startup: str,
+) -> CallTranscriptsRuntimeCoordinator:
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+    orchestrator.fleet.add(preferred_name, preferred)
+    orchestrator.fleet.add("reader", fallback)
+    preferred.client.rooms.clear()
+    if startup != "syncing":
+        preferred.running = False
+        preferred.start = AsyncMock(
+            side_effect=PermanentStartupError("bad config") if startup == "disabled" else RuntimeError("busy"),
+        )
+        await orchestrator.fleet.try_start({preferred_name})
+        assert orchestrator.fleet.is_disabled(preferred_name) is (startup == "disabled")
+    runtime = orchestrator._call_transcripts_runtime
+    runtime.clock = clock
+    runtime.sleep = lambda _: asyncio.Event().wait()
+    runtime.bind_if_ready(config, orchestrator.agent_bots)
+    return runtime
+
+
+def _assert_capture_posted_once(store: CallTranscriptStore, call_id: str, poster: MagicMock) -> None:
+    assert (delivered := store.call(call_id)) is not None
+    assert delivered.transcript_event_id == "$sent"
+    assert (
+        sum(CALL_TRANSCRIPT_CONTENT_KEY in send.kwargs["content"] for send in poster.client.room_send.await_args_list)
+        == 1
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lost_power", "fallback_power"),
-    [(False, 0), (True, 0), (False, 50)],
-    ids=["read-only-fallback", "confirmed-power-loss", "writable-fallback"],
+    ("lost_power", "fallback_power", "startup"),
+    [
+        (False, 0, "syncing"),
+        (True, 0, "syncing"),
+        (False, 50, "syncing"),
+        (False, 50, "retryable"),
+        (False, 50, "disabled"),
+    ],
+    ids=["read-only-fallback", "confirmed-power-loss", "writable-fallback", "retryable", "disabled"],
 )
 @pytest.mark.parametrize("has_router", [True, False], ids=["owner-precedence", "matrix-id-precedence"])
 async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_restart(
@@ -853,6 +896,7 @@ async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_r
     *,
     lost_power: bool,
     fallback_power: int,
+    startup: str,
     has_router: bool,
 ) -> None:
     """A fallback cannot decide the external sender while a higher-priority writable poster is still syncing."""
@@ -886,18 +930,20 @@ async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_r
         levels[preferred_id] = 0
     clock.advance(31)
     preferred, fallback = bot(preferred_id, synced=False), bot(fallback_id)
-    preferred.client.rooms.clear()  # This bot has not received the room in its initial sync yet.
-    after = _capture_runtime(paths, config, {preferred_name: preferred, "reader": fallback}, clock)
+    after = await _restart_shared_capture(paths, config, clock, preferred_name, preferred, fallback, startup)
     store = CallTranscriptStore(paths.storage_root)
     try:
         service = after.service()
         assert service is not None
         assert service._room.poster(ROOM) is fallback.client
-        if fallback_power:
+        if fallback_power and startup != "disabled":
             with pytest.raises(CallRefusedError) as refusal:
                 await service.join(ROOM, ANN, source_kind="external")
             assert refusal.value.code == "unavailable"
         await _settle_capture(service)
+        if startup == "disabled":
+            _assert_capture_posted_once(store, call_id, fallback)
+            return
         pending = store.call(call_id)
         assert pending is not None
         fallback.client.room_send.assert_not_called()
@@ -910,16 +956,8 @@ async def test_stopped_shared_capture_rechecks_preferred_poster_during_partial_r
             assert pending.retry_at is not None
             clock.advance(pending.retry_at - clock())
             preferred.client.rooms[ROOM] = nio.MatrixRoom(ROOM, preferred_id)
-            preferred.first_sync_complete = True
+            preferred.running = preferred.first_sync_complete = True
             await _settle_capture(service)
-            assert (delivered := store.call(call_id)) is not None
-            assert delivered.transcript_event_id == "$sent"
-            assert (
-                sum(
-                    CALL_TRANSCRIPT_CONTENT_KEY in send.kwargs["content"]
-                    for send in preferred.client.room_send.await_args_list
-                )
-                == 1
-            )
+            _assert_capture_posted_once(store, call_id, preferred)
     finally:
         await after.stop()

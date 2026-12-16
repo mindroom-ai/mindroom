@@ -135,12 +135,17 @@ def _poster_priority(user_id: str, *, is_owner: bool) -> tuple[bool, str]:
     return not is_owner, user_id
 
 
-def pending_higher_priority_posters(bots: Mapping[str, AgentBot], poster_id: str) -> Iterator[str]:
-    """Yield the known IDs that would outrank this poster if their initial sync found them joined."""
+def pending_higher_priority_posters(
+    bots: Mapping[str, AgentBot],
+    poster_id: str,
+    *,
+    is_disabled: Callable[[str], bool],
+) -> Iterator[str]:
+    """Yield potential posters still awaiting sync or retry, never bots the fleet won't retry."""
     owner = bots.get(ROUTER_AGENT_NAME)
     priority = _poster_priority(poster_id, is_owner=owner is not None and owner.agent_user.user_id == poster_id)
-    for bot in bots.values():
-        if not bot.first_sync_complete:
+    for name, bot in bots.items():
+        if not bot.first_sync_complete and not is_disabled(name):
             user_id = bot.agent_user.user_id
             if _poster_priority(user_id, is_owner=bot is owner) < priority:
                 yield user_id
