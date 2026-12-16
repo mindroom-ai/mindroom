@@ -65,7 +65,7 @@ def _sign_in(paths: RuntimePaths, slot: str | None) -> str:
     return normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
 
 
-def _retain_usage(paths: RuntimePaths, agent: str, *, tokens: int) -> None:
+def _retain_usage(paths: RuntimePaths, agent: str, *, tokens: int, total_tokens: int = 0) -> None:
     call = ProviderCall(
         provider_attempt_id=agent,
         provider="OpenAI Codex",
@@ -73,7 +73,7 @@ def _retain_usage(paths: RuntimePaths, agent: str, *, tokens: int) -> None:
         started_at=datetime.now(UTC).timestamp(),
         duration_ms=1,
         outcome="completed",
-        tokens=TokenCounts(input_tokens=tokens),
+        tokens=TokenCounts(input_tokens=tokens, total_tokens=total_tokens),
         codex_usage_scope=user_codex_usage_scope(_ALICE, None),
     )
     persist_runs(
@@ -81,6 +81,48 @@ def _retain_usage(paths: RuntimePaths, agent: str, *, tokens: int) -> None:
         ConversationSession(kind="agent", session_id="usage", owner_id=agent),
         RunRecord(run_id="reported", status=RunStatus.completed, provider_calls=(call,)),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_tokens", "total_tokens", "expected_tokens", "usd", "incomplete"),
+    [
+        (80, 100, 100, 0.00016, True),
+        (80, 0, 80, 0.00016, False),
+        (80, 80, 80, 0.00016, False),
+        (0, 100, 100, None, True),
+    ],
+    ids=["partial-breakdown", "absent-total", "matching-total", "total-only"],
+)
+async def test_client_codex_usage_preserves_reported_total_and_prices_only_known_counters(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    input_tokens: int,
+    total_tokens: int,
+    expected_tokens: int,
+    usd: float | None,
+    *,
+    incomplete: bool,
+) -> None:
+    paths, _ = portal
+    publish_api_payload(
+        main.app,
+        {
+            "models": {"default": {**_CODEX, "pricing": {"input": 2, "output": 10}}},
+            "agents": {"research": {"display_name": "Research"}},
+        },
+    )
+    _retain_usage(paths, "research", tokens=input_tokens, total_tokens=total_tokens)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.get(_CLIENT_PATH, headers=_bearer(_ALICE))
+    assert response.status_code == 200
+    [account] = response.json()["accounts"]
+    price = pytest.approx(usd) if usd is not None else None
+    assert account["reported_tokens_7d"] == expected_tokens
+    assert account["api_equivalent_usd_7d"] == price
+    assert account["incomplete"] is incomplete
+    assert account["by_model"] == [
+        {"label": _CODEX["id"], "tokens": expected_tokens, "api_equivalent_usd": price, "incomplete": incomplete},
+    ]
 
 
 @pytest.mark.usefixtures("enforce_turn_authorization")

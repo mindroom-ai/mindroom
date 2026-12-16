@@ -119,7 +119,7 @@ class CodexUsageReader:
             # Subsequent reads and portal reads recheck admission before reusing spend.
             entry.undelivered = False
             return entry.scan, False
-        if key not in flights and len(flights) >= _MAX_SCANS:
+        if flight is None and len(flights) >= _MAX_SCANS:
             return None, True
 
         async def run() -> _CompletedScan:
@@ -144,7 +144,6 @@ class CodexUsageReader:
             if not task.done():
                 return None, True
             result = task.result()
-        if not wait:
             result.undelivered = False
         return result.scan, False
 

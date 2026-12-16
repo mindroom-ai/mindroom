@@ -20,6 +20,7 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import codex_connections, provider_usage_scan
 from mindroom.usage.limit_store import record_codex_headers
+from mindroom.usage.stats_storage import discover_requester_usage_sources
 from tests.api.conftest import api_snapshot, publish_api_payload
 from tests.api.test_client_codex_usage import _bearer, _retain_usage, _sign_in
 from tests.api.test_connections_model_accounts import _ALICE, _BOB, _CLIENT_PATH, _CODEX, _ORIGIN, _PATH, _named
@@ -128,7 +129,6 @@ async def test_client_codex_usage_delivers_completion_before_readmitting_sources
     release = Event()
     admitted = True
     discoveries = 0
-    discover = provider_usage_scan.discover_requester_usage_sources
 
     def slow_discovery(
         *,
@@ -142,7 +142,9 @@ async def test_client_codex_usage_delivers_completion_before_readmitting_sources
         if fails and discoveries == 1:
             msg = "Simulated source read failure"
             raise OSError(msg)
-        return discover(requester_id=requester_id, config=config, runtime_paths=runtime_paths) if admitted else ()
+        if not admitted:
+            return ()
+        return discover_requester_usage_sources(requester_id=requester_id, config=config, runtime_paths=runtime_paths)
 
     monkeypatch.setattr(provider_usage_scan, "discover_requester_usage_sources", slow_discovery)
     monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)

@@ -95,7 +95,9 @@ def _source_entity(row: UsageSessionRow) -> str | None:
 
 def _value_attempt(attempt: AttemptEvidence, prices: Mapping[ModelKey, PricedModel]) -> SpendBucket:
     counts = attempt.call.tokens
-    tokens = None if counts is None else counts.total_tokens or counts.input_tokens + counts.output_tokens
+    component_total = counts.input_tokens + counts.output_tokens if counts is not None else None
+    reported_total = counts.total_tokens if counts is not None else 0
+    incomplete = attempt.partial or reported_total not in (0, component_total)
     money = [
         SpendBucket(api_equivalent_usd=amount, incomplete=not exact)
         for amount, _, exact in (revalue_piece(piece, prices) for piece in attempt.pieces)
@@ -104,7 +106,7 @@ def _value_attempt(attempt: AttemptEvidence, prices: Mapping[ModelKey, PricedMod
         money.append(SpendBucket(api_equivalent_usd=0.0))
     elif counts is not None and not any(piece.api_equivalent_usd is not None for piece in money):
         money.append(SpendBucket(incomplete=True))
-    return _sum_bucket(None, [*money, SpendBucket(tokens=tokens, incomplete=attempt.partial)])
+    return _sum_bucket(None, [*money, SpendBucket(tokens=reported_total or component_total, incomplete=incomplete)])
 
 
 def collect_codex_spend(

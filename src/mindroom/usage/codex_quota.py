@@ -88,7 +88,8 @@ def _checkpoint(root: Path, home: Path, scope: str, generation: str, now: dateti
     current = tuple(sample for sample in get_codex_observations(scope) if _valid(sample, since, until))
     with suppress(OSError), open_directory_within_root(root, home.relative_to(root)) as directory:
         saved = _load(directory, generation)
-        current = _ends((sample for sample in (*saved, *current) if _valid(sample, since, until)), 13)
+        valid_saved = tuple(sample for sample in saved if _valid(sample, since, until))
+        current = _ends((*valid_saved, *current), 13)
         if current != saved:
             atomic_write_bytes_at(directory, _FILE, _CHECKPOINT.dump_json((generation, current)), file_mode=0o600)
     return current
