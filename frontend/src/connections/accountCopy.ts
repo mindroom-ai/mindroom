@@ -18,7 +18,8 @@ const ALLOWED_AGENT_KEYS =
   "Agent Keys services you already allowed can use the account for commands without tool approvals.";
 
 function sharedWorkerWarning(personal: boolean, optedIn?: boolean) {
-  if (optedIn) return SHARED_WORKER_WARNING;
+  if (optedIn)
+    return "Anyone sharing this agent’s worker or another worker that uses this account can act as you until access expires.";
   if (personal)
     return "If a shared worker can use this account, others on that worker can act as you until access expires.";
 }

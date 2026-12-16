@@ -110,6 +110,8 @@ const personalAccountCopy =
 const sharedWorkerWarning =
   "Everyone using this agent can act with the connected account until its access expires";
 
+const sharedWorkerConsentWarning =
+  "Anyone sharing this agent’s worker or another worker that uses this account can act as you until access expires.";
 const conditionalWorkerWarning =
   "If a shared worker can use this account, others on that worker can act as you until access expires.";
 const existingAllowance =
@@ -1581,10 +1583,10 @@ describe("connected accounts", () => {
         "without the approval prompts GitHub tools ask for",
       );
       expect(dialog).toHaveTextContent(
-        shared ? sharedWorkerWarning : conditionalWorkerWarning,
+        shared ? sharedWorkerConsentWarning : conditionalWorkerWarning,
       );
       expect(dialog).not.toHaveTextContent(
-        shared ? conditionalWorkerWarning : sharedWorkerWarning,
+        shared ? conditionalWorkerWarning : sharedWorkerConsentWarning,
       );
       expect(dialog).toHaveTextContent(existingAllowance);
       expect(fetch).not.toHaveBeenCalled();
@@ -1682,7 +1684,7 @@ describe("connected accounts", () => {
     const review = screen.getByRole("dialog", {
       name: "Review who can use this account",
     });
-    expect.soft(review).toHaveTextContent(sharedWorkerWarning);
+    expect.soft(review).toHaveTextContent(sharedWorkerConsentWarning);
     expect.soft(review).toHaveTextContent(existingAllowance);
     expect(fetch).not.toHaveBeenCalled();
     fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
@@ -1691,7 +1693,7 @@ describe("connected accounts", () => {
     });
     expect
       .soft(screen.getByRole("dialog"))
-      .toHaveTextContent(sharedWorkerWarning);
+      .toHaveTextContent(sharedWorkerConsentWarning);
     expect
       .soft(screen.getByRole("dialog"))
       .toHaveTextContent(existingAllowance);
@@ -1699,7 +1701,7 @@ describe("connected accounts", () => {
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
     const dialog = screen.getByRole("dialog");
-    expect(dialog).toHaveTextContent(sharedWorkerWarning);
+    expect(dialog).toHaveTextContent(sharedWorkerConsentWarning);
     expect(dialog).toHaveTextContent(personalAccountCopy);
     expect(dialog).toHaveTextContent(existingAllowance);
     expect(dialog).not.toHaveTextContent(conditionalWorkerWarning);
