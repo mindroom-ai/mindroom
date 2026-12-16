@@ -297,6 +297,7 @@ class ToolJobRuntimeCoordinator:
     _instance: ToolJobInstance | None = field(default=None, init=False)
     _runtime: ToolJobRuntime | None = field(default=None, init=False)
     _task: asyncio.Task[None] | None = field(default=None, init=False)
+    _cancelled_task: asyncio.Task[None] | None = field(default=None, init=False)
     _initialized: bool = field(default=False, init=False)
     _recovered: bool = field(default=False, init=False)
     _journal: EventJournalStore | None = field(default=None, init=False)
@@ -641,10 +642,15 @@ class ToolJobRuntimeCoordinator:
                 self._recovered = True
                 register_background_runtime(self.runtime_paths, runtime)
 
+    def _cancel_task(self, task: asyncio.Task[None] | None) -> None:
+        """Cancel the worker once, independently of its own timeouts."""
+        if task is not None and task is not self._cancelled_task and not task.done():
+            task.cancel()
+            self._cancelled_task = task
+
     def begin_shutdown(self) -> None:
         """Cancel the worker and its executions now; quiesce still joins both."""
-        if self._task is not None and not self._task.done() and not self._task.cancelling():
-            self._task.cancel()
+        self._cancel_task(self._task)
         if self._runtime is not None:
             self._runtime.begin_shutdown()
 
@@ -652,8 +658,7 @@ class ToolJobRuntimeCoordinator:
         """Stop the worker and execution while live response owners finish their receipts."""
         task, self._task = self._task, None
         if task is not None:
-            if not task.done() and not task.cancelling():
-                task.cancel()
+            self._cancel_task(task)
             await asyncio.gather(task, return_exceptions=True)
         if (runtime := self._runtime) is not None:
             await runtime.quiesce()
@@ -692,6 +697,7 @@ class ToolJobRuntimeCoordinator:
         finally:
             self.release_instance()
             self._runtime = self._journal = None
+            self._cancelled_task = None
             self._follow_up_known.clear()
             self._sent_notice_revisions.clear()
             self._follow_up_known_runtime = None
