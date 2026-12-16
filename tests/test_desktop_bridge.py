@@ -50,7 +50,6 @@ from mindroom.desktop.accessibility import (
     _MacAccessibilityBackend,
 )
 from mindroom.desktop.bridge import (
-    DesktopBridge,
     DesktopBridgePolicy,
     DesktopControllerPolicy,
     _DesktopBridgeStoppedError,
@@ -71,6 +70,7 @@ from mindroom.desktop.command_journal import (
     controller_journal_key,
     desktop_journal_path,
 )
+from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import write_pdf_artifact
@@ -115,6 +115,7 @@ from tests.desktop_helpers import (
     STATE,
     WINDOW,
     FakeProvider,
+    _ArmedEscapeMonitor,
     _assert_upload_fallback,
     _command,
     _handle_command,
@@ -125,7 +126,9 @@ from tests.desktop_helpers import (
     _stall_output_uploads,
     virtual_ax_clock,
 )
+from tests.desktop_helpers import SyntheticDesktopBridge as DesktopBridge
 from tests.desktop_helpers import selected_root as selected_root  # noqa: PLC0414
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_desktop_accessibility import _fake_mac_backend
 from tests.test_desktop_local_browser import (
@@ -217,6 +220,7 @@ def _stub_macos_console(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fake-provider tests assume an unlocked desktop with all required permissions."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda **_: None)
 
 
 @pytest.fixture
@@ -232,12 +236,12 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return send
 
 
-async def _execute(bridge: DesktopBridge) -> None:
+async def _execute(bridge: desktop_bridge_module.DesktopBridge) -> None:
     """Drain both executor lanes once, as the bridge's two worker loops would."""
     await asyncio.gather(bridge._execute_pending(shell_starts=False), bridge._execute_pending(shell_starts=True))
 
 
-async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
+async def _handle(bridge: desktop_bridge_module.DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
     """Drive stages with the preobserved state assumed by the fake OS provider."""
     command = DesktopCommand.from_content(event.source["content"])
     state_id = command.parameters.get("state_id")
@@ -1853,14 +1857,6 @@ def _browser_command(
     return _browser_action(action, sequence, **params)
 
 
-class _ArmedEscapeMonitor(EscapeInterruptMonitor):
-    def start(self) -> bool:
-        return True
-
-    def stop(self, *, wait: bool = False) -> None:
-        del wait
-
-
 def _make_browser_bridge(
     resources: AsyncExitStack,
     browser: BrowserProvider,
@@ -2461,6 +2457,7 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     expire: bool,
 ) -> None:
     """Stop fences input immediately and reaps the resources acquired before the setup deadline."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     setup_timeout = SETTLE_TIMEOUT_SECONDS
     entered, release, expire_setup = asyncio.Event(), asyncio.Event(), asyncio.Event()
     real_within_seconds = page_snapshot.within_seconds
@@ -2808,8 +2805,10 @@ async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
     transport: AsyncMock,
     tmp_path: Path,
     shutdown: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stop records unknown receipts; cancelled workers leave started entries that recover as unknown."""
+    monkeypatch.setattr(desktop_bridge_module, "_run_macos_application_events", AsyncMock())
     started: asyncio.Queue[None] = asyncio.Queue()
     release = asyncio.Event()
 
@@ -5000,6 +4999,12 @@ async def test_app_read_rechecks_live_scope_after_collection(
     bridge.close()
 
 
+def _synthetic_ax_provider(backend: _MacAccessibilityBackend) -> LocalDesktopProvider:
+    provider = LocalDesktopProvider(allowed_app_ids=backend._allowed_app_ids, accessibility_backend=backend)
+    provider._display_geometry = lambda: (DisplayGeometry("1", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
+    return provider
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["get_app_state", "click"])
 @pytest.mark.parametrize("stop", [True, False], ids=["stop", "revoke"])
@@ -5034,7 +5039,7 @@ async def test_live_policy_between_mac_ax_walks(
         if action == "click":
             await _send(bridge, "get_app_state", 1, **params)
             params.update(CLICK)
-        monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+        monkeypatch.setattr(provider, "get_app_state", _synthetic_ax_provider(backend).get_app_state)
         services.collection_hook = hold_first_walk
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             group.create_task(_send(bridge, action, 2, **params))
@@ -7237,7 +7242,7 @@ async def test_wait_for_preserves_no_match_receipt_when_native_ax_poll_is_refuse
         bridge.revoke_local_control()
 
     services.collection_hook = interrupt_ax_poll
-    monkeypatch.setattr(provider, "get_app_state", backend.get_app_state)
+    monkeypatch.setattr(provider, "get_app_state", _synthetic_ax_provider(backend).get_app_state)
     try:
         bridge.grant_local_control(computer=True)
         await _send(bridge, "wait_for", 1, app=OTHER_APP_ID, text="Never", timeout_ms=500, observation="tree")
@@ -8579,10 +8584,8 @@ async def test_escape_wakes_batch_wait_without_counting_it_as_completed(
         await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
         refreshed = _response(transport).result["state"]
         assert isinstance(refreshed, dict)
-        if prior_click:
-            assert "diff" not in refreshed
-        else:
-            assert refreshed["diff"]["base_state_id"] == state_id
+        assert "diff" not in refreshed  # A delta cannot use the revoked pre-Esc input refs.
+        assert refreshed["elements"]
     finally:
         bridge.close()
 
@@ -9932,8 +9935,12 @@ async def test_wait_for_preserves_diff_base_isolates_pinned_windows_and_handles_
             wait_budget_ms: int = 0,
             deadline_monotonic: float | None = None,
             replace_state_id: str | None = None,
+            display_id: str | None = None,
+            primary_only: bool = False,
         ) -> AccessibilityState:
             del root_state_id, previous_fingerprint, wait_budget_ms, deadline_monotonic, replace_state_id
+            assert display_id is None
+            assert not primary_only
             self.calls.append(("get_app_state", (app_id, window_id)))
             self.window_id_calls.append(window_id)
             self.state_count += 1
@@ -10186,7 +10193,11 @@ def _mac_autowait_cross_pr_harness(
             wait_budget_ms: int = 0,
             deadline_monotonic: float | None = None,
             replace_state_id: str | None = None,
+            display_id: str | None = None,
+            primary_only: bool = False,
         ) -> AccessibilityState:
+            assert display_id is None
+            assert not primary_only
             return backend.get_app_state(
                 app_id,
                 include_elements=include_elements,
@@ -10492,48 +10503,11 @@ class _FakeStableBrowserProvider(FakeBrowserProvider):
         }
 
 
-class _PerAppStateProvider(FakeProvider):
-    def __init__(self) -> None:
-        super().__init__()
-        self._counter = 0
-
-    def get_app_state(
-        self,
-        app_id: str,
-        *,
-        include_elements: bool = True,
-        window_id: int | None = None,
-        interactive_only: bool = False,
-        query: str | None = None,
-        root_state_id: str | None = None,
-        root_element_index: int | None = None,
-        previous_fingerprint: str | None = None,
-        wait_budget_ms: int = 0,
-        deadline_monotonic: float | None = None,
-        replace_state_id: str | None = None,
-    ) -> AccessibilityState:
-        self._counter += 1
-        base = super().get_app_state(
-            app_id,
-            include_elements=include_elements,
-            window_id=window_id,
-            interactive_only=interactive_only,
-            query=query,
-            root_state_id=root_state_id,
-            root_element_index=root_element_index,
-            previous_fingerprint=previous_fingerprint,
-            wait_budget_ms=wait_budget_ms,
-            deadline_monotonic=deadline_monotonic,
-            replace_state_id=replace_state_id,
-        )
-        return replace(base, app_id=app_id, state_id=f"state-{self._counter}")
-
-
 @pytest.mark.asyncio
 async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(transport: AsyncMock) -> None:
     """Bridge status exposes stable_targeting/mode/supported_control_actions and Chromium AX actions include a non-blocking hint."""
     chrome_id = "com.google.Chrome"
-    provider = _PerAppStateProvider()
+    provider = FakeProvider()
     browser = _FakeStableBrowserProvider(mode="profile")
     policy = DesktopBridgePolicy(
         controller=CONTROLLER,

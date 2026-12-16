@@ -10,13 +10,15 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 logger = get_logger(__name__)
 
@@ -52,6 +54,7 @@ _SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 
 OBSERVATION_STOPPED_ERROR = "Desktop access stopped before a new observation could be taken."
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
+_USER_TAKEOVER_ERROR = "User took physical control. Do not retry automatically; re-observe before resuming."
 USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
 MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
 
@@ -85,6 +88,47 @@ class DesktopGUIError(RuntimeError):
 
 class DesktopInputOutcomeUnknownError(DesktopGUIError):
     """Native input may have been delivered before the operation failed."""
+
+
+class UserTakeoverError(DesktopGUIError):
+    """Physical activity prevented or interrupted foreground input."""
+
+    def __init__(self, *, input_sent: bool = False) -> None:
+        super().__init__(_USER_TAKEOVER_ERROR)
+        self.input_sent = input_sent
+        self.action_outcome: Literal["unknown", "not_sent"] = "unknown" if input_sent else "not_sent"
+
+
+class _InputDelivery(Protocol):
+    def before_delivery(self, pointer_down: bool) -> None: ...
+    def mark_posted(self) -> None: ...
+
+
+_delivery: ContextVar[_InputDelivery | None] = ContextVar("desktop_input_delivery", default=None)
+
+
+@contextmanager
+def input_delivery_scope(step: _InputDelivery) -> Iterator[None]:
+    """Bind the worker's live guard for this one step, including nested AX and paste routes."""
+    token = _delivery.set(step)
+    try:
+        yield
+    finally:
+        _delivery.reset(token)
+
+
+def before_input_delivery(*, posting: bool = True, pointer_down: bool = False) -> None:
+    """Last non-waiting check before an input effect. Never call this on a mandatory release."""
+    if (step := _delivery.get()) is not None:
+        step.before_delivery(pointer_down)
+        if posting:
+            step.mark_posted()
+
+
+def record_input_delivery() -> None:
+    """Commit a confirmed effect after a non-posting check, without running another guard."""
+    if (step := _delivery.get()) is not None:
+        step.mark_posted()
 
 
 class UserInterruptedError(RuntimeError):
@@ -305,6 +349,7 @@ def _find_onscreen_protected_window(
     quartz_loader: Callable[[], Any] | None,
     pid_to_bundle: dict[int, str],
     appkit: Any,  # noqa: ANN401
+    protected: Callable[[str], bool],
 ) -> str | None:
     try:
         quartz = (quartz_loader or _load_quartz)()
@@ -318,7 +363,7 @@ def _find_onscreen_protected_window(
             if not _is_visible_window(info, alpha_key, bounds_key):
                 continue
             bid = _resolve_owner_bundle_id(info, pid_key, name_key, pid_to_bundle, appkit)
-            if bid is not None and is_protected_system_app(bid):
+            if bid is not None and protected(bid):
                 return bid
     except Exception:
         logger.warning("desktop_protected_app_window_check_failed", exc_info=True)
@@ -330,10 +375,12 @@ def find_visible_protected_security_app(
     *,
     appkit_loader: Callable[[], Any] | None = None,
     quartz_loader: Callable[[], Any] | None = None,
+    include_password_managers: bool = False,
 ) -> str | None:
     """Return a protected macOS security bundle ID if one is frontmost or has a visible on-screen window."""
     if appkit_loader is None and quartz_loader is None and sys.platform != "darwin":
         return None
+    protected = is_protected_app if include_password_managers else is_protected_system_app
     appkit: Any = None
     pid_to_bundle: dict[int, str] = {}
     if appkit_loader is not None or sys.platform == "darwin":
@@ -343,24 +390,20 @@ def find_visible_protected_security_app(
             on_main_thread = threading.current_thread() is threading.main_thread()
             if on_main_thread:
                 frontmost = workspace.frontmostApplication()
-                if (
-                    frontmost is not None
-                    and isinstance(bid := frontmost.bundleIdentifier(), str)
-                    and is_protected_system_app(bid)
-                ):
+                if frontmost is not None and isinstance(bid := frontmost.bundleIdentifier(), str) and protected(bid):
                     return bid
             # Apple documents runningApplications and NSRunningApplication reads as thread-safe.
             # Their cached state refreshes on the main run loop, which the bridge pumps.
             for app in workspace.runningApplications() or ():
                 if isinstance(bid := app.bundleIdentifier(), str):
-                    if not on_main_thread and is_protected_system_app(bid) and app.isActive():
+                    if not on_main_thread and protected(bid) and app.isActive():
                         return bid
                     pid_to_bundle[int(app.processIdentifier())] = bid
         except Exception:
             logger.warning("desktop_protected_app_frontmost_check_failed", exc_info=True)
             return _SECURITY_CHECK_UNAVAILABLE
     if quartz_loader is not None or sys.platform == "darwin":
-        return _find_onscreen_protected_window(quartz_loader, pid_to_bundle, appkit)
+        return _find_onscreen_protected_window(quartz_loader, pid_to_bundle, appkit, protected)
     return None
 
 
@@ -543,19 +586,79 @@ def _is_physical_escape_event(
     own_pid: int | None = None,
 ) -> bool:
     """Return whether a tapped CGEvent is a non-synthetic physical Escape key-down press."""
-    pid = os.getpid() if own_pid is None else own_pid
-    private_state = int(getattr(quartz, "kCGEventSourceStatePrivate", -1))
     return (
         event_type == quartz.kCGEventKeyDown
         and _cg_int(quartz, event, "kCGKeyboardEventKeycode", 9) == 53
-        and _cg_int(quartz, event, "kCGEventSourceUserData", 42) != MINDROOM_SYNTHETIC_EVENT_USER_DATA
+        and _is_physical_event(quartz, event, own_pid=own_pid)
+    )
+
+
+def _is_physical_event(quartz: Any, event: object, *, own_pid: int | None = None) -> bool:  # noqa: ANN401
+    pid = os.getpid() if own_pid is None else own_pid
+    private_state = int(getattr(quartz, "kCGEventSourceStatePrivate", -1))
+    return (
+        _cg_int(quartz, event, "kCGEventSourceUserData", 42) != MINDROOM_SYNTHETIC_EVENT_USER_DATA
         and _cg_int(quartz, event, "kCGEventSourceUnixProcessID", 41) != pid
         and _cg_int(quartz, event, "kCGEventSourceStateID", 45) != private_state
     )
 
 
+def _can_listen(quartz: Any) -> bool:  # noqa: ANN401
+    # A trusted Accessibility client may already have access. Never request TCC permissions here.
+    if quartz.CGPreflightListenEventAccess():
+        return True
+    import ApplicationServices  # noqa: PLC0415
+
+    return bool(ApplicationServices.AXIsProcessTrusted())  # ty: ignore[missing-attribute]
+
+
+def _session_listeners(quartz: Any) -> dict[int, int]:  # noqa: ANN401
+    """Our passive tap IDs and enabled masks. Quartz can silently strip keyboard events."""
+    limit = 256
+    status, taps, count = quartz.CGGetEventTapList(limit, None, None)
+    if status or count >= limit or count != len(taps):
+        msg = "macOS could not verify the session event tap."
+        raise OSError(msg)
+    return {
+        tap.eventTapID: tap.eventsOfInterest if tap.enabled else 0
+        for tap in taps
+        if tap.tappingProcess == os.getpid()
+        and tap.tapPoint == quartz.kCGSessionEventTap
+        and tap.options == quartz.kCGEventTapOptionListenOnly
+    }
+
+
+def _attach_tap(quartz: Any, tap: object) -> tuple[object, object]:  # noqa: ANN401
+    source = quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+    run_loop = quartz.CFRunLoopGetCurrent()
+    if source is None or run_loop is None:
+        msg = "macOS could not attach the session event tap."
+        raise OSError(msg)
+    quartz.CFRunLoopAddSource(run_loop, source, quartz.kCFRunLoopCommonModes)
+    return source, run_loop
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionTap:
+    quartz: Any
+    port: object
+    identifier: int
+    mask: int
+
+    def available(self) -> bool:
+        try:
+            return (
+                bool(self.quartz.CGEventTapIsEnabled(self.port))
+                and _can_listen(self.quartz)
+                and _session_listeners(self.quartz).get(self.identifier, 0) & self.mask == self.mask
+            )
+        except Exception:
+            logger.warning("desktop_escape_tap_check_failed", exc_info=True)
+            return False
+
+
 class EscapeInterruptMonitor:
-    """Pass-through macOS CGEventTap watcher (Accessibility permission) that fires ``on_escape`` on physical Esc."""
+    """Passive session listener that fires ``on_escape`` on physical Esc."""
 
     def __init__(
         self,
@@ -570,17 +673,28 @@ class EscapeInterruptMonitor:
         self._lock, self._active, self._generation, self._last_trigger = threading.Lock(), False, 0, -math.inf
         self._thread: threading.Thread | None = None
         self._run_loop: object | None = None
-        self._tap: object | None = None
+        self._tap: _SessionTap | None = None
+
+    @property
+    def armed(self) -> bool:
+        """Whether the current generation still has an enabled listener including keyboard events."""
+        with self._lock:
+            tap = self._tap
+        if tap is None or not tap.available():
+            return False
+        with self._lock:
+            return self._active and self._tap is tap
 
     def start(self) -> bool:
-        """Arm the Esc monitor on a daemon thread; graceful no-op off macOS or without Accessibility tap permission."""
+        """Arm the Esc monitor on a daemon thread; no-op if listening is unavailable."""
         if self._quartz_loader is None and sys.platform != "darwin":
             return False
         with self._lock:
-            if self._active and self._tap is not None:
-                return True
+            if self._active:
+                return self._tap is not None and self._tap.available()
             self._generation += 1
             generation = self._generation
+            self._last_trigger = -math.inf
             self._active, self._tap, self._run_loop = True, None, None
             ready = threading.Event()
             thread = threading.Thread(
@@ -593,7 +707,11 @@ class EscapeInterruptMonitor:
         thread.start()
         ready.wait(timeout=1.0)
         with self._lock:
-            return self._active and self._generation == generation and self._tap is not None
+            if self._generation != generation:
+                return False
+            if self._tap is None:
+                self._active = False  # A timed-out worker must not publish a late listener.
+            return self._active
 
     def stop(self, *, wait: bool = False) -> None:
         """Disarm the monitor and signal its CFRunLoop to stop; only joins when ``wait=True``."""
@@ -610,13 +728,31 @@ class EscapeInterruptMonitor:
         if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
+    def _event_mask(self, quartz: Any) -> int:  # noqa: ANN401
+        return int(quartz.CGEventMaskBit(quartz.kCGEventKeyDown))
+
+    def _tap_enabled(self, quartz: Any) -> None:  # noqa: ANN401
+        """Seed any additional activity tracking while holding the generation lock."""
+
+    def _physical_activity(self, quartz: Any, event_type: int, event: object) -> None:  # noqa: ANN401
+        """Account for a non-Escape event in the active generation."""
+
+    def _reenable(self, generation: int | None) -> None:
+        with self._lock:
+            if not self._active or self._tap is None or (generation is not None and generation != self._generation):
+                return
+            tap, self._tap = self._tap, None
+            tap.quartz.CGEventTapEnable(tap.port, True)
+            if tap.available():
+                self._tap_enabled(tap.quartz)
+                self._tap = tap
+
     def handle_event(
         self,
         event_type: int,
         event: object,
         *,
         quartz: Any,  # noqa: ANN401
-        tap: object | None = None,
         generation: int | None = None,
     ) -> object:
         """Process one tapped event: re-enable disabled taps and fire debounced Esc callbacks, returning event."""
@@ -626,11 +762,7 @@ class EscapeInterruptMonitor:
                 int(getattr(quartz, "kCGEventTapDisabledByUserInput", 0xFFFFFFFF)),
             )
             if event_type in disabled:
-                with self._lock:
-                    is_current = self._active and (generation is None or self._generation == generation)
-                    active_tap = (tap if tap is not None else self._tap) if is_current else None
-                if active_tap is not None:
-                    quartz.CGEventTapEnable(active_tap, True)
+                self._reenable(generation)
                 return event
             if _is_physical_escape_event(quartz, event_type, event):
                 with self._lock:
@@ -644,6 +776,10 @@ class EscapeInterruptMonitor:
                         self._on_escape()
                     except Exception:
                         logger.exception("desktop_escape_interrupt_callback_failed")
+            elif _is_physical_event(quartz, event):
+                with self._lock:
+                    if self._active and (generation is None or self._generation == generation):
+                        self._physical_activity(quartz, event_type, event)
         except Exception:
             logger.exception("desktop_escape_event_handler_failed")
         return event
@@ -653,25 +789,34 @@ class EscapeInterruptMonitor:
         tap = source = run_loop = None
         try:
             quartz = (self._quartz_loader or _load_quartz)()
-            tap_option = int(getattr(quartz, "kCGEventTapOptionDefault", 0))
+            if not _can_listen(quartz):
+                logger.warning("desktop_escape_listen_access_unavailable")
+                return
+            # A previous generation or another account can still have a tap in this process.
+            previous = _session_listeners(quartz).keys()
+            mask = self._event_mask(quartz)
             tap = quartz.CGEventTapCreate(
-                quartz.kCGHIDEventTap,
+                quartz.kCGSessionEventTap,
                 quartz.kCGHeadInsertEventTap,
-                tap_option,
-                quartz.CGEventMaskBit(quartz.kCGEventKeyDown),
-                lambda _p, etype, ev, _r: self.handle_event(etype, ev, quartz=quartz, tap=tap, generation=generation),
+                quartz.kCGEventTapOptionListenOnly,
+                mask,
+                lambda _p, etype, ev, _r: self.handle_event(etype, ev, quartz=quartz, generation=generation),
                 None,
             )
             if tap is None:
                 logger.warning("desktop_escape_tap_unavailable")
                 return
-            source, run_loop = quartz.CFMachPortCreateRunLoopSource(None, tap, 0), quartz.CFRunLoopGetCurrent()
-            quartz.CFRunLoopAddSource(run_loop, source, quartz.kCFRunLoopCommonModes)
+            source, run_loop = _attach_tap(quartz, tap)
             quartz.CGEventTapEnable(tap, True)
+            added = _session_listeners(quartz).keys() - previous
+            if len(added) != 1 or not (listener := _SessionTap(quartz, tap, added.pop(), mask)).available():
+                logger.warning("desktop_escape_tap_unverified")
+                return
             with self._lock:
                 if not self._active or self._generation != generation:
                     return
-                self._tap, self._run_loop = tap, run_loop
+                self._tap_enabled(quartz)
+                self._tap, self._run_loop = listener, run_loop
             ready.set()
             quartz.CFRunLoopRun()
         except Exception:
@@ -684,11 +829,12 @@ class EscapeInterruptMonitor:
                     self._active = False
             if quartz is not None and tap is not None:
                 try:
-                    quartz.CGEventTapEnable(tap, False)
-                    if run_loop is not None and source is not None:
-                        quartz.CFRunLoopRemoveSource(run_loop, source, quartz.kCFRunLoopCommonModes)
-                    if callable(invalidate := getattr(quartz, "CFMachPortInvalidate", None)):
-                        invalidate(tap)
+                    try:
+                        quartz.CGEventTapEnable(tap, False)
+                        if run_loop is not None and source is not None:
+                            quartz.CFRunLoopRemoveSource(run_loop, source, quartz.kCFRunLoopCommonModes)
+                    finally:
+                        quartz.CFMachPortInvalidate(tap)
                 except Exception:
                     logger.warning("desktop_escape_monitor_cleanup_failed", exc_info=True)
 
@@ -709,12 +855,16 @@ __all__ = [
     "DisplaySleepAssertion",
     "EscapeInterruptMonitor",
     "UserInterruptedError",
+    "UserTakeoverError",
+    "before_input_delivery",
     "find_visible_protected_security_app",
+    "input_delivery_scope",
     "is_macos_screen_locked",
     "is_protected_app",
     "is_protected_system_app",
     "per_app_guidance_hint",
     "protected_security_app_error",
+    "record_input_delivery",
     "redact_sensitive_text",
     "tag_macos_synthetic_event",
 ]

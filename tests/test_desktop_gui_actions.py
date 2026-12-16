@@ -11,6 +11,7 @@ from mindroom.desktop.accessibility import InputDestination
 from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import DesktopProtocolError
 from tests.desktop_helpers import APP_ID, FakeProvider, _command
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable

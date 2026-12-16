@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.desktop import macos_skylight
 from mindroom.desktop.accessibility import AttachedSheetCapture, DesktopRect
+from mindroom.desktop.displays import DisplayCompositeLayout, DisplayGeometry, compute_overview_layout, resolve_display
 
 # Objective-C framework and callback types are synthesized by PyObjC at runtime.
 # ruff: noqa: ANN401
@@ -189,6 +190,9 @@ def _image(
             configuration.setIncludeChildWindows_(include_child_windows)
     if before_capture is not None:
         before_capture()
+    if time.monotonic() >= deadline:
+        msg = "macOS screenshot timed out before capture; request fresh app state."
+        raise MacOSCaptureError(msg)
     image = _await_result(
         lambda complete: framework.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(
             content_filter,
@@ -385,24 +389,117 @@ def capture_window(
         return _composite_attached_sheets(parent_image, region, sheet_images) if sheet_images else parent_image
 
 
-def capture_display(display_id: int, *, before_capture: Callable[[], None] | None = None) -> object:
+def _display_filter(framework: Any, content: Any, display_id: int, excluded: frozenset[int]) -> Any:
+    matching = [display for display in content.displays() if int(display.displayID()) == display_id]
+    if len(matching) != 1:
+        msg = "ScreenCaptureKit could not bind one exact display."
+        raise MacOSCaptureError(msg)
+    windows = [window for window in content.windows() if int(window.windowID()) in excluded] if excluded else []
+    return framework.SCContentFilter.alloc().initWithDisplay_excludingWindows_(matching[0], windows)
+
+
+def capture_display(
+    display_id: int,
+    *,
+    excluding_window_ids: frozenset[int] = frozenset(),
+    before_capture: Callable[[], None] | None = None,
+) -> object:
     """Capture one explicit display, running the guard after preflight and before reading pixels."""
     framework, objc = _frameworks()
     deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
     with objc.autorelease_pool():
-        content = _content(framework, deadline)
-        matching = [display for display in content.displays() if int(display.displayID()) == display_id]
-        if len(matching) != 1:
-            msg = "ScreenCaptureKit could not bind one exact display."
-            raise MacOSCaptureError(msg)
-        content_filter = framework.SCContentFilter.alloc().initWithDisplay_excludingWindows_(matching[0], [])
+        content_filter = _display_filter(framework, _content(framework, deadline), display_id, excluding_window_ids)
         return _image(framework, content_filter, deadline, window=False, before_capture=before_capture)
+
+
+# Small bitmap digits keep badges deterministic and avoid AppKit fonts or main-thread UI in the worker.
+_DIGITS = (
+    "010110010010111",
+    "111001111100111",
+    "111001111001111",
+    "101101111001001",
+    "111100111001111",
+    "111100111101111",
+)
+
+
+def _draw_preview(api: Any, ctx: Any, layout: DisplayCompositeLayout, key: str, image: object, index: int) -> None:
+    x, top, w, h = layout.thumbnail_rects_px[key]
+    y = layout.canvas_height - top - h
+    rect = api.CGRectMake(x, y, w, h)
+    api.CGContextDrawImage(ctx, rect, image)
+    color = (239, 68, 68) if index == 0 else (100, 116, 139)
+    api.CGContextSetRGBStrokeColor(ctx, *(value / 255 for value in color), 1)
+    api.CGContextStrokeRectWithWidth(ctx, rect, 3 if index == 0 else 1)
+    unit = min(3, h // 6, w // 5)
+    api.CGContextSetRGBFillColor(ctx, 0, 0, 0, 0.9)
+    api.CGContextFillRect(ctx, api.CGRectMake(x, y + h - 6 * unit, 5 * unit, 6 * unit))
+    api.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1)
+    for offset, bit in enumerate(_DIGITS[index]):
+        if bit == "1":
+            px = x + (offset % 3 + 1) * unit
+            py = y + h - (offset // 3 + 1.5) * unit
+            api.CGContextFillRect(ctx, api.CGRectMake(px, py, unit, unit))
+
+
+def capture_multi_display_overview(
+    displays: tuple[DisplayGeometry, ...],
+    active_display_id: str,
+    *,
+    max_width: int,
+    excluding_window_ids: frozenset[int] = frozenset(),
+    before_capture: Callable[[], None] | None = None,
+) -> tuple[object, DisplayCompositeLayout]:
+    """Composite verified displays from one shareable-content snapshot under one capture deadline."""
+    import Quartz  # noqa: PLC0415
+
+    layout = compute_overview_layout(displays, active_display_id, max_width)
+    width, height = layout.canvas_width, layout.canvas_height
+    framework, objc = _frameworks()
+    deadline = time.monotonic() + _CAPTURE_TIMEOUT_SECONDS
+    api: Any = Quartz
+    with objc.autorelease_pool():
+        content = _content(framework, deadline)
+        filters = {
+            key: _display_filter(framework, content, int(key), excluding_window_ids)
+            for key in layout.ordered_display_ids
+        }
+        rgb = api.CGColorSpaceCreateWithName(api.kCGColorSpaceSRGB)
+        ctx = api.CGBitmapContextCreate(None, width, height, 8, 0, rgb, api.kCGImageAlphaPremultipliedFirst)
+        if ctx is None:
+            msg = "macOS could not allocate the display overview."
+            raise MacOSCaptureError(msg)
+        api.CGContextSetRGBFillColor(ctx, 17 / 255, 24 / 255, 39 / 255, 1)
+        api.CGContextFillRect(ctx, api.CGRectMake(0, 0, width, height))
+        for index, (key, content_filter) in enumerate(filters.items()):
+            display = resolve_display(displays, key)
+            bounds = display.bounds
+            size = content_filter.contentRect().size
+            scale = content_filter.pointPixelScale()
+            if (size.width, size.height) != (bounds.width, bounds.height) or not math.isclose(
+                scale,
+                display.pixel_width / bounds.width,
+                rel_tol=0.001,
+            ):
+                msg = "ScreenCaptureKit display bounds changed; request fresh app state."
+                raise MacOSCaptureError(msg)
+            with objc.autorelease_pool():
+                image = _image(framework, content_filter, deadline, window=False, before_capture=before_capture)
+                if index == 0:
+                    api.CGContextDrawImage(ctx, api.CGRectMake(*layout.active_rect_px), image)
+                _draw_preview(api, ctx, layout, key, image, index)
+        composite = api.CGBitmapContextCreateImage(ctx)
+        if composite is None:
+            msg = "macOS could not finalize the display overview."
+            raise MacOSCaptureError(msg)
+        return composite, layout
 
 
 __all__ = [
     "XPC_PANEL_SERVICE_BUNDLE_ID",
     "MacOSCaptureError",
     "capture_display",
+    "capture_multi_display_overview",
     "capture_window",
     "check_direct_capture",
     "is_supported_platform",

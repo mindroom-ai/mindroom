@@ -898,8 +898,8 @@ def test_desktop_exposes_folder_actions_and_separate_run_desktop_shell_tool() ->
     assert (read_fn.offer_background_after, read_fn.offer_output_path) == (False, True)
     assert (control_fn.offer_background_after, control_fn.offer_output_path) == (False, False)
     assert read_fn.parameters["required"] == ["action"]
-    assert control_fn.parameters["required"] == ["action", "app"]
-    assert (len(properties), len(control_properties)) == (19, 28)
+    assert control_fn.parameters["required"] == ["action"]
+    assert (len(properties), len(control_properties)) == (20, 35)
     assert "wait_for" in properties["action"]["enum"]
     assert (
         properties["text"]["type"],
@@ -2422,6 +2422,36 @@ async def test_desktop_read_combines_window_id_with_full_state_and_filters(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "parameters"),
+    [
+        ("scroll", {"direction": "down", "pixels": 41}),
+        ("keypress", {"symbolic_hotkey": "input_source_prev"}),
+        (
+            "drag",
+            {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4, "duration_ms": 700, "waypoints": [{"x": 3, "y": 2}]},
+        ),
+    ],
+)
+async def test_motion_controls_forward_without_implicit_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    parameters: dict[str, object],
+) -> None:
+    """New parameters get from the public desktop_control signature to the actual command."""
+    result = {"action": action, "action_completed": True, "observation": {"mode": "none"}}
+    request = _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=result))
+    tool = _configured_tool(monkeypatch)
+    await tool.desktop_control(action, app="primary-screen", state_id="s1", observation="none", **parameters)
+    assert request.await_args_list[0].args[1].parameters == {
+        "app": "primary-screen",
+        "state_id": "s1",
+        "observation": "none",
+        **parameters,
+    }
+
+
+@pytest.mark.asyncio
 async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3564,3 +3594,54 @@ async def test_desktop_control_accepts_all_published_schema_defaults_on_non_scro
         assert payload["status"] == "error"
         assert expected_error in payload["message"]
     assert req.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_display_id_targets_screen_reads_only_and_is_never_downgraded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit display selection cannot silently become a different target on an old helper."""
+    assert "display_id" not in toolkit_offers(DesktopTools(), "desktop_control").parameters["properties"]
+    assert toolkit_offers(DesktopTools(), "desktop_read").parameters["properties"]["display_id"]["maxLength"] == 64
+    request = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", False, error="Unexpected desktop parameters: display_id."),
+        DesktopResponse("r2", "s", False, error="Unexpected desktop parameters: display_id."),
+    )
+    tool = _configured_tool(monkeypatch)
+    for call in (
+        tool.desktop_read("status", display_id="1"),
+        tool.desktop_read("wait_for", app="primary-screen", text="a", display_id="1"),
+        tool.desktop_read("get_app_state", app="com.example.Editor", display_id="1"),
+        tool.desktop_read("get_app_state", app="primary-screen", display_id="1", window_id=9),
+        *(tool.desktop_read("screenshot", app="primary-screen", display_id=key) for key in ("", "a b", "é", "x" * 65)),
+    ):
+        assert json.loads((await call).content)["status"] == "error"
+    request.assert_not_awaited()
+    for action in ("get_app_state", "screenshot"):
+        result = await tool.desktop_read(action, app="primary-screen", display_id="display:2")
+        assert "older version" in json.loads(result.content)["message"]
+        assert request.await_args.args[1].parameters["display_id"] == "display:2"
+    assert request.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["user_takeover", "input_monitor_unavailable", None])
+async def test_desktop_control_preserves_takeover_progress(monkeypatch: pytest.MonkeyPatch, code: str | None) -> None:
+    """Neither interruption nor policy refusal may lose the step boundary through the tool."""
+    fields: dict[str, object] = {
+        "action_outcome": "partial" if code == "user_takeover" else "not_sent",
+        "completed_steps": 1,
+        "total_steps": 2,
+        "failed_step": {"index": 1, "action": "click"},
+    }
+    if code:
+        fields.update(error_code=code, retryable=False, requires_requery=True)
+    _route_desktop_requests(monkeypatch, DesktopResponse("r", "s", False, result=fields, error="Re-observe."))
+    result = await _configured_tool(monkeypatch).desktop_control(
+        "batch",
+        app="primary-screen",
+        state_id="state-1",
+        steps=[{"action": "click", "x": 1, "y": 2}] * 2,
+    )
+    payload = json.loads(result.content)
+    assert payload["status"] == "error"
+    assert {key: payload[key] for key in fields} == fields

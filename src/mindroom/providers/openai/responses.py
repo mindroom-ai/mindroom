@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,7 +19,7 @@ from mindroom.llm.errors import (
     ProviderError,
     RateLimited,
 )
-from mindroom.llm.provider import NativeCompactionReplay
+from mindroom.llm.provider import NativeCompactionReplay, TurnCompleted
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import CODEX_BASE_URL
@@ -60,6 +61,7 @@ from mindroom.providers.openai.errors import (
     sdk_failures,
     track_direct_openai_send,
 )
+from mindroom.providers.openai.live_image import LiveImageClient
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -655,6 +657,9 @@ class ResponsesAdapter:
         managed = False
         allowance_scope: str | None = None
         completed = False
+        # Even a preflight failure spends the image; login recovery and retries are text-only.
+        current = request.live_vision.claim() if request.live_vision is not None else None
+        live_client = None
         personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
@@ -697,6 +702,12 @@ class ResponsesAdapter:
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            if current is not None and self.capabilities.live_screen:
+                live_client = LiveImageClient(client._client, current, self.identity.provider)
+                # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
+                admitted_headers = client._custom_headers
+                client = client.with_options(http_client=live_client, max_retries=0)
+                client._custom_headers = admitted_headers
             events = self._streamed(client, kwargs, accumulator, timer, auth, request, allowance_scope, generation)
             async with closing_async_stream(events):
                 async for event in events:
@@ -721,12 +732,21 @@ class ResponsesAdapter:
                     replay,
                     dispatched if request.rejected_inline_files is not None else None,
                 )
-            raise failure from (None if managed else error)
+            if live_client is None or not live_client.attempted:
+                raise failure from (None if managed else error)
+            screen_failure = failure
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.
             self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
-            raise
+            if live_client is None or not live_client.attempted:
+                raise
+            screen_failure = failure
+        except (JSONDecodeError, UnicodeDecodeError):
+            # The SDK's SSE decoder retains the undecodable frame on the exception itself.
+            if live_client is None or not live_client.attempted:
+                raise
+            screen_failure = None
         else:
             if not accumulator.ended:
                 # The stream stopped before the response ended, so the turn did not finish.
@@ -734,13 +754,15 @@ class ResponsesAdapter:
             parts = accumulator.finish()
             stop_reason = responses_stop_reason(parts)
             completed = parts.status == "completed" and stop_reason not in ABNORMAL_STOP_REASONS
+            received = live_client is not None and live_client.sent
             for event in finished_turn(
                 self.identity,
                 timer,
                 content=parts.content,
                 reasoning=parts.reasoning,
                 tool_calls=parts.tool_calls,
-                provider_data=parts.provider_data,
+                # Do not keep opaque provider replay state from a turn containing a screen.
+                provider_data=None if received else parts.provider_data,
                 meta=replace(parts.meta, cache_routing=cache_routing) if cache_routing is not None else parts.meta,
                 usage=parts.usage,
                 stop_reason=stop_reason,
@@ -750,7 +772,20 @@ class ResponsesAdapter:
                     else None
                 ),
             ):
-                yield event
+                if received and completed and isinstance(event, TurnCompleted):
+                    yield replace(event, live_image_received=True)
+                else:
+                    yield event
+            return
         finally:
             if allowance_scope is not None and not completed:
                 invalidate_included_usage(allowance_scope)
+        # Keep the failure class and status, not provider echoes or transport frames. Raising inside
+        # the handler, even with `from None`, would retain the original request via __context__.
+        msg = "The live screen request failed."
+        if screen_failure is None:
+            raise ProviderError(msg, provider=self.identity.provider)
+        screen_failure.args = (msg,)
+        screen_failure.provider_code = None
+        screen_failure.__cause__ = screen_failure.__context__ = None
+        raise screen_failure.with_traceback(None)

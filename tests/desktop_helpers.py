@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom.desktop import macos_input_monitor, macos_keycodes, macos_secure_input, macos_skylight
 from mindroom.desktop.accessibility import (
     AccessibilityElement,
     AccessibilityError,
@@ -26,6 +27,7 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
 from mindroom.desktop.media import upload_encrypted_media
+from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
     DESKTOP_SHELL_PROTOCOL_VERSION,
@@ -176,6 +178,46 @@ def offline_session_deps(
     )
 
 
+class _ArmedEscapeMonitor(EscapeInterruptMonitor):
+    @property
+    def armed(self) -> bool:
+        return self._active
+
+    def start(self) -> bool:
+        self._active = True
+        return True
+
+    def stop(self, *, wait: bool = False) -> None:
+        del wait
+        self._active = False
+
+
+@dataclass
+class SyntheticDesktopBridge(DesktopBridge):
+    """Use the real bridge with per-instance, replaceable guards that never touch the host session."""
+
+    escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = _ArmedEscapeMonitor
+    display_sleep_assertion: DisplaySleepAssertion = field(
+        default_factory=lambda: DisplaySleepAssertion(create_assertion=lambda _: None),
+    )
+
+
+@pytest.fixture(autouse=True)
+def synthetic_macos_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep synthetic AX references and key chords out of the host's window server and keyboard layout."""
+    monkeypatch.setattr(macos_skylight, "_sym", lambda name: pytest.fail(f"Unexpected native symbol: {name}"))
+    monkeypatch.setattr(macos_skylight, "ax_window_id", lambda _: None)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", lambda *_: False)
+    monkeypatch.setattr(macos_skylight, "window_location_is_window_local", lambda: False)
+    monkeypatch.setattr(macos_keycodes, "_current_layout_letters", lambda **_: None)
+    monkeypatch.setattr(macos_input_monitor, "foreground_focus", lambda: (1, 2, 3, ()))
+    monkeypatch.setattr(
+        macos_secure_input,
+        "secure_input_state",
+        lambda: macos_secure_input.SecureInputState(enabled=False),
+    )
+
+
 class ManualBridge(DesktopBridge):
     """Real bridge whose workers idle, so tests execute and deliver its commands by hand."""
 
@@ -225,6 +267,13 @@ class FakeProvider:
     window_id_calls: list[int | None] = field(default_factory=list)
     window_fallback_calls: list[tuple[str, bool]] = field(default_factory=list)
     paste_deadlines: list[float | None] = field(default_factory=list)
+    windows: frozenset[int] = frozenset()
+    interactive: frozenset[int] = frozenset()
+
+    def set_excluded_window_ids(self, window_ids: frozenset[int], interactive_window_ids: frozenset[int]) -> None:
+        """Record the complete HUD snapshot installed when an account attaches or the panel set changes."""
+        self.windows = window_ids
+        self.interactive = interactive_window_ids
 
     def status(self) -> dict[str, object]:
         """Record status."""
@@ -257,9 +306,11 @@ class FakeProvider:
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
         replace_state_id: str | None = None,
+        display_id: str | None = None,
+        primary_only: bool = False,
     ) -> AccessibilityState:
         """Return a fresh state or fail after the configured number of reads."""
-        del root_state_id
+        del root_state_id, display_id, primary_only
         self.calls.append(("get_app_state", app_id))
         self.include_elements_calls.append(include_elements)
         self.get_app_state_kwargs.append(
@@ -439,6 +490,7 @@ class FakeProvider:
         destination: InputDestination,
         direction: str | None = None,
         pages: int = 1,
+        pixels: int | None = None,
         x: int | None = None,
         y: int | None = None,
         element_index: int | None = None,
@@ -446,10 +498,9 @@ class FakeProvider:
     ) -> None:
         """Record fallback or element-targeted scroll."""
         del is_interrupted
-        if element_index is not None:
-            self.calls.append(("scroll", (destination.app_id, destination.state_id, direction, pages, element_index)))
-        else:
-            self.calls.append(("scroll", (destination.app_id, destination.state_id, direction, pages, x, y)))
+        amount = pages if pixels is None else {"pixels": pixels}
+        target = (element_index,) if element_index is not None else (x, y)
+        self.calls.append(("scroll", (destination.app_id, destination.state_id, direction, amount, *target)))
         self.window_fallback_calls.append(("scroll", destination.validation == "same_window"))
 
     def keypress(

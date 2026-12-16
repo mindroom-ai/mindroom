@@ -39,6 +39,7 @@ from mindroom.desktop.protocol import (
     DESKTOP_FILE_ACTIONS,
     DESKTOP_GUI_CONTROL_ACTIONS,
     DESKTOP_NATIVE_CONTROL_ACTIONS,
+    DESKTOP_OVERLAY_ACTIONS,
     MAX_SETTLE_MS,
     MAX_WAIT_FOR_TIMEOUT_MS,
     DesktopCommand,
@@ -48,6 +49,7 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
     batch_duration_ms,
     desktop_app_state_options,
+    desktop_display_id,
     desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
@@ -56,6 +58,7 @@ from mindroom.desktop.protocol import (
     desktop_window_id,
     gui_control_parameter_properties,
     normalize_gui_control_action,
+    normalize_overlay_action,
     validate_batch_steps,
 )
 from mindroom.llm.media import Image
@@ -104,6 +107,15 @@ _DESKTOP_READ_PARAMETERS: dict[str, object] = {
         "action": {"type": "string", "enum": _READ_ACTIONS},
         "request_id": {"type": "string", "description": "Request ID for request_status."},
         "app": _APP_PROPERTY,
+        "display_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": (
+                "primary-screen get_app_state/screenshot with computer control: inspect one ID from status or the "
+                "overview. Overview coordinates use the whole image; only its active pane accepts input."
+            ),
+        },
         "window_id": {
             "type": "integer",
             "minimum": 1,
@@ -200,7 +212,7 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
     "properties": {
         "computer": {"type": "string", "description": COMPUTER_SELECTOR_DESCRIPTION},
         "action": {"type": "string", "enum": list(DESKTOP_NATIVE_CONTROL_ACTIONS)},
-        "app": _APP_PROPERTY,
+        "app": {"type": "string", "description": "App ID or primary-screen. Required except for clear_annotations."},
         **gui_control_parameter_properties(),
         "observation": {
             "type": "string",
@@ -222,7 +234,7 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
             ),
         },
     },
-    "required": ["action", "app"],
+    "required": ["action"],
 }
 _DESKTOP_READ_DESCRIPTION = (
     "Inspect the requester's paired local computer.\n"
@@ -251,6 +263,8 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "For multi-step UI sequences on one app (e.g., set_value + keypress or click_element + wait + type_text), "
     "use action='batch' with steps=[...] (up to 10 steps, one follow-up observation) instead of separate calls. "
     "Coordinate steps (click, double_click, hover, drag, scroll) only work before the first step that changes the UI. "
+    "On Mac, annotate draws on a fresh app state; clear_annotations removes your overlays. "
+    "Neither takes a follow-up observation; omit observation and settle_ms. "
     "Never issue multiple desktop_control calls in parallel in the same turn—concurrent calls to the same device "
     "are rejected. Use settle_ms (0-2000; 0 disables wait) to cap post-action change wait, or "
     "desktop_read(action='wait_for') for slower loads instead of extra screenshot calls. "
@@ -283,6 +297,13 @@ def _return_attachment_validation_error(action: str, return_attachment: object) 
     return None
 
 
+class _Omitted:
+    """An explicit null must not silently drop a confirmation or turn one clear into a clear-all."""
+
+
+_OMITTED = _Omitted()
+
+
 class DesktopTools(Toolkit):
     """Operate one exact local desktop, its selected folders, and its approved shell through encrypted commands."""
 
@@ -301,11 +322,14 @@ class DesktopTools(Toolkit):
         )
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Keep computer selectors literal and close the shell function's schema."""
+        """Keep selectors and consent flags literal and close the shell function's schema."""
         parameters = function.parameters
+        literal = frozenset({"computer"})
         if function.name == "run_desktop_shell":
             parameters = closed_parameters(self.run_desktop_shell, parameters)
-        return replace(function, parameters=parameters, literal_arguments=frozenset({"computer"}))
+        elif function.name == "desktop_control":
+            literal |= {"annotation_id", "confirm"}
+        return replace(function, parameters=parameters, literal_arguments=literal)
 
     @passthrough_tool(
         description=_DESKTOP_READ_DESCRIPTION,
@@ -319,6 +343,7 @@ class DesktopTools(Toolkit):
         request_id: str | None = None,
         app: str | None = None,
         window_id: int | None = None,
+        display_id: str | None = None,
         observation: str | None = None,
         full_state: bool = False,
         interactive_only: bool = False,
@@ -346,6 +371,7 @@ class DesktopTools(Toolkit):
                 app=app,
                 request_id=request_id,
                 window_id=window_id,
+                display_id=display_id,
                 full_state=full_state,
                 interactive_only=interactive_only,
                 query=query,
@@ -370,7 +396,7 @@ class DesktopTools(Toolkit):
     async def desktop_control(
         self,
         action: str,
-        app: str,
+        app: str | None = None,
         state_id: str | None = None,
         element_ref: str | None = None,
         element_index: int | None = None,
@@ -386,17 +412,24 @@ class DesktopTools(Toolkit):
         end_x: int | None = None,
         end_y: int | None = None,
         duration_ms: int = 500,
+        waypoints: list[dict[str, int]] | None = None,
         text: str | None = None,
         format: str = "text",  # noqa: A002 - Matches desktop_control JSON schema parameter name.
         start: int | None = None,
         end: int | None = None,
         direction: str | None = None,
         pages: int | None = None,
+        pixels: int | None = None,
         keys: list[str] | None = None,
+        symbolic_hotkey: str | None = None,
         steps: list[dict[str, object]] | None = None,
         observation: str | None = None,
         settle_ms: int | None = None,
         computer: str | None = None,
+        annotation_id: str | _Omitted = _OMITTED,
+        ttl_ms: int | _Omitted = _OMITTED,
+        primitives: list[dict[str, object]] | _Omitted = _OMITTED,
+        confirm: bool | _Omitted = _OMITTED,
     ) -> ToolValue:
         """Launch or interact with an allowlisted app on the requester's paired desktop."""
         return await self._execute_desktop(
@@ -423,14 +456,21 @@ class DesktopTools(Toolkit):
                 end=end,
                 direction=direction,
                 pages=pages,
+                pixels=pixels,
                 keys=keys,
+                symbolic_hotkey=symbolic_hotkey,
                 start_x=start_x,
                 start_y=start_y,
                 end_x=end_x,
                 end_y=end_y,
                 duration_ms=duration_ms,
+                waypoints=waypoints,
                 steps=steps,
                 settle_ms=settle_ms,
+                annotation_id=annotation_id,
+                ttl_ms=ttl_ms,
+                primitives=primitives,
+                confirm=confirm,
             ),
             local_arguments=_LocalArguments(),
             observation=observation,
@@ -792,10 +832,10 @@ _DOWNGRADEABLE_APP_STATE_PARAMETERS = frozenset({"full_state", "include_bounds"}
 # Newer semantic parameters whose omission would silently alter targeting or filtering; fail closed with a clear hint.
 _LEGACY_FAIL_CLOSED_PARAMETERS: dict[str, frozenset[str]] = {
     "get_app_state": frozenset(
-        {"window_id", "full_state", "interactive_only", "query", "root_ref", "include_bounds"},
+        {"window_id", "display_id", "full_state", "interactive_only", "query", "root_ref", "include_bounds"},
     ),
     "wait_for": frozenset({"window_id"}),
-    "screenshot": frozenset({"window_id"}),
+    "screenshot": frozenset({"window_id", "display_id"}),
     "keypress": frozenset({"element_ref", "element_index"}),
     "click_element": frozenset({"click_count", "modifiers"}),
     "click": frozenset({"click_count", "modifiers"}),
@@ -948,18 +988,22 @@ def _failed_response_error(
                 f"No action was executed; retry without {legacy_option} or update the desktop helper.",
                 computer=computer,
             )
-    if response.result.get("interrupted_by_user") is True:
+    progress = {
+        key: response.result[key]
+        for key in ("action_outcome", "completed_steps", "total_steps", "failed_step")
+        if key in response.result
+    }
+    code = response.result.get("error_code")
+    unavailable = code in ("user_takeover", "input_monitor_unavailable")
+    if unavailable or response.result.get("interrupted_by_user") is True:
+        flags = {"error_code": code, "retryable": False} if unavailable else {"interrupted_by_user": True}
         return _error_result(
             action,
-            error or "Control interrupted by user pressing Esc — re-observe before asking to resume",
+            error or "Control interrupted by user — re-observe before asking to resume",
             computer=computer,
-            interrupted_by_user=True,
-            requires_requery=bool(response.result.get("requires_requery", True)),
-            **{
-                key: response.result[key]
-                for key in ("action_outcome", "completed_steps", "total_steps")
-                if key in response.result
-            },
+            requires_requery=True,
+            **flags,
+            **progress,
         )
     if response.result.get("refusal_reason") == "blocking_sheet":
         return _error_result(
@@ -969,7 +1013,7 @@ def _failed_response_error(
             refusal_reason="blocking_sheet",
             action_outcome="not_sent",
         )
-    return _error_result(action, error or "Desktop device rejected the request.", computer=computer)
+    return _error_result(action, error or "Desktop device rejected the request.", computer=computer, **progress)
 
 
 async def _tool_result_from_response(
@@ -1004,10 +1048,10 @@ async def _tool_result_from_response(
             computer=computer,
             receipt=receipt,
         )
-    if action in _LOCAL_ACTIONS:
-        return _ok_result(action, response.result, computer=receipt)
     outcome = response.result.get("action_outcome")
     is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
+    if action in _LOCAL_ACTIONS or (action in DESKTOP_OVERLAY_ACTIONS and not is_partial):
+        return _ok_result(action, response.result, computer=receipt)
     if response.screenshot is None:
         return _result_without_screenshot(
             action,
@@ -1161,6 +1205,7 @@ class _AppArguments:
 
     app: str | None = None
     window_id: int | None = None
+    display_id: str | None = None
     state_id: str | None = None
     element_index: int | None = None
     element_ref: str | None = None
@@ -1177,15 +1222,22 @@ class _AppArguments:
     end: int | None = None
     direction: str | None = None
     pages: int | None = None
+    pixels: int | None = None
     keys: list[str] | None = None
+    symbolic_hotkey: str | None = None
     request_id: str | None = None
     start_x: int | None = None
     start_y: int | None = None
     end_x: int | None = None
     end_y: int | None = None
     duration_ms: int = 500
+    waypoints: list[dict[str, int]] | None = None
     steps: list[dict[str, object]] | None = None
     settle_ms: int | None = None
+    annotation_id: str | _Omitted = _OMITTED
+    ttl_ms: int | _Omitted = _OMITTED
+    primitives: list[dict[str, object]] | _Omitted = _OMITTED
+    confirm: bool | _Omitted = _OMITTED
     role: str | None = None
     state: str | None = None
     timeout_ms: int | None = None
@@ -1198,21 +1250,12 @@ class _AppArguments:
     def supplied(self) -> list[str]:
         """Name every argument that differs from its default."""
         return [
-            name
-            for name, value in asdict(self).items()
-            if value != (default := _APP_ARGUMENT_DEFAULTS.get(name)) or type(value) is not type(default)
+            field.name
+            for field in fields(self)
+            if (value := getattr(self, field.name)) != field.default or type(value) is not type(field.default)
         ]
 
 
-_APP_ARGUMENT_DEFAULTS: dict[str, object] = {
-    "button": "left",
-    "click_count": 1,
-    "paste_format": "text",
-    "duration_ms": 500,
-    "full_state": False,
-    "interactive_only": False,
-    "include_bounds": False,
-}
 _APP_STATE_FILTER_FIELDS = ("interactive_only", "query", "root_ref", "include_bounds")
 
 
@@ -1269,7 +1312,9 @@ _BATCH_TOP_LEVEL_ARGUMENTS = frozenset({"app", "state_id", "steps", "settle_ms"}
 
 
 def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> None:
-    rejected: list[str] = []
+    rejected = [
+        key for key in ("annotation_id", "ttl_ms", "primitives", "confirm") if getattr(arguments, key) is not _OMITTED
+    ]
     if action != "wait_for":
         checks: list[tuple[str, object]] = [
             ("role", arguments.role),
@@ -1288,21 +1333,19 @@ def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> 
         rejected.append("start")
     if arguments.end is not None:
         rejected.append("end")
+    if arguments.waypoints is not None:
+        rejected.append("waypoints")
+    if arguments.pixels is not None:
+        rejected.append("pixels")
+    if arguments.symbolic_hotkey is not None:
+        rejected.append("symbolic_hotkey")
     _reject_supplied(action, rejected)
 
 
 def _reject_unexpected_app_state_filters(action: str, arguments: _AppArguments) -> None:
     if action == "get_app_state":
         return
-    _reject_supplied(
-        action,
-        [
-            name
-            for name in _APP_STATE_FILTER_FIELDS
-            if (value := getattr(arguments, name)) != (default := _APP_ARGUMENT_DEFAULTS.get(name))
-            or type(value) is not type(default)
-        ],
-    )
+    _reject_supplied(action, [name for name in arguments.supplied() if name in _APP_STATE_FILTER_FIELDS])
 
 
 def _action_parameters(
@@ -1312,9 +1355,13 @@ def _action_parameters(
     settle_ms: int = 0,
     timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
+    if action in DESKTOP_OVERLAY_ACTIONS:
+        return normalize_overlay_action(action, {key: getattr(arguments, key) for key in arguments.supplied()})
     if action not in DESKTOP_GUI_CONTROL_ACTIONS:
         _reject_unexpected_wait_arguments(action, arguments)
     _reject_unexpected_app_state_filters(action, arguments)
+    if arguments.display_id is not None and action not in {"get_app_state", "screenshot"}:
+        _reject_supplied(action, ["display_id"])
     resolved_window_id = desktop_window_id(
         action,
         arguments.window_id,
@@ -1327,10 +1374,12 @@ def _action_parameters(
     )
     if action != "batch" and arguments.steps is not None:
         _reject_supplied(action, ["steps"])
-    if action in {"status", "list_apps"}:
-        return {}
-    if action == "request_status":
-        return {"request_id": _required_argument(arguments.request_id, name="request_id")}
+    if action in {"status", "list_apps", "request_status"}:
+        return (
+            {"request_id": _required_argument(arguments.request_id, name="request_id")}
+            if action == "request_status"
+            else {}
+        )
     app_id = _required_argument(arguments.app, name="app")
     if action in {"launch_app", "get_app_state", "screenshot"}:
         return _app_read_or_launch_parameters(
@@ -1360,14 +1409,10 @@ _GUI_ENVELOPE_FIELDS = frozenset({"app", "state_id", "settle_ms"})
 def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArguments) -> dict[str, object]:
     current_state_id = _required_argument(arguments.state_id, name="state_id")
     raw: dict[str, object] = {}
-    for field_info in fields(arguments):
-        name = field_info.name
+    for name in arguments.supplied():
         if name in _GUI_ENVELOPE_FIELDS:
             continue
         value = getattr(arguments, name)
-        default = _APP_ARGUMENT_DEFAULTS.get(name)
-        if value == default and type(value) is type(default):
-            continue
         if name == "modifiers" and action in {"click", "click_element"} and isinstance(value, list) and not value:
             continue
         if name == "pages" and action not in {"scroll", "scroll_element"} and type(value) is int and value == 1:
@@ -1438,6 +1483,9 @@ def _app_read_or_launch_parameters(
     parameters: dict[str, object] = {"app": app_id}
     if window_id is not None:
         parameters["window_id"] = window_id
+    if arguments.display_id is not None:
+        parameters["display_id"] = arguments.display_id
+        desktop_display_id(action, parameters)
     if action != "get_app_state":
         return parameters
     if full_state:

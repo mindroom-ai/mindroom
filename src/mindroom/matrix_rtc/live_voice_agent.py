@@ -6,10 +6,13 @@ import asyncio
 import sys
 import time
 from collections import deque
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
+from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
+from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
     CallVoiceAgentOptions,
@@ -25,7 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from livekit.agents import Agent, ErrorEvent
-    from livekit.agents.llm import ChatContext, RealtimeSessionReconnectedEvent
+    from livekit.agents.llm import ChatContext, InputSpeechStartedEvent, RealtimeSessionReconnectedEvent
     from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
 
 __all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
@@ -94,10 +97,12 @@ class _LiveDelegationRunner:
         self._options = options
         self._session = session
         self._lock = asyncio.Lock()
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._tasks: dict[asyncio.Task[None], str | None] = {}
         self._delegation_ids: set[str] = set()
         self._message_ids: set[str] = set()
         self._pending_transcript = ""
+        self._speech_options: LiveVoiceAgentOptions | None = None
+        self._utterance = 0
         self._generation = 0
         self._closed = False
         self._created_at: dict[str, float] = {}
@@ -105,6 +110,13 @@ class _LiveDelegationRunner:
         # call order until the SDK sends them, then by the client event ID awaiting acknowledgement.
         self._unsent_chunks: deque[tuple[str, int, int]] = deque()
         self._unacked_chunks: dict[str, tuple[str, int, int]] = {}
+
+    def user_spoke(self) -> None:
+        """Snapshot the speaking share, not pixels; never carry it to a later delegation."""
+        self._utterance += 1
+        if self._options.speech_responder is not None:
+            responder = self._options.speech_responder()
+            self._speech_options = replace(self._options, respond=responder) if responder else None
 
     def submit(self, delegation: GPTLiveDelegation, context: ChatContext) -> None:
         """Snapshot new speech synchronously before the SDK finalizes pending text."""
@@ -120,9 +132,20 @@ class _LiveDelegationRunner:
             for item in context.items
             if isinstance(item, ChatMessage) and item.role in {"user", "assistant"} and item.text_content
         )
-        task = asyncio.create_task(self._answer(delegation, messages, self._generation))
-        self._tasks.add(task)
+        speech, self._speech_options = self._speech_options, None
+        relay = self._options.desktop_relay() if self._options.desktop_relay else None
+        binding = relay.turn if relay is not None and not relay.closed else None
+        task = asyncio.create_task(
+            self._answer(delegation, messages, self._generation, self._utterance, speech, binding),
+        )
+        self._tasks[task] = binding
         task.add_done_callback(self._on_task_done)
+
+    def on_speech_started(self, _event: InputSpeechStartedEvent) -> None:
+        """Speech over an active or queued delegate interrupts control, not the voice call."""
+        relay = self._options.desktop_relay() if self._options.desktop_relay else None
+        if relay is not None and relay.turn in self._tasks.values():
+            relay.interrupt()
 
     def _prompt(self, messages: tuple[tuple[str, str, str], ...], pending: str) -> tuple[str, str]:
         """Compute a delta against requests already dispatched to the delegate."""
@@ -155,18 +178,24 @@ class _LiveDelegationRunner:
         delegation: GPTLiveDelegation,
         messages: tuple[tuple[str, str, str], ...],
         generation: int,
+        utterance: int,
+        speech: LiveVoiceAgentOptions | None,
+        binding: str | None,
     ) -> None:
+        desktop_turn.set(binding)
         async with self._lock:
             self._log_stage(delegation.id, "lock_acquired")
             if self._closed or generation != self._generation:
                 return
+            # New speech while this request waited behind another delegation supersedes its image, not its words.
+            options = speech if speech is not None and utterance == self._utterance else self._options
             prompt, pending = self._prompt(messages, " ".join(delegation.pending_transcript.split()))
             # An attempted request can complete tools without returning text,
             # or fail after side effects. Never label it as new context again.
             self._message_ids.update(identifier for identifier, _, _ in messages)
             self._pending_transcript = pending
             try:
-                response = await self._options.respond(prompt, self._options.on_tools_executed)
+                response = await options.respond(prompt, options.on_tools_executed)
                 self._log_stage(delegation.id, "response_done", response_chars=len(response.text))
                 if self._closed or generation != self._generation:
                     return
@@ -214,7 +243,7 @@ class _LiveDelegationRunner:
         )
 
     def _on_task_done(self, task: asyncio.Task[None]) -> None:
-        self._tasks.discard(task)
+        self._tasks.pop(task, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.warning(
                 "call_live_delegation_delivery_failed",
@@ -229,6 +258,9 @@ class _LiveDelegationRunner:
 
     def on_reconnected(self) -> None:
         """Invalidate connection-scoped IDs and cancel their unfinished work."""
+        self._speech_options = None
+        if self._options.desktop_relay and (relay := self._options.desktop_relay()):
+            relay.close()
         self._generation += 1
         self._delegation_ids.clear()
         for task in self._tasks:
@@ -287,6 +319,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 raise TypeError(msg)
             self._live_session = session
             self._delegations = _LiveDelegationRunner(options, session)
+            session.on("input_speech_started", self._delegations.on_speech_started)
             session.on("delegation_created", self._on_delegation)
             session.on("session_reconnected", self._on_reconnected)
             session.on("openai_server_event_received", self._on_server_event)
@@ -318,6 +351,10 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
 
         def _on_server_event(self, event: dict[str, Any]) -> None:
             event_type = event.get("type")
+            if event_type == "session.input_transcript.delta" and self._delegations is not None:
+                delta = event.get("delta")
+                if isinstance(delta, str) and delta.strip():
+                    self._delegations.user_spoke()
             if event_type == "session.commentary.appended" and self._delegations is not None:
                 self._delegations.on_commentary_acked(event)
             if event_type == "session.started":
@@ -467,6 +504,8 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 # A disconnected SDK session re-raises its already-reported transport error.
                 await asyncio.gather(self._live_session.aclose(), return_exceptions=True)
                 self._live_session.off("delegation_created", self._on_delegation)
+                if self._delegations is not None:
+                    self._live_session.off("input_speech_started", self._delegations.on_speech_started)
                 self._live_session.off("session_reconnected", self._on_reconnected)
                 self._live_session.off("openai_server_event_received", self._on_server_event)
                 self._live_session.off("openai_client_event_queued", self._on_client_event)
@@ -550,6 +589,72 @@ class LiveVoiceSession(VoiceSession):
 
 class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
     """MatrixRTC media with GPT-Live speech."""
+
+    _screen: ScreenTrack | None = None
+
+    def set_screen(self, identity: str, share_id: str, sid: str, on_frame: Callable[[str, int], None]) -> None:
+        """Admit only an installed Matrix key in the sole, current speaker's encrypted room."""
+        if (
+            self._roster_vacated
+            or self._participant_identities != {identity}
+            or identity not in self._installed
+            or not self.data_encryption_ready()
+        ):
+            on_frame(share_id, 0)
+            return
+        if self._screen is None:
+            self._screen = ScreenTrack(self._room, on_frame)
+        self._screen.authorize(identity, share_id, sid)
+
+    def clear_screen(self) -> None:
+        """Drop all pending and active vision without closing voice."""
+        if self._screen is not None:
+            self._screen.clear()
+
+    def speaking_screen(self) -> LatestScreenFrame | None:
+        """Resolve the sole verified speaker again before attaching a snapshot."""
+        if self._screen is None or self._audio_input is None or self._roster_vacated:
+            return None
+        frame = self._screen.latest()
+        if frame and frame.participant_identity in self._decrypted:
+            try:
+                if self._audio_input.sole_encrypted_microphone(frame.participant_identity):
+                    return frame
+            except Exception:
+                self.clear_screen()
+        return None
+
+    async def aclose(self) -> None:
+        """Unsubscribe before tearing down the room or waiting for pending voice work."""
+        if self._screen is not None:
+            await self._screen.aclose()
+        await super().aclose()
+
+    def bind_desktop(
+        self,
+        binding: str,
+        identity: str,
+        share_id: str,
+        receive: Callable[[str | None], None],
+    ) -> LiveRelay | None:
+        """Bind only to an encrypted, occupied, single-caller Matrix roster."""
+        if (
+            not self._e2ee_enabled
+            or self._room is None
+            or self._roster_vacated
+            or self._participant_identities != {identity}
+            or identity == self._local_identity
+        ):
+            receive(None)
+            return None
+        return LiveRelay(
+            self._room,
+            binding,
+            identity,
+            share_id,
+            receive,
+            self.data_encryption_ready,
+        )
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Start GPT-Live on the connected room."""

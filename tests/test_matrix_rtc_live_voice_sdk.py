@@ -8,7 +8,7 @@ import json
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -210,6 +210,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
     prompts: list[str] = []
     transcript: list[tuple[str, str]] = []
     order: list[str] = []
+    speech_responder = MagicMock(return_value=None)
     second_started = asyncio.Event()
 
     async def respond(prompt: str, _on_tools: Callable[[list[str]], None] | None) -> CallAgentResponse:
@@ -232,6 +233,7 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         model="gpt-live-1",
         api_key="test-api-key",
         voice="vesper",
+        speech_responder=speech_responder,
         respond=respond,
         close_responder=close_responder,
         on_conversation_turn=lambda speaker, text, _spoken_at: transcript.append((speaker, text)),
@@ -247,15 +249,15 @@ async def test_live_sdk_routes_delegation_and_closes_owned_work(provider: _Provi
         assert start["session"]["instructions"] == system_prompt
         assert start["session"]["delegation"] == {"type": "client"}
         assert provider.connection is not None
-        url, headers = provider.connection
-        assert url == "wss://api.openai.com/v1/live/sessions"
-        assert headers["Authorization"] == "Bearer test-api-key"
+        assert provider.connection[0] == "wss://api.openai.com/v1/live/sessions"
+        assert provider.connection[1]["Authorization"] == "Bearer test-api-key"
 
         provider.socket.feed(
             {"type": "session.input_transcript.delta", "delta": "Check status.", "start_ms": 0, "end_ms": 100},
         )
         provider.socket.feed({"type": "session.delegation.created", "delegation": {"id": "first", "target": "client"}})
         reply = await provider.socket.next_event("session.commentary.append")
+        speech_responder.assert_called_once()
         assert reply["delegation_id"] == "first"
         assert reply["content"] == "The task is complete."
         assert "Check status." in prompts[0]

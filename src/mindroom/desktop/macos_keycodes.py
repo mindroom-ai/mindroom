@@ -233,7 +233,7 @@ def _current_layout_letters(*, command: bool) -> dict[str, int] | None:
         cf_release(c_void_p(source))
 
 
-def resolve_macos_keycode(key: str, *, command: bool = False) -> int | None:
+def resolve_macos_keycode(key: str, *, command: bool = False, allow_fallback: bool = True) -> int | None:
     """Resolve a base key on the active layout, using the shortcut layer when Command is held."""
     fixed = _FIXED_KEYCODES.get(key)
     if fixed is not None:
@@ -247,21 +247,23 @@ def resolve_macos_keycode(key: str, *, command: bool = False) -> int | None:
         layout = _current_layout_letters(command=command)
         if layout is not None and key in layout:
             return layout[key]
-    return _US_QWERTY_LETTER_KEYCODES.get(key)
+    return _US_QWERTY_LETTER_KEYCODES.get(key) if allow_fallback else None
 
 
 @contextmanager
-def macos_keycode_scope(keys: Sequence[str]) -> Iterator[None]:
-    """Resolve one normalized letter chord before dispatching it to a worker."""
+def macos_keycode_scope(keys: Sequence[str], *, require_layout: bool = False) -> Iterator[bool]:
+    """Resolve one normalized letter chord on the main thread, indicating whether dispatch is safe."""
     if sys.platform != "darwin" or not keys or keys[-1] not in _US_QWERTY_LETTER_KEYCODES:
-        yield
+        yield True
         return
     key, command = keys[-1], "command" in keys[:-1]
-    keycode = resolve_macos_keycode(key, command=command)
-    assert keycode is not None  # Every letter has a fixed fallback.
+    keycode = resolve_macos_keycode(key, command=command, allow_fallback=not require_layout)
+    if keycode is None:
+        yield False
+        return
     token = _scoped_keycode.set((key, command, keycode))
     try:
-        yield
+        yield True
     finally:
         _scoped_keycode.reset(token)
 

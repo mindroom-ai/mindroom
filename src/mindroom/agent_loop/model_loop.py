@@ -48,6 +48,7 @@ from mindroom.llm.errors import (
     incomplete_turn_error,
 )
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.live_vision import LiveVision, live_tool_scope
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
@@ -349,6 +350,7 @@ class LoopHooks:
     on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     optional_input: OptionalInputHook | None = None
+    live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
@@ -477,6 +479,24 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     break
                 # Only the reply step may overflow, not the requests hooks build from state.
                 request = replace(state.request(), paid_overflow_history=send_history)
+                # Only the lead request, never sizing, compaction, helpers or a resumed batch.
+                if (
+                    hooks.live_vision is not None
+                    and not state.request_index
+                    and resumed is None
+                    and model.capabilities.live_screen
+                    and not request.compact_on_demand
+                    # Never replace an already sized checkpoint with a longer canonical prefix.
+                    and (
+                        request.native_compaction is None
+                        or native_replay(
+                            request.messages,
+                            request.native_compaction.route,
+                        ).boundary
+                        == -1
+                    )
+                ):
+                    request = replace(request, live_vision=hooks.live_vision, native_compaction=None)
                 requires_input = continuation is not None and continuation.requires_optional_input
                 if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                     request = replace(
@@ -539,6 +559,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
             assert turn is not None
             retry_notice = None
             continuation = None
+            if request.live_vision is not None and turn.live_image_received:
+                request.live_vision.received = True
             message = turn.message
             earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
             if turn.omitted_optional_tail:
@@ -875,7 +897,7 @@ async def _run_tool_batch(
         else nullcontext()
     )
     waves = _dispatch_waves(planned, state, hooks, executed)
-    with live:
+    with live, live_tool_scope(request.live_vision, received=turn.live_image_received):
         async with closing_async_stream(waves):
             async for event in waves:
                 yield event
