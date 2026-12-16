@@ -576,12 +576,13 @@ async def test_refusal_demotes_the_primary_for_one_tool_loop_only() -> None:
     assert (len(primary.requests), len(backup.requests)) == (2, 3)
 
 
-async def test_unknown_tools_and_bad_arguments_answer_the_model_in_call_order() -> None:
+@pytest.mark.parametrize("raw_arguments", ['{"a": "three", "b": 4}', "", "[]"])
+async def test_unknown_tools_and_bad_arguments_answer_the_model_in_call_order(raw_arguments: str) -> None:
     model = ScriptedModel(
         [
             calls(
                 tool_call("missing", "c1", x=1),
-                raw_tool_call("add", "c2", '{"a": "three", "b": 4}'),
+                raw_tool_call("add", "c2", raw_arguments),
                 raw_tool_call("add", "c3", '{"a": "3", "b": "4"}'),
                 metrics=usage(1, 1),
             ),
@@ -604,8 +605,45 @@ async def test_unknown_tools_and_bad_arguments_answer_the_model_in_call_order() 
     assert [(tool.tool_call_id, tool.is_error) for tool in record.tools] == [("c1", True), ("c2", True), ("c3", False)]
     assert record.tools[0].result == MISSING_TOOL_ERROR_TEXT
     assert model.requests[1].messages[-3:] == tuple(tool_messages)
+    replayed = model.requests[1].messages[-4].tool_calls or []
+    assert replayed[1] == raw_tool_call("add", "c2", raw_arguments)
     # The run's agent is named on the warning for the tool it was not offered.
     assert [entry["entity"] for entry in logs if entry["event"] == "tool_not_offered"] == ["code"]
+
+
+async def test_undecodable_tool_arguments_are_cleared_from_the_next_request() -> None:
+    raw = '{"text": "' + "x" * 50_000
+    metadata = {"call_id": "call_1", "namespace": "synthetic", "thought_signature": "signature"}
+    broken = {**raw_tool_call("echo", "c1", raw), **metadata}
+    non_object = raw_tool_call("echo", "c2", '"not-an-object"')
+    valid = raw_tool_call("add", "c3", '{ "b" : 2, "a" : 1 }')
+    model = ScriptedModel([calls(broken, non_object, valid), answer("ok")])
+    invoked = []
+
+    async def track(call: ToolCall, call_next: ToolNext) -> object:
+        invoked.append(call.function.name)
+        return await call_next(call.arguments)
+
+    with capture_logs() as logs:
+        hooks = LoopHooks(tool_middleware=(track,))
+        _, record = await run_loop(spec(model, toolkit(add, echo)), _prompt(), hooks=hooks)
+
+    assert invoked == ["add"]
+    assert (record.counted_tool_calls, record.uncounted_tool_calls) == (1, 2)
+    request = model.requests[1]
+    decode, not_object, success = request.messages[-3:]
+    assert [m.tool_call_error for m in (decode, not_object, success)] == [True, True, False]
+    detail = decode.get_content_string()
+    assert detail.startswith("Error while decoding function arguments:")
+    assert len(detail) < 320
+    assert raw not in detail
+    assert not_object.get_content_string().startswith("Function arguments are not a valid JSON object.")
+    assert success.get_content_string() == '{"sum": 3}'
+    assert "x" * 200 not in str(logs)
+    assert "not-an-object" not in str(logs)
+    assert request.messages[-4].tool_calls == [{**tool_call("echo", "c1"), **metadata}, tool_call("echo", "c2"), valid]
+    assert broken["function"]["arguments"] == raw
+    assert non_object["function"]["arguments"] == '"not-an-object"'
 
 
 async def test_a_refused_call_is_published_as_not_succeeding() -> None:
@@ -624,16 +662,20 @@ async def test_a_refused_call_is_published_as_not_succeeding() -> None:
 
 async def test_a_cut_off_response_records_and_announces_its_calls_without_running_them() -> None:
     """Calls of a response the output limit cut off are answered, recorded as failed, and announced, in call order."""
-    cut_off = _cut_off_calls(tool_call("add", "c1", a=1, b=1), tool_call("echo", "c2", text="huge"))
+    valid = tool_call("add", "c1", a=1, b=1)
+    cut_off = _cut_off_calls(valid, raw_tool_call("echo", "c2", '{"text": "' + "x" * 50_000))
     model = ScriptedModel([cut_off, answer("Split it.")])
     messages = _prompt()
+    dispatch = AsyncMock()
 
     events, record = await run_loop(
         spec(model, toolkit(add, echo)),
         messages,
-        hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls),
+        hooks=LoopHooks(answer_tool_calls=OutputLimitPolicy().answer_tool_calls, tool_middleware=(dispatch,)),
     )
 
+    dispatch.assert_not_awaited()
+    assert (record.counted_tool_calls, record.uncounted_tool_calls) == (0, 2)
     tool_messages = [message for message in messages if message.role == "tool"]
     assert [(m.tool_call_id, m.content, m.tool_call_error) for m in tool_messages] == [
         ("c1", _CUT_OFF_TOOL_CALL_RESULT, True),
@@ -656,6 +698,10 @@ async def test_a_cut_off_response_records_and_announces_its_calls_without_runnin
         ("ToolCompleted", "c2"),
     ]
     assert events[-1] == LoopEnded(paused=False)
+    assert len(model.requests) == 2
+    request = model.requests[1]
+    assert request.messages[-2:] == tuple(tool_messages)
+    assert request.messages[-3].tool_calls == [valid, tool_call("echo", "c2")]
 
 
 async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests() -> None:
@@ -2339,7 +2385,7 @@ async def test_output_limit_at_the_last_model_call_fails_without_retry(*, tool_c
 
 @pytest.mark.parametrize("last_has_calls", [False, True])
 async def test_empty_and_truncated_tool_responses_exhaust_one_retry_budget(*, last_has_calls: bool) -> None:
-    cut_off = _cut_off_calls(tool_call("echo", "one", text="truncated"))
+    cut_off = _cut_off_calls(raw_tool_call("echo", "one", '{"text":'))
     steps = (
         [_empty_output_limit(), _empty_output_limit(), cut_off]
         if last_has_calls
@@ -2350,17 +2396,20 @@ async def test_empty_and_truncated_tool_responses_exhaust_one_retry_budget(*, la
         ]
     )
     model = ScriptedModel([*steps, answer("should not run")])
+    messages = _prompt()
     policy = OutputLimitPolicy()
     error = "cut off 3" if last_has_calls else "while reasoning"
 
     with pytest.raises(ModelOutputLimitError, match=error):
         await run_loop(
             spec(model, toolkit(echo)),
-            _prompt(),
+            messages,
             hooks=LoopHooks(answer_tool_calls=policy.answer_tool_calls, retry_empty_output=policy.retry_empty_output),
         )
 
     assert len(model.requests) == 3
+    if last_has_calls:
+        assert messages[-1].tool_calls == [tool_call("echo", "one")]
 
 
 async def test_context_window_output_limit_preserves_partial_prose() -> None:
