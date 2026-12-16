@@ -17,7 +17,10 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-__all__ = ["CallTranscriptStore", "RowEdit", "StoredCall", "StoredLine", "database_path"]
+__all__ = ["CallSource", "CallTranscriptStore", "RowEdit", "SpeakerRole", "StoredCall", "StoredLine", "database_path"]
+
+type CallSource = Literal["native", "external"]
+type SpeakerRole = Literal["self", "remote"]
 
 type _LineKind = Literal["speech", "gap"]
 type _GapReason = Literal["paused", "not-transcribed"]
@@ -96,6 +99,12 @@ class StoredCall:
     """When the current pause began, None while transcription is not paused."""
     paused_by: str | None
     """Who paused, None while transcription is not paused."""
+    source_kind: CallSource = "native"
+    app_name: str | None = None
+    owner_user_id: str | None = None
+    private_assistant_user_id: str | None = None
+    """The assistant pinned with ``owner_user_id`` at personal admission; None for native or shared calls."""
+    privacy_revoked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +121,7 @@ class StoredLine:
     """What was said, for speech."""
     reason: _GapReason | None
     """Why nothing was transcribed, for a gap."""
+    speaker_role: SpeakerRole = "self"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,9 +142,19 @@ class CallTranscriptStore:
         with self._transaction() as connection:
             for statement in _SCHEMA:
                 connection.execute(statement)
+            _add_capture_columns(connection)
         self.path.chmod(0o600)
 
-    def ensure_live_call(self, room_id: str, *, at: float) -> tuple[StoredCall, bool]:
+    def ensure_live_call(
+        self,
+        room_id: str,
+        *,
+        at: float,
+        source_kind: CallSource = "native",
+        app_name: str | None = None,
+        owner_user_id: str | None = None,
+        private_assistant_user_id: str | None = None,
+    ) -> tuple[StoredCall, bool]:
         """Return the room's live call, starting one at ``at`` if there is none, and whether it started now."""
         with self._transaction() as connection:
             live = _live_call(connection, room_id)
@@ -153,8 +173,16 @@ class CallTranscriptStore:
                 row_edit=None,
                 paused_since=None,
                 paused_by=None,
+                source_kind=source_kind,
+                app_name=app_name,
+                owner_user_id=owner_user_id,
+                private_assistant_user_id=private_assistant_user_id,
             )
-            connection.execute("INSERT INTO calls (id, room_id, started_at) VALUES (?, ?, ?)", (call.id, room_id, at))
+            connection.execute(
+                "INSERT INTO calls (id, room_id, started_at, source_kind, app_name, owner_user_id, private_assistant_user_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (call.id, room_id, at, source_kind, app_name, owner_user_id, private_assistant_user_id),
+            )
             return call, True
 
     def live_call(self, room_id: str) -> StoredCall | None:
@@ -198,13 +226,26 @@ class CallTranscriptStore:
         """Count a failed attempt at the call's notes."""
         self._write("UPDATE calls SET notes_failures = notes_failures + 1 WHERE id = ?", (call_id,))
 
-    def finish_transcript(self, call_id: str, *, at: float, event_id: str | None = None) -> float | None:
-        """Mark an ended call's transcript message done at ``at``, posted as ``event_id``, and delete its lines.
+    def finish_transcript(
+        self,
+        call_id: str,
+        *,
+        at: float,
+        event_id: str | None = None,
+        revoke_privacy: bool = False,
+    ) -> float | None:
+        """Mark an ended call's transcript done at ``at``, with a link to ``event_id`` if any, and delete its lines.
 
-        ``event_id`` is None when nothing was posted. Returns the seconds people spoke in the call, by its lines but
-        its pauses, or None if the message was not pending.
+        Returns the seconds people spoke in the call, by its lines but its pauses, or None if not pending.
+        Revocation ends capture and suppresses pending Matrix writes, even after transcript completion.
         """
         with self._transaction() as connection:
+            if revoke_privacy:
+                connection.execute(
+                    "UPDATE calls SET privacy_revoked = 1, ended_at = coalesce(ended_at, ?),"
+                    " paused_since = NULL, paused_by = NULL WHERE id = ?",
+                    (at, call_id),
+                )
             if not connection.execute(
                 "UPDATE calls SET transcript_done_at = ?, transcript_event_id = ?"
                 " WHERE id = ? AND ended_at IS NOT NULL AND transcript_done_at IS NULL",
@@ -232,7 +273,7 @@ class CallTranscriptStore:
         """
         with closing(self._connect()) as connection:
             return connection.execute(
-                "DELETE FROM calls WHERE transcript_done_at < ? AND (ended_at < ?"
+                "DELETE FROM calls WHERE transcript_done_at < ? AND (ended_at < ? OR privacy_revoked"
                 " OR row_edit = 'transcript' OR (row_edit = 'ended' AND transcript_event_id IS NULL))",
                 (before, ended_before),
             ).rowcount
@@ -245,6 +286,7 @@ class CallTranscriptStore:
         said_at: float,
         seconds: float,
         text: str,
+        speaker_role: SpeakerRole = "self",
     ) -> StoredLine | None:
         """Add what ``user_id`` said, unless the call's transcript message is done or the call is gone."""
         return self._add_line(
@@ -257,6 +299,7 @@ class CallTranscriptStore:
                 kind="speech",
                 text=text,
                 reason=None,
+                speaker_role=speaker_role,
             ),
         )
 
@@ -268,6 +311,7 @@ class CallTranscriptStore:
         said_at: float,
         seconds: float,
         reason: _GapReason,
+        speaker_role: SpeakerRole = "self",
     ) -> StoredLine | None:
         """Add a stretch nothing was transcribed for, unless the call's transcript message is done or it is gone."""
         return self._add_line(
@@ -280,6 +324,7 @@ class CallTranscriptStore:
                 kind="gap",
                 text=None,
                 reason=reason,
+                speaker_role=speaker_role,
             ),
         )
 
@@ -377,6 +422,29 @@ def database_path(storage_root: Path) -> Path:
     return storage_root / "call_transcripts" / "calls.db"
 
 
+# LEGACY_COMPAT: Call databases without capture metadata.
+# Legacy format: calls and lines lacked source, app, owner and speaker role columns.
+# Last legacy release: v2026.12.460, before external capture.
+# Handling: add columns at store startup; existing rows remain native, with self speech.
+# Coverage: tests/call_transcripts/test_store.py::test_opening_an_old_database_preserves_native_calls
+def _add_capture_columns(connection: sqlite3.Connection) -> None:
+    additions = {
+        "calls": {
+            "source_kind": "TEXT NOT NULL DEFAULT 'native'",
+            "app_name": "TEXT",
+            "owner_user_id": "TEXT",
+            "private_assistant_user_id": "TEXT",
+            "privacy_revoked": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "lines": {"speaker_role": "TEXT NOT NULL DEFAULT 'self' CHECK (speaker_role IN ('self', 'remote'))"},
+    }
+    for table, columns in additions.items():
+        existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for column, definition in columns.items():
+            if column not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def _end_pause(connection: sqlite3.Connection, call_id: str, *, at: float) -> None:
     """End the call's pause at ``at``, if it is paused, adding its one ``paused`` gap under the person who began it."""
     pause = connection.execute(
@@ -405,8 +473,8 @@ def _insert_line(connection: sqlite3.Connection, line: StoredLine) -> bool:
     """Add a line unless its call's transcript message is done or the call is gone; return whether it was added."""
     return (
         connection.execute(
-            "INSERT INTO lines (id, call_id, user_id, said_at, seconds, kind, text, reason)"
-            " SELECT ?, ?, ?, ?, ?, ?, ?, ?"
+            "INSERT INTO lines (id, call_id, user_id, said_at, seconds, kind, text, reason, speaker_role)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?"
             " WHERE EXISTS (SELECT 1 FROM calls WHERE id = ? AND transcript_done_at IS NULL)",
             (
                 line.id,
@@ -417,6 +485,7 @@ def _insert_line(connection: sqlite3.Connection, line: StoredLine) -> bool:
                 line.kind,
                 line.text,
                 line.reason,
+                line.speaker_role,
                 line.call_id,
             ),
         ).rowcount
@@ -443,6 +512,11 @@ def _call(row: sqlite3.Row) -> StoredCall:
         row_edit=cast("RowEdit | None", row["row_edit"]),
         paused_since=row["paused_since"],
         paused_by=row["paused_by"],
+        source_kind=cast("CallSource", row["source_kind"]),
+        app_name=row["app_name"],
+        owner_user_id=row["owner_user_id"],
+        private_assistant_user_id=row["private_assistant_user_id"],
+        privacy_revoked=bool(row["privacy_revoked"]),
     )
 
 
@@ -456,4 +530,5 @@ def _line(row: sqlite3.Row) -> StoredLine:
         kind=cast("_LineKind", row["kind"]),
         text=row["text"],
         reason=cast("_GapReason | None", row["reason"]),
+        speaker_role=cast("SpeakerRole", row["speaker_role"]),
     )

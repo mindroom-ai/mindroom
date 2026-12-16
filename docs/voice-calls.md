@@ -405,25 +405,59 @@ Privacy:
 ### Routes for clients
 
 Clients reach the transcripts under `/api/call-transcripts/v1` with a client session, `Authorization: Bearer <session_token>` from `POST /api/client-sessions` (see [Plugin HTTP routes](plugins.md#http-routes)).
+URL-encode IDs in path and query parameters, for example `/destination?roomId=%21room%3Aexample.org`.
 
 | Route | Answer |
 |-------|--------|
-| `POST /rooms/{room_id}/call` | `{"call": Call}`: the room's live call, started if there is none; also the heartbeat |
+| `GET /destination?roomId=<room ID>` | `{"id": string, "label": string, "isPersonalAssistant": boolean}` for that exact recording destination only |
+| `POST /rooms/{room_id}/call` | `{"call": Call}`: join or renew a native call, or start or renew [external capture](#recording-calls-from-another-app) |
 | `POST /calls/{call_id}/leave` | `{}` |
 | `POST /calls/{call_id}/pause` with `{"paused": true}` or `{"paused": false}` | `{"call": Call}` |
 | `POST /calls/{call_id}/speech`, multipart form data with `audio` (WAV) and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
-| `GET /rooms/{room_id}/call`, optionally with `?after=<line ID>` | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
+| `GET /rooms/{room_id}/call`, with optional `after` and `agentOnly` query parameters | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
 
 A `Call` has `id`, `roomId`, `rowEventId` (null until the row is posted), `startedAt`, `endedAt` (null while live), `members` (whose apps are in the call now), and `pausedBy` (who paused, or null while not paused), with times in ISO 8601 UTC.
 A `Line` has `id`, `callId`, `userId`, `saidAt`, `seconds`, `kind` (`speech` or `gap`), and either `text` or, for a gap, `reason` (`paused` or `not-transcribed`).
-`GET /rooms/{room_id}/call` asks for a client session first in every room (401 without one), so nobody without one learns which rooms an agent answers calls in. Every route answers 404 while `calls.transcripts.enabled` is off, except that read in a room an agent answers calls in; the other routes answer 404 before they ask for a session.
+On well-formed requests both GET routes check the client session first; the POST routes return 404 before checking the session when `calls.transcripts.enabled` is off.
+With transcripts off, authenticated destination checks return 404, and live reads return 404 except in rooms an agent answers calls in.
+The destination response uses `Cache-Control: no-store`; `id` and `label` are both the requested Matrix room ID, and `isPersonalAssistant` is true only for the caller's verified private assistant room.
+Destination preflight checks eligibility without starting or reserving a call or authorizing later writes; start independently checks the destination and consent mode.
+A destination check can return 403 for ineligible destinations such as encrypted rooms, 404 for unavailable call transcripts or missing room access, 503 when verification is unavailable, or 422 for a missing or malformed `roomId`.
 In such a room without a live call between people, `GET /rooms/{room_id}/call` answers its caller with the agent's call while it runs (other members of the room read no call): `members` are the caller and the agent, `rowEventId` and `pausedBy` are null, each line is a `speech` line with `seconds` 0 in the order it was heard, and the agent's name is its configured `display_name`.
-A call's routes take the room from the call and answer 404 to anyone not in that room.
-Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
+Routes with `{call_id}` take the room from the call itself and answer 404 to anyone not in that room.
+Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused` or `call-in-progress`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
 A missing, unknown, or expired session answers 401 with `{"detail": "<sentence>"}` instead, as other errors from outside these rules do.
 Clients poll `GET /rooms/{room_id}/call` for new lines and the paused state: `lines` come in the order they were added, so the last one's ID is the next `after`, and an `after` that is not one of the live call's lines answers all of them.
-The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the message is posted, `transcript_event_id`.
+To read only the caller's live agent call, pass `agentOnly=true`; this works even during an external capture or when call transcripts are off.
+With that flag, the read returns an empty call if the agent is idle or the signed-in room member is not its caller, and 404 if no agent answers calls in the room.
+The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the transcript is posted, `transcript_event_id`.
+If external speech could not be transcribed at all, its thread gets a diagnostic instead, without a transcript link on the row.
 The message carries `io.mindroom.call_transcript` (see [Calling an agent about a thread](#calling-an-agent-about-a-thread)) and `io.mindroom.call_notes: {"call_id"}`.
+
+### Recording calls from another app
+
+A client that supports external capture can send microphone and remote app audio separately without starting a MatrixRTC call or inviting a bot into the external meeting.
+The recording is transcribed in the selected Matrix room, so choose a private assistant DM unless you want that room's members to see it.
+The recorder and a running MindRoom agent must be joined to the destination and allowed to post there; the owner account need not be present.
+Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
+Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Later assistant replies can read the attributed transcript from the call's thread, even without a notes model.
+
+For clients:
+
+- Start with `POST /rooms/{room_id}/call` and `{"source":"external","appName":"…"}` (at most 1 KiB; `appName` optional).
+- For a private assistant destination, include `"personalOnly":true` on the initial request; only the recorder can read live, and the same assistant must still be verified.
+  Omit the flag for an explicitly shared room.
+  Either way, the destination and recorder must remain eligible through upload, heartbeat, live reads, and delivery.
+  Confirmed loss discards unsent speech with no fallback; unavailable verification blocks access and delays delivery.
+- Starting external capture in a room with an active transcript call returns `409 call-in-progress`, even for the same recorder.
+- An active external call also blocks a native transcript in the same room, but does not control MatrixRTC media.
+- Every 30 seconds, heartbeat on the same route with `{"source":"external","callId":"<id from start>"}` to renew that call.
+- If the ID does not match the room's live external call or the recorder's 60-second presence expires, the heartbeat returns `404 not-found`; stop capture rather than retrying as a new start.
+- The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
+- Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
+- Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 
 ## Server requirements
 

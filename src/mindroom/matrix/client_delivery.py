@@ -51,7 +51,7 @@ from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
@@ -444,6 +444,7 @@ async def send_message_outcome(
     transaction_id: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
+    validate_send: Callable[[], Awaitable[None]] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Publish a message, or return a typed failure instead of dropping a required sidecar."""
@@ -461,6 +462,7 @@ async def send_message_outcome(
         transaction_id=transaction_id,
         write_allowed=write_allowed,
         sidecar_required=sidecar_required,
+        validate_send=validate_send,
         transient_failure_recoverable=transient_failure_recoverable,
     )
 
@@ -519,6 +521,7 @@ async def _send_resolved_message(
     transaction_id: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
+    validate_send: Callable[[], Awaitable[None]] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Prepare and send one message with the room encryption its caller resolved after any upload it references."""
@@ -538,6 +541,8 @@ async def _send_resolved_message(
     )
     if isinstance(prepared, MatrixDeliveryFailure):
         return prepared
+    if validate_send is not None:
+        await validate_send()
     emit_timing_event(
         "Matrix send timing",
         phase="prepare_finish",
@@ -664,6 +669,7 @@ async def send_message_result(
     transaction_id: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
+    validate_send: Callable[[], Awaitable[None]] | None = None,
 ) -> DeliveredMatrixEvent | None:
     """Send a message to a Matrix room and return the prepared delivered payload."""
     outcome = await send_message_outcome(
@@ -676,6 +682,7 @@ async def send_message_result(
         transaction_id=transaction_id,
         write_allowed=write_allowed,
         sidecar_required=sidecar_required,
+        validate_send=validate_send,
     )
     return outcome if isinstance(outcome, DeliveredMatrixEvent) else None
 

@@ -18,8 +18,10 @@ import starlette.formparsers
 from mindroom.api import main
 from mindroom.api.client_sessions import client_session_store
 from mindroom.call_transcripts import routes
+from mindroom.call_transcripts.notes import _prompt
 from mindroom.call_transcripts.service import AgentCallRoom
 from mindroom.constants import resolve_runtime_paths
+from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from tests.call_transcripts.test_service import (
     AGENT,
     ANN,
@@ -34,12 +36,13 @@ from tests.call_transcripts.test_service import (
     _wav,
 )
 from tests.runtime_fakes import bind_test_embedded_runtime
+from tests.support.matrix_http import matrix_identity
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from starlette.types import Message
+    from starlette.types import Message, Receive, Scope, Send
 
 CHAT = "https://chat.example.org"
 PREFIX = "/api/call-transcripts/v1"
@@ -72,9 +75,11 @@ class Api:
             json={"paused": paused},
         )
 
-    async def live(self, user_id: str, *, after: str | None = None) -> httpx.Response:
+    async def live(self, user_id: str, *, after: str | None = None, agent_only: bool = False) -> httpx.Response:
         """Read the room's live call, as MindRoom Chat polls it."""
         params = {} if after is None else {"after": after}
+        if agent_only:
+            params["agentOnly"] = "true"
         return await self.client.get(
             f"{PREFIX}/rooms/{quote(ROOM)}/call",
             headers=self.headers(user_id),
@@ -88,9 +93,12 @@ class Api:
         *,
         audio: bytes | None = None,
         started_at: str | None = "1970-01-01T00:16:40.000Z",
+        source: str | None = None,
     ) -> httpx.Response:
         """Upload a stretch of speech as MindRoom Chat does."""
         data = {} if started_at is None else {"startedAt": started_at}
+        if source is not None:
+            data["source"] = source
         return await self.client.post(
             f"{PREFIX}/calls/{call_id}/speech",
             headers=self.headers(user_id),
@@ -135,6 +143,7 @@ def _refusal(response: httpx.Response, status: int, code: str) -> None:
 
 
 ROUTES = [
+    ("GET", "/destination"),
     ("POST", f"/rooms/{quote(ROOM)}/call"),
     ("POST", "/calls/call1/leave"),
     ("POST", "/calls/call1/pause"),
@@ -156,14 +165,15 @@ async def test_every_route_answers_404_while_call_transcripts_are_off(api: Api, 
             "Access-Control-Request-Headers": "authorization",
         },
     )
-    signed_in = await api.client.request(method, PREFIX + path, headers=api.headers(ANN))
-    anonymous = await api.client.request(method, PREFIX + path, headers={"Origin": CHAT})
+    params = {"roomId": ROOM} if path == "/destination" else None
+    signed_in = await api.client.request(method, PREFIX + path, headers=api.headers(ANN), params=params)
+    anonymous = await api.client.request(method, PREFIX + path, headers={"Origin": CHAT}, params=params)
 
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == CHAT
     for response in (signed_in, anonymous):
         if response is anonymous and method == "GET":
-            # The live read asks for a session first, so it does not tell an agent's room from any other.
+            # Both reads authenticate before revealing anything about a room.
             assert response.status_code == 401
         else:
             _refusal(response, 404, "not-found")
@@ -188,6 +198,54 @@ async def test_every_route_needs_a_client_session(api: Api, method: str, path: s
     finally:
         store.clock = time.time
     assert api.world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+async def test_destination_returns_only_the_requested_room_without_starting_a_call(api: Api) -> None:
+    """A signed-in request gets only the named room's permission, never a call or a default room."""
+    response = await api.client.get(f"{PREFIX}/destination", headers=api.headers(ANN), params={"roomId": ROOM})
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"id": ROOM, "label": ROOM, "isPersonalAssistant": False}
+    assert api.world.store.live_call(ROOM) is None
+    assert not api.world.room.rows
+
+    missing = await api.client.get(f"{PREFIX}/destination", headers=api.headers(ANN))
+    assert missing.status_code == 422  # No implicit default or room list.
+    outside = await api.client.get(f"{PREFIX}/destination", headers=api.headers(OUTSIDER), params={"roomId": ROOM})
+    _refusal(outside, 404, "not-found")
+
+
+@pytest.mark.asyncio
+async def test_matrix_client_can_preflight_start_and_renew_external_capture(api: Api) -> None:
+    """The Matrix carrier's verified identity reaches the same destination and admission checks without a bearer."""
+
+    async def matrix_app(scope: Scope, receive: Receive, send: Send) -> None:
+        scope[AUTHENTICATED_USER_SCOPE_KEY] = matrix_identity(ANN)
+        await main.client_api_app(scope, receive, send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=matrix_app),
+        base_url="http://mindroom.test",
+    ) as client:
+        preflight = await client.get(f"{PREFIX}/destination", params={"roomId": ROOM})
+        assert preflight.status_code == 200
+        assert preflight.json() == {"id": ROOM, "label": ROOM, "isPersonalAssistant": False}
+        assert preflight.headers["cache-control"] == "no-store"
+        assert api.world.store.live_call(ROOM) is None
+
+        path = f"{PREFIX}/rooms/{quote(ROOM)}/call"
+        started = await client.post(path, json={"source": "external"})
+        assert started.status_code == 200
+        call = started.json()["call"]
+        assert call["source"] == "external"
+        assert call["members"] == [ANN]
+        _refusal(await client.post(path, json={"source": "external"}), 409, "call-in-progress")
+        heartbeat = await client.post(path, json={"source": "external", "callId": call["id"]})
+        assert heartbeat.status_code == 200
+        assert heartbeat.json()["call"]["id"] == call["id"]
+        assert (await client.post(f"{PREFIX}/calls/{call['id']}/leave")).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -704,3 +762,369 @@ async def test_with_call_transcripts_off_an_agents_room_answers_its_members_only
     assert anonymous.status_code == 401
     _refusal(outsider, 404, "not-found")
     assert member.json() == {"call": None, "lines": [], "names": {}}
+
+
+async def _post_external(
+    api: Api,
+    user_id: str,
+    app: str = "Meetings",
+    *,
+    room_id: str = ROOM,
+    call_id: str | None = None,
+    personal_only: bool = False,
+) -> httpx.Response:
+    body: dict[str, str | bool] = {"source": "external", "appName": app}
+    if personal_only:
+        body["personalOnly"] = True
+    if call_id is not None:
+        body["callId"] = call_id
+    return await api.client.post(
+        f"{PREFIX}/rooms/{quote(room_id)}/call",
+        headers=api.headers(user_id),
+        json=body,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agent_only_polls_the_agent_instead_of_the_simultaneous_external_capture(api: Api) -> None:
+    """Agent-only reads keep their own membership, caller privacy and cursor, without falling back to capture."""
+    external_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    spoken = ((ANN, "Book the train", START + 5), (AGENT, "Booked", START + 9))
+    agent_view = FakeRoom(members={ANN, BOB})
+    api.agent_room = AgentCallRoom(room_id=ROOM, room=agent_view, call=FakeAgentCall(spoken=spoken))
+
+    assert (await api.live(ANN)).json()["call"]["id"] == external_id
+    api.world.room.readable = False  # The agent reads through its own room view.
+    response = await api.live(ANN, agent_only=True, after="agentcall:1")
+    assert response.status_code == 200, response.text
+    agent = response.json()
+    assert agent["call"]["id"] == "agentcall"
+    assert [line["text"] for line in agent["lines"]] == ["Booked"]
+    empty = {"call": None, "lines": [], "names": {}}
+    assert (await api.live(BOB, agent_only=True)).json() == empty
+    _refusal(await api.live(CAROL, agent_only=True), 404, "not-found")
+    anonymous = await api.client.get(f"{PREFIX}/rooms/{quote(ROOM)}/call?agentOnly=true", headers={"Origin": CHAT})
+    assert anonymous.status_code == 401
+
+    api.agent_room = AgentCallRoom(room_id=ROOM, room=agent_view, call=None)
+    assert (await api.live(ANN, agent_only=True)).json() == empty
+    api.agent_room = None
+    _refusal(await api.live(ANN, agent_only=True), 404, "not-found")
+    await api.world.settled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_upload", [False, True])
+async def test_private_invite_blocks_audio_without_waiting_for_a_poll(api: Api, during_upload: bool) -> None:
+    """A changed pair blocks starting the form, or STT when it changed during the form."""
+    world = api.world
+    world.room.members = {ANN, AGENT}
+    call_id = (await _post_external(api, ANN, personal_only=True)).json()["call"]["id"]
+    world.clock.advance(5)
+    assert (await api.speech(call_id, ANN)).status_code == 200
+    await world.settled()
+
+    path = f"{PREFIX}/calls/{call_id}/speech"
+    form = api.client.build_request(
+        "POST",
+        path,
+        data={"startedAt": "1970-01-01T00:16:45Z"},
+        files={"audio": ("speech.wav", _wav(), "audio/wav")},
+    )
+    read = False
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal read
+        read = True
+        world.room.pending_invite = True
+        yield form.read()
+
+    if not during_upload:
+        world.room.pending_invite = True
+    response = await api.client.post(
+        path,
+        content=body(),
+        headers={**api.headers(ANN), "Content-Type": form.headers["Content-Type"]},
+    )
+
+    _refusal(response, 403, "forbidden")
+    assert read is during_upload
+    assert world.transcriber.requests == [(call_id, ANN, 2.0)]
+    assert world.store.lines(call_id) == []
+    assert world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_only", [True, False])
+async def test_external_consent_controls_live_and_delivery_after_a_guest_joins(api: Api, personal_only: bool) -> None:
+    """Only a personal capture stops at a changed audience; explicit sharing still reaches the selected room."""
+    world = api.world
+    world.room.members = {ANN, AGENT}
+    first = await _post_external(api, ANN, personal_only=personal_only)
+    assert first.status_code == 200, first.text
+    call_id = first.json()["call"]["id"]
+    world.clock.advance(5)
+    assert (await api.speech(call_id, ANN)).status_code == 200
+    assert (await api.live(ANN)).json()["lines"]
+    world.room.members.add(BOB)
+    guest = await api.live(BOB)
+    heartbeat = await _post_external(api, ANN, call_id=call_id)
+    if personal_only:
+        _refusal(guest, 404, "not-found")
+        _refusal(await api.client.post(f"{PREFIX}/calls/{call_id}/leave", headers=api.headers(BOB)), 404, "not-found")
+        _refusal(heartbeat, 403, "forbidden")
+        assert (await api.live(ANN)).json()["lines"] == []
+        world.room.members.remove(BOB)  # An observed loss cannot be reversed to post earlier speech.
+    else:
+        assert guest.json()["lines"]
+        assert heartbeat.json()["call"]["id"] == call_id
+        await world.service.leave(call_id, ANN)
+    world.clock.advance(31)
+    await world.tick()
+    assert [message.call_id for message in world.room.transcripts] == ([] if personal_only else [call_id])
+    assert world.store.lines(call_id) == []
+
+
+@pytest.mark.asyncio
+async def test_live_response_discards_lines_after_revocation_during_names(api: Api) -> None:
+    """A delayed shared-room poll must not return text captured before a concurrent revocation."""
+    world = api.world
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    world.transcriber.text = "Already read from the store"
+    assert (await api.speech(call_id, ANN)).status_code == 200
+    await world.settled()
+    names_gate = world.room.names_gate = asyncio.Event()
+    pending = asyncio.create_task(api.live(BOB))
+    try:
+        async with asyncio.timeout(5):
+            await world.room.names_started.wait()
+            world.room.posters.remove(ANN)
+            _refusal(await _post_external(api, ANN, call_id=call_id), 403, "forbidden")
+            assert world.store.lines(call_id) == []
+            world.room.posters.add(ANN)
+    finally:
+        names_gate.set()
+        response = await pending
+
+    _refusal(response, 404, "not-found")
+    assert "Already read from the store" not in response.text
+    assert (await api.live(BOB)).json()["lines"] == []
+
+
+@pytest.mark.asyncio
+async def test_personal_recorder_cannot_read_when_the_pair_is_unverified(api: Api) -> None:
+    """An outage hides live text but only a verified change discards it."""
+    room = api.world.room
+    room.members = {ANN, AGENT}
+    first = await _post_external(api, ANN, personal_only=True)
+    assert first.status_code == 200
+    call_id = first.json()["call"]["id"]
+    api.world.clock.advance(5)
+    assert (await api.speech(call_id, ANN)).status_code == 200
+
+    room.readable = False
+    _refusal(await api.live(ANN), 503, "unavailable")
+    assert api.world.store.lines(call_id)
+    room.readable = True
+    room.members.remove(AGENT)
+    _refusal(await api.live(ANN), 403, "forbidden")
+    assert api.world.store.lines(call_id) == []
+    await api.world.settled()
+
+
+@pytest.mark.asyncio
+async def test_personal_admission_requires_authoritative_room(api: Api) -> None:
+    """Asking for personal consent in an ordinary room never starts a generic capture instead."""
+    _refusal(await _post_external(api, ANN, personal_only=True), 403, "forbidden")
+    assert api.world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+async def test_external_call_heartbeat_conflict_and_expiry(api: Api) -> None:
+    """A new capture is busy even for the same user; its first call ID is needed to check in."""
+    first = await _post_external(api, ANN, "\t@ @Meeting\n App\x00\u202e " + "x" * 64)
+    assert first.status_code == 200, first.text
+    call = first.json()["call"]
+    assert (call["source"], call["appName"], call["members"]) == ("external", ("Meeting App " + "x" * 64)[:64], [ANN])
+
+    api.world.clock.advance(30)
+    heartbeat = (await _post_external(api, ANN, "Changed", call_id=call["id"])).json()["call"]
+    assert (heartbeat["id"], heartbeat["appName"]) == (call["id"], call["appName"])
+    api.world.clock.advance(55)
+    _refusal(await _post_external(api, ANN, "Another meeting"), 409, "call-in-progress")
+    _refusal(await api.join(ANN), 409, "call-in-progress")
+    _refusal(await _post_external(api, BOB), 409, "call-in-progress")
+    _refusal(await _post_external(api, OUTSIDER), 404, "not-found")
+    _refusal(await _post_external(api, BOB, call_id=call["id"]), 404, "not-found")
+    assert (await api.live(BOB)).json()["call"]["members"] == [ANN]
+
+    api.world.clock.advance(6)
+    native = (await api.join(BOB)).json()["call"]
+    assert native["id"] != call["id"]
+    assert "source" not in native
+    assert "appName" not in native
+    _refusal(await _post_external(api, BOB), 409, "call-in-progress")
+    _refusal(await _post_external(api, BOB, call_id=native["id"]), 404, "not-found")
+    ended = api.world.store.call(call["id"])
+    assert ended is not None
+    assert ended.ended_at == START + 35
+    await api.world.settled()
+
+
+@pytest.mark.asyncio
+async def test_expired_external_heartbeat_cannot_start_or_renew_a_new_call(api: Api) -> None:
+    """A delayed heartbeat cannot open a phantom call or keep the next meeting alive."""
+    first_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    api.world.clock.advance(61)
+    _refusal(await _post_external(api, ANN, call_id=first_id), 404, "not-found")
+    assert [call.id for call in api.world.store.calls()] == [first_id]
+
+    fresh_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    assert fresh_id != first_id
+    api.world.clock.advance(55)
+    _refusal(await _post_external(api, ANN, call_id=first_id), 404, "not-found")
+    _refusal(await _post_external(api, ANN, room_id="!other:example.org", call_id=fresh_id), 404, "not-found")
+    api.world.room.members.remove(ANN)
+    _refusal(await _post_external(api, ANN, call_id=fresh_id), 404, "not-found")
+
+    api.world.clock.advance(6)
+    await api.world.tick()
+    assert (await api.live(BOB)).json()["call"] is None
+    assert [call.id for call in api.world.store.calls()] == [first_id, fresh_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "status", "code"),
+    [
+        (b'{"source":"invalid"}', 400, "invalid"),
+        (b'{"appName":null}', 400, "invalid"),
+        (b'{"source":"external","appName":1}', 400, "invalid"),
+        (b'{"personalOnly":true}', 400, "invalid"),
+        (b'{"source":"external","personalOnly":"true"}', 400, "invalid"),
+        (b'{"source":"external","callId":"abc","personalOnly":false}', 400, "invalid"),
+        (b'{"source":"external","callId":null}', 400, "invalid"),
+        (b'{"source":"external","callId":1}', 400, "invalid"),
+        (b'{"source":"external","callId":""}', 400, "invalid"),
+        (b'{"source":"external","callId":" "}', 400, "invalid"),
+        (b'{"source":"external","call_id":"abc"}', 400, "invalid"),
+        (b'{"source":"native","callId":"abc"}', 400, "invalid"),
+        (b'{"callId":"abc"}', 400, "invalid"),
+        (b"null", 400, "invalid"),
+        (b" " * 1025, 413, "too-large"),
+    ],
+)
+async def test_external_join_options_are_bounded_and_strict(api: Api, body: bytes, status: int, code: str) -> None:
+    """Invalid join metadata never creates a call."""
+    response = await api.client.post(f"{PREFIX}/rooms/{quote(ROOM)}/call", headers=api.headers(ANN), content=body)
+    _refusal(response, status, code)
+    assert api.world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+async def test_external_uploads_have_separate_slots_and_cannot_impersonate(api: Api) -> None:
+    """The two roles overlap at STT, each slot stays single, and role is not user identity."""
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    api.world.clock.advance(10)
+    transcriber = api.world.transcriber
+    transcriber.gate = asyncio.Event()
+    self_upload = asyncio.create_task(api.speech(call_id, ANN))
+    await transcriber.started.wait()
+    transcriber.started.clear()
+    remote_upload = asyncio.create_task(
+        api.client.post(
+            f"{PREFIX}/calls/{call_id}/speech",
+            headers=api.headers(ANN),
+            data={"source": "remote", "startedAt": "1970-01-01T00:16:47Z", "userId": BOB, "displayName": "Bob"},
+            files={"audio": ("speech.wav", _wav(), "audio/wav")},
+        ),
+    )
+    started = asyncio.create_task(transcriber.started.wait())
+    await asyncio.wait({started, remote_upload}, return_when=asyncio.FIRST_COMPLETED)
+    third = await api.speech(call_id, ANN)
+    started.cancel()
+    transcriber.gate.set()
+    local, remote = await asyncio.gather(self_upload, remote_upload)
+
+    _refusal(third, 429, "too-many-requests")
+    assert (local.status_code, remote.status_code) == (200, 200)
+    ours, theirs = local.json()["line"], remote.json()["line"]
+    assert "speaker" not in ours
+    assert theirs["speaker"] == "others"
+    assert [ours["userId"], theirs["userId"]] == [ANN, ANN]
+    assert (await api.live(BOB)).json()["names"] == {ANN: "Ann"}
+    assert {line["id"] for line in (await api.live(BOB)).json()["lines"]} == {ours["id"], theirs["id"]}
+    assert transcriber.requests == [(call_id, ANN, 2.0), (call_id, ANN, 2.0)]
+
+
+@pytest.mark.asyncio
+async def test_external_speech_pause_resume_and_end(api: Api) -> None:
+    """Only the recorder controls capture; paused audio never reaches STT, even after resuming."""
+    api.world.notes.markdown = None
+    call_id = (await _post_external(api, ANN, "")).json()["call"]["id"]
+    path = f"{PREFIX}/calls/{call_id}/leave"
+    api.world.clock.advance(10)
+    _refusal(await api.pause(call_id, BOB, paused=True), 403, "forbidden")
+    _refusal(await api.speech(call_id, BOB, source="remote"), 403, "forbidden")
+    assert (await api.client.post(path, headers=api.headers(BOB))).json() == {}
+    _refusal(await api.speech(call_id, ANN, source="@bob:example.org"), 400, "invalid")
+    assert (await api.pause(call_id, ANN, paused=True)).json()["call"]["pausedBy"] == ANN
+    api.world.clock.advance(4)
+    paused_at = "1970-01-01T00:16:56Z"
+    _refusal(await api.speech(call_id, ANN, source="remote", started_at=paused_at), 409, "paused")
+    assert (await api.pause(call_id, ANN, paused=False)).json()["call"]["pausedBy"] is None
+    api.world.clock.advance(10)
+    _refusal(await api.speech(call_id, ANN, source="remote", started_at=paused_at), 409, "paused")
+    assert api.world.transcriber.requests == []
+
+    api.world.transcriber.text = None
+    gap = (await api.speech(call_id, ANN, source="remote", started_at="1970-01-01T00:17:01Z")).json()["line"]
+    assert (gap["reason"], gap["speaker"], gap["userId"]) == ("not-transcribed", "others", ANN)
+    assert (await api.live(ANN)).json()["call"]["appName"] is None
+    assert (await api.client.post(path, headers=api.headers(ANN))).json() == {}
+    assert (await api.live(ANN)).json()["call"] is None
+    api.world.clock.advance(2)
+    api.world.transcriber.text = "Agreed"
+    late = await api.speech(call_id, ANN, source="remote", started_at="1970-01-01T00:17:02Z")
+    assert late.json()["line"]["speaker"] == "others"
+    api.world.clock.advance(28)
+    _refusal(await api.speech(call_id, ANN, source="remote"), 403, "forbidden")
+    await api.world.service.tick()
+    await api.world.settled()
+    [message] = api.world.room.transcripts
+    assert message.body == "External call · 1 min"
+    assert [turn.speaker for turn in message.transcript.turns] == ["others"]
+    assert api.world.room.row_edits[-1].transcript_event_id == "$transcript-1"
+    native_id = (await api.join(ANN)).json()["call"]["id"]
+    _refusal(await api.speech(native_id, ANN, source="remote"), 400, "invalid")
+    await api.world.settled()
+
+
+@pytest.mark.asyncio
+async def test_external_call_groups_chronological_turns_for_notes(api: Api) -> None:
+    """The two streams can arrive out of order but grouped notes preserve roles, time and identity."""
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    api.world.clock.advance(20)
+    for second, source, text in [
+        ("54", "remote", "I will book it."),
+        ("49", "self", "We need a room."),
+        ("57", "remote", "By Friday."),
+        ("59", "self", "Thanks."),
+    ]:
+        api.world.transcriber.text = text
+        answer = await api.speech(call_id, ANN, source=source, started_at=f"1970-01-01T00:16:{second}Z")
+        assert answer.status_code == 200, answer.text
+    await api.client.post(f"{PREFIX}/calls/{call_id}/leave", headers=api.headers(ANN))
+    await api.world.settled()
+    api.world.clock.advance(30)
+    await api.world.tick()
+
+    [transcript] = api.world.notes.transcripts
+    assert [(turn.sender, turn.speaker, turn.offset_seconds) for turn in transcript.turns] == [
+        (ANN, "self", 4),
+        (ANN, "others", 9),
+        (ANN, "self", 14),
+    ]
+    assert "Ann: We need a room.\nOthers: I will book it. By Friday.\nAnn: Thanks." in _prompt(transcript)
+    assert '"Others" is unidentified remote audio, not the recorder.' in _prompt(transcript)
+    assert [row.body for row in api.world.room.row_edits] == ["Call in Meetings · 1 min"] * 2

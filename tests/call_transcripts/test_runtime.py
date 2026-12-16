@@ -11,16 +11,20 @@ from unittest.mock import MagicMock, patch
 import nio
 import pytest
 
-from mindroom.call_transcripts.service import (
-    CallRefusedError,
-    CallTranscript,
-    CallTranscriptService,
-    TranscriptMessage,
-)
+from mindroom.call_transcripts.access import CallRefusedError
+from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, TranscriptMessage
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
 from mindroom.config.main import Config
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.matrix.personal_room_store import (
+    PERSONAL_ROOM_OWNERSHIP_EVENT,
+    PersonalRoomRecord,
+    personal_room_ownership,
+    personal_room_record_path,
+    write_personal_room,
+)
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from tests.call_transcripts.test_service import FakeAgentCall
@@ -671,3 +675,75 @@ def test_the_api_finds_agent_calls_among_the_runtimes_current_bots(
     agent_room = lent.agent_call_room(ROOM)
     assert agent_room is not None
     assert agent_room.call is None
+
+
+@pytest.mark.asyncio
+async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_owner_bot(tmp_path: Path) -> None:
+    """No MatrixRTC configuration or owner in the DM is needed; the joined assistant posts the call."""
+    paths = test_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {
+            "calls": {"transcripts": {"enabled": True}},
+            "models": {"default": {"provider": "openai", "id": "placeholder"}},
+            "rooms": {"lobby": {}},
+            "agents": {"assistant": {"display_name": "Assistant"}},
+            "personal_rooms": {"agent": "assistant", "onboarding_rooms": ["lobby"]},
+        },
+        paths,
+    )
+    record = PersonalRoomRecord(user_id=ANN, alias="#dm:example.org", source_room_id=OTHER_ROOM, room_id=ROOM)
+    write_personal_room(personal_room_record_path(paths, "assistant", ANN), record)
+    coordinator = _coordinator(paths, lambda: config, _Sleeps())
+    service = coordinator.service()
+    assert service is not None
+    assistant = "@mindroom_assistant:example.org"
+    agent = _router(user_id=assistant)
+    agent.runtime_paths = paths
+    agent.client.room_get_visibility.return_value = nio.RoomGetVisibilityResponse(ROOM, "private")
+    agent.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
+
+    def event(kind: str, content: dict[str, object], *, key: str = "") -> dict[str, object]:
+        return {"type": kind, "state_key": key, "sender": assistant, "content": content}
+
+    events = [
+        event("m.room.create", {"room_version": "12"}),
+        event(PERSONAL_ROOM_OWNERSHIP_EVENT, personal_room_ownership(ANN, assistant)),
+        event("m.room.member", {"membership": "join"}, key=ANN),
+        event("m.room.member", {"membership": "join"}, key=assistant),
+        event("m.room.join_rules", {"join_rule": "invite"}),
+        event("m.room.history_visibility", {"history_visibility": "invited"}),
+        event("m.room.power_levels", {}),
+    ]
+    agent.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
+        events=list(events),
+        room_id=room_id,
+    )
+    _bind(coordinator, config, {"assistant": agent})
+    try:
+        assert await service.destination(ROOM, ANN) is True
+        marker = events.pop(1)
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.destination(ROOM, ANN)
+        # The ownership record still governs this room when another bot is running in it instead.
+        _bind(coordinator, config, {"other": agent})
+        with pytest.raises(CallRefusedError, match="requires private consent"):
+            await service.join(ROOM, ANN, source_kind="external")
+        _bind(coordinator, config, {"assistant": agent})
+        events.insert(1, marker)
+
+        call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await service._settling[call.id]
+        live = (await service.live(ROOM, ANN)).call
+        assert live is not None
+        assert (live.row_event_id, live.source_kind, live.members) == ("$row", "external", (ANN,))
+        assert agent.client.room_send.call_args.kwargs["content"]["body"] == "External call"
+
+        # Verify against current Matrix state, not the full state cached while posting the row.
+        events.append(event("m.room.member", {"membership": "invite"}, key="@guest:example.org"))
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.destination(ROOM, ANN)
+        with pytest.raises(CallRefusedError, match="no longer your private"):
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert (await service.live(ROOM, ANN)).call is None
+    finally:
+        await coordinator.stop()

@@ -18,6 +18,7 @@ from mindroom.call_transcripts import call_room
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, EndedRow, TranscriptMessage, _Turn
 from mindroom.constants import SKIP_MENTIONS_KEY
+from mindroom.matrix import message_content
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
@@ -320,6 +321,43 @@ async def test_call_room_reuses_only_in_flight_strict_reads(*, strict: bool) -> 
     assert queries == (
         ['["m.room.create","m.room.encryption","m.room.member","m.room.power_levels"]'] * 2 if strict else [None]
     )
+
+
+@pytest.mark.asyncio
+async def test_external_permission_uses_one_fresh_state_read_even_with_a_warm_cache() -> None:
+    """A warm live-call cache cannot hide poster departure, encryption or unreadable permissions."""
+    poster_id = "@poster:example.org"
+    joined = [_create("11"), _member(ANN), _member(ROUTER), _member(poster_id)]
+    client = FakeRouterClient(state={ROOM: joined.copy()})
+    poster = FakeRouterClient(state={ROOM: []}, user_id=poster_id)
+    room = _room(client, poster=poster)
+    assert await room.may_post(ROOM, ANN) is True  # Prime the ordinary read's cache.
+
+    access = await room.external_room(ROOM, ANN)
+    assert access is not None
+    assert access.joined
+    assert access.may_post
+    assert access.poster_may_post
+    assert client.state_reads == 2
+    assert not poster.state_reads  # The steward's snapshot covers both writers.
+
+    client.state[ROOM] = [*joined[:-1], _member(poster_id, "leave"), _encryption()]
+    access = await room.external_room(ROOM, ANN)
+    assert access is not None
+    assert access.encrypted
+    assert not access.poster_may_post
+    assert client.state_reads == 3
+
+    client.state[ROOM] = [*joined, _power_levels(users={ANN: "not a power level"})]
+    assert await room.external_room(ROOM, ANN) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ambiguous", [_member(ANN, "leave"), {**_encryption(), "state_key": "unexpected"}])
+async def test_external_state_does_not_discard_conflicting_evidence(ambiguous: dict[str, Any]) -> None:
+    """Conflicting membership or malformed encryption is not evidence for external admission."""
+    client = FakeRouterClient(state={ROOM: [_create("11"), ambiguous, _member(ANN), _member(ROUTER)]})
+    assert await _room(client).external_room(ROOM, ANN) is None
 
 
 @pytest.mark.asyncio
@@ -722,6 +760,22 @@ async def test_a_transcript_too_large_for_one_event_goes_to_the_sidecar() -> Non
 
 
 @pytest.mark.asyncio
+async def test_transcript_send_checks_after_sidecar_upload() -> None:
+    """The final check sees changes during the upload and prevents the Matrix event from making it readable."""
+    client = FakeRouterClient(state={ROOM: [_member(ANN)]})
+    turns = tuple(_Turn(sender=ANN, text="word " * 400) for _ in range(60))
+
+    async def refuse() -> None:
+        assert len(client.uploads) == 1
+        msg = "Personal room changed"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="Personal room changed"):
+        await _room(client).post_transcript(_message(turns=turns), validate_send=refuse)
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
 async def test_a_transcript_whose_sidecar_cannot_be_uploaded_is_not_posted() -> None:
     """Without its sidecar the transcript is not sent at all, never as a cut-short text that would replace it."""
     client = FakeRouterClient(
@@ -853,3 +907,86 @@ async def test_the_row_and_the_transcript_message_start_no_agent_turn(
 
     assert not delivery.owed_work
     assert delivery.handled == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("large", [False, True], ids=["inline", "sidecar"])
+async def test_external_transcript_preserves_attribution_in_matrix_and_context(
+    large: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matrix metadata, hydrated history body and notes keep two sources without inventing a sender."""
+    client = FakeRouterClient(state={ROOM: [_member(ANN), _member(ROUTER)]})
+    room = _room(client)
+    speech = "I'll book the room."
+    if large:
+        speech = f"{speech} {'Filler ' * 10000}"
+    base = _message(
+        body="Others volunteered to book the room.",
+        turns=(
+            _Turn(sender=ANN, text="We need a room.", offset_seconds=4),
+            _Turn(sender=ANN, text=speech, speaker="others", offset_seconds=11),
+        ),
+    )
+    message = replace(base, transcript=replace(base.transcript, source_kind="external", app_name="Meetings"))
+    row_id = await room.post_row(ROOM, "call1", source_kind="external", app_name="Meetings")
+    assert row_id is not None
+    await room.edit_row(
+        replace(
+            _ended_row(),
+            source_kind="external",
+            app_name="Meetings",
+            body="Call in Meetings · 2 min",
+            row_event_id=row_id,
+        ),
+    )
+    event_id = await room.post_transcript(replace(message, row_event_id=row_id))
+    initial, edited, posted = [entry["content"] for entry in client.sent]
+    capture = {"source": "external", "app_name": "Meetings"}
+    assert initial["body"] == "Call in Meetings"
+    assert initial["io.mindroom.call"] == {"call_id": "call1", **capture}
+    assert edited["m.new_content"]["body"] == "Call in Meetings · 2 min"
+    assert edited["m.new_content"]["io.mindroom.call"] == {
+        "call_id": "call1",
+        **capture,
+        "duration_seconds": 125,
+        "ended_at": "2027-01-15T08:00:00.000Z",
+    }
+    if large:
+        [uploaded] = client.uploads
+        assert CALL_TRANSCRIPT_CONTENT_KEY not in posted
+
+        async def download(_client: nio.AsyncClient, mxc: str, *, max_bytes: int) -> bytes:
+            assert mxc == "mxc://example.org/upload-1"
+            assert len(uploaded) <= max_bytes
+            return uploaded
+
+        monkeypatch.setattr(message_content, "download_mxc_bytes", download)
+    else:
+        assert client.uploads == []
+
+    event = nio.RoomMessageNotice.from_dict(
+        {
+            "type": "m.room.message",
+            "sender": ROUTER,
+            "event_id": event_id,
+            "origin_server_ts": NOW_MS,
+            "content": posted,
+        },
+    )
+    visible = await message_content.extract_and_resolve_message(
+        event,
+        _in_room(client, ROOM),
+        trusted_sender_ids={ROUTER},
+    )
+    assert "Ann: We need a room.\nOthers: I'll book the room." in visible["body"]
+    assert "Ann: I'll book the room." not in visible["body"]
+    assert "Ann: We need a room." not in visible["content"]["formatted_body"]
+    assert visible["content"][CALL_TRANSCRIPT_CONTENT_KEY] == {
+        **capture,
+        "duration_seconds": 125,
+        "turns": [
+            {"sender": ANN, "text": "We need a room.", "offset_seconds": 4},
+            {"sender": ANN, "speaker": "others", "text": speech, "offset_seconds": 11},
+        ],
+    }

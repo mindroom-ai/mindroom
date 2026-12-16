@@ -3700,10 +3700,38 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.api.verified_room_state",
     "mindroom.api.room_triggers",
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.plugin_http",
 ]
+
+[[modules]]
+path = "mindroom.api.verified_room_state"
+depends_on = [
+    "mindroom.api.room_reads",
+    "mindroom.config.personal_agents",
+    "mindroom.matrix.identity",
+    "mindroom.matrix.personal_room_store",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix_filtered_state",
+]
+visibility = ["mindroom.plugin_http", "mindroom.orchestration.call_transcripts_runtime", "mindroom.call_transcripts.call_room"]
+
+[[interfaces]]
+from = ["mindroom.api.verified_room_state"]
+expose = ["AUTH_STATE_TYPES", "POWER_STATE_TYPES", "valid_matrix_user_id"]
+visibility = ["mindroom.plugin_http"]
+
+[[interfaces]]
+from = ["mindroom.api.verified_room_state"]
+expose = ["verified_create", "verified_room_state_events"]
+visibility = ["mindroom.plugin_http", "mindroom.call_transcripts.call_room"]
+
+[[interfaces]]
+from = ["mindroom.api.verified_room_state"]
+expose = ["verify_private_personal_destination"]
+visibility = ["mindroom.orchestration.call_transcripts_runtime"]
 
 [[modules]]
 path = "mindroom.api.room_triggers"
@@ -7928,6 +7956,7 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 path = "mindroom.matrix_filtered_state"
 depends_on = []
 visibility = [
+    "mindroom.api.verified_room_state",
     "mindroom.bot_room_lifecycle",
     "mindroom.call_transcripts.call_room",
     "mindroom.custom_tools.matrix_room",
@@ -8000,6 +8029,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
+    "mindroom.api.verified_room_state",
     "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
     "mindroom.email_invites.policy",
@@ -15280,6 +15310,7 @@ visibility = ["mindroom.api.main", "mindroom.api.workers", "mindroom.orchestrato
 [[modules]]
 path = "mindroom.plugin_http"
 depends_on = [
+    "mindroom.api.verified_room_state",
     "mindroom.api.app_state",
     "mindroom.api.auth",
     "mindroom.api.client_sessions",
@@ -15294,7 +15325,6 @@ depends_on = [
     "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.matrix.history_visibility",
-    "mindroom.matrix.identity",
     "mindroom.matrix.reserved_content",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
@@ -18303,6 +18333,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.call_transcripts.call_room"
 depends_on = [
+    "mindroom.api.verified_room_state",
     "mindroom.call_transcripts",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -18312,16 +18343,19 @@ depends_on = [
     "mindroom.matrix.room_power",
     "mindroom.logging_config",
     "mindroom.matrix_filtered_state",
+    "mindroom.matrix.personal_room_store",
 ]
 
 [[modules]]
 path = "mindroom.orchestration.call_transcripts_runtime"
 depends_on = [
+    "mindroom.api.verified_room_state",
     "mindroom.call_transcripts",
     "mindroom.call_transcripts.call_room",
     "mindroom.room_steward",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.matrix.personal_room_store",
 ]
 
 [[modules]]
