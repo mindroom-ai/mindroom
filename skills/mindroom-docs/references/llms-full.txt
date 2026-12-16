@@ -6209,7 +6209,7 @@ An approval with no findings also finishes in place.
 
 [Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) show Working without a typing indicator and use a temporary, collapsed progress entry rather than a room message.
 Stop is available from that entry when enabled, including for replies delivered whole; permitted streaming and tool updates appear when you expand it.
-A finding becomes a regular message, not an edit to the temporary entry. Silent wakes use the final-line `NO_REPLY` rule.
+A finding becomes a regular message, not an edit to the temporary entry. After an approval, quiet progress is still inspectable while the visible waiting message stays unchanged until settlement. Silent wakes use the final-line `NO_REPLY` rule.
 See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
