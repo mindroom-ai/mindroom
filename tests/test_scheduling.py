@@ -918,11 +918,11 @@ async def test_run_once_task_marks_failed_after_execution_failure() -> None:
 @pytest.mark.asyncio
 async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> None:
     """A recurring fire runs the latest persisted workflow and hands its hooks the owner bot's router-backed admin."""
-    client = AsyncMock()
+    client = make_matrix_client_mock(user_id="@router:example.org")
+    client.rooms = {}
     client.room_get_state_event.side_effect = joined_member_state
     config = Config()
     client.homeserver = "https://example.org"
-    client.user_id = "@router:example.org"
     client.device_id = "TEST_DEVICE"
     initial_workflow = ScheduledWorkflow(
         created_by="@user:server",
