@@ -471,12 +471,13 @@ def format_claude_tools(tools: Sequence[ToolSpec], *, strict_allowed: bool) -> l
     return formatted
 
 
-def parse_claude_usage(usage: Usage | BetaUsage) -> MessageMetrics:
+def parse_claude_usage(usage: Usage | BetaUsage, *, require_message_iteration: bool = False) -> MessageMetrics:
     """Translate Claude usage into message metrics.
 
     ``input_tokens`` excludes cache reads and writes, so ``total_tokens`` is input plus output. A compacted
     response bills every iteration; the counters sum them while ``context`` keeps the final iteration's active
-    context, which history budgeting reads.
+    context, which history budgeting reads. When top-level counters can pool several sampling passes, only an
+    explicit message iteration can establish the context.
     """
     counts = TokenCounts(
         input_tokens=usage.input_tokens or 0,
@@ -484,11 +485,7 @@ def parse_claude_usage(usage: Usage | BetaUsage) -> MessageMetrics:
         cache_read_tokens=usage.cache_read_input_tokens or 0,
         cache_write_tokens=usage.cache_creation_input_tokens or 0,
     )
-    context = TokenCounts(
-        input_tokens=counts.input_tokens,
-        cache_read_tokens=counts.cache_read_tokens,
-        cache_write_tokens=counts.cache_write_tokens,
-    )
+    context_source = None if require_message_iteration else usage
     if isinstance(usage, BetaUsage) and usage.iterations:
         iterations = usage.iterations
         counts = TokenCounts(
@@ -497,13 +494,28 @@ def parse_claude_usage(usage: Usage | BetaUsage) -> MessageMetrics:
             cache_read_tokens=sum(iteration.cache_read_input_tokens for iteration in iterations),
             cache_write_tokens=sum(iteration.cache_creation_input_tokens for iteration in iterations),
         )
-        last = iterations[-1]
-        context = TokenCounts(
-            input_tokens=last.input_tokens,
-            cache_read_tokens=last.cache_read_input_tokens,
-            cache_write_tokens=last.cache_creation_input_tokens,
+        context_source = (
+            next((iteration for iteration in reversed(iterations) if iteration.type == "message"), None)
+            if require_message_iteration
+            else iterations[-1]
         )
-    return MessageMetrics(tokens=counts.with_totals(), context=context)
+    context = None
+    if context_source is not None:
+        context = TokenCounts(
+            input_tokens=context_source.input_tokens or 0,
+            cache_read_tokens=context_source.cache_read_input_tokens or 0,
+            cache_write_tokens=context_source.cache_creation_input_tokens or 0,
+        )
+        if (
+            require_message_iteration
+            and context.input_tokens + context.cache_read_tokens + context.cache_write_tokens <= 0
+        ):
+            context = None
+    return MessageMetrics(
+        tokens=counts.with_totals(),
+        context=context,
+        context_unavailable=require_message_iteration and context is None,
+    )
 
 
 def parse_claude_iteration_tokens(usage: Usage | BetaUsage, totals: TokenCounts) -> tuple[TokenCounts, ...]:
@@ -534,6 +546,7 @@ def _tool_call(block: dict[str, Any]) -> dict[str, Any]:
 def assistant_message_from_response(
     response: AnthropicMessage | BetaMessage,
     *,
+    metrics: MessageMetrics,
     record_context_management: bool,
 ) -> Message:
     """Build the assistant message of one finished response.
@@ -559,7 +572,7 @@ def assistant_message_from_response(
         redacted_reasoning_content="".join(redacted) if redacted else None,
         tool_calls=tool_calls or None,
         provider_data=provider_data,
-        metrics=parse_claude_usage(response.usage),
+        metrics=metrics,
     )
 
 

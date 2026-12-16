@@ -304,9 +304,11 @@ knowledge_excel = [
   "xlrd>=2.0.2",
 ]
 knowledge_graph = [
-  # Our RelateDB adapter subclasses the driver and rewrites its generated queries.
-  "graphiti-core[relate]==0.32.1",
-  "relate-db==1.0.1",              # The lazy loader checks direct requirements, not Graphiti's transitive pin.
+  # TODO(https://github.com/getzep/graphiti/pull/2322): Graphiti's [relate] pins 1.0.1, which holds the GIL
+  # during store opens; 1.5.0 releases it. When our Graphiti version includes the fix, restore [relate],
+  # align the direct relate-db pin (the lazy loader checks it), and remove the temporary fulltext adaptation.
+  "graphiti-core==0.32.1",
+  "relate-db==1.5.0",
 ]
 kubernetes = [
   "kubernetes>=37",
@@ -698,6 +700,10 @@ ignore_decorators = [
 ]
 min_confidence = 60
 sort_by_size = true
+
+[tool.pyproject-fmt]
+# Keep exact release spellings in dependency pins (e.g. RelateDB 1.5.0).
+keep_full_version = true
 
 [tool.ty.environment]
 python-version = "3.13"

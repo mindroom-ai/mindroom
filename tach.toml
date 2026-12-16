@@ -7076,6 +7076,9 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
+    "mindroom.model_defaults",
+    "mindroom.providers.names",
+    "mindroom.providers.openai.settings",
     "mindroom.providers.identity",
     "mindroom.config.database",
     "mindroom.config.ai_policy",
@@ -11827,6 +11830,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.hooks.ingress",
+    "mindroom.hooks.types",
 ]
 visibility = [
     "mindroom.bot",
@@ -16752,6 +16756,7 @@ depends_on = [
     "mindroom.budgets.caps",
     "mindroom.budgets.limits",
     "mindroom.budgets.pricing",
+    "mindroom.budgets.run_budget",
     "mindroom.budgets.spend",
     "mindroom.config.models",
     "mindroom.constants",
@@ -16903,6 +16908,18 @@ depends_on = [
 visibility = ["mindroom.usage.provider_limits"]
 
 [[modules]]
+path = "mindroom.usage.provider_usage_scan"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.budgets.pricing",
+    "mindroom.config.models",
+    "mindroom.usage.evidence",
+    "mindroom.usage.stats",
+    "mindroom.usage.stats_storage",
+]
+visibility = ["mindroom.usage.provider_limits"]
+
+[[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
     "mindroom.model_defaults",
@@ -16914,7 +16931,7 @@ depends_on = [
     "mindroom.usage.provider_accounts",
     "mindroom.usage.provider_analytics",
     "mindroom.usage.provider_probes",
-    "mindroom.usage.stats",
+    "mindroom.usage.provider_usage_scan",
     "mindroom.logging_config",
 ]
 

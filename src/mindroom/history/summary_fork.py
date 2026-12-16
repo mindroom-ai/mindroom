@@ -248,8 +248,10 @@ def pin_warm_dispatch(
     answer = next(message for message in reversed(fork.request.messages) if message.role == "assistant")
     if answer.meta.fallback_model is not None or answering_identity(answer, model.identity) != model.identity:
         return None, "different_model"
-    context = answer.metrics.context
-    if context is not None and not (context.cache_read_tokens or context.cache_write_tokens):
+    # Aggregate counts cannot size the context, but zero cache activity still rules out a warm fork.
+    usage = answer.metrics
+    cache = usage.tokens if usage.context_unavailable else usage.context
+    if cache is not None and not (cache.cache_read_tokens or cache.cache_write_tokens):
         return None, "cache_not_populated"
     policy = model.capabilities.prompt_cache
     activity = prompt_activity_window(answer)

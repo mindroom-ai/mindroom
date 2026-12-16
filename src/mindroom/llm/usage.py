@@ -162,14 +162,16 @@ class MessageMetrics(_Counts):
     reported, but its duration times only the attempt that finished.
 
     ``context`` holds the input, cache read, and cache write counters of the context the request held, each one
-    reported, a zero one too, for a route whose billed counters can describe more than that context. Claude reports it
-    on every response: a response native compaction ran in bills every iteration, while its final iteration alone
-    describes the active context. A request whose usage sums retried attempts keeps the answering attempt's.
+    reported, a zero one too, for a route whose billed counters can describe more than that context. For example,
+    Claude bills every iteration of a native compaction response, while only the final sampling iteration describes
+    the active context. ``context_unavailable`` means billed counts cannot stand in for a context report.
+    A request whose usage sums retried attempts keeps the answering attempt's context evidence.
     """
 
     duration: float | None = None
     time_to_first_token: float | None = None
     context: TokenCounts | None = None
+    context_unavailable: bool = False
     decode_duration: float | None = None
     decode_output_tokens: int = 0
 
@@ -183,6 +185,7 @@ class MessageMetrics(_Counts):
                 self.time_to_first_token if self.time_to_first_token is not None else other.time_to_first_token
             ),
             context=other.context,
+            context_unavailable=other.context_unavailable,
             decode_duration=decode_duration,
             decode_output_tokens=decode_tokens,
         )

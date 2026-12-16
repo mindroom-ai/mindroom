@@ -159,7 +159,12 @@ def _file_part_data_url(file: File, name: str, data: bytes) -> str:
     return f"data:{mime_type};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
-def chat_file_part(file: File, *, provider: str) -> dict[str, Any] | None:
+def chat_file_part(
+    file: File,
+    *,
+    provider: str,
+    inline_file_ids: dict[int, str] | None = None,
+) -> dict[str, Any] | None:
     """Return a Chat Completions ``file`` part with an inline data URL, or None for a file without bytes or an empty one.
 
     It is named and typed as a Responses file part is (``file_part_name``, ``_file_part_data_url``).
@@ -168,7 +173,10 @@ def chat_file_part(file: File, *, provider: str) -> dict[str, Any] | None:
     data = _content_bytes(file, provider)
     if data is None:
         return None
-    return {"type": "file", "file": {"filename": name, "file_data": _file_part_data_url(file, name, data)}}
+    fields = {"filename": name, "file_data": _file_part_data_url(file, name, data)}
+    if inline_file_ids is not None:
+        inline_file_ids[id(fields)] = file.id
+    return {"type": "file", "file": fields}
 
 
 def responses_file_part(file: File, *, provider: str) -> dict[str, Any] | None:

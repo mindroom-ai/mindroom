@@ -46,7 +46,14 @@ from mindroom.providers.openai.codex_auth import (
     without_codex_auth_headers,
 )
 from mindroom.providers.openai.codex_usage import require_included_usage
-from mindroom.providers.openai.errors import provider_error, rejected_inline_files, rejected_media, sdk_failures
+from mindroom.providers.openai.errors import (
+    attribute_openrouter_file_rejection,
+    codex_inline_file_rejection,
+    provider_error,
+    rejected_media,
+    sdk_failures,
+    track_direct_openai_send,
+)
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
     responses_visual_patch_version,
@@ -442,7 +449,7 @@ class ResponsesAdapter:
         auth: CodexClientAuth | None = None,
     ) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
-        if self.wire.route == "codex" and request.rejected_inline_files is not None:
+        if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
             replay = replace(replay, inline_file_ids={})
         return self._request_kwargs(request, replay, auth=auth), replay
 
@@ -452,31 +459,35 @@ class ResponsesAdapter:
         error: Exception,
         kwargs: Mapping[str, Any],
         replay: ResponsesReplay,
-        dispatched: str,
+        learning_route: str | None,
     ) -> None:
-        if (
-            isinstance(failure, InvalidRequest)
-            and replay.inline_file_ids
-            and (
-                ids := rejected_inline_files(
-                    error,
-                    failure,
-                    sdk_request_body(kwargs, SDK_OPTION_KEYS),
-                    replay.inline_file_ids,
-                )
-            )
+        if self.wire.reset_scope is not None and attribute_openrouter_file_rejection(
+            failure,
+            sdk_request_body(kwargs, SDK_OPTION_KEYS),
+            replay.inline_file_ids,
+            identity=self.identity,
+            learning_route=learning_route,
         ):
-            failure.rejected_media = ids
-            failure.rejected_inline_route = dispatched
-        else:
-            failure.rejected_media = rejected_media(
+            return
+        if self.wire.route == "codex" and isinstance(failure, InvalidRequest) and replay.inline_file_ids is not None:
+            inline = codex_inline_file_rejection(
                 error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
+                failure,
+                sdk_request_body(kwargs, SDK_OPTION_KEYS),
+                replay.inline_file_ids,
+                learning_route=learning_route,
             )
+            failure.inline_file_rejection = inline
+            if inline is not None and inline.ids:
+                return
+        failure.rejected_media = rejected_media(
+            error,
+            kwargs,
+            replay.history[replay.sent_from :],
+            chat=False,
+            provider=self.identity.provider,
+            endpoint=self.identity.endpoint,
+        )
 
     def _request_kwargs(
         self,
@@ -523,8 +534,10 @@ class ResponsesAdapter:
         accumulator: ResponsesStream,
         timer: TurnTimer,
         auth: CodexClientAuth | None,
+        request: ModelRequest,
     ) -> AsyncIterator[StreamEvent]:
-        sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
+        with track_direct_openai_send(request):
+            sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
         if self.wire.route == "codex":
             headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
             if isinstance(headers, Mapping):
@@ -566,6 +579,27 @@ class ResponsesAdapter:
             else:
                 return
 
+    async def _responses_stream_accumulator(
+        self,
+        request: ModelRequest,
+        replay: ResponsesReplay,
+        *,
+        encrypted_owner: str | None,
+    ) -> ResponsesStream:
+        store = request_store(self.wire, request)
+        digest = "" if store is False else await asyncio.to_thread(conversation_digest, request.messages)
+        return ResponsesStream(
+            provider=self.identity.provider,
+            store=store,
+            portable_replay=request.portable_replay,
+            native_compaction=request.native_compaction,
+            compact_on_demand=request.compact_on_demand,
+            conversation_digest=digest,
+            sent_messages=replay.history[replay.sent_from :],
+            encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            encrypted_owner=encrypted_owner,
+        )
+
     async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
         self,
         request: ModelRequest,
@@ -597,8 +631,8 @@ class ResponsesAdapter:
                 dispatched,
                 warm_only=request.overrides.warm_cache_only,
             )
-            # The Codex login can change during a stream, so keep its actual route even if unchanged.
-            if self.wire.route == "codex":
+            # Keep the actual route of a Codex login or an inline-file retry even when it matches the configured one.
+            if self.wire.route == "codex" or request.stamp_inline_retry_route:
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(
                 self._request_args,
@@ -617,19 +651,13 @@ class ResponsesAdapter:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
             if managed and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
                 kwargs["extra_headers"] = extra
-            accumulator = ResponsesStream(
-                provider=self.identity.provider,
-                store=request_store(self.wire, request),
-                portable_replay=request.portable_replay,
-                native_compaction=request.native_compaction,
-                compact_on_demand=request.compact_on_demand,
-                conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
-                sent_messages=replay.history[replay.sent_from :],
-                encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+            accumulator = await self._responses_stream_accumulator(
+                request,
+                replay,
                 encrypted_owner=encrypted_owner,
             )
             await self._before_send(request, kwargs, client, auth)
-            events = self._streamed(client, kwargs, accumulator, timer, auth)
+            events = self._streamed(client, kwargs, accumulator, timer, auth, request)
             async with closing_async_stream(events):
                 async for event in events:
                     yield event
@@ -645,7 +673,13 @@ class ResponsesAdapter:
                 )
             self._marked(failure, dashboard=managed and not personal)
             if replay is not None:
-                self._attribute_rejected_media(failure, error, kwargs, replay, dispatched)
+                self._attribute_rejected_media(
+                    failure,
+                    error,
+                    kwargs,
+                    replay,
+                    dispatched if request.rejected_inline_files is not None else None,
+                )
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.

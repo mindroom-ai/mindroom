@@ -44,6 +44,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
+    HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
+    HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SOURCE_KIND_KEY,
@@ -86,6 +88,7 @@ from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
+    SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
@@ -1542,13 +1545,26 @@ async def test_visible_automation_streams_before_it_knows_whether_it_has_a_repor
         ),
         (EXTERNAL_TRIGGER_SOURCE_KIND, {"io.mindroom.external_trigger.id": "callback"}, "callback", None, False, False),
         pytest.param(EXTERNAL_TRIGGER_SOURCE_KIND, {}, _SOURCE, None, True, True, id="completed-after-tool-error"),
+        pytest.param(
+            HOOK_DISPATCH_SOURCE_KIND,
+            {
+                HOOK_SOURCE_KEY: "service-check:bot:ready",
+                HOOK_MESSAGE_RECEIVED_DEPTH_KEY: 1,
+                SCHEDULED_TASK_ID_KEY: "poll",
+            },
+            _SOURCE,
+            "$thread",
+            True,
+            False,
+            id="startup-hook",
+        ),
     ],
 )
 async def test_visible_automation_no_reply_audits_without_showing_a_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_kind: str,
-    id_metadata: dict[str, str],
+    id_metadata: dict[str, object],
     task_id: str,
     thread_id: str | None,
     show_tool_calls: bool,
@@ -1589,6 +1605,8 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
         content[PER_FIRE_THREAD_ROOT_KEY] = True
     elif thread_id is not None:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
+    if source_kind == HOOK_DISPATCH_SOURCE_KIND:
+        sender = entity_identity_registry(turn.bot.config, turn.bot.runtime_paths).current_id("writer").full_id
     await _dispatch_room_message(turn, _SOURCE, 2, content, sender=sender)
     await drain_coalescing(turn.bot)
 
@@ -1712,6 +1730,8 @@ async def test_visible_no_report_audits_even_when_the_pending_create_lost_its_ac
         "hook-error",
         "hook-rewrite",
         "hook-wake",
+        "hook-chain",
+        "hook-untrusted",
         "relay",
         "untrusted",
     ],
@@ -1750,19 +1770,26 @@ async def test_visible_automation_no_reply_excludes_reports_and_non_automation( 
         hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
         monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("hook down")))
     sender = turn.bot.matrix_id.full_id
-    content = {
+    content: dict[str, object] = {
         "body": "Check disk usage",
         "msgtype": "m.text",
         "m.mentions": {"user_ids": [sender]},
         ORIGINAL_SENDER_KEY: _REQUESTER,
         SOURCE_KIND_KEY: {
             "hook-wake": HOOK_DISPATCH_SOURCE_KIND,
+            "hook-chain": HOOK_DISPATCH_SOURCE_KIND,
+            "hook-untrusted": HOOK_DISPATCH_SOURCE_KIND,
             "relay": TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
         }.get(scenario, EXTERNAL_TRIGGER_SOURCE_KIND),
     }
     if scenario == "relay":
         content[AUTOMATION_ORIGIN_KEY] = EXTERNAL_TRIGGER_SOURCE_KIND
-    await _dispatch_room_message(turn, _SOURCE, 2, content, sender=_REQUESTER if scenario == "untrusted" else sender)
+    elif scenario in {"hook-chain", "hook-untrusted"}:
+        event_name = "message:received" if scenario == "hook-chain" else "bot:ready"
+        content[HOOK_SOURCE_KEY] = f"service-check:{event_name}"
+        content[HOOK_MESSAGE_RECEIVED_DEPTH_KEY] = 1
+    transport_sender = _REQUESTER if scenario in {"untrusted", "hook-untrusted"} else sender
+    await _dispatch_room_message(turn, _SOURCE, 2, content, sender=transport_sender)
     await drain_coalescing(turn.bot)
 
     assert not turn.homeserver.audits

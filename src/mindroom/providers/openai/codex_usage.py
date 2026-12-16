@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, ProviderError
+from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, CodexIncludedUsageExhausted, ProviderError
 
 if TYPE_CHECKING:
     from mindroom.llm.provider import AttemptDeadlineError
@@ -108,6 +108,8 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
             )
             or window["used_percent"] < 0
             or window["limit_window_seconds"] <= 0
+            or window["reset_after_seconds"] < 0
+            or window["reset_at"] < 0
         ):
             return None
         windows.append(window)
@@ -116,43 +118,49 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
     return (True, None) if allowed else (False, _reset_at(windows))
 
 
-def _included_usage_block(payload: object, account_id: str | None) -> str | None:
+def _included_usage_block(payload: object, account_id: str | None) -> tuple[str | None, bool]:
+    # The official usage payload does not require an account echo; the login and account header bind the GET.
     if (
         not isinstance(payload, dict)
         or ((account := payload.get("account_id")) is not None and account != account_id)
         or not isinstance(plan := payload.get("plan_type"), str)
         or plan not in _INCLUDED_PLANS
     ):
-        return _UNVERIFIED
+        return _UNVERIFIED, False
+    spend = payload.get("spend_control")
+    denial_type = payload.get("rate_limit_reached_type")
+    if (
+        (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
+        or (denial_type is not None and denial_type != {"type": "rate_limit_reached"})
+        or payload.get("rate_limit_upsell") is not None
+    ):
+        return _UNVERIFIED, False
+    primary = _limit_decision(payload.get("rate_limit"))
     additional = payload.get("additional_rate_limits")
-    if additional is not None and (
-        not isinstance(additional, list)
-        or any(
-            not isinstance(item, dict)
-            or not isinstance(item.get("limit_name"), str)
-            or not isinstance(item.get("metered_feature"), str)
-            for item in additional
+    if primary is None or (
+        additional is not None
+        and (
+            not isinstance(additional, list)
+            or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("limit_name"), str)
+                or not isinstance(item.get("metered_feature"), str)
+                for item in additional
+            )
         )
     ):
-        return _UNVERIFIED
-    denied = []
-    for limit in (payload.get("rate_limit"), *(item.get("rate_limit") for item in additional or ())):
-        if (decision := _limit_decision(limit)) is None:
-            return _UNVERIFIED
+        return _UNVERIFIED, False
+    denied = [] if primary[0] else [primary[1]]
+    for item in additional or ():
+        if (decision := _limit_decision(item.get("rate_limit"))) is None:
+            return _UNVERIFIED, False
         if not decision[0]:
             denied.append(decision[1])
     if denied:
         reset = denied[0]
         note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
-        return f"Codex included usage is exhausted. This attempt was not sent.{note}"
-    spend = payload.get("spend_control")
-    if (
-        payload.get("rate_limit_reached_type") is not None
-        or payload.get("rate_limit_upsell") is not None
-        or (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
-    ):
-        return _UNVERIFIED
-    return None
+        return f"Codex included usage is exhausted. This attempt was not sent.{note}", not primary[0]
+    return (_UNVERIFIED if denial_type is not None else None), False
 
 
 async def require_included_usage(
@@ -176,11 +184,14 @@ async def require_included_usage(
     finally:
         if deadline_error is not None:
             deadline_error.error = None
-    message = (
-        "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
-        "This attempt was not sent."
-        if payload == "not_signed_in"
-        else _included_usage_block(payload, account_id)
-    )
+    if payload == "not_signed_in":
+        msg = (
+            "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
+            "This attempt was not sent."
+        )
+        raise ProviderError(msg, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
+    message, verified_primary_exhaustion = _included_usage_block(payload, account_id)
     if message is not None:
+        if verified_primary_exhaustion:
+            raise CodexIncludedUsageExhausted(message, provider=provider)
         raise ProviderError(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)

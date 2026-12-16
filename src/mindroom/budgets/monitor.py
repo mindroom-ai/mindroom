@@ -24,6 +24,7 @@ from mindroom.background_tasks import SupervisedLoop
 from mindroom.budgets.caps import BudgetCaps, UserCap, budget_caps_path
 from mindroom.budgets.limits import limit_reached
 from mindroom.budgets.pricing import is_priced_model, model_prices
+from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.budgets.spend import SpendSnapshot, collect_monthly_spend, month_bounds
 from mindroom.config.models import split_model_reference
 from mindroom.constants import resolve_session_state_root
@@ -106,20 +107,20 @@ def _is_budget_fallback_ref(config: Config, ref: str, fallback_model: str) -> bo
     )
 
 
-def _spend_at_cap(
+def _capped_user_spend(
     config: Config,
     runtime_paths: RuntimePaths,
     monitor: BudgetMonitor | None,
     requester_id: str,
 ) -> tuple[str, float, float] | None:
-    """Return canonical requester, spend and limit if the cap has been reached."""
+    """Return the canonical requester, current spend and effective USD cap, if capped."""
     if config.budgets is None or (user_id := budget_user_id(requester_id, config, runtime_paths)) is None:
         return None
     limit = _budget_limit_usd(config.budgets, monitor.caps.get(user_id) if monitor is not None else None)
     if limit is None:
         return None
     spend = monitor._spend_usd(user_id) if monitor is not None else 0.0
-    return (user_id, spend, limit) if limit_reached(spend, limit) else None
+    return user_id, spend, limit
 
 
 def budget_model(
@@ -144,11 +145,13 @@ def budget_model(
     # Unpriced models add no tracked spend, so swapping them could only raise cost.
     if _is_budget_fallback_ref(config, model_name, budgets.fallback_model) or not is_priced_model(config, model_name):
         return model_name
-    cap = _spend_at_cap(config, runtime_paths, monitor, requester_id)
+    cap = _capped_user_spend(config, runtime_paths, monitor, requester_id)
     if cap is None:
         return model_name
+    canonical_requester_id, spend, limit = cap
+    if not limit_reached(spend, limit):
+        return model_name
     if log_fallback:
-        canonical_requester_id, spend, limit = cap
         logger.info(
             "budget_fallback_applied",
             requester_id=canonical_requester_id,
@@ -171,6 +174,12 @@ def budget_fallback_model(config: Config, monitor: BudgetMonitor | None, model_n
     return budgets.fallback_model if is_priced_model(config, model_name) else None
 
 
+def _retained_price_matches_live(config: Config, live: Config, key: tuple[str, str]) -> bool:
+    """Settlement uses the retained config, which must price this identity at the live rate."""
+    price = model_prices(config).get(key)
+    return price is not None and (config is live or price == model_prices(live).get(key))
+
+
 def budget_allows_model_fallback(
     config: Config,
     live: Config,
@@ -178,13 +187,42 @@ def budget_allows_model_fallback(
     monitor: BudgetMonitor | None,
     requester_id: str | None,
     model_name: str,
+    *,
+    paid_overflow: bool = False,
+    usage_requested: bool = True,
 ) -> bool:
-    """Check the live cap against the configured route actually serving the fallback."""
-    if live.budgets is None or requester_id is None:
+    """Check applicable caps against the configured route actually serving the fallback."""
+    # Run ledgers price usage against their retained configuration, independent of monthly budgets.
+    run_budget = current_run_cost_budget() if paid_overflow else None
+    run_allowed = run_budget is None or (
+        usage_requested and run_budget.exhausted_run_limit() is None and is_priced_model(config, model_name)
+    )
+    # Without the monitor, an unset default does not rule out persisted per-user caps.
+    budget_available = not paid_overflow or live.budgets is None or monitor is not None
+    if (
+        not run_allowed
+        or not budget_available
+        or live.budgets is None
+        or requester_id is None
+        or (cap := _capped_user_spend(live, runtime_paths, monitor, requester_id)) is None
+    ):
+        return run_allowed and budget_available
+    _, spend, limit = cap
+    reached = limit_reached(spend, limit)
+    pinned = config.models.get(model_name)
+    if paid_overflow:
+        identity = model_identity(pinned) if pinned is not None else None
+        return (
+            monitor is not None
+            and usage_requested
+            and not reached
+            and monitor.spend_ready_for(live)
+            and identity is not None
+            and _retained_price_matches_live(config, live, (identity.provider, identity.id))
+        )
+    if not reached:
         return True
-    if _spend_at_cap(live, runtime_paths, monitor, requester_id) is None:
-        return True
-    pinned, current = config.models.get(model_name), live.models.get(model_name)
+    current = live.models.get(model_name)
     same_destination = config is live or (
         pinned is not None
         and current is not None

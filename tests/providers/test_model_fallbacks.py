@@ -491,7 +491,7 @@ async def test_a_demoted_primary_still_answers_if_the_fallback_is_skipped(skip: 
             model_name="primary",
             chain=chain,
             cooldown_key="primary",
-            allow_fallback=lambda _: skip != "ineligible",
+            allow_fallback=lambda _, **_checks: skip != "ineligible",
         ),
     )
     refused = {"primary"}

@@ -15,6 +15,7 @@ import base64
 import io
 import json
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import anthropic
@@ -27,11 +28,18 @@ from hypothesis import strategies as st
 
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, ProviderUnavailable, RateLimited
+from mindroom.llm.errors import (
+    QUOTA_EXHAUSTED,
+    AuthenticationFailed,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.llm.media import Audio, File, Image, Video, image_format
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.errors import part_at, path_tokens
@@ -47,11 +55,20 @@ from mindroom.providers.openai.errors import rejected_media as openai_rejected_m
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.media import _FALLBACK_MARKER
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.tool_function import ToolValue
 from tests.agent_loop.helpers import run_loop, toolkit
 from tests.agent_loop.helpers import spec as agent_spec
-from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
+from tests.providers.family_support import (
+    CLAUDE_DEPRECATION_FILTER,
+    FAMILIES,
+    chat_chunk,
+    prompt_text,
+    sends,
+    user_parts,
+)
 from tests.providers.golden_support import (
     Wire,
     hide_provider_environment,
@@ -62,6 +79,7 @@ from tests.providers.golden_support import (
 from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -1004,6 +1022,369 @@ async def test_responses_rejecting_a_file_part_retries_without_the_files_sent_as
     assert sends(retry, b"%PDF-1.4 report")
 
 
+_ZIP_BYTES = b"PK synthetic archive"
+_ZIP = File(id="att_zip", content=_ZIP_BYTES, filename="report.pdf", mime_type="application/zip")
+_ZIP_DATA_URL = "data:application/zip;base64," + base64.b64encode(_ZIP_BYTES).decode()
+_PDF_DATA_URL = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 report").decode()
+_RAW_FILE = base64.b64encode(b"synthetic file from raw content").decode()
+_NEW_FILE_BYTES = b"new file of the same type"
+
+
+def _raw_responses_file(filename: str, mime: str, data: str = _RAW_FILE) -> list[dict[str, str]]:
+    return [
+        {"type": "input_text", "text": _PROMPT},
+        {"type": "input_file", "filename": filename, "file_data": f"data:{mime};base64,{data}"},
+    ]
+
+
+def _openrouter_file_error(
+    *,
+    param: str | None = None,
+    mime: str = "application/zip",
+    exact: bool = True,
+) -> httpx.Response:
+    detail = (
+        "Invalid file data: 'input[42].content[3].file_data'. Expected a base64-encoded data URL with a valid "
+        "file MIME type (e.g. 'data:text/plain;base64,SGVsbG8='), but got unsupported MIME type "
+        f"'{mime}'. Please see https://docs.test/files for supported file types."
+    )
+    error: dict[str, Any] = {
+        "message": "Provider returned error",
+        "metadata": {"raw": json.dumps({"message": detail if exact else "Invalid file data."})},
+    }
+    if param is not None:
+        error["param"] = param
+    return _rejected(error)
+
+
+@pytest.mark.asyncio
+async def test_openrouter_webp_file_rejection_preserves_unrelated_webp_image(tmp_path: Path) -> None:
+    """A wrapped MIME rejection of a file says nothing about the route's image support."""
+    spec = replace(
+        FAMILIES["openai_chat"],
+        config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"},
+    )
+    webp = _webp_photo()
+    blob = b"not WebP bytes"
+    bad_file = File(id="att_bad_file", content=blob, filename="bad.webp", mime_type="image/webp")
+    encoded = base64.b64encode(blob)
+    wire = Wire(
+        lambda request: _openrouter_file_error(mime="image/webp") if encoded in request.content else spec.reply(),
+    )
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    message = Message(role="user", content=_PROMPT, images=[webp], files=[bad_file])
+
+    first = await complete(provider, ModelRequest(messages=[message]))
+    first_sends = len(wire.requests)
+    next_turn = await complete(provider, ModelRequest(messages=[replace(message, files=None)]))
+
+    assert (first.content, next_turn.content, first_sends, len(wire.requests)) == ("ok", "ok", 2, 3)
+    assert sends(wire.body(0), blob)
+    assert not sends(wire.body(1), blob)
+    webp_url = f"data:image/webp;base64,{base64.b64encode(webp.content or b'').decode()}"
+    for index in range(3):
+        assert user_parts(wire.body(index))[1]["image_url"]["url"] == webp_url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mixed", "codex_param"),
+    [
+        pytest.param(True, None, id="openrouter-mixed"),
+        pytest.param(False, None, id="openrouter-raw"),
+        pytest.param(True, "input[1].content[2].file_data", id="codex-typed-param"),
+        pytest.param(True, "input[0].content[1].file_data", id="codex-raw-param"),
+        pytest.param(False, "input[0].content[1].file_data", id="codex-raw-only"),
+    ],
+)
+async def test_ambiguous_webp_file_rejection_does_not_teach_media_policy(
+    tmp_path: Path,
+    shared_codex_runtime: RuntimePaths,
+    mixed: bool,
+    codex_param: str | None,
+) -> None:
+    """Only a mixed request can omit the typed file and keep the image on the retry; neither case teaches the route."""
+    spec = replace(
+        FAMILIES["openai_responses"],
+        config={"provider": "openrouter", "id": "openai/gpt-6-astra", "api": "responses", "api_key": "test-key"},
+    )
+    raw_data = base64.b64encode(_webp_photo(animated=True).content or b"").decode()
+    raw = _raw_responses_file("authored.webp", "image/webp", raw_data)
+    photo = _webp_photo()
+    typed = File(id="att_typed", content=photo.content, filename="typed.webp", mime_type="image/webp")
+    message = Message(role="user", content=_PROMPT, images=[photo], files=[typed, _REPORT] if mixed else None)
+    rejection = (
+        _openrouter_file_error(mime="image/webp")
+        if codex_param is None
+        else _rejected({"message": "Unsupported MIME type: image/webp", "param": codex_param})
+    )
+    wire = Wire(rejection, spec.reply())
+    adapter = spec.adapter(tmp_path, wire) if codex_param is None else _dashboard_codex(shared_codex_runtime, wire)
+    provider = pipeline_provider(adapter)
+    request = ModelRequest(messages=[Message(role="user", content=raw), message], rejected_inline_files={})
+
+    assert (await complete(provider, request)).content == "ok"
+    assert len(wire.requests) == 2
+    assert (await complete(provider, replace(request, messages=[message]))).content == "ok"
+
+    url = f"data:image/webp;base64,{base64.b64encode(photo.content or b'').decode()}"
+    image = {"type": "input_image", "image_url": url}
+    assert image in user_parts(wire.body(0))
+    assert image in user_parts(wire.body())  # A subsequent request is unaffected by even a successful backstop.
+    retry = user_parts(wire.body(1))
+    assert [part for part in retry if part.get("type") == "input_image"] == ([image] if mixed else [])
+    assert wire.body(1)["input"][0]["content"] == raw
+    assert not any(part.get("filename") == "typed.webp" for part in retry)
+    assert any(part.get("filename") == "typed.webp" for part in user_parts(wire.body())) is mixed
+    if mixed and codex_param is not None:
+        assert sends(wire.body(1), b"%PDF-1.4 report")  # Preserve the generic request-only hint.
+
+
+def _openrouter_file_tool_reply(api: str | None, step: int) -> httpx.Response:
+    call = {"name": "inspect_files", "arguments": "{}"}
+    if api is None:
+        delta = {"tool_calls": [{"index": 0, "id": f"call_{step}", "type": "function", "function": call}]}
+        return sse_response([chat_chunk(delta), chat_chunk({}, finish_reason="tool_calls"), chat_chunk(None), "[DONE]"])
+    return streamed_reply(
+        {
+            "id": f"resp_{step}",
+            "object": "response",
+            "model": "openai/gpt-6-astra",
+            "status": "completed",
+            "output": [
+                {**call, "type": "function_call", "id": f"fc_{step}", "call_id": f"call_{step}", "status": "completed"},
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 9, "total_tokens": 49},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "sole", "bound", "alias", "mime"),
+    [
+        (None, False, False, False, "application/zip"),
+        ("responses", False, False, False, "application/zip"),
+        (None, True, False, False, "application/zip"),
+        (None, False, True, False, "application/zip"),
+        (None, False, False, True, "application/zip"),
+        ("responses", False, False, True, "application/zip"),
+        (None, False, False, False, "application/x-zip-compressed"),
+        (None, False, False, False, "text/markdown"),
+        ("responses", False, False, False, "text/markdown"),
+    ],
+    ids=[
+        "chat",
+        "responses",
+        "sole-file",
+        "bound-route",
+        "chat-endpoint-alias",
+        "responses-endpoint-alias",
+        "zip-mime-alias",
+        "chat-non-zip",
+        "responses-non-zip",
+    ],
+)
+async def test_openrouter_retries_without_the_rejected_file_and_does_not_replay_it_in_the_same_loop(
+    tmp_path: Path,
+    api: str | None,
+    sole: bool,
+    bound: bool,
+    alias: bool,
+    mime: str,
+) -> None:
+    """Keep the same-named PDF and newly added files of the rejected MIME in this loop."""
+    spec = replace(
+        FAMILIES["openai_chat" if api is None else "openai_responses"],
+        config={
+            "provider": "openai" if alias else "openrouter",
+            "id": "openai/gpt-6-astra",
+            "api_key": "test-key",
+            **({"api": api or "chat_completions"} if api or alias else {}),
+            **({"extra_kwargs": {"base_url": OPENROUTER_BASE_URL_DEFAULT}} if alias else {}),
+        },
+    )
+    rejected_url = _ZIP_DATA_URL.replace("application/zip", mime).encode()
+    files = [replace(_ZIP, mime_type=mime), *([] if sole else [_REPORT])]
+    new_file = replace(files[0], id="att_new", content=_NEW_FILE_BYTES)
+    adds_same_mime_file = mime == "text/markdown"
+    zip_alias = mime == "application/x-zip-compressed"
+    if zip_alias:
+        files.append(replace(_ZIP, id="att_other_zip"))  # The alternate MIME rejection says nothing about this ZIP.
+    text_type, file_type = ("input_text", "input_file") if api else ("text", "file")
+    message = Message(role="user", content=[{"type": text_type, "text": _PROMPT}], files=files.copy())
+    admitted: list[Mapping[str, Any]] = []
+    accepted = 0
+    routes = iter(("A", "B", "B", "B"))
+
+    async def on_send(body: Mapping[str, Any]) -> None:
+        admitted.append(body)
+
+    def inspect_files() -> ToolValue:
+        """Return another file to inspect on the next model step."""
+        return ToolValue(
+            content="tool ran",
+            files=(_REPORT,) if sole else (new_file,) if adds_same_mime_file and accepted == 1 else (),
+        )
+
+    def respond(request: SentRequest) -> httpx.Response:
+        nonlocal accepted
+        if (
+            (not adds_same_mime_file or accepted in {0, 3})
+            and rejected_url in request.content
+            and request.headers.get("x-portkey-config") != "B"
+        ):
+            # A plausible top-level SDK path can still point at the PDF, not the rejected file.
+            return _openrouter_file_error(param="input[0].content[2].file_data" if api else None, mime=mime)
+        accepted += 1
+        return _openrouter_file_tool_reply(api, accepted) if accepted <= 2 else spec.reply()
+
+    wire = Wire(respond)
+    agent = agent_spec(pipeline_provider(spec.adapter(tmp_path, wire)), toolkit(inspect_files))
+    messages = [message]
+    with bind_request_headers((lambda: {"x-portkey-config": next(routes)}) if bound else None):
+        _, record = await run_loop(agent, messages, request_template=ModelRequest(messages=(), on_send=on_send))
+
+    assert (record.content, record.model_calls) == ("ok", 3)
+    assert len(wire.requests) == 4  # first send, targeted retry, and two unretried tool continuations
+    assert admitted == [wire.body(i) for i in range(4)]
+    assert len(record.provider_calls) == 4
+    assert record.metrics is not None
+    assert record.metrics.tokens.total_tokens == 147
+    assert [(rejected_url in sent.content) for sent in wire.requests] == [True, False, bound, bound]
+    assert [(_PDF_DATA_URL.encode() in sent.content) for sent in wire.requests] == [not sole, not sole, True, True]
+    assert not zip_alias or all(_ZIP_DATA_URL.encode() in sent.content for sent in wire.requests)
+    assert [(base64.b64encode(_NEW_FILE_BYTES) in sent.content) for sent in wire.requests] == [
+        False,
+        False,
+        adds_same_mime_file,
+        adds_same_mime_file,
+    ]
+    for index, omitted in enumerate((False, True, not bound, not bound)):
+        items = wire.body(index)["input" if api else "messages"]
+        parts = next(item["content"] for item in items if item.get("role") == "user")
+        assert parts[0] == {"type": text_type, "text": _PROMPT}
+        file_count = (not omitted) + (not sole) + zip_alias
+        assert [part["type"] for part in parts] == [text_type] * (1 + omitted) + [file_type] * file_count
+    assert "report.pdf (att_zip)" in wire.requests[1].content.decode()
+    assert message.content == [{"type": text_type, "text": _PROMPT}]
+    assert message.files == files
+    assert messages[1].meta.attempt_rewritten
+    assert not messages[-1].meta.attempt_rewritten
+
+    await run_loop(agent, [message])
+    assert len(wire.requests) == 6
+    assert rejected_url in wire.requests[4].content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "confirmed",
+        "failed-narrowing",
+        "invalid-validator",
+        "mime-not-sent",
+        "mixed-mapping",
+        "unpinned",
+        "other-mime",
+        "no-loop-state",
+    ],
+)
+async def test_openrouter_remembers_only_a_confirmed_inline_file_retry(tmp_path: Path, case: str) -> None:
+    """Only an exact, confirmed, pinned retry teaches the loop."""
+    spec = FAMILIES["openai_responses"]
+    config: dict[str, Any] = {
+        "provider": "openrouter",
+        "id": "openai/gpt-6-astra",
+        "api": "responses",
+        "api_key": "test-key",
+    }
+    if case == "unpinned":
+        config["extra_kwargs"] = {"extra_body": {"models": ["openai/gpt-6-astra", "openai/gpt-6-luna"]}}
+    no_loop = case == "no-loop-state"
+    blob = replace(_ZIP, mime_type="text/plain") if case in {"mime-not-sent", "other-mime", "no-loop-state"} else _ZIP
+    if case == "invalid-validator":
+        blob = replace(blob, filename="archive.zip")
+    failed = case == "failed-narrowing"
+    confirmed = case in {"confirmed", "other-mime"}
+    keeps_pdf = case not in {"invalid-validator", "mime-not-sent", "mixed-mapping", "no-loop-state"}
+    wire = Wire(
+        # This is the PDF's real index, not the rejected file's index.
+        _openrouter_file_error(
+            param="input[0].content[2].file_data",
+            mime="text/plain" if case == "other-mime" or no_loop else "application/zip",
+            exact=case != "invalid-validator",
+        ),
+        *([_rejected(_RESPONSES_SVG_FILE)] if failed else []),
+        spec.reply(),
+        spec.reply(),
+    )
+    adapter = replace(spec, config=config).adapter(tmp_path, wire)
+    provider = pipeline_provider(adapter)
+    content: str | list[Any] = _PROMPT
+    if case == "mixed-mapping":
+        content = _raw_responses_file("report.pdf", "application/zip")
+    request = ModelRequest(
+        messages=[Message(role="user", content=content, files=[blob] if no_loop else [blob, _REPORT])],
+        rejected_inline_files=None if no_loop else {},
+    )
+    size, key = provider.request_tokens(request), provider.context_key(request)
+
+    assert (await complete(provider, request)).content == "ok"
+    assert len(wire.requests) == (3 if failed else 2)
+    assert not sends(wire.body(1), _ZIP_BYTES)
+    assert sends(wire.body(1), b"%PDF-1.4 report") is keeps_pdf
+    assert sends(wire.body(), b"%PDF-1.4 report") is (not failed and keeps_pdf)
+    if no_loop:
+        assert prompt_text(wire.body(1)) == _named("report.pdf (att_zip)")
+    if case == "mixed-mapping":
+        assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
+    projected = Message(role="user", content=_named("report.pdf (att_zip)"), files=[_REPORT])
+    assert provider.request_tokens(request) == (
+        adapter.request_tokens(ModelRequest(messages=[projected])) if confirmed else size
+    )
+    assert (provider.context_key(request) != key) is confirmed
+    ordinary = await complete(provider, request)
+    assert sends(wire.body(), _ZIP_BYTES) is not confirmed
+    assert ordinary.message.meta.cache_routing is None
+
+
+@pytest.mark.asyncio
+async def test_openrouter_zip_rejection_does_not_cross_same_model_fallback_alias(tmp_path: Path) -> None:
+    """A fallback account still receives a ZIP that the primary account's retry left out."""
+    config = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key-a"}
+    spec = replace(FAMILIES["openai_chat"], config=config)
+    quota = httpx.Response(402, json={"error": {"message": "Insufficient credits"}})
+    first = Wire(_openrouter_file_error(), _openrouter_file_tool_reply(None, 1), quota)
+    second = Wire(spec.reply())
+    primary = pipeline_provider(spec.adapter(tmp_path, first))
+    backup = pipeline_provider(replace(spec, config={**config, "api_key": "test-key-b"}).adapter(tmp_path, second))
+    assert primary.cache_route_key == backup.cache_route_key
+    aliased = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="primary",
+            chain=[ChainModel("backup", None, lambda: backup, "zip-backup")],
+            cooldown_key="zip-primary",
+        ),
+    )
+
+    def inspect_files() -> str:
+        """Continue with the same attachments."""
+        return "tool ran"
+
+    messages = [Message(role="user", content=_PROMPT, files=[_ZIP, _REPORT])]
+    _, record = await run_loop(agent_spec(aliased, toolkit(inspect_files)), messages)
+
+    assert (record.content, messages[-1].meta.fallback_model) == ("ok", "backup")
+    assert [(_ZIP_DATA_URL.encode() in sent.content) for sent in first.requests] == [True, False, False]
+    (alternate,) = second.requests
+    assert _ZIP_DATA_URL.encode() in alternate.content
+    assert _PDF_DATA_URL.encode() in alternate.content
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["sole-file", "selective", "bound-headers"])
 async def test_codex_does_not_replay_rejected_inline_file_in_the_same_loop(
@@ -1119,27 +1500,33 @@ async def test_codex_short_file_rejection_groups_pdfs_without_stripping_png(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("has_param", [True, False], ids=["failed-targeted-retry", "only-prose-path"])
-async def test_codex_broad_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, has_param: bool) -> None:
-    """A broad retry does not confirm attribution, including when only unstructured prose names the file."""
+@pytest.mark.parametrize("case", ["failed-targeted-retry", "only-prose-path", "mixed-mapping"])
+async def test_codex_unconfirmed_retry_does_not_remember_files(shared_codex_runtime: RuntimePaths, case: str) -> None:
+    """A retry without all matching parts or a broad retry cannot confirm attribution."""
     blob = File(id="att_blob", content=b"binary data!", filename="data.bin", mime_type="application/octet-stream")
-    error = {**_RESPONSES_BINARY_FILE, "param": "input[0].content[1].file_data"}
+    param = None if case == "only-prose-path" else f"input[0].content[{2 if case == 'mixed-mapping' else 1}].file_data"
     reply = FAMILIES["openai_responses"].reply
-    rejected = (
-        [_rejected(error), _rejected(_RESPONSES_SVG_FILE)] if has_param else [_rejected({**error, "param": None})]
-    )
+    rejected = [_rejected({**_RESPONSES_BINARY_FILE, "param": param})]
+    if case == "failed-targeted-retry":
+        rejected.append(_rejected(_RESPONSES_SVG_FILE))
+    content: str | list[Any] = _PROMPT
+    if case == "mixed-mapping":
+        content = _raw_responses_file("data.bin", "application/octet-stream")
     wire = Wire(*rejected, reply(), reply())
     provider = pipeline_provider(_dashboard_codex(shared_codex_runtime, wire))
     request = ModelRequest(
-        messages=[Message(role="user", content=_PROMPT, files=[blob, _REPORT])],
+        messages=[Message(role="user", content=content, files=[blob, _REPORT])],
         rejected_inline_files={},
     )
 
     assert (await complete(provider, request)).content == "ok"
     assert len(wire.requests) == len(rejected) + 1
-    if has_param:
+    if case != "only-prose-path":
         assert sends(wire.body(1), b"%PDF-1.4 report")
-    assert not sends(wire.body(), b"%PDF-1.4 report")
+    if case == "mixed-mapping":
+        assert not sends(wire.body(1), b"binary data!")
+        assert all(_RAW_FILE.encode() in sent.content for sent in wire.requests[:2])
+    assert sends(wire.body(), b"%PDF-1.4 report") is (case == "mixed-mapping")
     assert (await complete(provider, request)).content == "ok"
     assert sends(wire.body(), b"binary data!")
 
@@ -1500,6 +1887,7 @@ def _sdk_rejection(error: object) -> openai.BadRequestError:
     body=_JSON | st.just(_FUZZ_BODY),
     chat=st.booleans(),
 )
+@example(param=None, message="but got .md", code=None, body={"messages": [{"content": [{"type": []}]}]}, chat=True)
 def test_reading_any_openai_rejection_names_only_sent_attachments(
     param: object,
     message: object,

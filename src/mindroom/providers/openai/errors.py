@@ -10,10 +10,11 @@ import json
 import re
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.llm.errors import InvalidRequest, ProviderError
+from mindroom.llm.errors import InlineFileRejection, InvalidRequest, ProviderError
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
     IMAGE_DOWNLOAD_ERROR_CODES,
@@ -25,6 +26,7 @@ from mindroom.providers.errors import (
     quota_display_error,
     retry_after_seconds,
 )
+from mindroom.providers.names import is_unpinned_openrouter_route
 from mindroom.providers.openai.media import file_part_name
 from mindroom.redaction import redact_sensitive_text
 
@@ -32,15 +34,17 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind
+    from mindroom.llm.provider import MediaKind, ModelIdentity, ModelRequest
 
 __all__ = [
+    "attribute_openrouter_file_rejection",
     "body_retry_after",
+    "codex_inline_file_rejection",
     "provider_error",
     "rejected_download_media",
-    "rejected_inline_files",
     "rejected_media",
     "sdk_failures",
+    "track_direct_openai_send",
 ]
 
 # The media kind of each part type the Chat and Responses wires send.
@@ -71,6 +75,14 @@ _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
 # OpenRouter wraps upstream 400s in this generic message and puts the upstream payload in ``metadata.raw``.
 _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
+_OPENROUTER_FILE_VALIDATOR = re.compile(
+    rf"{_OPENROUTER_PROVIDER_ERROR}: Invalid file data: '[^'\r\n]+\.file_data'\. "
+    r"Expected a base64-encoded data URL with a valid file MIME type \(e\.g\. 'data:[^'\r\n]+'\), "
+    r"but got unsupported MIME type '(?P<mime>[\w.+-]+/[\w.+-]+)'\."
+    r"(?: Please see \S+ for supported file types\.)?",
+)
+_TIMEOUT_CODES = {"timeout", "timeout_error", "upstream_timeout", "vector_store_timeout", "408", "504"}
+_TIMEOUT_MESSAGE = re.compile(r"\b(?:time[- ]?out|timed out)\b", re.IGNORECASE)
 
 
 def sdk_failures() -> type[Exception]:
@@ -199,6 +211,32 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
     return ProviderError(failure_text(error), provider=provider)
 
 
+@contextmanager
+def track_direct_openai_send(request: ModelRequest) -> Iterator[None]:
+    """Record whether the actual HTTP send rules out paid overflow to OpenRouter for this step."""
+    history = request.paid_overflow_history
+    if request.fallback_model is None or history is None or history.openrouter_blocked:
+        yield
+        return
+
+    import openai  # noqa: PLC0415 - keep the SDK out of module import time
+
+    # Once the SDK opens a stream, no SSE event (or absence of events) can prove it did no work.
+    # A transport failure also leaves the send unknown. Only an unambiguous HTTP rejection clears this attempt.
+    history.openrouter_blocked = True
+    try:
+        yield
+    except openai.APIStatusError as error:
+        status = error.status_code
+        if status == 503 or (400 <= status < 500 and status not in {408, 409}):
+            message, code, error_type, _ = _error_fields(error.body)
+            names = {name.strip().casefold() for name in (code, error_type) if name}
+            history.openrouter_blocked = bool(
+                names & _TIMEOUT_CODES or _TIMEOUT_MESSAGE.search(message or error.response.text),
+            )
+        raise
+
+
 def rejected_download_media(
     failure: ProviderError,
     messages: Sequence[Message],
@@ -222,13 +260,42 @@ def rejected_download_media(
     return media_ids(messages, "image") if names & IMAGE_DOWNLOAD_ERROR_CODES else frozenset()
 
 
-def rejected_inline_files(
+def attribute_openrouter_file_rejection(
+    failure: ProviderError,
+    body: Mapping[str, Any],
+    inline_file_ids: Mapping[int, str] | None,
+    *,
+    identity: ModelIdentity,
+    learning_route: str | None,
+) -> bool:
+    """Handle OpenRouter's wrapped file validator without interpreting either of its rewritten paths."""
+    if (
+        identity.endpoint != OPENROUTER_BASE_URL_DEFAULT
+        or not isinstance(failure, InvalidRequest)
+        or failure.status_code != 400
+        or (validator := _OPENROUTER_FILE_VALIDATOR.fullmatch(str(failure))) is None
+    ):
+        return False
+    mime = validator["mime"].casefold()
+    ids = _rendered_inline_file_ids(body, inline_file_ids, mime) if inline_file_ids else frozenset()
+    model_pinned = (
+        body.get("model") == identity.id
+        and re.fullmatch(r"openai/[\w.-]+", identity.id) is not None
+        and not is_unpinned_openrouter_route(identity.id, body)
+    )
+    failure.inline_file_rejection = InlineFileRejection(ids, learning_route if ids and model_pinned else None)
+    return True  # Even without exact IDs, do not fall through to OpenRouter's rewritten indices.
+
+
+def codex_inline_file_rejection(
     error: Exception,
     failure: InvalidRequest,
     body: Mapping[str, Any],
     inline_file_ids: Mapping[int, str],
-) -> frozenset[str]:
-    """Trace an explicit Codex MIME rejection to the inline files actually sent under that type."""
+    *,
+    learning_route: str | None,
+) -> InlineFileRejection | None:
+    """Recognize a Codex MIME rejection of a rendered inline file, including a raw part without a typed ID."""
     import openai  # noqa: PLC0415 - keep the SDK out of module import time
 
     if (
@@ -237,15 +304,12 @@ def rejected_inline_files(
         or not isinstance(error.param, str)
         or not re.fullmatch(r"input\[\d+\]\.content\[\d+\]\.file_data", error.param)
     ):
-        return frozenset()
+        return None
     part = part_at(body, path_tokens(error.param))
-    if part is None or id(part) not in inline_file_ids or not (mime := _data_url_type(part.get("file_data"))):
-        return frozenset()
-    return frozenset(
-        inline_file_ids[id(sent)]
-        for sent in _sent_file_parts(body)
-        if id(sent) in inline_file_ids and _data_url_type(sent.get("file_data")) == mime
-    )
+    if part is None or part.get("type") != "input_file" or not (mime := _data_url_type(part.get("file_data"))):
+        return None
+    ids = _rendered_inline_file_ids(body, inline_file_ids, mime)
+    return InlineFileRejection(ids, learning_route if ids else None)
 
 
 def rejected_media(  # noqa: PLR0911 - one return per rule
@@ -261,7 +325,7 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     ``chat`` says the body is a Chat Completions request, else a Responses one. The first rule that matches decides:
 
-    1. A ``param`` path to a media part names its kind, or for a file its type: the files the body sent under the
+    1. A trustworthy ``param`` path names the part's kind, or for a file its type: the files the body sent under the
        part's data-URL type, or the file at the part's URL. A path that ends at a file part's ``type`` names every
        file, as for a model without file input.
     2. A download failure that quotes a URL names the media at that URL.
@@ -274,14 +338,15 @@ def rejected_media(  # noqa: PLR0911 - one return per rule
 
     if not isinstance(error, openai.APIError):
         return frozenset()
+    openrouter = _is_openrouter(provider, endpoint)
     message, code, error_type, _stream_code = _error_fields(
         error.body,
-        openrouter=_is_openrouter(provider, endpoint),
+        openrouter=openrouter,
         has_http_status=isinstance(error, openai.APIStatusError),
     )
     text = message or ""
     lowered = text.casefold()
-    if isinstance(error.param, str):
+    if isinstance(error.param, str) and not (openrouter and text.startswith(_OPENROUTER_PROVIDER_ERROR)):
         tokens = path_tokens(error.param)
         part = part_at(body, tokens)
         if part is not None and (kind := _PART_KINDS.get(part["type"])) is not None:
@@ -311,7 +376,8 @@ def _data_url_type(value: object) -> str | None:
     """Return the MIME type a ``data:`` URL declares, or None for any other value."""
     if not isinstance(value, str) or not value.startswith("data:"):
         return None
-    return value.removeprefix("data:").partition(";")[0].casefold() or None
+    end = value.find(";", len("data:"))
+    return value[len("data:") : end if end != -1 else None].casefold() or None
 
 
 def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
@@ -319,8 +385,23 @@ def _sent_file_parts(body: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     for item in (*_as_list(body.get("messages")), *_as_list(body.get("input"))):
         content = item.get("content") if isinstance(item, Mapping) else None
         for part in _as_list(content):
-            if isinstance(part, Mapping) and part.get("type") in {"file", "input_file"}:
+            if isinstance(part, Mapping) and part.get("type") in ("file", "input_file"):
                 yield _file_fields(part)
+
+
+def _rendered_inline_file_ids(
+    body: Mapping[str, Any],
+    inline_file_ids: Mapping[int, str],
+    mime: str,
+) -> frozenset[str]:
+    """Attribute a MIME to typed attachment IDs only if every matching wire part maps to one."""
+    ids: set[str] = set()
+    for fields in _sent_file_parts(body):
+        if _data_url_type(fields.get("file_data")) == mime:
+            if (media_id := inline_file_ids.get(id(fields))) is None:
+                return frozenset()
+            ids.add(media_id)
+    return frozenset(ids)
 
 
 def _sent_files(body: Mapping[str, Any]) -> Iterator[tuple[str, str | None]]:
