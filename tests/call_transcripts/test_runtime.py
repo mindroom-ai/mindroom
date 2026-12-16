@@ -27,7 +27,7 @@ from mindroom.matrix.personal_room_store import (
 )
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from tests.call_transcripts.test_service import FakeAgentCall
+from tests.call_transcripts.test_service import FakeAgentCall, FakeClock, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -677,9 +677,8 @@ def test_the_api_finds_agent_calls_among_the_runtimes_current_bots(
     assert agent_room.call is None
 
 
-@pytest.mark.asyncio
-async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_owner_bot(tmp_path: Path) -> None:
-    """No MatrixRTC configuration or owner in the DM is needed; the joined assistant posts the call."""
+def _private_capture(tmp_path: Path) -> tuple[RuntimePaths, Config, MagicMock, list[dict[str, object]]]:
+    """Configure an existing private assistant DM with its authoritative record and fresh Matrix state."""
     paths = test_runtime_paths(tmp_path)
     config = validate_config_with_runtime(
         {
@@ -693,9 +692,6 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
     )
     record = PersonalRoomRecord(user_id=ANN, alias="#dm:example.org", source_room_id=OTHER_ROOM, room_id=ROOM)
     write_personal_room(personal_room_record_path(paths, "assistant", ANN), record)
-    coordinator = _coordinator(paths, lambda: config, _Sleeps())
-    service = coordinator.service()
-    assert service is not None
     assistant = "@mindroom_assistant:example.org"
     agent = _router(user_id=assistant)
     agent.runtime_paths = paths
@@ -718,6 +714,16 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         events=list(events),
         room_id=room_id,
     )
+    return paths, config, agent, events
+
+
+@pytest.mark.asyncio
+async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_owner_bot(tmp_path: Path) -> None:
+    """No MatrixRTC configuration or owner in the DM is needed; the joined assistant posts the call."""
+    paths, config, agent, events = _private_capture(tmp_path)
+    coordinator = _coordinator(paths, lambda: config, _Sleeps())
+    service = coordinator.service()
+    assert service is not None
     _bind(coordinator, config, {"assistant": agent})
     try:
         assert await service.destination(ROOM, ANN) is True
@@ -739,7 +745,14 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         assert agent.client.room_send.call_args.kwargs["content"]["body"] == "External call"
 
         # Verify against current Matrix state, not the full state cached while posting the row.
-        events.append(event("m.room.member", {"membership": "invite"}, key="@guest:example.org"))
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": "@guest:example.org",
+                "sender": agent.client.user_id,
+                "content": {"membership": "invite"},
+            },
+        )
         with pytest.raises(CallRefusedError, match="no longer your private"):
             await service.destination(ROOM, ANN)
         with pytest.raises(CallRefusedError, match="no longer your private"):
@@ -747,3 +760,62 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         assert (await service.live(ROOM, ANN)).call is None
     finally:
         await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_stopped_private_capture_survives_partial_restart_until_assistant_rejoins(tmp_path: Path) -> None:
+    """An already synced bot in another room does not establish that the assistant left the recording destination."""
+    paths, config, agent, _ = _private_capture(tmp_path)
+    clock = FakeClock()
+    store = CallTranscriptStore(paths.storage_root)
+
+    def start(bots: Mapping[str, AgentBot]) -> CallTranscriptsRuntimeCoordinator:
+        runtime = CallTranscriptsRuntimeCoordinator(
+            paths,
+            lambda: config,
+            lambda: bots,
+            sleep=lambda _: asyncio.Event().wait(),
+            clock=clock,
+        )
+        runtime.bind_if_ready(config, bots)
+        return runtime
+
+    with patch("mindroom.orchestration.call_transcripts_runtime.SpeechTranscriber", return_value=FakeTranscriber()):
+        before = start({"assistant": agent})
+        try:
+            service = before.service()
+            assert service is not None
+            call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+            clock.advance(3)
+            assert await service.speech(call.id, ANN, audio=_wav(), started_at=call.started_at) is not None
+            await service.leave(call.id, ANN)
+        finally:
+            await before.stop()
+
+    clock.advance(31)
+    other = _router()
+    other.client.rooms = {OTHER_ROOM: nio.MatrixRoom(OTHER_ROOM, other.client.user_id)}
+    agent.running = False
+    agent.client.rooms.clear()
+    after = start({"assistant": agent, "router": other})
+    try:
+        service = after.service()
+        assert service is not None
+        assert service._room.poster_joined(ROOM) is False
+        await service.tick()
+        pending = store.call(call.id)
+        assert pending is not None
+        assert pending.transcript_done_at is None
+        assert [line.text for line in store.lines(call.id)] == ["Hello there"]
+        other.client.room_send.assert_not_called()
+
+        agent.client.rooms[ROOM] = nio.MatrixRoom(ROOM, agent.client.user_id)
+        agent.running = True
+        agent.client.room_send.return_value = nio.RoomSendResponse("$saved-transcript", ROOM)
+        await service.tick()
+        await asyncio.gather(*service._settling.values())
+        delivered = store.call(call.id)
+        assert delivered is not None
+        assert delivered.transcript_event_id == "$saved-transcript"
+    finally:
+        await after.stop()

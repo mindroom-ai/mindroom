@@ -275,6 +275,7 @@ async def test_a_room_the_router_is_not_in_has_no_members() -> None:
     assert await room.is_member(ROOM, ANN) is False
     assert await room.may_post(ROOM, ANN) is False
     assert await room.display_names(ROOM, [ANN]) is None
+    assert await room.external_room(ROOM, ANN) is None  # No reader is not proof the recorder left.
     assert client.reads == 0
 
 
@@ -345,12 +346,17 @@ async def test_external_permission_uses_one_fresh_state_read_even_with_a_warm_ca
     assert client.state_reads == 2
     assert not poster.state_reads  # The steward's snapshot covers both writers.
 
+    without_poster = await replace(room, poster=lambda _: None).external_room(ROOM, ANN)
+    assert without_poster is not None
+    assert without_poster.joined
+    assert without_poster.poster_may_post is None
+
     client.state[ROOM] = [*joined[:-1], _member(poster_id, "leave"), _encryption()]
     access = await room.external_room(ROOM, ANN)
     assert access is not None
     assert access.encrypted
     assert not access.poster_may_post
-    assert client.state_reads == 3
+    assert client.state_reads == 4
 
     client.state[ROOM] = [*joined, _power_levels(users={ANN: "not a power level"})]
     assert await room.external_room(ROOM, ANN) is None

@@ -143,11 +143,8 @@ class CallRoom:
 
     async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
         """Read fresh external eligibility, including an optional viewer, without the native cache."""
-        if not self.ready(room_id):
-            return None
-        client = self.reader(room_id)
-        if client is None:
-            return ExternalRoom(joined=False)
+        if not self.ready(room_id) or (client := self.reader(room_id)) is None:
+            return None  # Local reader absence does not establish the recorder's membership.
         state = await _read_state(client, room_id, external=True)
         if state is None or not state.joined(client.user_id):
             return None
@@ -161,7 +158,7 @@ class CallRoom:
         return ExternalRoom(
             joined=joined,
             may_post=state.may_post(user_id),
-            poster_may_post=poster is not None and state.joined(poster.user_id) and state.may_post(poster.user_id),
+            poster_may_post=None if poster is None else state.joined(poster.user_id) and state.may_post(poster.user_id),
             encrypted=state.message_type() == "m.room.encrypted",
             personal=personal,
             viewer_joined=viewer_id is not None and state.joined(viewer_id),

@@ -717,7 +717,12 @@ class CallTranscriptService:
             return None
         if _past_a_day(call, now):
             return "not-posted-for-a-day"
-        if self._transcript_due(call, now) and self._room.poster_joined(call.room_id) is False:
+        # External access revokes only from verified room evidence, not a partly running fleet.
+        if (
+            call.source_kind == "native"
+            and self._transcript_due(call, now)
+            and self._room.poster_joined(call.room_id) is False
+        ):
             return "no-agent-in-room"
         return None
 
