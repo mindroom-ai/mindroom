@@ -318,8 +318,9 @@ async def _noop_sync_runtime_support_services(
     config: Config,
     *,
     previous_config: Config | None = None,
+    defer_reactive_delivery: bool = False,
 ) -> None:
-    del self, config, previous_config
+    del self, config, previous_config, defer_reactive_delivery
 
 
 async def _noop_setup_rooms_and_memberships(self: RoomSetup, bots: list[AgentBot]) -> None:

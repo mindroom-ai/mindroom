@@ -661,8 +661,14 @@ async def test_apply_config_update_plan_rebinds_trigger_runtime_after_support_se
         if rooms_error is not None:
             raise rooms_error
 
-    async def sync_support_services(_config: Config, *, previous_config: Config | None = None) -> None:
+    async def sync_support_services(
+        _config: Config,
+        *,
+        previous_config: Config | None = None,
+        defer_reactive_delivery: bool = False,
+    ) -> None:
         assert previous_config is current_config
+        assert not defer_reactive_delivery
         call_order.append("support")
 
     def bind_runtime(_config: Config, _bots: object) -> None:

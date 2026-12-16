@@ -5616,7 +5616,11 @@ class TestMultiAgentOrchestrator:
             updated = await orchestrator.config_reload._update_config()
 
         assert updated is False
-        mock_sync_runtime.assert_awaited_once_with(new_config, previous_config=current_config)
+        mock_sync_runtime.assert_awaited_once_with(
+            new_config,
+            previous_config=current_config,
+            defer_reactive_delivery=False,
+        )
 
     @pytest.mark.asyncio
     async def test_sync_runtime_support_services_rebinds_approval_cards(self, tmp_path: Path) -> None:
@@ -7062,6 +7066,8 @@ def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestra
     store = orchestrator.reactive_triggers.store
     assert store is not None
     bot = _startable_bot("general")
+    bot.refresh_presence = AsyncMock()
+    bot.refresh_server_state = AsyncMock()
     bot.client = make_matrix_client_mock()
     bot.client.rooms = {room: nio.MatrixRoom(room, bot.client.user_id)}
     bot.client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
@@ -7092,7 +7098,12 @@ def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestra
 
 
 @pytest.mark.asyncio
-async def test_script_checks_recur_while_startup_room_setup_retries(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reload_during_retry", [False, True])
+async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PLR0915 - one startup, reload, and replay
+    tmp_path: Path,
+    *,
+    reload_during_retry: bool,
+) -> None:
     """Only polling starts early; the durable firing and health notices wait for normal delivery."""
     orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
     service = orchestrator.reactive_triggers
@@ -7115,9 +7126,11 @@ async def test_script_checks_recur_while_startup_room_setup_retries(tmp_path: Pa
 
     dispatch = AsyncMock(return_value=DispatchResult("delivered", "$firing"))
     notice_dispatch = AsyncMock(return_value=DispatchResult("delivered", "$notice"))
+    sync_support = orchestrator._sync_runtime_support_services
     with (
         _matrix_free_startup(orchestrator) as setup,
-        patch.object(orchestrator, "_sync_runtime_support_services", side_effect=service.sync),
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch.object(orchestrator, "_services", (service,)),
         patch("mindroom.orchestration.runtime.retry_delay_seconds", return_value=0),
         patch("mindroom.reactive_triggers.script_check_poller.time", clock),
         patch.object(service, "_script_check_poll_interval_seconds", 0.01),
@@ -7139,6 +7152,22 @@ async def test_script_checks_recur_while_startup_room_setup_retries(tmp_path: Pa
             second = store.get_script_check_checkpoint(trigger_id)
             assert second is not None
             assert (second.last_run_at, second.state) == (first.next_poll_at, {"cursor": 2})
+
+            if reload_during_retry:
+                reloaded = orchestrator.config.model_copy(deep=True)
+                reloaded.triggers.script_check_timeout_seconds += 1
+                with patch.object(
+                    orchestrator.config_reload,
+                    "load_config",
+                    return_value=published_config_load(reloaded),
+                ):
+                    assert not await asyncio.wait_for(
+                        orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS
+                    )
+                await _await_until(lambda: setup.await_count == 3)  # Startup room setup replayed, but is still blocked.
+                assert service._script_check_loop.running
+                assert not service._loop.running
+
             (firing,) = store.list_firings(trigger_id=trigger_id)
             (notice,) = store.list_due_health_notices()
             assert (firing.status, firing.attempt_count, notice.attempt_count) == ("pending", 0, 0)

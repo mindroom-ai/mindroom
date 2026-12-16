@@ -905,7 +905,13 @@ class _MultiAgentOrchestrator:
                 running_bots.append(bot)
         return running_bots
 
-    async def _sync_runtime_support_services(self, config: Config, *, previous_config: Config | None = None) -> None:
+    async def _sync_runtime_support_services(
+        self,
+        config: Config,
+        *,
+        previous_config: Config | None = None,
+        defer_reactive_delivery: bool = False,
+    ) -> None:
         """Bring every runtime service in line with the active config."""
         if previous_config is not None:
             await asyncio.to_thread(
@@ -917,9 +923,15 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
-            if service is self.reactive_triggers and not self._runtime_ready_event.is_set():
-                # A reload during the initial first-sync wait must not start reactive work before publication.
-                continue
+            if service is self.reactive_triggers:
+                if not self._runtime_ready_event.is_set():
+                    # A reload during the initial first-sync wait must not start reactive work before publication.
+                    continue
+                if defer_reactive_delivery and config.triggers.is_reactive_active:
+                    # Startup maintenance will replay room setup before starting delivery. An inactive policy
+                    # can still use full sync below: it only stops work, including any already-running delivery.
+                    await self.reactive_triggers.sync_script_checks(config)
+                    continue
             await service.sync(config)
         await self._tool_job_runtime.sync()
 
@@ -1760,10 +1772,16 @@ class _MultiAgentOrchestrator:
         current_config: Config,
         plan: ConfigUpdatePlan,
         changed_entities: set[str],
+        *,
+        defer_reactive_delivery: bool,
     ) -> None:
         """Publish post-reload runtime services and external trigger delivery binding."""
         handle_embedder_config_reload(current_config, plan.new_config, self.runtime_paths)
-        await self._sync_runtime_support_services(plan.new_config, previous_config=current_config)
+        await self._sync_runtime_support_services(
+            plan.new_config,
+            previous_config=current_config,
+            defer_reactive_delivery=defer_reactive_delivery,
+        )
         await self._approval_recovery.mark_startup_runtime_support_ready()
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
@@ -1824,12 +1842,19 @@ class _MultiAgentOrchestrator:
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
                     await self._cleanup_orphaned_bots(plan.new_config)
+                finalize_reload = partial(
+                    self._finalize_config_reload,
+                    current_config,
+                    plan,
+                    changed_entities | plan.live_updated,
+                    defer_reactive_delivery=will_replay_startup_maintenance,
+                )
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)
                 except Exception:
                     # The new config is published, so what serves it still binds when its rooms could not be settled.
                     try:
-                        await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                        await finalize_reload()
                     except Exception:
                         logger.exception("config_reload_finalize_failed_after_room_setup_failed")
                     raise
@@ -1839,7 +1864,7 @@ class _MultiAgentOrchestrator:
                         agent_names=start_results.permanently_failed_entities,
                     )
 
-                await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                await finalize_reload()
                 logger.info("configuration_update_complete", affected_bot_count=len(changed_entities))
                 return bool(changed_entities)
         finally:
