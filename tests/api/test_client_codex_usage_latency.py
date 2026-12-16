@@ -23,7 +23,7 @@ from mindroom.usage.limit_store import record_codex_headers
 from mindroom.usage.stats_storage import discover_requester_usage_sources
 from tests.api.conftest import api_snapshot, publish_api_payload
 from tests.api.test_client_codex_usage import _bearer, _retain_usage, _sign_in
-from tests.api.test_connections_model_accounts import _ALICE, _BOB, _CLIENT_PATH, _CODEX, _ORIGIN, _PATH, _named
+from tests.api.test_connections_model_accounts import _ALICE, _BOB, _CLIENT_PATH, _CODEX, _ORIGIN, _named
 from tests.api.test_connections_model_accounts import portal as portal  # noqa: PLC0414 - pytest fixture
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.support.sessions import persist_runs
@@ -43,7 +43,7 @@ async def test_client_codex_usage_coalesces_pending_scan_and_rechecks_alias(  # 
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    paths, portal_headers = portal
+    paths, _ = portal
     config = {
         "models": {"default": _CODEX, "work": _named("work")},
         "agents": {"research": {"display_name": "Research", "model": "work"}},
@@ -100,7 +100,6 @@ async def test_client_codex_usage_coalesces_pending_scan_and_rechecks_alias(  # 
         assert len(completed["accounts"][0]["history"]) == 1
         clock += provider_usage_scan.USAGE_SCAN_TTL_SECONDS - 1
         assert (await client.get(_CLIENT_PATH, headers=alice)).json() == completed
-        assert (await client.get(f"{_PATH}/codex/usage", headers=portal_headers["alice"])).status_code == 200
         assert calls == 1
 
         clock += 1  # Neither a cache hit nor a late refresh extends the lifetime.

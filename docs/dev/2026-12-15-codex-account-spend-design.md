@@ -35,7 +35,8 @@ Use one scan for all slots, not one per account, panel or breakdown.
 Reuse the isolated SQLite scan process and its cancellation handling; PostgreSQL and credential-bearing discovery stay in the parent.
 Bound concurrent work before expensive discovery and coalesce identical work per runtime, configuration, admitted sources and owner.
 Slow scans must leave the reply loop responsive and quota readable; expose pending separately from failure, and reuse the completed result on retry.
-Chat can take an undelivered, validated source snapshot or completed failure for the same runtime, configuration, owner and aliases without repeating discovery; subsequent reads and Connections recheck source admission.
+Chat can take an undelivered, validated source snapshot or completed failure for the same runtime, configuration, owner and aliases without repeating discovery; subsequent Chat reads recheck source admission before reusing spend.
+Connections shares in-flight work but starts a fresh accounting read when no scan is running.
 Source-incomplete snapshots can finish pending reads but are not reused for fresh reads.
 Shutdown closes both carriers before cancelling scans and draining accepted quota reads, while storage is still pinned.
 Never start a scan for sidebar discovery or a clock tick.

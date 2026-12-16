@@ -1023,3 +1023,15 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
         publish_api_payload(main.app, payload)
         assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 14
         assert (await read("bob"))["work"]["reported_tokens_7d"] == 55
+
+        # Show usage reads a new run in the same store, without waiting for Chat's snapshot to expire.
+        persist_runs(
+            storage,
+            ConversationSession(kind="agent", session_id="session-1", owner_id="code"),
+            RunRecord(
+                run_id="later",
+                provider_calls=(replace(work, provider_attempt_id="later-attempt"),),
+                status=RunStatus.completed,
+            ),
+        )
+        assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 26

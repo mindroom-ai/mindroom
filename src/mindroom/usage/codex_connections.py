@@ -123,7 +123,8 @@ class CodexUsageReader:
             return None, True
 
         async def run() -> _CompletedScan:
-            cached = entry.scan if entry is not None else None
+            # The portal has no as_of field: start a fresh read unless there is already a flight to join.
+            cached = entry.scan if entry is not None and not wait else None
             try:
                 scan = await scan_codex_usage(config, paths, owner, scopes, cached)
             except Exception as error:
