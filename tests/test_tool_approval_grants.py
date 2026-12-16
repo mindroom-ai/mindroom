@@ -22,6 +22,7 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
+from mindroom.config.legacy_fields import retired_consolidated_approval_error
 from mindroom.config.main import Config
 from mindroom.config.runtime import (
     validate_config_with_runtime,
@@ -6313,8 +6314,6 @@ def test_workflow_retired_filter_guidance_recommends_removal_and_approval_rules(
 
 def test_retired_consolidated_approval_error_accepts_single_toolkit_and_renames() -> None:
     """External plugins calling ``retired_consolidated_approval_error(toolkit_name, ..., renames=...)`` keep working."""
-    from mindroom.config.legacy_fields import retired_consolidated_approval_error  # noqa: PLC0415
-
     approval = Config(
         tool_approval={
             "default": "auto_approve",
@@ -6335,8 +6334,6 @@ def test_retired_consolidated_approval_error_accepts_single_toolkit_and_renames(
 
 def test_retired_approval_rule_matching_scales_with_tools_not_agents(monkeypatch: pytest.MonkeyPatch) -> None:
     """A tool needs one rule scan even when several renames, split targets, and agents use it."""
-    from mindroom.config.legacy_fields import retired_consolidated_approval_error  # noqa: PLC0415
-
     matches_tool = ApprovalRuleConfig.matches_tool
     calls: Counter[str] = Counter()
 
