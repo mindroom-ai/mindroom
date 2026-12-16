@@ -309,6 +309,7 @@ class _FakeBot:
                 agent_name=identity.agent_name,
                 correlation_id=correlation_id,
                 client=self.client,
+                config=self.config,
             ),
         )
 
@@ -1182,6 +1183,60 @@ async def test_tick_defers_until_the_live_source_can_accept_work(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_script_check_defers_when_reload_revokes_access_during_membership_read(tmp_path: Path) -> None:
+    """A same-bot reload cannot leave an already-authorized tick free to launch after the fence reopens."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_reload_access", "def check():\n    return {'changed': True}\n", runtime="monty")
+        lifecycle = ScriptRuntimeLifecycle(
+            runtime_paths=h.ctx.runtime_paths,
+            store=h.script_store,
+            broker=h.broker,
+            manager=h.manager,
+            resolver=h.resolver,
+            config_provider=lambda: h.bot.config,
+            worker_lease_provider=lambda _loc: None,
+            api_enabled=False,
+        )
+        poller = ScriptCheckPoller(
+            store=h.trig_store,
+            config_provider=lambda: h.bot.config,
+            runtime_paths=h.ctx.runtime_paths,
+            tick_runner=h.runner,
+        )
+        lookup_started, release_lookup = asyncio.Event(), asyncio.Event()
+
+        async def membership(room_id: str, event_type: str, user_id: str) -> nio.RoomGetStateEventResponse:
+            lookup_started.set()
+            await release_lookup.wait()
+            return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
+
+        h.bot.client.room_get_state_event.side_effect = membership
+        async with asyncio.TaskGroup() as tasks:
+            tick = tasks.create_task(poller.poll_due_once(now=1000.0))
+            await asyncio.wait_for(lookup_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            new_config = _script_ctx(tmp_path, tools=["triggers"]).config
+            try:
+                await lifecycle._apply_update(
+                    new_config,
+                    removed_entities=frozenset(),
+                    authorization_changed=False,
+                    plugins_changed=False,
+                )
+                h.bot.config = new_config
+            finally:
+                await lifecycle.finish_reload()
+            release_lookup.set()
+
+        assert h.script_store.list_runs() == []
+        assert tick.result() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_run_at is None
+        assert cp.last_error_code == "runtime_unavailable"
+        assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fence", ["startup", "reload"])
 async def test_monty_tick_defers_without_creating_a_run_under_launch_fence(tmp_path: Path, fence: str) -> None:
     """Durable in-process runs cannot slip past the script runtime's startup or reload snapshot."""
@@ -1906,6 +1961,7 @@ async def test_cold_launch_timeout_releases_slot_immediately_and_execution_timeo
             **{**h.ctx.config.triggers.model_dump(), "script_check_timeout_seconds": 1},
         )
         fast_cfg = h.ctx.config.model_copy(update={"triggers": fast_pol})
+        h.bot.config = fast_cfg
         out_to = await h.runner(r_loop, cp_loop, fast_cfg, 2000.0)
         assert (out_to.status, out_to.error_code, out_to.state) == ("error", "timeout", None)
 

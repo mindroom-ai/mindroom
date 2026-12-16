@@ -384,6 +384,7 @@ class _ScriptCheckRunner:
         room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
         if not (
             self.bots().get(source_spec.agent) is agent_bot
+            and agent_bot.config is config
             and agent_bot.running
             and agent_bot.accepting_work
             and agent_bot.first_sync_complete
