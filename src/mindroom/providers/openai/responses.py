@@ -697,7 +697,7 @@ class ResponsesAdapter:
                 return
             parts = accumulator.finish()
             stop_reason = responses_stop_reason(parts)
-            completed = parts.status == "completed"
+            completed = parts.status == "completed" and stop_reason not in ABNORMAL_STOP_REASONS
             for event in finished_turn(
                 self.identity,
                 timer,

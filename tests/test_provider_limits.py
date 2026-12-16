@@ -3057,7 +3057,7 @@ async def test_older_passive_snapshot_cannot_overwrite_manual_refresh(
     finally:
         release.set()
         ordinary = await pending
-    assert ordinary.accounts[0].windows == (baseline,)
+    assert ordinary is refreshed
 
     assert await snapshot() is refreshed
     assert await snapshot(refresh=True) is refreshed  # Active refresh cooldown still applies.

@@ -446,7 +446,9 @@ async def _compute_snapshot(
     )
     existing = _CACHE.get(cache_key)
     superseded = not force_refresh and existing is not None and not existing[2] and existing[1] >= started_at
-    record_cache = epoch == _CACHE_EPOCH[0] and not superseded
+    record_cache = epoch == _CACHE_EPOCH[0]
+    if record_cache and superseded:
+        return existing[0]
     accounts = tuple(
         _build_account(
             spec,

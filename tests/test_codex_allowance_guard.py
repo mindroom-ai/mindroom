@@ -27,6 +27,7 @@ from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
     AuthenticationFailed,
     CodexIncludedUsageExhausted,
+    ModelSafeguardRefusal,
     ProviderError,
 )
 from mindroom.llm.media import Image
@@ -666,6 +667,31 @@ async def test_clean_codex_stream_reuses_allowance_and_updates_display(
     assert reading is not None
     assert reading.plan == "ChatGPT Pro"
     assert [(w.id, w.used_percent) for w in reading.windows] == [("seven_day", 17)]
+
+
+@pytest.mark.asyncio
+async def test_completed_refusal_invalidates_allowance_grant(tmp_path: Path, traffic: _Traffic) -> None:
+    provider = _guarded_provider(_signed_in_paths(tmp_path))
+    item = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": "I can't help."}],
+    }
+    traffic.replies.append(encoded_response(_responses_reply(_completed([item]))))
+    denied = _PAYLOAD | {"rate_limit": _DENIED}
+    traffic.usage.extend(httpx.Response(200, json=payload) for payload in (_SAFE_PAYLOAD, denied))
+
+    with pytest.raises(ModelSafeguardRefusal) as raised:
+        await complete(provider, _REQUEST)
+    assert raised.value.provider_code == "refusal"
+
+    on_send = AsyncMock()
+    with pytest.raises(CodexIncludedUsageExhausted):
+        await complete(provider, replace(_REQUEST, on_send=on_send))
+    assert (len(traffic.checks), len(traffic.sends)) == (2, 1)
+    on_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
