@@ -18,9 +18,12 @@ from mindroom.api.auth_user import SignedMatrixUser  # noqa: TC001 - FastAPI res
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
+    AccountScope,
     ConnectionUserContext,
     EmptyMutation,
     masked_oauth_call,
+    oauth_account_scope,
+    require_current_account,
     resolve_connection_agent,
 )
 from mindroom.api.connections_api_session import (
@@ -99,6 +102,7 @@ class ConnectionService(BaseModel):
     """
 
     provider: str
+    account_scope: AccountScope
     is_shared: bool
     can_manage: bool
     display_name: str
@@ -166,6 +170,7 @@ class ConnectionStatus(BaseModel):
     """
 
     provider: str
+    account_scope: AccountScope
     connected: bool
     can_connect: bool
     reset_required: bool
@@ -243,7 +248,8 @@ def _agent_connections(
     tools: list[ConnectionTool] = []
     config = user.config
     resolved = config.resolve_agent(agent_name)
-    shared_scope = resolved.policy.effective_execution_scope in {None, "shared"}
+    worker_scope = resolved.policy.effective_execution_scope
+    shared_scope = worker_scope in {None, "shared"}
     for tool_name in resolved.tools.tool_names:
         tool = metadata.get(tool_name)
         if tool is None:
@@ -261,11 +267,13 @@ def _agent_connections(
         )
         if provider is None:
             continue
-        shared = not provider.requester_scoped_credentials and shared_scope
+        account_scope = oauth_account_scope(worker_scope, requester_scoped=provider.requester_scoped_credentials)
+        shared = account_scope in {"shared", "unscoped"}
         service = services.setdefault(
             provider.id,
             ConnectionService(
                 provider=provider.id,
+                account_scope=account_scope,
                 is_shared=shared,
                 can_manage=agent_name in user.credential_agent_names or not shared,
                 display_name=provider.display_name,
@@ -320,10 +328,11 @@ def _service(context: _Connections, agent_name: str, provider_id: str) -> Connec
     raise HTTPException(404, "Connection is not available", headers=CONNECTIONS_HEADERS)
 
 
-def _require_management(context: _Connections, agent_name: str, provider_id: str) -> OAuthProvider:
-    if not _service(context, agent_name, provider_id).can_manage:
+def _require_management(context: _Connections, agent_name: str, provider_id: str) -> ConnectionService:
+    service = _service(context, agent_name, provider_id)
+    if not service.can_manage:
         raise HTTPException(403, "Credential management is required", headers=CONNECTIONS_HEADERS)
-    return context.providers[provider_id]
+    return service
 
 
 async def _connection_status(
@@ -536,9 +545,14 @@ async def status(agent_name: str, provider_id: str, request: Request, context: _
     view = oauth.personal_connection_view(result, can_manage=service.can_manage)
     return ConnectionStatus(
         provider=provider_id,
+        account_scope=service.account_scope,
         service_account=result.has_service_account_config,
         **asdict(view),
     )
+
+
+class _AccountScopeMutation(EmptyMutation):
+    expected_account_scope: AccountScope | None = None
 
 
 @router.post("/agents/{agent_name}/{provider_id}/connect")
@@ -547,11 +561,12 @@ async def connect(
     provider_id: str,
     request: Request,
     context: _ConnectionsContext,
-    _body: EmptyMutation,
+    body: _AccountScopeMutation,
 ) -> oauth.ConnectionsOAuthConnectResponse | oauth.OAuthConnectResponse:
     """Start existing OAuth state handling with an authorized agent target."""
     require_connections_api_mutation(request)
-    _require_connectable_service(context, agent_name, provider_id)
+    service = _require_connectable_service(context, agent_name, provider_id)
+    require_current_account(body.expected_account_scope in (None, service.account_scope))
     try:
         return await oauth.start_connect(request, provider_id, agent_name=agent_name)
     except HTTPException as exc:
@@ -563,14 +578,16 @@ async def connect(
         raise HTTPException(exc.status_code, detail, headers=CONNECTIONS_HEADERS) from exc
 
 
-def _require_connectable_service(context: _Connections, agent_name: str, provider_id: str) -> None:
-    provider = _require_management(context, agent_name, provider_id)
-    if oauth_provider_service_account_configured(provider, context.user.runtime_paths):
+def _require_connectable_service(context: _Connections, agent_name: str, provider_id: str) -> ConnectionService:
+    service = _require_management(context, agent_name, provider_id)
+    if oauth_provider_service_account_configured(context.providers[service.provider], context.user.runtime_paths):
         raise HTTPException(
             409,
             "Personal account linking is unavailable for this service",
             headers=CONNECTIONS_HEADERS,
         )
+
+    return service
 
 
 async def _consent_group_members(
@@ -628,6 +645,7 @@ class _ConsentGroupStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_providers: list[str] | None = None
+    expected_account_scopes: dict[str, AccountScope] | None = None
 
 
 @router.post("/agents/{agent_name}/consent-groups/{group}/connect")
@@ -641,7 +659,8 @@ async def connect_consent_group(
     """Start one sign-in that connects each service of a consent group this user may connect and has not connected.
 
     The response names the first of those services, whose callback finishes the sign-in, as a per-service connect does.
-    If provided, the expected provider IDs must match the selected set; they do not select or authorize its members.
+    Expectations do not select or authorize members. The provider IDs must match the selected set if provided;
+    a supplied scope map must match every selected member, but may also describe other offered candidates.
     """
     require_connections_api_mutation(request)
     agent = _agent(context, agent_name)
@@ -657,6 +676,10 @@ async def connect_consent_group(
         )
     if not members:
         raise HTTPException(409, "Nothing in this group can be connected here", headers=CONNECTIONS_HEADERS)
+    expected_scopes = body.expected_account_scopes
+    if expected_scopes is not None:
+        scopes = {service.provider: service.account_scope for service in agent.services}
+        require_current_account(all(expected_scopes.get(member.id) == scopes[member.id] for member in members))
     return await masked_oauth_call(
         oauth.start_group_connect(request, members, agent_name=agent_name),
         "Could not start account connection",
@@ -743,11 +766,12 @@ async def disconnect(
     provider_id: str,
     request: Request,
     context: _ConnectionsContext,
-    _body: EmptyMutation,
+    body: _AccountScopeMutation,
 ) -> dict[str, str]:
     """Reset the authorized agent's scoped provider credentials."""
     require_connections_api_mutation(request)
-    _require_management(context, agent_name, provider_id)
+    service = _require_management(context, agent_name, provider_id)
+    require_current_account(body.expected_account_scope in (None, service.account_scope))
     return await masked_oauth_call(
         oauth.reset_connection(request, provider_id, agent_name=agent_name),
         "Could not disconnect account",

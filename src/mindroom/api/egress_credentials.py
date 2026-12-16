@@ -14,16 +14,19 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, StrictBool, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
+    AccountScope,
     EmptyMutation,
     build_connection_agent_target,
     masked_oauth_call,
+    oauth_account_scope,
+    require_current_account,
 )
 from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.egress_status import (
@@ -257,6 +260,7 @@ class EgressCredentialService(EgressSourceStatus):
     restrict_only: bool
     read_only_supported: bool
     separate_account: bool
+    account_scope: AccountScope | None
     admin_key: bool
     github_app_repositories: GitHubAppRepositories | None
 
@@ -331,6 +335,7 @@ async def egress_services_for_agent(
     manager = get_runtime_credentials_manager(runtime_paths)
     target = build_connection_agent_target(config, runtime_paths, requester_id, agent_name)
     services = await asyncio.to_thread(agent_services, config, manager, target)
+    providers = snapshot_oauth_providers(snapshot)
 
     async def row(name: str, service: EgressService) -> EgressCredentialService:
         oauth_part = await _listed_oauth_status(
@@ -342,6 +347,7 @@ async def egress_services_for_agent(
             offer_client_setup=True,
         )
         sources = await egress_service_status(manager, target, service, name, oauth_part)
+        provider = providers[oauth_part.provider] if oauth_part is not None else None
         return EgressCredentialService(
             name=name,
             display_name=service.display_name or name.replace("_", " ").title(),
@@ -355,6 +361,11 @@ async def egress_services_for_agent(
             restrict_only=service.restrict_only,
             read_only_supported=service.read_only is not None,
             separate_account=service.oauth_separate_account,
+            account_scope=(
+                oauth_account_scope(target.worker_scope, requester_scoped=provider.requester_scoped_credentials)
+                if provider is not None
+                else None
+            ),
             admin_key=service.admin_key,
             github_app_repositories=github_app_repositories(service),
             **asdict(sources),
@@ -703,6 +714,38 @@ def delete_user_service_route(
 # Accounts
 
 
+class _EgressAccount(EmptyMutation):
+    provider: str
+    scope: AccountScope
+    separate_account: StrictBool
+    agent_scope: EgressAgentScope
+
+
+class _EgressAccountMutation(EmptyMutation):
+    expected_account: _EgressAccount | None = None
+
+
+class _EgressOAuthReuseRequest(OAuthReuseRequest):
+    expected_account: _EgressAccount | None = None
+
+
+def _check_expected_account(
+    expected: _EgressAccount | None,
+    agent: AgentKeysScope,
+    service: EgressService,
+    provider: OAuthProvider,
+) -> None:
+    if expected is not None:
+        scope = agent.target.worker_scope
+        current = _EgressAccount(
+            provider=provider.id,
+            scope=oauth_account_scope(scope, requester_scoped=provider.requester_scoped_credentials),
+            separate_account=service.oauth_separate_account,
+            agent_scope=scope or "unscoped",
+        )
+        require_current_account(expected == current)
+
+
 async def _account_provider(
     request: Request,
     requester_id: str,
@@ -765,16 +808,19 @@ async def resolve_egress_oauth_start(
     requester_id: str,
     agent_name: str,
     service: str,
+    *,
+    expected_account: _EgressAccount | None = None,
 ) -> tuple[OAuthProvider, str | None]:
     """Resolve the provider and its exact credential service at start and again at Chat completion."""
     await require_egress_broker_enabled(request)
-    _agent, egress_service, provider = await _account_provider(
+    agent, egress_service, provider = await _account_provider(
         request,
         requester_id,
         agent_name,
         service,
         connecting=True,
     )
+    _check_expected_account(expected_account, agent, egress_service, provider)
     return provider, _account_credential_service(egress_service, provider)
 
 
@@ -784,10 +830,16 @@ async def connect_egress_account(
     agent_name: str,
     service: str,
     requester_id: _EgressUser,
-    _body: EmptyMutation,
+    body: _EgressAccountMutation,
 ) -> oauth.ConnectionsOAuthConnectResponse | oauth.OAuthConnectResponse:
     """Start the OAuth flow of a service's provider for one agent's credential scope."""
-    provider, credential_service = await resolve_egress_oauth_start(request, requester_id, agent_name, service)
+    provider, credential_service = await resolve_egress_oauth_start(
+        request,
+        requester_id,
+        agent_name,
+        service,
+        expected_account=body.expected_account,
+    )
     return await masked_oauth_call(
         oauth.start_connect(
             request,
@@ -807,16 +859,17 @@ async def disconnect_egress_account(
     agent_name: str,
     service: str,
     requester_id: _EgressUser,
-    _body: EmptyMutation,
+    body: _EgressAccountMutation,
 ) -> dict[str, str]:
     """Reset the OAuth connection of a service's provider for one agent's credential scope; its opt-in stays."""
-    _agent, egress_service, provider = await _account_provider(
+    agent, egress_service, provider = await _account_provider(
         request,
         requester_id,
         agent_name,
         service,
         connecting=False,
     )
+    _check_expected_account(body.expected_account, agent, egress_service, provider)
     return await masked_oauth_call(
         oauth.reset_connection(
             request,
@@ -839,7 +892,7 @@ async def allow_egress_account_reuse(
     agent_name: str,
     service: str,
     requester_id: _EgressUser,
-    body: OAuthReuseRequest,
+    body: _EgressOAuthReuseRequest,
 ) -> None:
     """Let Agent Keys use the service's connected account for this agent; the body must confirm the approval bypass.
 
@@ -856,6 +909,7 @@ async def allow_egress_account_reuse(
         connecting=False,
     )
     require_access_offered(egress_service, body.access, CONNECTIONS_HEADERS)
+    _check_expected_account(body.expected_account, agent, egress_service, provider)
     await asyncio.to_thread(
         _set_account_reuse,
         agent,

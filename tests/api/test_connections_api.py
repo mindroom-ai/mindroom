@@ -662,6 +662,7 @@ def test_shared_service_account_is_not_a_personal_connection(portal: dict[str, A
     assert response.status_code == 200
     assert response.json() == {
         "provider": "google_drive",
+        "account_scope": "user_agent",
         "connected": False,
         "can_connect": False,
         "reset_required": False,
@@ -1086,6 +1087,15 @@ def test_catalog_reports_connection_sharing_by_provider_and_scope(
     assert personal["services"][0]["is_shared"] is False
     assert research["is_shared"] is True
     assert research["services"][0]["is_shared"] is expected_shared
+    assert personal["services"][0]["account_scope"] == ("user" if requester_scoped else "user_agent")
+    expected_scope = "user" if requester_scoped else worker_scope or "unscoped"
+    assert research["services"][0]["account_scope"] == expected_scope
+    status = shared_portal["client"].get(
+        "/api/connections/agents/research/google_drive/status",
+        headers=shared_portal["headers"]["alice"],
+    )
+    assert status.status_code == 200, status.text
+    assert status.json()["account_scope"] == expected_scope
 
 
 def _connect_account(portal: dict[str, Any], user: str, agent: str) -> None:
@@ -1621,6 +1631,27 @@ def test_group_connect_checks_expected_providers_before_start(
     response = _group_connect(google_group_portal, "alice", expected_providers=["google_sheets", "google_drive"])
     assert response.json()["provider"] == "google_drive"
     assert _requested_scopes(response) == {"drive.scope", "sheets.scope"}
+
+
+def test_group_scope_expectations_allow_compatible_subset_but_not_unreviewed_member(
+    google_group_portal: dict[str, Any],
+) -> None:
+    """Standalone clients can offer more candidates but must know every member the server selects."""
+    _connect_account(google_group_portal, "alice", "personal")
+    client, headers = google_group_portal["client"], google_group_portal["headers"]["alice"]
+    path = "/api/connections/agents/personal/consent-groups/google/connect"
+    scopes = {"google_drive": "user_agent"}
+    missing = client.post(path, headers=headers, json={"expected_account_scopes": scopes})
+    assert missing.status_code == 412, missing.text
+    scopes["google_sheets"] = "user_agent"
+    exact = client.post(
+        path,
+        headers=headers,
+        json={"expected_account_scopes": scopes, "expected_providers": list(scopes)},
+    )
+    assert exact.status_code == 409, exact.text
+    compatible = client.post(path, headers=headers, json={"expected_account_scopes": scopes})
+    assert _requested_scopes(compatible) == {"sheets.scope"}
 
 
 def test_group_connect_connects_every_member(google_group_portal: dict[str, Any]) -> None:

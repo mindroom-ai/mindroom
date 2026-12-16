@@ -21,7 +21,7 @@ import uvicorn
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from mindroom.api import connections, main
+from mindroom.api import connections, main, oauth
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
 from mindroom.api.egress_credentials import resolve_egress_oauth_start
@@ -30,7 +30,7 @@ from mindroom.oauth import registry as oauth_registry
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError
 from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import OAuthClientSetupUnavailableError, OAuthConsentGroup, OAuthProviderError
-from tests.api.conftest import trusted_upstream_env, trusted_upstream_headers
+from tests.api.conftest import publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_connections_signin import (
     _DASHBOARD_ROUTE,
     CHAT_ORIGIN,
@@ -558,6 +558,144 @@ def test_bearer_completes_other_personal_consent_flows(
     target = separate_account_provider(drive, "drive") if egress else drive
     assert _stored_oauth_credentials(target, signin["paths"], agent_name="personal") is not None
     assert _stored_oauth_credentials(drive if egress else calendar, signin["paths"], agent_name="personal") is None
+
+
+@pytest.fixture
+def audience_session(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[TestClient, dict[str, str], dict[str, Any]]:
+    """Give two agents the same providers: one follows the agent and the other belongs to the requester."""
+    group = OAuthConsentGroup("workspace", "Workspace")
+    shared_client = ("test_drive_oauth_client",)
+    drive = replace(
+        signin["provider"],
+        consent_group=group,
+        client_config_services=(),
+        shared_client_config_services=shared_client,
+    )
+    calendar = replace(
+        _fake_provider(
+            "google_calendar",
+            credential_service="test_calendar_oauth",
+            consent_group=group,
+            scopes=("scope.calendar",),
+            requester_scoped_credentials=True,
+            client_config_services=(),
+            shared_client_config_services=shared_client,
+        ),
+        authorization_url=drive.authorization_url,
+        token_url=drive.token_url,
+    )
+    monkeypatch.setattr(oauth_registry, "_builtin_oauth_providers", lambda: (drive, calendar))
+    personal = signin["payload"]["agents"]["personal"]
+    tools = [*personal["tools"], "google_calendar", "shell", "egress_credentials"]
+    research = {"display_name": "Research", "role": "Research assistant", "worker_scope": "user", "tools": tools}
+    payload = {
+        **signin["payload"],
+        "administrators": ["@alice:example.org"],
+        "agents": {"personal": {**personal, "tools": tools}, "research": research},
+        "egress_broker": {
+            "services": {
+                "calendar": {
+                    "oauth_provider": calendar.id,
+                    "oauth_on_shared_workers": True,
+                    "rules": [{"host": "calendar.example.org", "auth": {"type": "bearer"}}],
+                },
+            },
+        },
+    }
+    _serve(signin, payload, MINDROOM_EGRESS_BROKER_PORT="8768", MINDROOM_WORKER_BACKEND="docker")
+    client = signin["client"]
+    return client, _bearer(client, binding_homeserver), payload
+
+
+@pytest.mark.parametrize(
+    ("area", "action", "status"),
+    [
+        ("tool", "connect", 200),
+        ("tool", "disconnect", 200),
+        ("group", "connect", 200),
+        ("egress", "connect", 200),
+        ("egress", "disconnect", 200),
+        ("egress", "oauth-reuse", 204),
+    ],
+)
+def test_bearer_account_actions_require_the_reviewed_audience_after_reload(
+    audience_session: tuple[TestClient, dict[str, str], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    area: str,
+    action: str,
+    status: int,
+) -> None:
+    """The same authorized session and provider IDs must not act on a newly shared audience without review."""
+    client, headers, payload = audience_session
+    method = "POST"
+    stale: dict[str, object]
+    fresh: dict[str, object]
+    if area == "egress":
+        base = "/api/connections/egress/agents/research/calendar"
+        # The calendar account remains per-user; what Agent Keys can do with it changes with the agent's scope.
+        account = {"provider": "google_calendar", "scope": "user", "separate_account": False, "agent_scope": "user"}
+        stale = {"expected_account": account}
+        fresh = {"expected_account": {**account, "agent_scope": "shared"}}
+        if action == "oauth-reuse":
+            method = "PUT"
+            stale["acknowledge_approval_bypass"] = fresh["acknowledge_approval_bypass"] = True
+    elif area == "group":
+        base = "/api/connections/agents/research/consent-groups/workspace"
+        providers = ["google_drive", "google_calendar"]
+        stale = {"expected_providers": providers, "expected_account_scopes": dict.fromkeys(providers, "user")}
+        fresh = {**stale, "expected_account_scopes": {"google_drive": "shared", "google_calendar": "user"}}
+    else:
+        base = "/api/connections/agents/research/google_drive"
+        stale, fresh = {"expected_account_scope": "user"}, {"expected_account_scope": "shared"}
+
+    # Republish only config, leaving the live bearer store and runtime paths untouched.
+    payload["agents"]["research"]["worker_scope"] = "shared"
+    publish_api_payload(main.app, payload)
+    delegates = {
+        "start_connect": AsyncMock(wraps=oauth.start_connect),
+        "start_group_connect": AsyncMock(wraps=oauth.start_group_connect),
+        "reset_connection": AsyncMock(wraps=oauth.reset_connection),
+    }
+    for name, spy in delegates.items():
+        monkeypatch.setattr(oauth, name, spy)
+    path = f"{base}/{action}"
+    refused = client.request(method, path, headers=headers, json=stale)
+    assert refused.status_code == 412, refused.text
+    assert "Reopen Connections" in refused.json()["detail"]
+    assert "no-store" in refused.headers["cache-control"]
+    for spy in delegates.values():
+        spy.assert_not_called()
+    state_path = "/api/connections/agents/research/state"
+    if action == "oauth-reuse":
+        row = client.get(state_path, headers=headers).json()["egress_services"][0]
+        assert row["account_scope"] == "user"
+        assert row["oauth"]["reuse_enabled"] is False
+    accepted = client.request(method, path, headers=headers, json=fresh)
+    assert accepted.status_code == status, accepted.text
+    if area == "group":
+        query = parse_qs(urlsplit(accepted.json()["auth_url"]).query)
+        assert set(query["scope"][0].split()) == {"scope.read", "scope.calendar"}
+    if action == "oauth-reuse":
+        assert client.get(state_path, headers=headers).json()["egress_services"][0]["oauth"]["reuse_enabled"] is True
+
+
+def test_legacy_sign_in_started_before_scope_change_is_still_rechecked(
+    audience_session: tuple[TestClient, dict[str, str], dict[str, Any]],
+) -> None:
+    """An audience expectation is not needed for the existing check when redeeming a grant."""
+    client, headers, payload = audience_session
+    started = client.post("/api/connections/agents/research/google_drive/connect", headers=headers, json={})
+    assert started.status_code == 200, started.text
+    start = started.json()
+    callback, params = _callback_for(start)
+    completion = _completion(client.get(callback, params=params), start)
+    payload["agents"]["research"]["worker_scope"] = "shared"
+    publish_api_payload(main.app, payload)
+    assert client.post(_COMPLETE, headers=headers, json=completion).status_code == 409
 
 
 async def _cancel_oauth_at_reauthorization(
