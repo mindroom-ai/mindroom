@@ -19,7 +19,7 @@ from mindroom.call_transcripts.store import CallTranscriptStore, database_path
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.logging_config import get_logger
 from mindroom.matrix.personal_room_store import is_personal_room
-from mindroom.room_steward import room_poster, room_steward
+from mindroom.room_steward import pending_higher_priority_posters, room_poster, room_steward
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -136,6 +136,7 @@ class CallTranscriptsRuntimeCoordinator:
                     retitle=self._retitle,
                     private_assistant=self._private_assistant,
                     has_personal_record=self._has_personal_record,
+                    pending_posters=lambda poster_id: pending_higher_priority_posters(self.bots(), poster_id),
                 ),
                 SpeechTranscriber(self.config_provider, self.runtime_paths),
                 ModelNotesWriter(self.config_provider, self.runtime_paths),

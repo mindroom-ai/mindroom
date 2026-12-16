@@ -31,7 +31,7 @@ from mindroom.matrix_content_keys import CALL_CONTENT_KEY, CALL_TRANSCRIPT_CONTE
 from mindroom.matrix_filtered_state import read_filtered_room_state
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Iterable
 
     from mindroom.call_transcripts.service import EndedRow, TranscriptMessage
     from mindroom.call_transcripts.store import CallSource
@@ -135,6 +135,7 @@ class CallRoom:
     """A clock that never jumps, which times how long one read of a room's state is reused."""
     private_assistant: Callable[[str, str], Awaitable[str | None]] = _no_private_assistant
     has_personal_record: Callable[[str], Awaitable[bool]] = _no_personal_record
+    pending_posters: Callable[[str], Iterable[str]] | None = None
     _reads: dict[str, _StateRead] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def poster_joined(self, room_id: str) -> bool | None:
@@ -154,11 +155,25 @@ class CallRoom:
         )
         if not self.ready(room_id) or self.reader(room_id) is not client:
             return None
-        poster = self.poster(room_id)
+        poster_power = None
+        if (poster := self.poster(room_id)) is not None:
+            poster_joined = state.joined(poster.user_id)
+            poster_power = poster_joined and state.may_post(poster.user_id)
+            if (
+                not personal
+                and poster_joined
+                and poster_power is False
+                and self.pending_posters is not None
+                and any(
+                    state.joined(user) and state.may_post(user) is True for user in self.pending_posters(poster.user_id)
+                )
+            ):
+                # A read-only fallback is not proof of lost eligibility while a writable predecessor is syncing.
+                poster_power = None
         return ExternalRoom(
             joined=joined,
             may_post=state.may_post(user_id),
-            poster_may_post=None if poster is None else state.joined(poster.user_id) and state.may_post(poster.user_id),
+            poster_may_post=poster_power,
             encrypted=state.message_type() == "m.room.encrypted",
             personal=personal,
             viewer_joined=viewer_id is not None and state.joined(viewer_id),
