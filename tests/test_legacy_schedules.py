@@ -16,6 +16,7 @@ import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
 from mindroom.config.main import Config
+from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_TASK_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
@@ -122,6 +123,15 @@ async def fleet(tmp_path: Path) -> AsyncIterator[_ScheduleRoom]:
         yield _ScheduleRoom(room, config, paths, bots, ids, stack)
 
 
+async def _reported_restore(runtime: ScheduledTaskRuntime, bot: AgentBot) -> None:
+    bot.journal_principal.return_value.ingestion_membership_position = AsyncMock(
+        return_value=RoomMembershipPosition("join", 1),
+    )
+    bot.create_owned_task.side_effect = asyncio.create_task
+    runtime.queue_room_recovery(bot, {_ROOM}, epoch=1)
+    await asyncio.gather(*runtime._recoveries)
+
+
 def test_migrated_id_matches_chat_vector() -> None:
     """Both clients must derive the same complete generation."""
     # savedSyncScheduledTasks.test.ts at 5c9a789ef5; Python's default JSON escapes the non-BMP character.
@@ -198,7 +208,8 @@ async def test_joined_is_not_positive_retention(fleet: _ScheduleRoom) -> None:
     runtime = fleet.boot()
     for bot in fleet.bots.values():
         bot.is_room_retained.return_value = False
-    await runtime.restore_room(fleet.bots["steward"], _ROOM)
+    await _reported_restore(runtime, fleet.bots["steward"])
+    assert not runtime._runners
     assert (await fleet.read()).task_id == _OLD
     assert schedule_address(_SLOT) not in fleet.room.events
 
@@ -224,30 +235,37 @@ async def test_native_restore_does_not_depend_on_legacy_retention(
         source["status"] = "completed"
     (general if probe == "candidate" else steward).is_room_retained.side_effect = error
     runtime = fleet.boot()
-    assert await runtime.restore_room(steward, _ROOM) == 1
+    await _reported_restore(runtime, steward)
     assert set(runtime._runners) == {NATIVE_SLOT_ID}
     assert schedule_address(_SLOT) not in fleet.room.events
     if probe == "history":
         steward.is_room_retained.assert_not_awaited()
 
 
+@pytest.mark.parametrize("admitted", [False, True], ids=["denied-pending-successor", "admitted-terminal-successor"])
 @pytest.mark.asyncio
-async def test_unadmitted_restore_never_starts_source_from_stale_snapshot(fleet: _ScheduleRoom) -> None:
-    """Even without admission to write, a locked current-state read must notice a settled successor."""
+async def test_restore_never_starts_source_from_stale_snapshot(fleet: _ScheduleRoom, admitted: bool) -> None:
+    """The state scan is not authority to start a legacy runner over a settled successor."""
     fleet.seed()
     owner = fleet.bots["general"]
-    owner.is_room_retained.return_value = False
     snapshot = await owner.client.room_get_state(_ROOM)
     content = fleet.room.task(_OLD)["content"]
     fleet.room._put(
         *schedule_address(_SLOT),
-        content | {"task_id": _SLOT, "legacy_id": _OLD, "status": "completed"},
+        content | {"task_id": _SLOT, "legacy_id": _OLD, "status": "completed" if admitted else "pending"},
         owner.client.user_id,
     )
     owner.client.room_get_state.side_effect = None
     owner.client.room_get_state.return_value = snapshot
     runtime = fleet.boot()
-    assert await runtime.restore_room(owner, _ROOM) == 0
+    if admitted:
+        assert await runtime.restore_room(owner, _ROOM) == 0
+        assert fleet.room.task(_OLD)["content"] == {}
+    else:
+        owner.is_room_retained.return_value = False
+        await _reported_restore(runtime, owner)
+        assert fleet.room.task(_OLD)["content"] == content
+        owner.client.room_put_state.assert_not_awaited()
     assert not runtime._runners
 
 

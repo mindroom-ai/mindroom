@@ -955,67 +955,75 @@ async def _put_scheduled_task_state_content(
     raise ScheduledTaskStorageError(msg)
 
 
-async def upgrade_scheduled_task(
+async def upgrade_scheduled_task(  # noqa: C901, PLR0911
     client: nio.AsyncClient,
-    task: ScheduledTaskRecord,
+    snapshot: ScheduledTaskRecord,
     paths: RuntimePaths,
     *,
-    owner_id: str | None,
+    choose_owner: Callable[[ScheduledTaskRecord], Awaitable[str | None]],
     writer: nio.AsyncClient | None,
-    admitted: Callable[[], Awaitable[bool]] | None,
-) -> ScheduledTaskRecord | None:
-    """Resolve a source under the address lock. Only admitted restores may publish or retire it."""
-    room_id, legacy_id = task.room_id, task.task_id
+    admitted: Callable[[], Awaitable[bool]],
+) -> tuple[ScheduledTaskRecord, str | None] | None:
+    """Under the paired lock, use the scan's address and expected owner, never its workflow."""
+    room_id, legacy_id = snapshot.room_id, snapshot.task_id
     slot_id = migrated_slot_id(room_id, legacy_id)
     try:
         source = await _read_scheduled_task_state(client, room_id, legacy_id, paths)
         event = await _read_task_event(client, room_id, slot_id)
-        if admitted is not None and not await admitted():
-            return None
-        if (
-            event is None
-            and writer is not None
-            and admitted is not None
-            and source is not None
-            and source.record == task
-            and owner_id
-            and task.workflow.room_id == room_id
-        ):
+        managed = persisted_bot_user_ids(paths)
+        slot = _decode_task_event(room_id, event, managed)
+        elected = None
+        if slot is None or slot.record is None or slot.record.legacy_id != legacy_id:
+            task = source.record if source is not None else None
+            if task is None or (task.status, task.workflow.room_id, task.owner_id) != (
+                "pending",
+                room_id,
+                snapshot.owner_id,
+            ):
+                return None
+            elected = await choose_owner(task)
+            if not await admitted():
+                return None
+            if event is not None or writer is None or elected is None:
+                return task, elected
+            assert source is not None
             refused = False
             try:
                 await _put_scheduled_task_state_content(
                     writer,
                     room_id,
                     slot_id,
-                    upgraded_schedule_content(source.content, slot_id, legacy_id, owner_id),
+                    upgraded_schedule_content(source.content, slot_id, legacy_id, elected),
                 )
             except ScheduledTaskStorageError as error:
                 refused = isinstance(error, ScheduledTaskStateRefusedError)
                 logger.warning("schedule_upgrade_publish_failed", room_id=room_id, task_id=legacy_id, error=str(error))
-            # A failed response can follow an accepted write. Do not start the source from an ambiguous outcome.
+            # Read even after refusal; never start the source from an ambiguous publication.
             event = await _read_task_event(client, room_id, slot_id)
-            if event is None and not refused:
-                return None
-        slot = _decode_task_event(room_id, event, persisted_bot_user_ids(paths))
-        if slot is None or slot.record is None or slot.record.legacy_id != legacy_id:
-            return source.record if source is not None and (admitted is None or source.record == task) else None
-        try:
-            if (
-                writer is not None
-                and admitted is not None
-                and source is not None
-                and _stored_task_status(source.content) == "pending"
-                and source == await _read_scheduled_task_state(client, room_id, legacy_id, paths)
-                and await admitted()
-            ):
-                await _put_scheduled_task_state_content(writer, room_id, legacy_id, {})
-        except ScheduledTaskStorageError as error:
-            logger.warning("schedule_upgrade_retirement_failed", room_id=room_id, task_id=legacy_id, error=str(error))
+            slot = _decode_task_event(room_id, event, managed)
+            if slot is None or slot.record is None or slot.record.legacy_id != legacy_id:
+                return (task, elected) if refused and event is None else None
     except ScheduledTaskStateReadError as error:
         logger.warning("schedule_upgrade_read_failed", room_id=room_id, task_id=legacy_id, error=str(error))
         return None
-    else:
-        return slot.record
+    try:
+        unchanged = (
+            writer is not None
+            and source is not None
+            and _stored_task_status(source.content) == "pending"
+            and source == await _read_scheduled_task_state(client, room_id, legacy_id, paths)
+        )
+    except ScheduledTaskStateReadError as error:
+        logger.warning("schedule_upgrade_retirement_failed", room_id=room_id, task_id=legacy_id, error=str(error))
+        unchanged = False
+    if not await admitted():
+        return None
+    if unchanged and writer is not None:
+        try:
+            await _put_scheduled_task_state_content(writer, room_id, legacy_id, {})
+        except ScheduledTaskStorageError as error:
+            logger.warning("schedule_upgrade_retirement_failed", room_id=room_id, task_id=legacy_id, error=str(error))
+    return slot.record, elected
 
 
 async def persist_scheduled_task_state(

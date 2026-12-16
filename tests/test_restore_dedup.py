@@ -13,12 +13,14 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.scheduling.runtime import _MISSED_TASK_MAX_AGE_SECONDS, _TaskRunner
+from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     schedule_runtime_paths,
     scheduled_task_runtime,
+    scheduled_task_state_event,
     scheduling_bot,
     serve_room_schedule_state,
 )
@@ -32,16 +34,21 @@ if TYPE_CHECKING:
 _SCHEDULE_WRITER_ID = "@s:server"
 
 
-def _make_state_event(state_key: str, workflow: ScheduledWorkflow, status: str = "pending", idx: int = 1) -> dict:
-    """Build a Matrix state event dict for a scheduled task."""
-    return {
-        "type": "com.mindroom.scheduled.task",
-        "state_key": state_key,
-        "content": {"workflow": workflow.model_dump_json(), "status": status},
-        "event_id": f"$e{idx}",
-        "sender": _SCHEDULE_WRITER_ID,
-        "origin_server_ts": idx,
-    }
+def _make_state_event(old_id: str, workflow: ScheduledWorkflow, status: str = "pending") -> dict:
+    """Build a native generation; these runner tests don't require a writable legacy source."""
+    task_id = migrated_slot_id("!r:server", old_id)
+    return scheduled_task_state_event(
+        task_id,
+        {
+            "task_id": task_id,
+            "workflow": workflow.model_dump_json(),
+            "status": status,
+            "owner": _SCHEDULE_WRITER_ID,
+            "revision": "r",
+        },
+        room_id="!r:server",
+        sender=_SCHEDULE_WRITER_ID,
+    )
 
 
 def _once(execute_at: datetime, description: str = "Task") -> ScheduledWorkflow:
@@ -89,9 +96,9 @@ async def test_restore_executes_recent_missed_once_and_skips_invalid_cron(tmp_pa
         thread_id="$t",
     )
     client = _agent_client(
-        _make_state_event("id1", _once(datetime.now(UTC) - timedelta(minutes=10)), idx=1),
-        _make_state_event("id2", cron, idx=2),
-        _make_state_event("id3", cron, status="cancelled", idx=3),
+        _make_state_event("id1", _once(datetime.now(UTC) - timedelta(minutes=10))),
+        _make_state_event("id2", cron),
+        _make_state_event("id3", cron, status="cancelled"),
     )
     runtime, bot = _restoring_agent(tmp_path, client)
 
@@ -101,7 +108,7 @@ async def test_restore_executes_recent_missed_once_and_skips_invalid_cron(tmp_pa
     # recent past once-task is restored; invalid cron and cancelled cron are skipped
     assert restored == 1
     start.assert_called_once()
-    assert start.call_args.args[:2] == ("general", "id1")
+    assert start.call_args.args[:2] == ("general", migrated_slot_id("!r:server", "id1"))
 
 
 @pytest.mark.asyncio
@@ -117,9 +124,10 @@ async def test_restore_marks_ancient_missed_task_as_failed(tmp_path: Path) -> No
     assert not runtime._runners
     client.room_put_state.assert_awaited_once()
     call_kwargs = client.room_put_state.call_args
-    assert call_kwargs.kwargs["content"]["task_id"] == "id-ancient"
+    task_id = migrated_slot_id("!r:server", "id-ancient")
+    assert call_kwargs.kwargs["content"]["task_id"] == task_id
     assert call_kwargs.kwargs["content"]["status"] == "failed"
-    assert call_kwargs.kwargs["state_key"] == "id-ancient"
+    assert (call_kwargs.kwargs["event_type"], call_kwargs.kwargs["state_key"]) == schedule_address(task_id)
 
 
 @pytest.mark.asyncio
@@ -141,7 +149,7 @@ async def test_restore_marks_ancient_missed_task_failed_through_the_room_steward
     client.room_put_state.assert_not_awaited()
     writer.room_put_state.assert_awaited_once()
     content = writer.room_put_state.call_args.kwargs["content"]
-    assert content["task_id"] == "id-ancient"
+    assert content["task_id"] == migrated_slot_id("!r:server", "id-ancient")
     assert content["status"] == "failed"
     assert content["workflow"] == ancient_once.model_dump_json()
 
@@ -178,4 +186,4 @@ async def test_restore_on_every_join_starts_each_task_once(tmp_path: Path) -> No
         await runtime.stop()
 
     assert (first, second) == (1, 0)
-    assert list(runners) == ["id1"]
+    assert list(runners) == [migrated_slot_id("!r:server", "id1")]

@@ -30,6 +30,7 @@ from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.scheduling import runtime as scheduling_runtime
+from mindroom.scheduling.slots import migrated_slot_id
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.scheduling_helpers import scheduling_bot
@@ -109,13 +110,15 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     reader = AsyncMock(latest_thread_event_id=AsyncMock(return_value="$latest"))
     general = scheduling_bot(room.client(ids["general"]), agent_name="general", conversation_reader=reader)
     helper = scheduling_bot(room.client(ids["helper"]), agent_name="helper", conversation_reader=reader)
+    helper.is_room_retained.return_value = True
+    converted = migrated_slot_id(ROOM_ID, TASK_ID)
     schedules = _runtime(runtime_paths, config, {"general": general, "helper": helper})
     # The workflow and the send path run for real; the fake homeserver clients record what reaches Matrix.
     for bot in (general, helper):
         bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse("$fired", ROOM_ID))
     # The first bot to restore the room starts the heir's runner.
     assert [await schedules.restore_room(bot, ROOM_ID) for bot in (general, helper)] == [1, 0]
-    await asyncio.wait_for(schedules._runners[TASK_ID][1], timeout=2)
+    await asyncio.wait_for(schedules._runners[converted][1], timeout=2)
     general.client.room_send.assert_not_awaited()
     helper.client.room_send.assert_awaited_once()
     sent = helper.client.room_send.await_args.kwargs
@@ -124,7 +127,8 @@ async def _the_routers_schedule_fires_through_an_agent(config: Config) -> None:
     assert ids["helper"] in content["m.mentions"]["user_ids"]
     assert "water the plants" in content["body"]
     assert content[constants.ORIGINAL_SENDER_KEY] == workflow.created_by
-    assert room.task()["content"]["status"] == "completed"
+    assert room.task(TASK_ID)["content"] == {}
+    assert room.task(converted)["content"]["status"] == "completed"
 
 
 async def _the_thread_reads_as_before(config: Config, tmp_path: Path) -> None:
