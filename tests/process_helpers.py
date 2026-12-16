@@ -26,6 +26,20 @@ def block_sigterm():
 def wait_for_sigterm():
     signal.sigwait({signal.SIGTERM})
 
+def arm_sigterm_timeout(seconds):
+    # A default-action alarm need not interrupt sigwait (notably on Darwin).
+    # Block it before arming the timer, and consume it in the same wait as TERM.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    signal.alarm(seconds)
+
+    def wait():
+        if signal.sigwait({signal.SIGTERM, signal.SIGALRM}) != signal.SIGTERM:
+            raise SystemExit('timed out waiting for SIGTERM')
+        signal.alarm(0)
+
+    return wait
+
 """
     return setup + script
 
@@ -45,8 +59,7 @@ if pid := os.fork():
     Path(sys.argv[1]).write_text(str(pid), encoding='utf-8')
     sys.exit({parent_exit_code})
 
-signal.alarm(30)
-wait_for_sigterm()
+arm_sigterm_timeout(30)()
 Path(sys.argv[2]).write_text('stopped', encoding='utf-8')
 os._exit(0)
 """)
