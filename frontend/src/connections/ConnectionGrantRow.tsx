@@ -9,7 +9,7 @@ import type {
 } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
 
-/** Compact account presentation used on either axis of the embedded directory. */
+/** Compact account presentation used on either axis of the directory. */
 export function ConnectionGrantRow({
   agent,
   agentLabel,
@@ -63,8 +63,11 @@ export function ConnectionGrantRow({
           {tools.map((tool) => {
             const name =
               tool.display_name !== service.display_name && tool.display_name;
+            const showAccess =
+              !mcp.selection?.enabled &&
+              (!agent.can_use || !agent.mcp_available || !tool.mcp_available);
             return (
-              (name || tool.description) && (
+              (name || tool.description || showAccess) && (
                 <p key={tool.name} className="text-xs text-muted-foreground">
                   {name && (
                     <span className="block font-medium text-foreground">
@@ -72,6 +75,9 @@ export function ConnectionGrantRow({
                     </span>
                   )}
                   {tool.description}
+                  {showAccess && (
+                    <ToolExposure agent={agent} tool={tool} mcp={mcp} />
+                  )}
                 </p>
               )
             );

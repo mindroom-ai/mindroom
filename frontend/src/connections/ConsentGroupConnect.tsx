@@ -91,7 +91,7 @@ function ConsentGroupRow({
   const {
     request: requestConnection,
     connect: authorizeConnect,
-    embedded,
+    authFlow,
   } = useConnectionsHost();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -147,12 +147,12 @@ function ConsentGroupRow({
             signal,
             "POST",
             {
-              ...(embedded ? { expected_providers: candidateProviders } : {}),
+              expected_providers: candidateProviders,
               ...(Object.keys(expectedScopes).length
                 ? { expected_account_scopes: expectedScopes }
                 : {}),
             },
-            embedded ? { preconditionOnConflict: true } : undefined,
+            { preconditionOnConflict: true },
           ),
         signal,
         // The lead may have been skipped while another member was granted.
@@ -200,35 +200,19 @@ function ConsentGroupRow({
   };
 
   return (
-    <div
-      className={
-        embedded
-          ? "border-t border-border/60 bg-primary/5 px-4 py-3"
-          : "border-b border-border/60 px-5 py-3 max-sm:px-4"
-      }
-    >
+    <div className="border-t border-border/60 bg-primary/5 px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">
-          {embedded ? (
-            <>
-              <span className="block font-medium text-foreground">
-                One sign-in for {agentLabel}
-              </span>
-              {serviceName}
-            </>
-          ) : (
-            `${candidates.length} ${group.display_name} services are not connected.`
-          )}
+          <span className="block font-medium text-foreground">
+            One sign-in for {agentLabel}
+          </span>
+          {serviceName}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
-            className={
-              embedded
-                ? "h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
-                : undefined
-            }
-            aria-label={embedded ? `${label} for ${agentLabel}` : undefined}
+            className="h-auto min-h-11 max-w-full whitespace-normal @2xl:min-h-9"
+            aria-label={`${label} for ${agentLabel}`}
             disabled={busy || stale}
             onClick={() =>
               shared ||
@@ -240,7 +224,7 @@ function ConsentGroupRow({
             <GroupLogo groupKey={group.key} />
             {busy ? "Connecting…" : label}
           </Button>
-          {!embedded && busy && (
+          {authFlow === "popup" && busy && (
             <Button
               size="sm"
               variant="ghost"

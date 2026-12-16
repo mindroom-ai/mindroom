@@ -16,8 +16,7 @@ export function useModelAccounts(
   transport?: typeof requestConnection,
   path = personalModelsPath,
 ) {
-  const { request, embedded } = useConnectionsHost();
-  const isEmbedded = Boolean(embedded);
+  const { request } = useConnectionsHost();
   const send = transport ?? request;
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -30,11 +29,10 @@ export function useModelAccounts(
   }, []);
   const visited = useRef(false);
   const enter = useCallback(() => {
-    if (!isEmbedded) return;
     // The workspace keeps this list even when the rows abort on section exit.
     if (visited.current) reload();
     visited.current = true;
-  }, [isEmbedded, reload]);
+  }, [reload]);
 
   const updateAccount = useCallback<UpdateAccount>((connection, update) => {
     setAccounts((current) =>
@@ -76,10 +74,11 @@ export function ModelAccountsPanel({
   state: ReturnType<typeof useModelAccounts>;
   shared?: boolean;
 }) {
-  const { embedded } = useConnectionsHost();
   const { accounts, updateAccount, error, loading, reload, send, path } = state;
   const { enter } = state;
-  useEffect(() => enter(), [enter]);
+  useEffect(() => {
+    if (!shared) enter();
+  }, [enter, shared]);
   const sectionId = shared ? "shared-model-connections" : "model-accounts";
   const [usage, setUsage] = useState<
     ModelAccountUsage[] | "loading" | "error" | null
@@ -114,9 +113,9 @@ export function ModelAccountsPanel({
   useEffect(() => () => usageRequest.current?.abort(), []);
 
   useEffect(() => {
-    if (!embedded && visible && window.location.hash === `#${sectionId}`)
+    if (shared && visible && window.location.hash === `#${sectionId}`)
       document.getElementById(sectionId)?.scrollIntoView();
-  }, [embedded, sectionId, visible]);
+  }, [shared, sectionId, visible]);
 
   if (error)
     return (
@@ -128,7 +127,7 @@ export function ModelAccountsPanel({
       </Alert>
     );
   if (!visible)
-    return embedded ? (
+    return shared ? null : (
       <p
         role="status"
         className="rounded-2xl border bg-card p-4 text-sm text-muted-foreground"
@@ -137,25 +136,24 @@ export function ModelAccountsPanel({
           ? "Checking model accounts…"
           : "No personal model accounts are available on this server."}
       </p>
-    ) : null;
-  const showUsageButton = canShowUsage && (embedded || !Array.isArray(usage));
+    );
   return (
     <section
       id={sectionId}
       className="@container min-w-0 space-y-4"
-      aria-labelledby={embedded ? undefined : `${sectionId}-heading`}
+      aria-labelledby={!shared ? undefined : `${sectionId}-heading`}
     >
-      {(!embedded || showUsageButton) && (
+      {(shared || canShowUsage) && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {!embedded && (
+          {shared && (
             <h2
               id={`${sectionId}-heading`}
               className="text-lg font-semibold tracking-tight"
             >
-              {shared ? "Shared Model Connections" : "Model accounts"}
+              Shared Model Connections
             </h2>
           )}
-          {showUsageButton && (
+          {canShowUsage && (
             <Button
               variant="outline"
               className="ms-auto min-h-11"

@@ -94,8 +94,7 @@ export function ToolExposure({
     );
   if (!agent.mcp_available || !tool.mcp_available)
     return <span className="text-xs text-muted-foreground">MindRoom only</span>;
-  if (!mcp.selection?.enabled)
-    return <span className="text-muted-foreground">—</span>;
+  if (!mcp.selection?.enabled) return null;
   const selected = mcp.selectedTools(agent.agent_name);
   return (
     <Checkbox
@@ -117,23 +116,6 @@ export function McpAgentChoice({
   agent: AgentConnections;
   mcp: McpSelectionState;
 }) {
-  if (!agent.can_use)
-    return (
-      <span className="text-xs text-muted-foreground">
-        Credential management only
-      </span>
-    );
-  if (!mcp.selection?.enabled)
-    return <span className="text-muted-foreground">—</span>;
-  if (!agent.mcp_available)
-    return (
-      <span
-        className="text-xs text-muted-foreground"
-        title="Runs tools with shared credentials, so it is not exposed through MCP"
-      >
-        MindRoom only
-      </span>
-    );
   const choice = mcp.selectedTools(agent.agent_name);
   return (
     <label className="inline-flex items-center gap-2.5 whitespace-nowrap">

@@ -1,4 +1,8 @@
-import { watchOAuthCompletion } from "@/lib/oauthCompletion";
+import {
+  subscribeOAuthConnected,
+  watchOAuthCompletion,
+} from "@/lib/oauthCompletion";
+import { requestConnection } from "./request";
 
 export interface OAuthAuthorization {
   provider: string;
@@ -124,3 +128,11 @@ export async function connectWithPopup(
       );
   });
 }
+
+/** Browser-session transport shared by the portal and dashboard account popups. */
+export const popupConnections = {
+  request: requestConnection,
+  connect: connectWithPopup,
+  authFlow: "popup" as const,
+  subscribeConnected: subscribeOAuthConnected,
+};

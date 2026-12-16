@@ -34,16 +34,19 @@ interface ConnectionsHost {
   connect: ConnectAccount;
   /** Only the cookie portal listens to browser popup completions. */
   subscribeConnected?: (refresh: () => void) => () => void;
-  embedded?: {
+  authFlow: "popup" | "return-code";
+  loadAvatar?: (path: string, signal: AbortSignal) => Promise<Blob | null>;
+  onExternalLink?: OpenExternalLink;
+  navigation?: {
     navigate: NavigateConnections;
-    loadAvatar: (path: string, signal: AbortSignal) => Promise<Blob | null>;
-    onExternalLink?: OpenExternalLink;
+    hrefFor?: (view: ConnectionsView, agentName?: string) => string;
     keysEnabled: boolean;
   };
 }
 
 export const ConnectionsHostContext = createContext<ConnectionsHost>({
   request: requestSameOrigin,
+  authFlow: "popup",
   connect: async () => {
     throw new Error("Sign-in is not available here.");
   },

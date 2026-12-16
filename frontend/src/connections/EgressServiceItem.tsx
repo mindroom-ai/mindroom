@@ -148,7 +148,7 @@ export function EgressServiceItem({
   const {
     request: requestConnection,
     connect: authorizeConnect,
-    embedded,
+    authFlow,
   } = useConnectionsHost();
   const pendingScope = serviceEditing.signInScope;
   const [editing, setEditing] = useState(false);
@@ -321,7 +321,7 @@ export function EgressServiceItem({
         );
       // A popup that closed after connecting is a connection, not a cancel.
       const accountConnected = () => paths.accountConnected(signal);
-      if (embedded || !allowReuse) {
+      if (authFlow === "return-code" || !allowReuse) {
         try {
           await authorizeConnect(
             provider,
@@ -623,7 +623,7 @@ export function EgressServiceItem({
               >
                 {busy === "connect" ? "Connecting…" : "Connect"}
               </Button>
-              {busy === "connect" && !embedded && (
+              {busy === "connect" && authFlow === "popup" && (
                 <Button
                   size="sm"
                   variant="ghost"

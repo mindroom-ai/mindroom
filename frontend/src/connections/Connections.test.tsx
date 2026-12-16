@@ -15,7 +15,8 @@ import {
   pressInDialog,
 } from "@/test/egressServiceTestKit";
 import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
-import { Connections } from "./Connections";
+import { StandaloneConnectionsHost } from "./StandaloneConnectionsHost";
+import { setSignedInUser } from "./request";
 import type {
   AgentConnections,
   ConnectionService,
@@ -72,7 +73,7 @@ it("falls back cleanly when an agent's Matrix picture cannot load", async () => 
     "/api/connections": async () => json(catalog([])),
     "/api/connections/mcp/selection": async () => json({ enabled: false }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   const rowButton = await screen.findByRole("button", {
     name: "Expand Personal assistant",
   });
@@ -96,18 +97,17 @@ it("shows shared connection availability without account controls for agent user
     "/api/connections/agents/personal/mail/status": async () =>
       json({ ...status, connected: true, can_connect: false }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
+  expect(await screen.findByText("Connected")).toBeVisible();
   expect(
-    await screen.findByText(
-      "Connected · shared with everyone using Personal assistant",
-    ),
-  ).toBeInTheDocument();
+    screen.getByText("Shared with everyone using Personal assistant."),
+  ).toBeVisible();
   expect(
-    screen.queryByRole("button", { name: "Disconnect for Mail" }),
+    screen.queryByRole("button", { name: /^Disconnect Mail for / }),
   ).not.toBeInTheDocument();
   expect(
-    screen.queryByRole("button", { name: "Connect Mail" }),
+    screen.queryByRole("button", { name: /^Connect Mail for / }),
   ).not.toBeInTheDocument();
   expect(
     screen.getByRole("checkbox", {
@@ -143,17 +143,21 @@ it.each([
       [`${mailPath}/status`]: async () =>
         json({ ...status, issue, issue_detail: issueDetail }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     const statusLabel = await screen.findByText(label);
-    expect(statusLabel.previousElementSibling).toHaveClass("bg-amber-600");
+    expect(statusLabel).toHaveClass("bg-amber-500/12");
     expect(screen.getByText(issueDetail)).toBeVisible();
     for (const name of [
       "Retry check",
       "Reconnect Mail",
       "Disconnect for Mail",
     ]) {
-      const button = screen.queryByRole("button", { name });
+      const button = screen.queryByRole("button", {
+        name: new RegExp(
+          `^${name.replace("Disconnect for Mail", "Disconnect Mail")} for `,
+        ),
+      });
       if (actions.includes(name)) expect(button).toBeEnabled();
       else expect(button).not.toBeInTheDocument();
     }
@@ -177,14 +181,12 @@ it("rechecks a temporary connection failure without reconnecting", async () => {
           : { ...status, connected: true },
       ),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
-  fireEvent.click(await screen.findByRole("button", { name: "Retry check" }));
-  await waitFor(() =>
-    expect(
-      screen.getByText("Connected", { selector: "td span span" }),
-    ).toBeVisible(),
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Retry check for / }),
   );
+  await waitFor(() => expect(screen.getByText("Connected")).toBeVisible());
   expect(screen.queryByText(issueDetail)).not.toBeInTheDocument();
   expect(requests(`${mailPath}/status`)).toBe(2);
   expect(requests(`${mailPath}/connect`)).toBe(0);
@@ -197,10 +199,10 @@ it.each(["destination_mismatch", "reauth_required"])(
       [`${mailPath}/status`]: async () =>
         json({ ...status, issue, has_saved_grant: true }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     expect(requests(`${mailPath}/disconnect`)).toBe(0);
     await pressInDialog("Disconnect");
@@ -234,10 +236,12 @@ it.each(["unscoped", "user"] as const)(
       location: { href: "about:blank" },
       document: document.implementation.createHTMLDocument(),
     } as unknown as Window);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Reset connection for Mail" }),
+      await screen.findByRole("button", {
+        name: /^Reset connection Mail for /,
+      }),
     );
     const audience =
       scope === "user"
@@ -249,7 +253,7 @@ it.each(["unscoped", "user"] as const)(
     );
     await pressInDialog("Reset connection");
     fireEvent.click(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     );
     const review = screen.getByRole("dialog");
     expect(review).toHaveTextContent(audience);
@@ -300,10 +304,10 @@ it("requires the shared-account confirmation before reconnecting", async () => {
         completion_origin: window.location.origin,
       }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
   fireEvent.click(
-    await screen.findByRole("button", { name: "Reconnect Mail" }),
+    await screen.findByRole("button", { name: /^Reconnect Mail for / }),
   );
   expect(
     screen.getByRole("dialog", { name: "Connect a shared account?" }),
@@ -343,10 +347,10 @@ it("waits for a reconnect popup to answer even if the saved grant recovers on fo
         flow_id: "mail-reconnect",
       }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
   const reconnect = await screen.findByRole("button", {
-    name: "Reconnect Mail",
+    name: /^Reconnect Mail for /,
   });
   fireEvent.click(reconnect);
   await waitFor(() =>
@@ -361,9 +365,7 @@ it("waits for a reconnect popup to answer even if the saved grant recovers on fo
   expect(reconnect).toBeDisabled();
 
   act(() => broadcast.send("mail", "connected", "mail-reconnect"));
-  expect(
-    await screen.findByText("Connected", { selector: "td span span" }),
-  ).toBeVisible();
+  expect(await screen.findByText("Connected")).toBeVisible();
   expect(requests(`${mailPath}/status`)).toBe(statusReads + 1);
 });
 
@@ -380,7 +382,7 @@ it("does not show a shared connection's issue or disconnected account to a viewe
         account_label: "account@example.com",
       }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
   expect(
     await screen.findByText("Shared connection unavailable"),
@@ -405,10 +407,10 @@ it("keeps account management available without offering MCP access to management
     "/api/connections/mcp/selection": async () =>
       json({ enabled: true, agents: {} }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
   expect(
-    await screen.findByRole("button", { name: "Connect Mail" }),
+    await screen.findByRole("button", { name: /^Connect Mail for / }),
   ).toBeEnabled();
   expect(
     screen.queryAllByRole("checkbox", { name: /Expose .* through MCP/ }),
@@ -426,7 +428,7 @@ describe("brokered API keys on agent cards", () => {
       // A limit is neither a key nor an account.
       { ...egressService, name: "github-limited", restrict_only: true },
     ]);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
 
     expect(
@@ -445,9 +447,9 @@ describe("brokered API keys on agent cards", () => {
   });
 
   it("shows no API key section for agents without egress services", async () => {
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    await screen.findByRole("button", { name: "Connect Mail" });
+    await screen.findByRole("button", { name: /^Connect Mail for / });
     expect(
       screen.queryByRole("heading", { name: "API keys and accounts" }),
     ).toBeNull();
@@ -456,9 +458,9 @@ describe("brokered API keys on agent cards", () => {
 
   it("shows no API key section when the agent's state sends null", async () => {
     installEgress(null);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    await screen.findByRole("button", { name: "Connect Mail" });
+    await screen.findByRole("button", { name: /^Connect Mail for / });
     expect(
       screen.queryByRole("heading", { name: "API keys and accounts" }),
     ).toBeNull();
@@ -467,7 +469,7 @@ describe("brokered API keys on agent cards", () => {
 
   it("links an eligible agent without services to the page where one can be added", async () => {
     installEgress([]);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
 
     expect(
@@ -484,7 +486,7 @@ describe("brokered API keys on agent cards", () => {
 
   it("says View services instead of Manage services to someone who can change none of them", async () => {
     installEgress([{ ...egressService, is_shared: true, can_manage: false }]);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
 
     const link = await screen.findByRole("link", { name: "View services" });
@@ -500,7 +502,7 @@ describe("brokered API keys on agent cards", () => {
       { ...egressService, can_manage: false },
       { ...egressService, name: "openai", display_name: "OpenAI" },
     ]);
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
       await screen.findByRole("link", { name: "Manage services" }),
@@ -547,11 +549,11 @@ describe("brokered API keys on agent cards", () => {
     });
 
     it("updates the API key count after a disconnect in the tool section", async () => {
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent();
       expect(await screen.findByText("1 of 1 set")).toBeInTheDocument();
       fireEvent.click(
-        await screen.findByRole("button", { name: "Disconnect for Mail" }),
+        await screen.findByRole("button", { name: /^Disconnect Mail for / }),
       );
       await pressInDialog("Disconnect");
 
@@ -573,15 +575,25 @@ it("keeps agents that are not available through MCP out of the MCP selection", a
     "/api/connections/agents/personal/mail/status": async () =>
       json({ ...status, connected: true, can_connect: false }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent();
   expect(
-    await screen.findByText(/shared with everyone using Personal assistant/),
+    await screen.findByText(/shared with everyone using Personal assistant/i),
   ).toBeInTheDocument();
   expect(
     screen.queryAllByRole("checkbox", { name: /Expose .* through MCP/ }),
   ).toHaveLength(0);
-  expect(screen.getAllByText("MindRoom only")).toHaveLength(2);
+  expect(
+    within(
+      screen.getByRole("button", { name: "Collapse Personal assistant" }),
+    ).getByText("MindRoom only"),
+  ).toBeVisible();
+  fireEvent.click(screen.getByText("MCP tool access"));
+  expect(
+    within(
+      screen.getByRole("region", { name: "Personal assistant" }),
+    ).getByText("MindRoom only"),
+  ).toBeVisible();
 });
 
 it("does not explain MCP availability while the gateway is disabled", async () => {
@@ -591,7 +603,7 @@ it("does not explain MCP availability while the gateway is disabled", async () =
     "/api/connections": async () => json(data),
     "/api/connections/mcp/selection": async () => json({ enabled: false }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await screen.findByRole("button", { name: "Expand Personal assistant" });
   expect(
     screen.queryByTitle(
@@ -688,9 +700,14 @@ async function expandAgent(name = "Personal assistant") {
   );
 }
 
-beforeEach(() => installApi());
+beforeEach(() => {
+  window.history.replaceState({}, "", "/connections");
+  setSignedInUser("@bob:example.org");
+  installApi();
+});
 afterEach(() => {
   cleanup();
+  setSignedInUser(null);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -705,16 +722,18 @@ describe("connections", () => {
           unavailable_reason: "account_required",
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
+    fireEvent.click(await screen.findByRole("link", { name: "External apps" }));
     expect(
       await screen.findByText(/MCP access isn't enabled for your account/),
-    ).toBeInTheDocument();
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Agents & tools" }));
     await expandAgent();
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(
-      screen.getByRole("table", { name: "Personal assistant tools" }),
+      screen.getByRole("region", { name: "Personal assistant" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Reload selection" }),
@@ -732,13 +751,13 @@ describe("connections", () => {
       "/api/connections/mcp/selection": async () =>
         json({ detail: "Request timed out" }, 408),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     expect(
       await screen.findByText(/Could not load MCP selection/),
     ).toBeInTheDocument();
     await expandAgent();
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(
       screen.getByRole("button", { name: "Reload selection" }),
@@ -749,9 +768,9 @@ describe("connections", () => {
   });
 
   it("keeps agents collapsed and loads connections only after expansion", async () => {
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     expect(
-      await screen.findByRole("table", { name: "Agents" }),
+      await screen.findByRole("region", { name: "Agent connections" }),
     ).toBeInTheDocument();
     const expand = screen.getByRole("button", {
       name: "Expand Personal assistant",
@@ -763,23 +782,23 @@ describe("connections", () => {
     );
     fireEvent.click(expand);
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(
-      screen.getByRole("table", { name: "Personal assistant tools" }),
+      screen.getByRole("region", { name: "Personal assistant" }),
     ).toBeInTheDocument();
   });
 
   it("shows only the server's services without loading dashboard configuration", async () => {
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(await screen.findByText("Mail")).toBeInTheDocument();
     expect(screen.getByText("Personal assistant")).toBeInTheDocument();
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(
-      screen.getByRole("combobox", { name: "Filter agents" }),
+      screen.getByRole("radiogroup", { name: "Filter agents" }),
     ).toBeInTheDocument();
     expect(
       vi
@@ -791,7 +810,6 @@ describe("connections", () => {
         "/api/connections",
         "/api/connections/agents/personal/state",
         "/api/connections/agents/personal/mail/status",
-        "/api/connections/mcp/clients",
         "/api/connections/mcp/selection",
         "/api/connections/me",
         "/api/connections/model-accounts",
@@ -826,10 +844,10 @@ describe("connections", () => {
           account_label: "user@example.com",
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
-      await screen.findByRole("button", { name: "Disconnect for Calendar" }),
+      await screen.findByRole("button", { name: /^Disconnect Calendar for / }),
     ).toBeEnabled();
     await act(async () =>
       finishMail(json({ detail: "Internal configuration details" }, 500)),
@@ -841,22 +859,25 @@ describe("connections", () => {
       screen.queryByText("Internal configuration details"),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Disconnect for Calendar" }),
+      screen.getByRole("button", { name: /^Disconnect Calendar for / }),
     ).toBeEnabled();
   });
 
   it("keeps connection rows usable while the client list fails", async () => {
     installApi({
+      "/api/connections/mcp/selection": async () =>
+        json({ enabled: true, agents: {} }),
       "/api/connections/mcp/clients": async () =>
         json({ detail: "Sensitive server detail" }, 500),
     });
 
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
 
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
+    fireEvent.click(screen.getByRole("link", { name: "External apps" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not load connected clients",
     );
@@ -879,16 +900,16 @@ describe("connections", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     expect(connected).toBe(true);
     const dialog = screen.getByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Disconnect" }));
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(connected).toBe(false);
   });
@@ -903,10 +924,12 @@ describe("connections", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Reset connection for Mail" }),
+      await screen.findByRole("button", {
+        name: /^Reset connection Mail for /,
+      }),
     );
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", {
@@ -914,7 +937,7 @@ describe("connections", () => {
       }),
     );
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
   });
 
@@ -951,10 +974,10 @@ describe("connections", () => {
           });
         },
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent();
       fireEvent.click(
-        await screen.findByRole("button", { name: "Connect Mail" }),
+        await screen.findByRole("button", { name: /^Connect Mail for / }),
       );
       expect(open).toHaveBeenCalledOnce();
       await waitFor(() =>
@@ -965,15 +988,15 @@ describe("connections", () => {
       const stateReads = requests(statePath);
       act(() => broadcast.send("mail", "connected", "mail-flow"));
       expect(
-        await screen.findByRole("button", { name: "Disconnect for Mail" }),
+        await screen.findByRole("button", { name: /^Disconnect Mail for / }),
       ).toBeEnabled();
       expect(requests(statePath)).toBe(stateReads + 1);
     },
   );
 
   it.each([
-    [true, "Disconnect for Mail"],
-    [false, "Connect Mail"],
+    [true, /^Disconnect Mail for /],
+    [false, /^Connect Mail for /],
   ])(
     "reads the status once when the popup closes without answering, and treats connected=%s as the answer",
     async (connectedAfter, expectedButton) => {
@@ -1001,10 +1024,10 @@ describe("connections", () => {
             flow_id: "mail-flow",
           }),
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent();
       fireEvent.click(
-        await screen.findByRole("button", { name: "Connect Mail" }),
+        await screen.findByRole("button", { name: /^Connect Mail for / }),
       );
       await waitFor(() =>
         expect(popup.location.href).toBe("https://auth.example.com/start"),
@@ -1028,7 +1051,7 @@ describe("connections", () => {
         connected = true;
         act(() => broadcast.send("mail", "connected", "mail-flow"));
         expect(
-          await screen.findByRole("button", { name: "Disconnect for Mail" }),
+          await screen.findByRole("button", { name: /^Disconnect Mail for / }),
         ).toBeEnabled();
       }
     },
@@ -1036,7 +1059,7 @@ describe("connections", () => {
 
   it("points an agent's toggle at its details only while they are shown", async () => {
     installApi();
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     const toggle = await screen.findByRole("button", {
       name: "Expand Personal assistant",
     });
@@ -1058,7 +1081,7 @@ describe("connections", () => {
     installApi({
       "/api/connections": async () => json(catalog([])),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(await screen.findByText(/no tools.*available/i)).toBeInTheDocument();
   });
@@ -1068,7 +1091,7 @@ describe("connections", () => {
       "/api/connections": async () =>
         json({ detail: "Private internal details" }, 403),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /not available.*account/i,
     );
@@ -1082,7 +1105,7 @@ describe("connections", () => {
       "/api/connections": async () =>
         new Response("<html>Login required</html>"),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /could not read.*response/i,
     );
@@ -1094,10 +1117,10 @@ describe("connections", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, can_connect: false }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeDisabled();
     expect(screen.getByText(clientSetupGuidance)).toBeInTheDocument();
     cleanup();
@@ -1106,7 +1129,7 @@ describe("connections", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, can_connect: false, service_account: true }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
       await screen.findByText(
@@ -1142,10 +1165,10 @@ describe("connections", () => {
         [`${mailPath}/connect`]: async () => json({ detail }, 503),
       });
 
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent();
       fireEvent.click(
-        await screen.findByRole("button", { name: "Connect Mail" }),
+        await screen.findByRole("button", { name: /^Connect Mail for / }),
       );
 
       expect(await screen.findByRole("alert")).toHaveTextContent(expected);
@@ -1165,10 +1188,10 @@ describe("connections", () => {
       "/api/connections/agents/personal/mail/connect": () =>
         new Promise(() => {}),
     });
-    const { unmount } = render(<Connections />);
+    const { unmount } = render(<StandaloneConnectionsHost />);
     await expandAgent();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     );
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
     unmount();
@@ -1213,13 +1236,13 @@ describe("connections", () => {
             completion_origin: window.location.origin,
           }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
-      await screen.findByText("2 Google services are not connected."),
+      await screen.findByText("Google Drive and Google Sheets"),
     ).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: "Connect all Google services" }),
+      screen.getByRole("button", { name: /^Connect all Google services for / }),
     );
     await waitFor(() =>
       expect(popup.location.href).toBe("https://auth.example.com/start"),
@@ -1240,7 +1263,7 @@ describe("connections", () => {
     );
     expect(
       await screen.findByRole("button", {
-        name: "Disconnect for Google Sheets",
+        name: /^Disconnect Google Sheets for /,
       }),
     ).toBeEnabled();
     expect(
@@ -1275,7 +1298,7 @@ describe("shared agent connections", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     await expandAgent("Research Team");
     const personal = await screen.findByRole("region", {
@@ -1284,12 +1307,12 @@ describe("shared agent connections", () => {
     const shared = await screen.findByRole("region", { name: "Research Team" });
     expect(
       await within(personal).findByRole("button", {
-        name: "Disconnect for Mail",
+        name: /^Disconnect Mail for /,
       }),
     ).toBeEnabled();
     fireEvent.click(
       await within(shared).findByRole("button", {
-        name: "Disconnect for Mail",
+        name: /^Disconnect Mail for /,
       }),
     );
     fireEvent.click(
@@ -1298,15 +1321,21 @@ describe("shared agent connections", () => {
       }),
     );
     expect(
-      await within(shared).findByRole("button", { name: "Connect Mail" }),
+      await within(shared).findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(
-      await within(personal).findByRole("button", { name: "Connect Mail" }),
+      await within(personal).findByRole("button", {
+        name: /^Connect Mail for /,
+      }),
     ).toBeEnabled();
   });
 
   it("loads MCP client controls for a shared-only manager", async () => {
     installApi({
+      "/api/connections/mcp/selection": async () =>
+        json({ enabled: true, agents: {} }),
+      "/api/connections/mcp/clients": async () =>
+        json({ enabled: true, clients: [] }),
       "/api/connections": async () =>
         json({
           agents: [
@@ -1322,14 +1351,15 @@ describe("shared agent connections", () => {
         }),
       "/api/connections/agents/research/mail/status": async () => json(status),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent("Research Team");
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
-    expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toContain(
-      "/api/connections/mcp/clients",
-    );
+    fireEvent.click(screen.getByRole("link", { name: "External apps" }));
+    expect(
+      await screen.findByRole("heading", { name: "Connected MCP clients" }),
+    ).toBeVisible();
   });
 
   it("keeps the same provider separate per agent and identifies shared disconnects", async () => {
@@ -1360,7 +1390,7 @@ describe("shared agent connections", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     await expandAgent("Research Team");
     const personal = await screen.findByRole("region", {
@@ -1368,16 +1398,18 @@ describe("shared agent connections", () => {
     });
     const shared = await screen.findByRole("region", { name: "Research Team" });
     expect(
-      await within(personal).findByRole("button", { name: "Connect Mail" }),
+      await within(personal).findByRole("button", {
+        name: /^Connect Mail for /,
+      }),
     ).toBeEnabled();
     expect(
       screen
         .getByRole("button", { name: "Collapse Research Team" })
-        .closest("tr"),
+        .closest("article"),
     ).toHaveTextContent("Shared");
     fireEvent.click(
       await within(shared).findByRole("button", {
-        name: "Disconnect for Mail",
+        name: /^Disconnect Mail for /,
       }),
     );
     const dialog = screen.getByRole("dialog");
@@ -1386,11 +1418,11 @@ describe("shared agent connections", () => {
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Disconnect" }));
     expect(
-      await within(shared).findByRole("button", { name: "Connect Mail" }),
+      await within(shared).findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
     expect(sharedConnected).toBe(false);
     expect(
-      within(personal).getByRole("button", { name: "Connect Mail" }),
+      within(personal).getByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
   });
 });
@@ -1413,10 +1445,10 @@ it("does not call a requester-only connection on a shared agent shared", async (
     "/api/connections/agents/research/mail/status": async () =>
       json({ ...status, connected: true }),
   });
-  render(<Connections />);
+  render(<StandaloneConnectionsHost />);
   await expandAgent("Research Team");
   fireEvent.click(
-    await screen.findByRole("button", { name: "Disconnect for Mail" }),
+    await screen.findByRole("button", { name: /^Disconnect Mail for / }),
   );
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent(
@@ -1475,7 +1507,7 @@ describe("MCP agent selection", () => {
 
   it("lists tools without authentication and marks room-dependent tools", async () => {
     installApi({ "/api/connections": async () => json(withTools()) });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(screen.queryByText("Calculator")).not.toBeInTheDocument();
     const other = screen.getByRole("button", {
@@ -1506,7 +1538,7 @@ describe("MCP agent selection", () => {
         selected = JSON.parse(String(options.body)).agents;
       return json({ enabled: true, agents: selected });
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     await expandAgent("Research Team");
     for (const name of ["Personal assistant", "Research Team"]) {
@@ -1553,19 +1585,21 @@ describe("MCP agent selection", () => {
       [selectionPath]: async () =>
         json({ enabled: true, agents: { personal: null } }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await screen.findByRole("button", { name: "Expand Research Team" });
     const search = screen.getByRole("searchbox", {
       name: "Search agents, tools, or services",
     });
-    const filter = screen.getByRole("combobox", { name: "Filter agents" });
+    const filter = within(
+      screen.getByRole("radiogroup", { name: "Filter agents" }),
+    );
     // Each agent's type is read with its button.
     expect(
       screen.getByRole("button", { name: "Expand Research Team" }),
-    ).toHaveAccessibleDescription("Shared");
+    ).toHaveAccessibleDescription(/^Shared/);
     expect(
       screen.getByRole("button", { name: "Expand Personal assistant" }),
-    ).toHaveAccessibleDescription("Personal");
+    ).toHaveAccessibleDescription(/^Personal/);
     // The count shows only while the search or filter leaves agents out.
     expect(screen.queryByText(/^Showing /)).toBeNull();
     fireEvent.change(search, { target: { value: "WEB SEARCH" } });
@@ -1578,15 +1612,15 @@ describe("MCP agent selection", () => {
     expect(screen.getByText("Showing 1 of 2 agents")).toBeInTheDocument();
     fireEvent.change(search, { target: { value: "" } });
     expect(screen.queryByText(/^Showing /)).toBeNull();
-    fireEvent.change(filter, { target: { value: "personal" } });
+    fireEvent.click(filter.getByRole("radio", { name: "Personal" }));
     expect(
       screen.queryByRole("button", { name: "Expand Research Team" }),
     ).not.toBeInTheDocument();
-    fireEvent.change(filter, { target: { value: "shared" } });
+    fireEvent.click(filter.getByRole("radio", { name: "Shared" }));
     expect(
       screen.queryByRole("button", { name: "Expand Personal assistant" }),
     ).not.toBeInTheDocument();
-    fireEvent.change(filter, { target: { value: "exposed" } });
+    fireEvent.click(filter.getByRole("radio", { name: "On MCP gateway" }));
     expect(
       screen.getByRole("button", { name: "Expand Personal assistant" }),
     ).toBeInTheDocument();
@@ -1618,12 +1652,13 @@ describe("MCP agent selection", () => {
         }
         return fallback(input, options);
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       expect(
         await screen.findByRole("button", {
           name: "Expand Personal assistant",
         }),
       ).toHaveAttribute("aria-expanded", "false");
+      await expandAgent();
       const checkbox = screen.getByRole("checkbox", {
         name: "Expose Personal assistant through MCP",
       });
@@ -1637,19 +1672,18 @@ describe("MCP agent selection", () => {
     const data = catalog([{ ...service, tools: ["mail", "contacts"] }]);
     data.agents[0].tools[1].display_name = "Contacts";
     installApi({ "/api/connections": async () => json(data) });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     expect(
-      await screen.findByRole("button", { name: "Connect Mail" }),
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
     ).toBeEnabled();
-    const rows = within(
-      screen.getByRole("table", { name: "Personal assistant tools" }),
-    ).getAllByRole("row");
-    expect(rows).toHaveLength(3);
-    expect(rows[1]).toHaveTextContent("Mail");
-    expect(rows[2]).toHaveTextContent("Contacts");
+    const grants = within(
+      screen.getByRole("region", { name: "Personal assistant" }),
+    );
+    expect(grants.getByText("Mail")).toBeVisible();
+    expect(grants.getByText("Contacts")).toBeVisible();
     expect(
-      screen.getAllByRole("button", { name: "Connect Mail" }),
+      screen.getAllByRole("button", { name: /^Connect Mail for / }),
     ).toHaveLength(1);
     expect(
       vi
@@ -1668,8 +1702,14 @@ describe("MCP agent selection", () => {
         selected = JSON.parse(String(options.body)).agents;
       return json({ enabled: true, agents: selected });
     });
-    render(<Connections />);
-    await expandAgent();
+    render(<StandaloneConnectionsHost />);
+    fireEvent.click(await screen.findByRole("link", { name: "External apps" }));
+    fireEvent.click(
+      await screen.findByText("Personal assistant", { selector: "summary" }),
+    );
+    fireEvent.click(
+      await screen.findByText("Research Team", { selector: "summary" }),
+    );
     const personal = await screen.findByRole("checkbox", {
       name: "Expose Personal assistant through MCP",
     });
@@ -1687,7 +1727,11 @@ describe("MCP agent selection", () => {
     fireEvent.click(shared);
     await waitFor(() => expect(shared).not.toBeChecked());
     expect(selected).toEqual({});
-    expect(screen.getByRole("button", { name: "Connect Mail" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("link", { name: "Agents & tools" }));
+    await expandAgent();
+    expect(
+      await screen.findByRole("button", { name: /^Connect Mail for / }),
+    ).toBeEnabled();
   });
 
   it("serializes saves and retains saved state on failure", async () => {
@@ -1702,8 +1746,14 @@ describe("MCP agent selection", () => {
         });
       return json({ enabled: true, agents: { personal: null } });
     });
-    render(<Connections />);
-    await expandAgent();
+    render(<StandaloneConnectionsHost />);
+    fireEvent.click(await screen.findByRole("link", { name: "External apps" }));
+    fireEvent.click(
+      await screen.findByText("Personal assistant", { selector: "summary" }),
+    );
+    fireEvent.click(
+      await screen.findByText("Research Team", { selector: "summary" }),
+    );
     const personal = await screen.findByRole("checkbox", {
       name: "Expose Personal assistant through MCP",
     });
@@ -1719,7 +1769,6 @@ describe("MCP agent selection", () => {
     );
     expect(personal).toBeChecked();
     expect(shared).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "Connect Mail" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Reload selection" }));
     await waitFor(() => expect(personal).toBeEnabled());
   });
@@ -1764,13 +1813,12 @@ describe("shared accounts on agent cards", () => {
             account_label: "team@example.org",
           }),
       });
-      const { unmount } = render(<Connections />);
+      const { unmount } = render(<StandaloneConnectionsHost />);
       await expandAgent("Research Team");
+      expect(await screen.findByText("team@example.org")).toBeVisible();
       expect(
-        await screen.findByText(
-          "Connected as team@example.org · shared with everyone using Research Team",
-        ),
-      ).toBeInTheDocument();
+        screen.getByText("Shared with everyone using Research Team."),
+      ).toBeVisible();
       unmount();
     }
   });
@@ -1795,10 +1843,10 @@ describe("shared accounts on agent cards", () => {
           return new Promise(() => {});
         },
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent("Research Team");
       fireEvent.click(
-        await screen.findByRole("button", { name: "Connect Mail" }),
+        await screen.findByRole("button", { name: /^Connect Mail for / }),
       );
       return screen.findByRole("dialog", { name: "Connect a shared account?" });
     };
@@ -1834,10 +1882,10 @@ describe("shared accounts on agent cards", () => {
           return new Promise(() => {});
         },
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent();
       fireEvent.click(
-        await screen.findByRole("button", { name: "Connect Mail" }),
+        await screen.findByRole("button", { name: /^Connect Mail for / }),
       );
       await waitFor(() => expect(connectCalls).toEqual(["connect"]));
       expect(screen.queryByRole("dialog")).toBeNull();
@@ -1872,11 +1920,11 @@ describe("shared accounts on agent cards", () => {
         "/api/connections": async () => json(data),
         [statusPath]: async () => json({ ...status, can_connect: false }),
       });
-      render(<Connections />);
+      render(<StandaloneConnectionsHost />);
       await expandAgent("Research Team");
     };
 
-    it("tells a non-manager beside the account which managers can change the keys", async () => {
+    it("tells a non-manager beside the account which managers can change it", async () => {
       await open(
         catalogWith(
           { managers: ["@alice:example.org", "@mallory:example.org"] },
@@ -1884,7 +1932,7 @@ describe("shared accounts on agent cards", () => {
         ),
       );
       const note =
-        "Only @alice:example.org and @mallory:example.org can change keys for this shared agent.";
+        "Only @alice:example.org and @mallory:example.org can change this shared account.";
       expect(await screen.findByText(note)).toBeVisible();
     });
 
@@ -1892,43 +1940,7 @@ describe("shared accounts on agent cards", () => {
       await open(catalogWith({ managers: [] }, { can_manage: false }));
       expect(
         await screen.findByText(
-          "Only administrators can change keys for this shared agent.",
-        ),
-      ).toBeVisible();
-    });
-
-    it("does not mention keys beside the account while the agent shows no keys", async () => {
-      await open({
-        agents: [
-          {
-            ...catalogWith(
-              { managers: ["@alice:example.org", "@mallory:example.org"] },
-              { can_manage: false },
-            ).agents[0],
-            egress_services: null,
-          },
-        ],
-      });
-      expect(
-        await screen.findByText(
-          "Only @alice:example.org and @mallory:example.org can change this shared agent's accounts.",
-        ),
-      ).toBeVisible();
-      expect(screen.queryByText(/keys/)).toBeNull();
-    });
-
-    it("says administrators can change the accounts when no manager is named and the agent shows no keys", async () => {
-      await open({
-        agents: [
-          {
-            ...catalogWith({ managers: [] }, { can_manage: false }).agents[0],
-            egress_services: null,
-          },
-        ],
-      });
-      expect(
-        await screen.findByText(
-          "Only administrators can change this shared agent's accounts.",
+          "Only administrators can change this shared account.",
         ),
       ).toBeVisible();
     });
@@ -1956,13 +1968,15 @@ describe("shared accounts on agent cards", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, connected: true }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    const tools = await screen.findByRole("table", {
-      name: "Personal assistant tools",
+    const tools = await screen.findByRole("region", {
+      name: "Personal assistant",
     });
     fireEvent.click(
-      await within(tools).findByRole("button", { name: "Disconnect for Mail" }),
+      await within(tools).findByRole("button", {
+        name: /^Disconnect Mail for /,
+      }),
     );
     expect(
       within(
@@ -1987,9 +2001,9 @@ describe("agent table summary, search, and order", () => {
     ...extra,
   });
   const agentRow = (name: string) =>
-    screen
-      .getByRole("button", { name: new RegExp(`^(Expand|Collapse) ${name}$`) })
-      .closest("tr")!;
+    screen.getByRole("button", {
+      name: new RegExp(`^(Expand|Collapse) ${name}$`),
+    });
   const statesLoaded = () =>
     waitFor(() => expect(screen.queryByText(/Checking accounts/)).toBeNull());
   const withCalculator = () => {
@@ -2032,17 +2046,17 @@ describe("agent table summary, search, and order", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, connected: true }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     // Mail's account and GitHub's key, before any status is read.
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 2 of 3 accounts and keys set",
+        "2 of 3 accounts and keys set",
       ),
     );
     await expandAgent();
-    await screen.findByRole("button", { name: "Disconnect for Mail" });
+    await screen.findByRole("button", { name: /^Disconnect Mail for / });
     expect(agentRow("Personal assistant")).toHaveTextContent(
-      "2 tools / 2 of 3 accounts and keys set",
+      "2 of 3 accounts and keys set",
     );
   });
 
@@ -2059,10 +2073,10 @@ describe("agent table summary, search, and order", () => {
           ],
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 1 of 1 account set",
+        "1 of 1 account set",
       ),
     );
     expect(agentRow("Personal assistant")).not.toHaveTextContent(/keys/);
@@ -2084,12 +2098,13 @@ describe("agent table summary, search, and order", () => {
           ],
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await screen.findByRole("button", { name: "Expand Personal assistant" });
     await statesLoaded();
     for (const name of ["Personal assistant", "Research Team"]) {
       expect(within(agentRow(name)).getByText("1 tool")).toBeInTheDocument();
-      expect(agentRow(name)).not.toHaveTextContent(/accounts?|keys?|set/);
+      expect(within(agentRow(name)).getByText("No setup needed")).toBeVisible();
+      expect(agentRow(name)).not.toHaveTextContent(/ of \d/);
     }
   });
 
@@ -2116,10 +2131,10 @@ describe("agent table summary, search, and order", () => {
           ],
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 1 of 1 account or key set",
+        "1 of 1 account or key set",
       ),
     );
   });
@@ -2136,15 +2151,15 @@ describe("agent table summary, search, and order", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 1 of 1 account or key set",
+        "1 of 1 account or key set",
       ),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", {
@@ -2153,7 +2168,7 @@ describe("agent table summary, search, and order", () => {
     );
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 0 of 1 account or key set",
+        "0 of 1 account or key set",
       ),
     );
   });
@@ -2171,16 +2186,16 @@ describe("agent table summary, search, and order", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, connected: false }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 1 of 1 account or key set",
+        "1 of 1 account or key set",
       ),
     );
     await expandAgent();
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "2 tools / 0 of 1 account or key set",
+        "0 of 1 account or key set",
       ),
     );
   });
@@ -2210,15 +2225,15 @@ describe("agent table summary, search, and order", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    await screen.findByRole("button", { name: "Disconnect for Mail" });
+    await screen.findByRole("button", { name: /^Disconnect Mail for / });
     fireEvent.click(
       screen.getByRole("button", { name: "Collapse Personal assistant" }),
     );
     await expandAgent("Research Team");
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", {
@@ -2227,13 +2242,13 @@ describe("agent table summary, search, and order", () => {
     );
     await waitFor(() =>
       expect(agentRow("Research Team")).toHaveTextContent(
-        "1 tool / 0 of 1 account or key set",
+        "0 of 1 account or key set",
       ),
     );
     // The closed agent cannot load its status again, so its refreshed state decides.
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "1 tool / 0 of 1 account or key set",
+        "0 of 1 account or key set",
       ),
     );
   });
@@ -2248,12 +2263,12 @@ describe("agent table summary, search, and order", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, connected: true }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    await screen.findByRole("button", { name: "Disconnect for Mail" });
+    await screen.findByRole("button", { name: /^Disconnect Mail for / });
     const row = agentRow("Personal assistant");
     // Nothing says an account or key is missing before the state says so.
-    expect(row).toHaveTextContent("1 tool / Checking accounts…");
+    expect(row).toHaveTextContent("Checking accounts…");
     expect(row).not.toHaveTextContent(/ of \d/);
     expect(
       screen.queryByRole("heading", { name: "API keys and accounts" }),
@@ -2273,7 +2288,7 @@ describe("agent table summary, search, and order", () => {
     );
 
     await waitFor(() =>
-      expect(row).toHaveTextContent("1 tool / 2 of 2 accounts and keys set"),
+      expect(row).toHaveTextContent("2 of 2 accounts and keys set"),
     );
     expect(
       screen.getByRole("heading", { name: "API keys and accounts" }),
@@ -2294,10 +2309,10 @@ describe("agent table summary, search, and order", () => {
       "/api/connections/agents/personal/state": async () =>
         json({ detail: "unavailable" }, 500),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "1 tool / Could not check accounts",
+        "Could not check accounts",
       ),
     );
     expect(agentRow("Personal assistant")).not.toHaveTextContent(/ of \d/);
@@ -2320,21 +2335,21 @@ describe("agent table summary, search, and order", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     const row = agentRow("Personal assistant");
     await waitFor(() =>
-      expect(row).toHaveTextContent("1 tool / 2 of 2 accounts and keys set"),
+      expect(row).toHaveTextContent("2 of 2 accounts and keys set"),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     await pressInDialog("Disconnect");
 
     await waitFor(() => expect(stateRequests).toBe(2));
     // The card's own status says Mail is gone; the key still comes from the last state.
     await waitFor(() =>
-      expect(row).toHaveTextContent("1 tool / 1 of 2 accounts and keys set"),
+      expect(row).toHaveTextContent("1 of 2 accounts and keys set"),
     );
     expect(
       screen.getByRole("heading", { name: "API keys and accounts" }),
@@ -2352,15 +2367,15 @@ describe("agent table summary, search, and order", () => {
       "/api/connections/agents/personal/mail/status": async () =>
         json({ ...status, connected: false }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
-    await screen.findByRole("button", { name: "Connect Mail" });
+    await screen.findByRole("button", { name: /^Connect Mail for / });
 
     answer(json({ connected: { mail: true }, egress_services: keyed() }));
 
     await waitFor(() =>
       expect(agentRow("Personal assistant")).toHaveTextContent(
-        "1 tool / 1 of 2 accounts and keys set",
+        "1 of 2 accounts and keys set",
       ),
     );
   });
@@ -2387,24 +2402,24 @@ describe("agent table summary, search, and order", () => {
         return json({ status: "disconnected", provider: "mail" });
       },
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await expandAgent();
     const row = agentRow("Personal assistant");
     await waitFor(() =>
-      expect(row).toHaveTextContent("1 tool / 1 of 1 account or key set"),
+      expect(row).toHaveTextContent("1 of 1 account or key set"),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Disconnect for Mail" }),
+      await screen.findByRole("button", { name: /^Disconnect Mail for / }),
     );
     await pressInDialog("Disconnect");
-    await screen.findByRole("button", { name: "Connect Mail" });
+    await screen.findByRole("button", { name: /^Connect Mail for / });
     await waitFor(() => expect(stateRequests).toBe(2));
 
     // The reloaded state was read before the card's status and still says Mail is connected.
     answerReload(json({ connected: { mail: true }, egress_services: keyed() }));
 
     await waitFor(() =>
-      expect(row).toHaveTextContent("1 tool / 1 of 2 accounts and keys set"),
+      expect(row).toHaveTextContent("1 of 2 accounts and keys set"),
     );
   });
 
@@ -2436,7 +2451,7 @@ describe("agent table summary, search, and order", () => {
         ]),
       ),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await waitFor(() => expect(requested).toHaveLength(6));
     for (const _name of names) {
       await waitFor(() => expect(answers.length).toBeGreaterThan(0));
@@ -2447,7 +2462,7 @@ describe("agent table summary, search, and order", () => {
     expect(most).toBe(6);
     for (const name of names)
       await waitFor(() =>
-        expect(agentRow(name)).toHaveTextContent("1 tool / 1 of 1 account set"),
+        expect(agentRow(name)).toHaveTextContent("1 of 1 account set"),
       );
   });
 
@@ -2490,7 +2505,7 @@ describe("agent table summary, search, and order", () => {
     ["an account's display name", "Mail"],
   ])("search finds an agent by %s", async (_what, text) => {
     installApi({ "/api/connections": async () => json(twoAgents()) });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await screen.findByRole("button", { name: "Expand Research Team" });
     await statesLoaded();
     expect(shown()).toEqual(["Expand Research Team", "Expand Writer"]);
@@ -2518,7 +2533,7 @@ describe("agent table summary, search, and order", () => {
           ),
         }),
     });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     await screen.findByRole("button", { name: "Expand ZETA" });
     expect(shown()).toEqual(["Expand ZETA", "Expand ALPHA", "Expand MID"]);
     fireEvent.click(screen.getByRole("button", { name: "Expand MID" }));
@@ -2531,7 +2546,7 @@ describe("agent table summary, search, and order", () => {
       .mockImplementation(() => {});
     const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
     installApi({ "/api/connections": async () => json(twoAgents()) });
-    render(<Connections />);
+    render(<StandaloneConnectionsHost />);
     const button = await screen.findByRole("button", {
       name: "Expand Research Team",
     });
@@ -2541,44 +2556,5 @@ describe("agent table summary, search, and order", () => {
     expect(button.querySelector("svg.lucide-user-round")).not.toBeNull();
     expect(consoleError).not.toHaveBeenCalled();
     expect(consoleWarn).not.toHaveBeenCalled();
-  });
-});
-
-describe("connections header", () => {
-  it("shows who is signed in and links the other page", async () => {
-    render(<Connections />);
-    expect(
-      await screen.findByText("Signed in as Bob Builder"),
-    ).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Connections pages" });
-    expect(within(nav).getByRole("link", { name: "Agents" })).toHaveAttribute(
-      "aria-current",
-      "page",
-    );
-    expect(
-      within(nav).getByRole("link", { name: "Agent Keys" }),
-    ).toHaveAttribute("href", "/connections/egress");
-    expect(within(nav).queryByRole("link", { name: "Dashboard" })).toBeNull();
-  });
-
-  it("does not link Agent Keys while the egress broker is off", async () => {
-    installApi({
-      "/api/connections/me": async () =>
-        json({
-          matrix_user_id: "@bob:example.org",
-          display_name: "Bob Builder",
-          email: null,
-          is_administrator: false,
-          egress_enabled: false,
-          dashboard_url: "/",
-        }),
-    });
-    render(<Connections />);
-    expect(
-      await screen.findByText("Signed in as Bob Builder"),
-    ).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Connections pages" });
-    expect(within(nav).getByRole("link", { name: "Agents" })).toBeVisible();
-    expect(within(nav).queryByRole("link", { name: "Agent Keys" })).toBeNull();
   });
 });

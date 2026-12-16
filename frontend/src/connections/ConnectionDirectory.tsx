@@ -78,7 +78,6 @@ export function DirectoryDisclosure({
   controls,
   describedBy,
   onToggle,
-  compact,
   summary,
   children,
 }: {
@@ -87,7 +86,6 @@ export function DirectoryDisclosure({
   controls: string;
   describedBy?: string;
   onToggle: () => void;
-  compact?: boolean;
   summary?: ReactNode;
   children: ReactNode;
 }) {
@@ -104,7 +102,7 @@ export function DirectoryDisclosure({
       aria-controls={open ? controls : undefined}
       aria-describedby={description || undefined}
       onClick={onToggle}
-      className={`flex w-full items-center gap-2 rounded-md text-start text-sm wrap-anywhere outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${compact ? "" : "min-h-14 px-3 py-2.5 hover:bg-muted/40 @md:px-4"}`}
+      className="flex min-h-14 w-full items-center gap-2 rounded-md px-3 py-2.5 text-start text-sm wrap-anywhere outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @md:px-4"
     >
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
         {children}
@@ -118,7 +116,7 @@ export function DirectoryDisclosure({
         </span>
       )}
       <Chevron
-        className={`size-4 shrink-0 text-muted-foreground ${compact ? "order-first" : ""} ${open ? "" : "rtl:rotate-180"}`}
+        className={`size-4 shrink-0 text-muted-foreground ${open ? "" : "rtl:rotate-180"}`}
         aria-hidden="true"
       />
     </button>

@@ -6,21 +6,9 @@ import { ConnectedClients } from "./ConnectedClients";
 import { McpAgentChoice, ToolExposure, ToolName } from "./ToolRow";
 import type { McpSelectionState } from "./useMcpSelection";
 
-export function McpSelectionFeedback({
-  mcp,
-  intro = false,
-}: {
-  mcp: McpSelectionState;
-  intro?: boolean;
-}) {
+export function McpSelectionFeedback({ mcp }: { mcp: McpSelectionState }) {
   return (
     <>
-      {intro && mcp.selection?.enabled && (
-        <p className="text-sm text-muted-foreground">
-          The MCP gateway column controls access from external apps. It does not
-          change which tools your agents can use in MindRoom.
-        </p>
-      )}
       {mcp.loading && (
         <p role="status" className="text-sm text-muted-foreground">
           Loading MCP selection…
@@ -53,7 +41,7 @@ export function McpSelectionFeedback({
   );
 }
 
-export function McpSetup({ origin }: { origin: string }) {
+function McpSetup({ origin }: { origin: string }) {
   const gatewayUrl = "'" + origin.replace(/'/g, "'\\''") + "/mcp'";
   return (
     <section

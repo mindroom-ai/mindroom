@@ -9,8 +9,6 @@ import {
   disconnectDescription,
   formatList,
   REOPEN_CONNECTIONS,
-  sharedAccountStatus,
-  sharedAgentNote,
 } from "./accountCopy";
 import { ConnectionGrantRow } from "./ConnectionGrantRow";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -19,8 +17,6 @@ import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
 import { PreconditionFailedError } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
-import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
-import { StatusLabel, ToolName, ToolExposure } from "./ToolRow";
 import type {
   AgentConnections,
   ConnectionIssue,
@@ -66,11 +62,7 @@ export function accountScopeChanged(
 function connectionStatusLabel(
   status: ConnectionStatus,
   canManage: boolean,
-  sharedConnected: boolean,
-  agentName: string,
 ): string {
-  if (sharedConnected)
-    return sharedAccountStatus(status.account_label, agentName);
   if (!canManage)
     return status.connected
       ? "Shared connection configured"
@@ -110,7 +102,7 @@ export function ConnectionServiceRows({
   const {
     request: requestConnection,
     connect: authorizeConnect,
-    embedded,
+    authFlow,
   } = useConnectionsHost();
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -252,14 +244,9 @@ export function ConnectionServiceRows({
     !status.reset_required;
   const label =
     status &&
-    (embedded && sharedConnected
+    (sharedConnected
       ? "Connected"
-      : connectionStatusLabel(
-          status,
-          service.can_manage,
-          sharedConnected,
-          agentLabel,
-        ));
+      : connectionStatusLabel(status, service.can_manage));
   const connectLabel = status?.issue ? "Reconnect" : "Connect";
   const removeLabel = status?.reset_required
     ? "Reset connection"
@@ -270,20 +257,16 @@ export function ConnectionServiceRows({
       : status?.connected
         ? "set"
         : "unset";
-  const actionStyle = embedded
-    ? "h-auto min-h-11 whitespace-normal @2xl:min-h-9"
-    : undefined;
-  const actionName = (action: string, verbUsesFor = false) =>
-    embedded
-      ? `${action} ${service.display_name} for ${agentLabel}`
-      : `${action}${verbUsesFor ? " for" : ""} ${service.display_name}`;
+  const actionStyle = "h-auto min-h-11 whitespace-normal @2xl:min-h-9";
+  const actionName = (action: string) =>
+    `${action} ${service.display_name} for ${agentLabel}`;
   const removeButton = (
     <Button
       size="sm"
       variant="outline"
       className={actionStyle}
       disabled={busy !== null}
-      aria-label={actionName(removeLabel, true)}
+      aria-label={actionName(removeLabel)}
       onClick={() => setConfirmOpen(true)}
     >
       {removeLabel}
@@ -311,16 +294,12 @@ export function ConnectionServiceRows({
         !staleStatus &&
         status && (
           <>
-            {embedded ? (
-              <Badge
-                variant="outline"
-                className={`whitespace-normal ${STATUS_CHIP[tone]}`}
-              >
-                {label}
-              </Badge>
-            ) : (
-              <StatusLabel tone={tone}>{label}</StatusLabel>
-            )}
+            <Badge
+              variant="outline"
+              className={`whitespace-normal ${STATUS_CHIP[tone]}`}
+            >
+              {label}
+            </Badge>
             {service.can_manage &&
               !status.reset_required &&
               status.issue &&
@@ -330,18 +309,16 @@ export function ConnectionServiceRows({
                 </p>
               )}
             {status.account_label &&
-              (!sharedConnected || embedded) &&
               (service.can_manage || status.connected) && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   {status.account_label}
                 </p>
               )}
-            {!status.service_account &&
-              (audience || (embedded && sharedConnected)) && (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {audience ?? `Shared with everyone using ${agentLabel}.`}
-                </p>
-              )}
+            {!status.service_account && (audience || sharedConnected) && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {audience ?? `Shared with everyone using ${agentLabel}.`}
+              </p>
+            )}
           </>
         )
       )}
@@ -361,7 +338,7 @@ export function ConnectionServiceRows({
       <Button
         variant="outline"
         className={actionStyle}
-        aria-label={embedded ? actionName("Retry status for") : undefined}
+        aria-label={actionName("Retry status for")}
         onClick={() => void loadStatus()}
       >
         Retry status
@@ -376,19 +353,11 @@ export function ConnectionServiceRows({
         <span>
           {scope === "unscoped"
             ? "Only authorized credential managers can change this installation-wide account."
-            : embedded
-              ? `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`
-              : sharedAgentNote(
-                  false,
-                  agent.managers,
-                  Array.isArray(agent.egress_services),
-                )}
+            : `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`}
         </span>
       </span>
     ) : (
-      <div
-        className={`flex flex-wrap items-center gap-2 ${embedded ? "@2xl:justify-end" : "sm:justify-end"}`}
-      >
+      <div className="flex flex-wrap items-center gap-2 @2xl:justify-end">
         {status.reset_required ? (
           removeButton
         ) : (
@@ -399,9 +368,7 @@ export function ConnectionServiceRows({
                 variant="outline"
                 className={actionStyle}
                 disabled={busy !== null}
-                aria-label={
-                  embedded ? actionName("Retry check for") : undefined
-                }
+                aria-label={actionName("Retry check for")}
                 onClick={() => void loadStatus()}
               >
                 Retry check
@@ -411,12 +378,8 @@ export function ConnectionServiceRows({
               status.issue !== "temporarily_unavailable" && (
                 <Button
                   size="sm"
-                  variant={embedded ? "secondary" : "outline"}
-                  className={
-                    embedded
-                      ? `${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`
-                      : undefined
-                  }
+                  variant="secondary"
+                  className={`${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`}
                   disabled={busy !== null || !status.can_connect}
                   aria-label={actionName(connectLabel)}
                   onClick={() =>
@@ -429,7 +392,7 @@ export function ConnectionServiceRows({
             {hasExistingConnection(status) && removeButton}
           </>
         )}
-        {!embedded && busy === "connect" && (
+        {authFlow === "popup" && busy === "connect" && (
           <Button
             size="sm"
             variant="ghost"
@@ -479,68 +442,21 @@ export function ConnectionServiceRows({
       />
     </>
   );
-  if (embedded)
-    return (
-      <ConnectionGrantRow
-        agent={agent}
-        agentLabel={agentLabel}
-        byService={byService}
-        service={service}
-        serviceAccount={
-          loading || staleStatus ? undefined : status?.service_account
-        }
-        tools={tools}
-        mcp={mcp}
-        details={details}
-        actions={actions}
-      >
-        {dialogs}
-      </ConnectionGrantRow>
-    );
-  const cell = `px-5 py-3 ${STACKED_CELL} max-sm:px-4 max-sm:py-1`;
   return (
-    <>
-      {tools.map((tool, index) => (
-        <tr
-          key={tool.name}
-          role="row"
-          className={`${index === 0 ? "border-t" : "max-sm:border-t"} border-border/60 ${STACKED.row} max-sm:py-2`}
-        >
-          <th
-            scope="row"
-            role="rowheader"
-            className={`text-start font-normal ${cell}`}
-          >
-            <ToolName tool={tool} />
-          </th>
-          {index === 0 && (
-            <td
-              role="cell"
-              rowSpan={tools.length}
-              data-label="Connection"
-              className={`${cell} align-top ${STACKED_LABEL}`}
-            >
-              {details}
-            </td>
-          )}
-          <td
-            data-label="MCP gateway"
-            className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-          >
-            <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-          </td>
-          {index === 0 && (
-            <td
-              role="cell"
-              rowSpan={tools.length}
-              className={`${cell} text-end align-top max-sm:py-2 max-sm:text-start`}
-            >
-              {actions}
-              {dialogs}
-            </td>
-          )}
-        </tr>
-      ))}
-    </>
+    <ConnectionGrantRow
+      agent={agent}
+      agentLabel={agentLabel}
+      byService={byService}
+      service={service}
+      serviceAccount={
+        loading || staleStatus ? undefined : status?.service_account
+      }
+      tools={tools}
+      mcp={mcp}
+      details={details}
+      actions={actions}
+    >
+      {dialogs}
+    </ConnectionGrantRow>
   );
 }

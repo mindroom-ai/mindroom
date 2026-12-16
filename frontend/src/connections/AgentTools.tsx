@@ -1,9 +1,7 @@
 import { useCallback, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { ConnectionServiceRows } from "./ConnectionServiceRows";
-import { useConnectionsHost } from "./connectionsHost";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
-import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import { McpAgentChoice, ToolExposure, ToolName } from "./ToolRow";
 import type {
   AgentConnections,
@@ -33,10 +31,8 @@ function OtherTools({
   agentLabel,
   mcp,
   tools,
-  embedded,
 }: Pick<AgentToolsProps, "agent" | "agentLabel" | "mcp"> & {
   tools: ConnectionTool[];
-  embedded: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const heading = (
@@ -60,65 +56,23 @@ function OtherTools({
       </span>
     </button>
   );
-  if (embedded)
-    return (
-      <div className="border-t border-border/60">
-        {heading}
-        {open && (
-          <ul className="divide-y divide-border/60">
-            {tools.map((tool) => (
-              <li
-                key={tool.name}
-                className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
-              >
-                <ToolName tool={tool} />
-                {mcp.selection?.enabled && (
-                  <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    );
   return (
-    <>
-      <tr role="row" className={`border-t border-border/60 ${STACKED.row}`}>
-        <td role="cell" colSpan={4} className={STACKED_CELL}>
-          {heading}
-        </td>
-      </tr>
-      {open &&
-        tools.map((tool) => (
-          <tr
-            key={tool.name}
-            role="row"
-            className={`border-t border-border/60 ${STACKED.row} max-sm:py-2`}
-          >
-            <th
-              scope="row"
-              className={`px-5 py-3 text-start font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1`}
+    <div className="border-t border-border/60">
+      {heading}
+      {open && (
+        <ul className="divide-y divide-border/60">
+          {tools.map((tool) => (
+            <li
+              key={tool.name}
+              className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
             >
               <ToolName tool={tool} />
-            </th>
-            <td
-              role="cell"
-              data-label="Connection"
-              className={`px-5 py-3 text-xs text-muted-foreground ${STACKED_CELL} ${STACKED_LABEL} max-sm:px-4 max-sm:py-1`}
-            >
-              No setup needed
-            </td>
-            <td
-              role="cell"
-              data-label="MCP gateway"
-              className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-            >
               <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-            </td>
-            <td className="max-sm:hidden" />
-          </tr>
-        ))}
-    </>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -132,7 +86,6 @@ export function AgentTools({
   onConnectionChange,
   onAccountStatus,
 }: AgentToolsProps) {
-  const { embedded } = useConnectionsHost();
   const [statuses, setStatuses] = useState<
     Partial<Record<string, ConnectionStatus>>
   >({});
@@ -180,12 +133,6 @@ export function AgentTools({
       />
     );
   });
-  if (!services.length && !agent.tools.length)
-    return (
-      <p className="px-4 py-5 text-sm text-muted-foreground">
-        No tools are available for this agent yet.
-      </p>
-    );
   const groupConnect = (
     <ConsentGroupConnect
       agent={agent}
@@ -196,60 +143,27 @@ export function AgentTools({
     />
   );
   const otherTools = other && other.length > 0 && (
-    <OtherTools
-      agent={agent}
-      agentLabel={agentLabel}
-      mcp={mcp}
-      tools={other}
-      embedded={Boolean(embedded)}
-    />
+    <OtherTools agent={agent} agentLabel={agentLabel} mcp={mcp} tools={other} />
   );
-  if (embedded)
-    return (
-      <div className="min-w-0">
-        {groupConnect}
-        {accounts}
-        {otherTools}
-        {!byService && mcp.selection?.enabled && (
+  return (
+    <div className="min-w-0">
+      {!services.length && !agent.tools.length && (
+        <p className="px-4 py-5 text-sm text-muted-foreground">
+          No tools are available for this agent yet.
+        </p>
+      )}
+      {groupConnect}
+      {accounts}
+      {otherTools}
+      {!byService &&
+        mcp.selection?.enabled &&
+        agent.can_use &&
+        agent.mcp_available && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 px-4 py-3 text-sm">
             <h3 className="font-medium">MCP gateway</h3>
             <McpAgentChoice agent={agent} mcp={mcp} />
           </div>
         )}
-      </div>
-    );
-  return (
-    <div className="overflow-x-auto">
-      {groupConnect}
-      <table
-        aria-label={`${agentLabel} tools`}
-        role="table"
-        className={`w-full text-sm sm:min-w-[640px] ${STACKED.table}`}
-      >
-        <thead
-          role="rowgroup"
-          className={`text-start text-xs text-muted-foreground ${STACKED.head}`}
-        >
-          <tr role="row">
-            <th scope="col" className="w-[44%] px-5 py-3 font-medium">
-              Tool
-            </th>
-            <th scope="col" className="w-[25%] px-5 py-3 font-medium">
-              Connection
-            </th>
-            <th scope="col" className="w-[15%] px-4 py-3 font-medium">
-              MCP gateway
-            </th>
-            <th scope="col" className="px-5 py-3 text-end font-medium">
-              Actions
-            </th>
-          </tr>
-        </thead>
-        <tbody role="rowgroup" className={STACKED.body}>
-          {accounts}
-          {otherTools}
-        </tbody>
-      </table>
     </div>
   );
 }

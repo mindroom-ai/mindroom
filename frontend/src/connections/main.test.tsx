@@ -5,6 +5,7 @@ import {
   fireEvent,
   screen,
   within,
+  waitFor,
 } from "@testing-library/react";
 import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -85,26 +86,20 @@ async function loadEntry(pathname: string) {
 }
 
 beforeEach(() => {
+  identity = () => json(account);
   vi.mocked(fetch).mockImplementation(async (input) => {
     const path = String(input);
     if (path === "/api/connections/egress")
       return json({ agents: [egressAgent] });
     if (path === "/api/connections") return json({ agents: [agent] });
+    if (path === "/api/connections/egress/presets") return json({});
     if (path === "/api/connections/model-accounts")
       return json({ accounts: [] });
     if (path === "/api/connections/agents/mind/state")
       return json({ connected: {}, egress_services: [] });
     if (path === "/api/connections/session")
       return json({ matrix_user_id: "@bob:example.org" });
-    if (path === "/api/connections/me")
-      return json({
-        matrix_user_id: "@bob:example.org",
-        display_name: "Bob Builder",
-        email: null,
-        is_administrator: false,
-        egress_enabled: true,
-        dashboard_url: "/",
-      });
+    if (path === "/api/connections/me") return identity();
     if (path === "/api/connections/contacts")
       return json({ agents: [], contacts: [] });
     if (path === "/api/connections/mcp/selection")
@@ -114,11 +109,25 @@ beforeEach(() => {
     throw new Error(`Unexpected request: ${path}`);
   });
 });
+
+const account = {
+  matrix_user_id: "@bob:example.org",
+  display_name: "Bob Builder",
+  email: null,
+  is_administrator: false,
+  egress_enabled: true,
+  contacts_enabled: true,
+  dashboard_url: "/",
+};
+let identity = () => json(account);
+
 afterEach(() => {
   cleanup();
   act(() => roots.splice(0).forEach((root) => root.unmount()));
   Object.defineProperty(window, "opener", { configurable: true, value: null });
   document.body.innerHTML = "";
+  window.localStorage.clear();
+  window.sessionStorage.clear();
   window.history.pushState({}, "", "/");
   vi.restoreAllMocks();
 });
@@ -137,6 +146,7 @@ it.each([
 it("signs the egress page in, so its requests name the account it shows", async () => {
   await loadEntry("/connections/egress");
   await screen.findByRole("heading", { name: "Agent Keys" });
+  await screen.findByRole("button", { name: "Expand Mind" });
   const egress = vi
     .mocked(fetch)
     .mock.calls.filter(
@@ -154,7 +164,7 @@ it.each(["/connections/contacts", "/connections/contacts/"])(
   async (pathname) => {
     await loadEntry(pathname);
     expect(
-      await screen.findByRole("heading", { name: "Your contacts" }),
+      await screen.findByRole("heading", { name: "Contacts" }),
     ).toBeInTheDocument();
   },
 );
@@ -166,7 +176,7 @@ it.each(["/connections", "/connections/", "/connections/egressx"])(
   async (pathname) => {
     await loadEntry(pathname);
     expect(
-      await screen.findByRole("heading", { name: "Your MindRoom connections" }),
+      await screen.findByRole("heading", { name: "Agents & tools" }),
     ).toBeInTheDocument();
   },
 );
@@ -174,33 +184,39 @@ it.each(["/connections", "/connections/", "/connections/egressx"])(
 it("switches tabs without signing in to Chat again, and back follows them", async () => {
   openFromChat();
   await loadEntry("/connections");
-  await screen.findByRole("heading", { name: "Your MindRoom connections" });
-  await screen.findByText("Signed in as Bob Builder");
+  await screen.findByRole("heading", { name: "Agents & tools" });
+  await screen.findByText("Bob Builder");
   const signedIn = handshakes();
   expect(signedIn).toBeGreaterThan(0);
   const tab = (name: string) =>
     within(
-      screen.getByRole("navigation", { name: "Connections pages" }),
+      screen.getByRole("navigation", { name: "Connections sections" }),
     ).getByRole("link", { name });
 
   fireEvent.click(tab("Agent Keys"));
   expect(window.location.pathname).toBe("/connections/egress");
   expect(screen.getByRole("heading", { name: "Agent Keys" })).toBeVisible();
   // The header keeps the account it already showed instead of blinking out.
-  expect(screen.getByText("Signed in as Bob Builder")).toBeVisible();
+  expect(screen.getByText("Bob Builder")).toBeVisible();
 
-  fireEvent.click(tab("Agents"));
+  fireEvent.click(tab("Agents & tools"));
   expect(window.location.pathname).toBe("/connections");
   expect(tab("Agent Keys")).toBeVisible();
 
-  await act(async () => {
-    window.history.back();
-    await new Promise((resolve) =>
-      window.addEventListener("popstate", resolve, { once: true }),
-    );
-  });
+  const move = (direction: "back" | "forward") =>
+    act(async () => {
+      const moved = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true }),
+      );
+      window.history[direction]();
+      await moved;
+    });
+  await move("back");
   expect(window.location.pathname).toBe("/connections/egress");
   expect(screen.getByRole("heading", { name: "Agent Keys" })).toBeVisible();
+  await move("forward");
+  expect(window.location.pathname).toBe("/connections");
+  expect(screen.getByRole("heading", { name: "Agents & tools" })).toBeVisible();
   expect(handshakes()).toBe(signedIn);
 });
 
@@ -220,7 +236,7 @@ it("opens the agent Manage services links to on the Agent Keys page", async () =
 
 it("leaves a modified click on a tab to the browser", async () => {
   await loadEntry("/connections");
-  await screen.findByRole("heading", { name: "Your MindRoom connections" });
+  await screen.findByRole("heading", { name: "Agents & tools" });
   const link = await screen.findByRole("link", { name: "Agent Keys" });
   const click = createEvent.click(link, { ctrlKey: true });
   fireEvent(link, click);
@@ -230,8 +246,111 @@ it("leaves a modified click on a tab to the browser", async () => {
 
 it("adds no history entry for the page already open", async () => {
   await loadEntry("/connections?notice=admin-only");
-  await screen.findByRole("heading", { name: "Your MindRoom connections" });
+  await screen.findByRole("heading", { name: "Agents & tools" });
   const entries = window.history.length;
-  fireEvent.click(await screen.findByRole("link", { name: "Agents" }));
+  fireEvent.click(await screen.findByRole("link", { name: "Agents & tools" }));
   expect(window.history.length).toBe(entries);
+});
+
+it("offers service grouping in the standalone agent directory without Chat", async () => {
+  await loadEntry("/connections");
+  fireEvent.click(await screen.findByRole("radio", { name: "By service" }));
+  expect(screen.getByText(/No tool accounts are available/)).toBeVisible();
+  expect(handshakes()).toBe(0);
+});
+
+it("follows the model-account hash in both directions without loading the document", async () => {
+  await loadEntry("/connections/");
+  await screen.findByText("Bob Builder");
+  const followHash = (hash: string) => {
+    act(() => {
+      window.history.replaceState({}, "", `/connections/${hash}`);
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+  };
+  followHash("#model-accounts");
+  expect(
+    await screen.findByRole("heading", { name: "Model accounts" }),
+  ).toBeVisible();
+  followHash("");
+  expect(screen.getByRole("heading", { name: "Agents & tools" })).toBeVisible();
+  expect(handshakes()).toBe(0);
+});
+
+it("gates the disabled sections and an agent’s Manage services link", async () => {
+  identity = () =>
+    json({ ...account, egress_enabled: false, contacts_enabled: false });
+  await loadEntry("/connections/egress");
+  expect(
+    await screen.findByText(/This section is not available/),
+  ).toBeVisible();
+  expect(fetch).not.toHaveBeenCalledWith(
+    "/api/connections/egress",
+    expect.anything(),
+  );
+  fireEvent.click(screen.getByRole("link", { name: "Agents & tools" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Expand Mind" }));
+  expect(
+    await screen.findByRole("heading", { name: "API keys and accounts" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Manage services" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Agent Keys" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Contacts" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Dashboard" })).toBeNull();
+});
+
+it("does not open an agent for a malformed Agent Keys anchor", async () => {
+  await loadEntry("/connections/egress#egress-agent-%E0%A4%A");
+  expect(
+    await screen.findByRole("button", { name: "Expand Mind" }),
+  ).toBeVisible();
+});
+
+it("keeps a dismissible dashboard notice and an administrator dashboard link", async () => {
+  identity = () =>
+    json({ ...account, is_administrator: true, dashboard_url: "/admin" });
+  await loadEntry("/connections?notice=admin-only");
+  expect(
+    await screen.findByRole("link", { name: "Dashboard" }),
+  ).toHaveAttribute("href", "/admin");
+  const dismiss = screen.getByRole("button", { name: "Dismiss" });
+  expect(dismiss.closest("[role=status]")).toHaveTextContent(
+    "The dashboard is for administrators.",
+  );
+  fireEvent.click(dismiss);
+  expect(screen.queryByText(/The dashboard is for administrators/)).toBeNull();
+  act(() => roots.splice(0).forEach((root) => root.unmount()));
+  vi.restoreAllMocks();
+  await loadEntry("/connections?notice=admin-only");
+  await screen.findByRole("link", { name: "Dashboard" });
+  expect(screen.queryByText(/The dashboard is for administrators/)).toBeNull();
+});
+
+it("requires the signed-in identity before loading any sections and can retry", async () => {
+  identity = () => new Response(null, { status: 500 });
+  await loadEntry("/connections/contacts?notice=constructor");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not complete the request",
+  );
+  expect(screen.queryByRole("navigation")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+  expect(fetch).not.toHaveBeenCalledWith(
+    "/api/connections/contacts",
+    expect.anything(),
+  );
+  identity = () => json({ ...account, matrix_user_id: "@alice:example.org" });
+  fireEvent.click(screen.getByRole("button", { name: "Retry identity" }));
+  expect(await screen.findByText(/Your session has changed/)).toBeVisible();
+  expect(fetch).not.toHaveBeenCalledWith(
+    "/api/connections/contacts",
+    expect.anything(),
+  );
+  identity = () => json(account);
+  fireEvent.click(screen.getByRole("button", { name: "Retry identity" }));
+  await waitFor(() =>
+    expect(screen.getByRole("link", { name: "Contacts" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    ),
+  );
 });

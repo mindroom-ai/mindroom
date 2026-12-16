@@ -9,13 +9,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { breakAfterUnderscores } from "./breakAfterUnderscores";
-import { useConnectionsHost } from "./connectionsHost";
 import { serviceHosts } from "./egressRowText";
 import { BROKERED_PLACEHOLDER } from "./egressServiceForm";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import type { EgressCredentialService } from "./types";
 
-// The named container is only set in Chat; the portal and dashboard still use screen width.
+// The named container follows the workspace pane rather than the viewport.
 const SERVICE_STACK = "@max-3xl/agent-keys:block";
 const LABELED_CELL = `px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1 ${SERVICE_STACK} @max-3xl/agent-keys:py-1 @max-3xl/agent-keys:before:mb-0.5 @max-3xl/agent-keys:before:block @max-3xl/agent-keys:before:text-xs @max-3xl/agent-keys:before:font-medium @max-3xl/agent-keys:before:text-muted-foreground @max-3xl/agent-keys:before:content-[attr(data-label)]`;
 
@@ -33,21 +32,22 @@ export const SERVICE_ROW = `border-t border-border/60 ${STACKED.row} max-sm:py-2
 export function EgressServiceTable({
   label,
   children,
+  dashboard = false,
 }: {
   label: string;
   children: ReactNode;
+  dashboard?: boolean;
 }) {
-  const { embedded } = useConnectionsHost();
   return (
     <div
       className={
-        embedded ? "@container/agent-keys" : "@container overflow-x-auto"
+        !dashboard ? "@container/agent-keys" : "@container overflow-x-auto"
       }
     >
       <table
         aria-label={label}
         // Fixed widths, so a long description or button cannot starve the status column.
-        className={`w-full text-sm sm:table-fixed ${STACKED.table} ${embedded ? `${SERVICE_STACK} @max-3xl/agent-keys:[&>tbody]:block @max-3xl/agent-keys:[&>tbody>tr>td:empty]:hidden` : "sm:min-w-[720px]"}`}
+        className={`w-full text-sm sm:table-fixed ${STACKED.table} ${!dashboard ? `${SERVICE_STACK} @max-3xl/agent-keys:[&>tbody]:block @max-3xl/agent-keys:[&>tbody>tr>td:empty]:hidden` : "sm:min-w-[720px]"}`}
       >
         <thead
           className={`text-left text-xs text-muted-foreground ${STACKED.head} @max-3xl/agent-keys:sr-only`}
@@ -65,7 +65,7 @@ export function EgressServiceTable({
             {/* Narrower in a narrow table, such as the dashboard's panel, so Service keeps room. */}
             <th
               scope="col"
-              className={`px-5 py-3 text-right font-medium ${embedded ? "w-64" : "w-48 @3xl:w-56"}`}
+              className={`px-5 py-3 text-right font-medium ${!dashboard ? "w-64" : "w-48 @3xl:w-56"}`}
             >
               Actions
             </th>

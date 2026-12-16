@@ -1,40 +1,33 @@
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
-import { useConnectionsHost } from "./connectionsHost";
+import type { ComponentPropsWithoutRef } from "react";
+import { useConnectionsHost, type ConnectionsView } from "./connectionsHost";
 import { safeExternalLink } from "./externalLink";
 import { openInPage } from "./navigation";
 
+/** A real link in the portal, or an in-app action in Chat. */
 export function ConnectionsLink({
   view,
   agentName,
-  className,
-  children,
-}: {
-  view: "agents" | "keys";
+  onNavigate,
+  ...props
+}: Pick<
+  ComponentPropsWithoutRef<"a">,
+  "className" | "children" | "aria-current" | "aria-label"
+> & {
+  view: ConnectionsView;
   agentName?: string;
-  className?: string;
-  children: ReactNode;
+  onNavigate?: () => void;
 }) {
-  const { embedded } = useConnectionsHost();
-  if (embedded) {
-    if (view === "keys" && !embedded.keysEnabled) return null;
-    return (
-      <button
-        type="button"
-        className={className}
-        onClick={() => embedded.navigate(view, agentName)}
-      >
-        {children}
-      </button>
-    );
-  }
-  const href =
-    view === "keys"
-      ? `/connections/egress${agentName ? `#egress-agent-${agentName}` : ""}`
-      : "/connections";
-  return (
-    <a href={href} onClick={openInPage} className={className}>
-      {children}
-    </a>
+  const { navigation } = useConnectionsHost();
+  if (!navigation) return null;
+  const href = navigation.hrefFor?.(view, agentName);
+  return href ? (
+    <a {...props} href={href} onClick={openInPage} />
+  ) : (
+    <button
+      {...props}
+      type="button"
+      onClick={onNavigate ?? (() => navigation.navigate(view, agentName))}
+    />
   );
 }
 
@@ -45,7 +38,7 @@ export function ConnectionsExternalLink({
 }: Pick<ComponentPropsWithoutRef<"a">, "className" | "children"> & {
   url: string;
 }) {
-  const { embedded } = useConnectionsHost();
+  const { onExternalLink } = useConnectionsHost();
   const href = safeExternalLink(url);
   if (!href)
     return (
@@ -60,9 +53,7 @@ export function ConnectionsExternalLink({
       target="_blank"
       rel="noopener noreferrer"
       onClick={
-        embedded?.onExternalLink
-          ? (event) => embedded.onExternalLink?.(event, href)
-          : undefined
+        onExternalLink ? (event) => onExternalLink(event, href) : undefined
       }
     >
       {children}

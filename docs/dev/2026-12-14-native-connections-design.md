@@ -34,14 +34,14 @@ The standalone portal and protected report handoff keep their browser sessions.
   OAuth `account_scope` is `user` for requester-scoped providers and otherwise follows the effective worker scope, with no worker scope represented as `unscoped`.
   For tool connect and disconnect (reset), clients can send the advertised scope as `expected_account_scope`.
   A group start can send `expected_account_scopes` (provider ID to advertised scope); every server-selected member must be present and match when the map is supplied.
-  Standalone keeps its compatible subset and accepts legacy `{}`; Chat still requires the exact provider set separately.
+  Both workspace hosts send the exact provider set as a separate precondition; the standalone endpoint still accepts legacy `{}`.
   For personal Agent Keys OAuth connect, disconnect and reuse (`PUT`), clients can send `expected_account` with `provider`, `scope`, `separate_account` and `agent_scope` when the scope is advertised.
   After permission checks, a stale audience or target expectation returns 412 before a challenge, reset or reuse allowance; reopen Connections and review who can use the account before making a fresh decision instead of retrying the stale action.
 
 ## Browser return for Chat consent
 
 1. Single-provider, consent-group and Agent Keys starts resolve the target with their existing permission checks.
-   Chat sends `expected_providers` (the provider IDs shown for the group) on a consent-group start.
+   Both hosts send `expected_providers` (the provider IDs shown for the group) on a consent-group start.
    If that set differs from the server-selected members, the server returns 409 before issuing an OAuth challenge and directs the user to connect individually.
    In addition to `provider`, `auth_url`, `completion_origin` and `flow_id`, a bearer start returns a random `completion_secret` to the initiating dialog.
    Only its digest is retained in the opaque state.
@@ -66,6 +66,16 @@ The standalone portal and protected report handoff keep their browser sessions.
    A failed confirmation may leave the connection status uncertain, so Chat never resubmits a receipt automatically.
 
 Standalone callback and popup behavior, dashboard and conversation links, MCP browser consent and report sign-in keep their existing authority.
+
+## One workspace, two authentication hosts
+
+Keep `/connections` available without the Chat client, including visits authenticated by a trusted upstream, but share the workspace layout and panels rather than maintaining a second presentation.
+Embedding the standalone shell in Chat would couple the bearer workspace to browser history, cookies, and popup completion; sharing below the authentication boundary avoids that coupling and leaves the Chat package contract unchanged.
+The portal still uses cookie-session sign-in and opens consent popups synchronously before an Agent Keys reuse write; Chat admits browser-return consent before that write.
+Do not make Dashboard or report access depend on a Connections bearer.
+The standalone entry must honor direct `/connections/contacts`, `/connections/egress#egress-agent-…`, and `/connections/#model-accounts` links and history changes without rerunning the opener handshake.
+A failed identity read offers retry rather than guessing which sections or dashboard links are permitted.
+Regression checks exercise standalone navigation and history, direct section routes, permission refusal without panel requests, the cookie popup and return-code flows, and the administrator-only dashboard panels.
 
 ## Rejected alternatives
 

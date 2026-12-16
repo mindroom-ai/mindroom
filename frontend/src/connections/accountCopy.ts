@@ -64,14 +64,6 @@ export function sharedAccountBody(agent: string, provider: string): string {
   return `Everyone who uses ${agent} will act as the ${provider} account you pick. Use a team account, not your personal one.`;
 }
 
-/** How a connected account reads to everyone who uses a shared agent. */
-export function sharedAccountStatus(
-  accountLabel: string | null,
-  agent: string,
-): string {
-  return `${accountLabel ? `Connected as ${accountLabel}` : "Connected"} · shared with everyone using ${agent}`;
-}
-
 /** What Disconnect or Reset removes, and which services stop working with it. */
 export function disconnectDescription(
   provider: string,

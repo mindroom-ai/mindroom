@@ -1,0 +1,5 @@
+@custom-variant connections-wide {
+  @container connections-workspace (min-width: 62rem) {
+    @slot;
+  }
+}

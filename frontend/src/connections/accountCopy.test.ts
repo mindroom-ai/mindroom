@@ -10,7 +10,6 @@ import {
   personalScopeLine,
   removeLimitWarning,
   sharedAccountBody,
-  sharedAccountStatus,
   sharedAgentNote,
 } from "./accountCopy";
 
@@ -24,15 +23,6 @@ describe("account copy", () => {
   it("asks about a shared account in the spec's words", () => {
     expect(sharedAccountBody("Shared Dev", "Google")).toBe(
       "Everyone who uses Shared Dev will act as the Google account you pick. Use a team account, not your personal one.",
-    );
-  });
-
-  it("says who a connected account is shared with", () => {
-    expect(sharedAccountStatus("team@example.org", "Shared Dev")).toBe(
-      "Connected as team@example.org · shared with everyone using Shared Dev",
-    );
-    expect(sharedAccountStatus(null, "Shared Dev")).toBe(
-      "Connected · shared with everyone using Shared Dev",
     );
   });
 

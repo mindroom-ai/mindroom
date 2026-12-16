@@ -21,7 +21,9 @@ import {
   storedLimit,
 } from "@/test/egressServiceTestKit";
 import { mockOAuthBroadcast } from "@/test/oauthBroadcast";
-import { EgressCredentials } from "./EgressCredentials";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
+import { popupConnections } from "./oauthPopup";
 import type {
   AuthoredEgressService,
   EgressCredentialAgent,
@@ -70,19 +72,9 @@ const agents: EgressCredentialAgent[] = [
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status });
 
-const identity = {
-  matrix_user_id: "@bob:example.org",
-  display_name: "Bob Builder",
-  email: "bob@example.org",
-  is_administrator: false,
-  egress_enabled: true,
-  dashboard_url: "/",
-};
-
 beforeEach(() => {
   vi.mocked(fetch).mockImplementation(async (input) => {
     if (String(input) === "/api/connections/egress") return json({ agents });
-    if (String(input) === "/api/connections/me") return json(identity);
     throw new Error(`Unexpected request: ${String(input)}`);
   });
 });
@@ -92,9 +84,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const renderKeys = (agentName?: string) =>
+  render(
+    <ConnectionsHostContext value={popupConnections}>
+      <EgressCredentialsPanel agentName={agentName} />
+    </ConnectionsHostContext>,
+  );
+
 /** The page with every agent opened, as their rows start closed. */
 async function renderPage() {
-  render(<EgressCredentials />);
+  renderKeys();
   for (const button of await screen.findAllByRole("button", {
     name: /^Expand /,
   }))
@@ -128,8 +127,7 @@ describe("egress credentials page", () => {
 
   it("lists the agents closed, with their type and how many keys and accounts are set", async () => {
     const limit = { ...service, name: "limit", restrict_only: true };
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({
         agents: [
           {
@@ -145,7 +143,7 @@ describe("egress credentials page", () => {
         ],
       });
     });
-    render(<EgressCredentials />);
+    renderKeys();
     const table = await screen.findByRole("table", { name: "Agents" });
     expect(
       within(table)
@@ -188,40 +186,20 @@ describe("egress credentials page", () => {
     expect(screen.queryByRole("region")).toBeNull();
   });
 
-  it("opens the agent a link names, such as Manage services on the Agents tab", async () => {
-    window.location.hash = "#egress-agent-shared_dev";
-    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
-    try {
-      render(<EgressCredentials />);
-      expect(
-        await screen.findByRole("region", { name: "Shared Dev" }),
-      ).toBeInTheDocument();
-      expect(screen.getAllByRole("region")).toHaveLength(1);
-      // Its row is scrolled to once the listing is in.
-      expect(scroll.mock.contexts).toEqual([
-        document.getElementById("egress-agent-shared_dev"),
-      ]);
-    } finally {
-      window.location.hash = "";
-    }
-  });
-
-  it("opens nothing for a link that names no agent, even a malformed one", async () => {
-    window.location.hash = "#egress-agent-%E0%A4%A";
-    try {
-      render(<EgressCredentials />);
-      expect(
-        await screen.findByRole("table", { name: "Agents" }),
-      ).toBeInTheDocument();
-      expect(screen.queryByRole("region")).toBeNull();
-    } finally {
-      window.location.hash = "";
-    }
+  it("opens and scrolls to the requested agent once the listing arrives", async () => {
+    renderKeys("shared_dev");
+    expect(
+      await screen.findByRole("region", { name: "Shared Dev" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("region")).toHaveLength(1);
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toEqual([
+      document.getElementById("egress-agent-shared_dev"),
+    ]);
   });
 
   it("explains when no agent is available", async () => {
     vi.mocked(fetch).mockImplementation(async () => json({ agents: [] }));
-    render(<EgressCredentials />);
+    renderKeys();
     expect(
       await screen.findByText(
         "None of the agents available to you use Agent Keys.",
@@ -231,7 +209,7 @@ describe("egress credentials page", () => {
 
   it("shows an error when the listing cannot be loaded", async () => {
     vi.mocked(fetch).mockImplementation(async () => json({}, 500));
-    render(<EgressCredentials />);
+    renderKeys();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not complete the request",
     );
@@ -2090,42 +2068,18 @@ describe("recent requests on the personal page", () => {
   });
 });
 
-describe("the page's header and intro", () => {
-  it("says who is signed in and links Agents and Agent Keys", async () => {
-    await renderPage();
-    expect(
-      await screen.findByText("Signed in as Bob Builder"),
-    ).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Connections pages" });
-    expect(within(nav).getByRole("link", { name: "Agents" })).toHaveAttribute(
-      "href",
-      "/connections",
-    );
-    expect(
-      within(nav).getByRole("link", { name: "Agent Keys" }),
-    ).toHaveAttribute("aria-current", "page");
-    expect(within(nav).queryByRole("link", { name: "Dashboard" })).toBeNull();
+it("warns about keys in responses in the Agent Keys explanation", async () => {
+  await renderPage();
+  const toggle = screen.getByText("How Agent Keys works", {
+    selector: "summary",
   });
-
-  it("says in one line what the page does and holds the full explanation behind How this works", async () => {
-    await renderPage();
-    expect(
-      await screen.findByText(
-        "Connect accounts or add API keys; MindRoom adds them to your agents' requests and your agents never get the keys themselves.",
-      ),
-    ).toBeInTheDocument();
-    const full =
-      "Connect an account or paste an API key for the services below, or add a service of your own. MindRoom stores them and adds them to your agents' requests to the matching websites. Your agents never get the keys themselves, but a website can send a key back in its response (an echo service does), so only add keys for sites you trust. Saved keys cannot be read back.";
-    expect(screen.queryByText(full)).toBeNull();
-    const toggle = screen.getByRole("button", { name: "How this works" });
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText(full)).toBeVisible();
-    expect(screen.queryByText(/never see them/)).toBeNull();
-    fireEvent.click(toggle);
-    expect(screen.queryByText(full)).toBeNull();
-  });
+  const disclosure = toggle.closest("details")!;
+  expect(disclosure).not.toHaveAttribute("open");
+  fireEvent.click(toggle);
+  expect(disclosure).toHaveAttribute("open");
+  expect(
+    within(disclosure).getByText(/A website can return a key in its response/),
+  ).toBeVisible();
 });
 
 describe("rows grouped by who added them", () => {
@@ -2148,8 +2102,7 @@ describe("rows grouped by who added them", () => {
     ...changes,
   });
   const show = async (listing: EgressCredentialAgent[]) => {
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({ agents: listing });
     });
     await renderPage();
@@ -2245,11 +2198,7 @@ describe("who can change a shared agent's keys", () => {
     ...changes,
   });
   const show = async (listing: EgressCredentialAgent[]) => {
-    vi.mocked(fetch).mockImplementation(async (input) =>
-      String(input) === "/api/connections/me"
-        ? json(identity)
-        : json({ agents: listing }),
-    );
+    vi.mocked(fetch).mockImplementation(async () => json({ agents: listing }));
     await renderPage();
   };
 
@@ -2408,7 +2357,6 @@ describe("limiting a GitHub service to repositories", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       if (path.startsWith(SERVICES)) {
@@ -2666,7 +2614,6 @@ describe("limiting a GitHub service to repositories", () => {
     listing[0].services.push(limited("github-limited", "a/b"));
     vi.mocked(fetch).mockImplementation(async (input, options) => {
       const path = String(input);
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (options?.method === "DELETE")
         return json({ detail: "Not allowed" }, 403);
@@ -2727,8 +2674,7 @@ describe("limiting a GitHub service to repositories", () => {
 
 describe("who uses a personal agent's keys", () => {
   const show = async (changes: Partial<EgressCredentialAgent>) => {
-    vi.mocked(fetch).mockImplementation(async (input) => {
-      if (String(input) === "/api/connections/me") return json(identity);
+    vi.mocked(fetch).mockImplementation(async () => {
       return json({ agents: [{ ...agents[0], ...changes }] });
     });
     await renderPage();
@@ -2860,7 +2806,6 @@ describe("adding another account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       if (method === "PUT" && path.startsWith(`${SERVICES}/`))
@@ -3127,7 +3072,6 @@ describe("adding another account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === PRESETS) return json(egressPresets);
       if (path === "/api/connections/egress") {
         // The reload after the save comes late, so the old row shows meanwhile.
@@ -3258,7 +3202,6 @@ describe("adding another account", () => {
       const path = String(input);
       const method = options?.method ?? "GET";
       calls.push({ method, path, body: undefined });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       return new Response(null, { status: 204 });
@@ -3396,7 +3339,6 @@ describe("using the connected account", () => {
         path,
         body: options?.body ? JSON.parse(String(options.body)) : undefined,
       });
-      if (path === "/api/connections/me") return json(identity);
       if (path === "/api/connections/egress") return json({ agents: listing });
       if (path === PRESETS) return json(egressPresets);
       const answer = answers[`${method} ${path}`];

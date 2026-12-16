@@ -14,7 +14,7 @@ import type {
 
 /** Personal page to connect accounts or set the API keys the egress broker injects for each agent. */
 export function EgressCredentialsPanel({ agentName }: { agentName?: string }) {
-  const { request: requestConnection, embedded } = useConnectionsHost();
+  const { request: requestConnection } = useConnectionsHost();
   const region = useRef<HTMLDivElement>(null);
   const [agents, setAgents] = useState<EgressCredentialAgent[] | null>(null);
   const [catalog, setCatalog] = useState<EgressPresetCatalog | null>(null);
@@ -86,18 +86,16 @@ export function EgressCredentialsPanel({ agentName }: { agentName?: string }) {
 
   return (
     <div ref={region} className="space-y-6">
-      {embedded && (
-        <details className="rounded-2xl border bg-card px-4 py-3 text-sm">
-          <summary className="cursor-pointer font-medium">
-            How Agent Keys works
-          </summary>
-          <p className="mt-2 text-muted-foreground">
-            MindRoom adds saved keys to matching requests; agents cannot read
-            them back. A website can return a key in its response, so only add
-            keys for sites you trust.
-          </p>
-        </details>
-      )}
+      <details className="rounded-2xl border bg-card px-4 py-3 text-sm">
+        <summary className="cursor-pointer font-medium">
+          How Agent Keys works
+        </summary>
+        <p className="mt-2 text-muted-foreground">
+          MindRoom adds saved keys to matching requests; agents cannot read them
+          back. A website can return a key in its response, so only add keys for
+          sites you trust.
+        </p>
+      </details>
       {error && (
         <Alert variant="destructive">
           <AlertDescription>{error}</AlertDescription>
@@ -112,8 +110,7 @@ export function EgressCredentialsPanel({ agentName }: { agentName?: string }) {
         </Alert>
       )}
       {!agents && !error && <p role="status">Loading your API keys…</p>}
-      {embedded &&
-        agents &&
+      {agents &&
         agentName &&
         !agents.some((agent) => agent.agent_name === agentName) && (
           <Alert>

@@ -10,17 +10,16 @@ export function AgentAvatar({
   agent: Pick<AgentConnections, "agent_name" | "is_shared">;
 }) {
   const Icon = agent.is_shared ? Users : UserRound;
-  const { embedded } = useConnectionsHost();
+  const { loadAvatar } = useConnectionsHost();
   const path = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}/avatar`;
-  const load = embedded?.loadAvatar;
   const [avatar, setAvatar] = useState<{ path: string; url: string } | null>(
     null,
   );
   useEffect(() => {
-    if (!load) return;
+    if (!loadAvatar) return;
     const controller = new AbortController();
     let url: string | undefined;
-    void load(path, controller.signal)
+    void loadAvatar(path, controller.signal)
       .then((blob) => {
         if (!blob || controller.signal.aborted) return;
         url = URL.createObjectURL(blob);
@@ -31,15 +30,16 @@ export function AgentAvatar({
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [load, path]);
-  const src = embedded
+  }, [loadAvatar, path]);
+  const src = loadAvatar
     ? avatar?.path === path
       ? avatar.url
       : undefined
     : path;
   const fallback = <Icon className="h-4 w-4" aria-hidden="true" />;
-  const personalTone =
-    embedded && !agent.is_shared ? "bg-primary/10 text-primary" : undefined;
+  const personalTone = !agent.is_shared
+    ? "bg-primary/10 text-primary"
+    : undefined;
   return src ? (
     <AvatarImage src={src} fallback={fallback} className={personalTone} />
   ) : (

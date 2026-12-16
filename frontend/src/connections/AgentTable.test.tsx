@@ -149,8 +149,9 @@ function renderTable({
             return { enabled: false } as T;
           },
           connect,
-          embedded: {
-            loadAvatar: async () => null,
+          authFlow: "return-code",
+          loadAvatar: async () => null,
+          navigation: {
             keysEnabled: false,
             navigate: vi.fn(),
           },

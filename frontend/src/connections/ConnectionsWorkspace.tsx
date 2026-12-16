@@ -10,7 +10,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,6 +18,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { cn } from "@/lib/utils";
 import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import {
   ConnectionsHostContext,
@@ -25,6 +26,7 @@ import {
   type NavigateConnections,
   type OpenExternalLink,
 } from "./connectionsHost";
+import { ConnectionsLink } from "./ConnectionsLink";
 import { useConnectionsConsent } from "./ConnectionsConsent";
 import { ContactsPanel } from "./ContactsPanel";
 import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
@@ -129,12 +131,10 @@ function WorkspaceScope({
       value={{
         request: send,
         connect,
-        embedded: {
-          keysEnabled: identity.egress_enabled,
-          navigate,
-          loadAvatar,
-          onExternalLink,
-        },
+        authFlow: "return-code",
+        loadAvatar,
+        onExternalLink,
+        navigation: { keysEnabled: identity.egress_enabled, navigate },
       }}
     >
       <WorkspaceLayout {...layoutProps} dialog={dialog} />
@@ -142,7 +142,7 @@ function WorkspaceScope({
   );
 }
 
-function WorkspaceLayout({
+export function WorkspaceLayout({
   backendOrigin,
   identity,
   view,
@@ -153,8 +153,11 @@ function WorkspaceLayout({
   browserAction,
   preferenceScope,
   dialog,
-}: Omit<WorkspaceScopeProps, "request" | "onExternalLink"> & {
-  dialog: ReactNode;
+  notice,
+}: Omit<WorkspaceScopeProps, "request" | "onExternalLink" | "onBack"> & {
+  onBack?: () => void;
+  dialog?: ReactNode;
+  notice?: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const pickerNavigated = useRef(false);
@@ -216,17 +219,19 @@ function WorkspaceLayout({
         <div className="min-h-0 min-w-0 overflow-auto border-b bg-card">
           <div className="flex min-w-0 flex-col gap-x-4 gap-y-1.5 px-3 py-1.5 connections-wide:flex-row connections-wide:items-center connections-wide:px-5 connections-wide:py-2">
             <div className="flex min-w-0 items-center gap-2">
-              <Button
-                variant="ghost"
-                className={`min-h-11 gap-2 px-2.5 text-muted-foreground ${backToOverview ? "hidden connections-wide:inline-flex" : ""}`}
-                onClick={onBack}
-              >
-                <ArrowLeft
-                  aria-hidden="true"
-                  className="size-4 shrink-0 rtl:rotate-180"
-                />
-                Back to chat
-              </Button>
+              {onBack && (
+                <Button
+                  variant="ghost"
+                  className={`min-h-11 gap-2 px-2.5 text-muted-foreground ${backToOverview ? "hidden connections-wide:inline-flex" : ""}`}
+                  onClick={onBack}
+                >
+                  <ArrowLeft
+                    aria-hidden="true"
+                    className="size-4 shrink-0 rtl:rotate-180"
+                  />
+                  Back to chat
+                </Button>
+              )}
               {backToOverview && (
                 <Button
                   variant="ghost"
@@ -321,6 +326,7 @@ function WorkspaceLayout({
               {browserAction}
             </div>
           </div>
+          {notice}
           <div className="connections-pending-sign-in contents">{dialog}</div>
         </div>
         <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] connections-wide:grid-cols-[12.5rem_minmax(0,1fr)]">
@@ -331,18 +337,21 @@ function WorkspaceLayout({
             {visible.map((item) => {
               const { icon: Icon, label } = sections[item];
               return (
-                <Button
+                <ConnectionsLink
                   key={item}
-                  variant="ghost"
+                  view={item === "agents" ? "overview" : item}
                   aria-current={active === item ? "page" : undefined}
-                  onClick={() => pickSection(item)}
-                  className="h-auto min-h-11 w-full justify-start gap-2.5 rounded-lg px-2.5 py-1.5 text-start font-semibold whitespace-normal aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary"
+                  onNavigate={() => pickSection(item)}
+                  className={cn(
+                    buttonVariants({ variant: "ghost" }),
+                    "h-auto min-h-11 w-full justify-start gap-2.5 rounded-lg px-2.5 py-1.5 text-start font-semibold whitespace-normal aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary",
+                  )}
                 >
                   <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-muted/80">
                     <Icon className="size-4" aria-hidden="true" />
                   </span>
                   {label}
-                </Button>
+                </ConnectionsLink>
               );
             })}
           </nav>
@@ -366,7 +375,7 @@ function WorkspaceLayout({
                   {section.description}
                 </p>
               </header>
-              {active === "agents" && mcp.selection?.enabled && mcp.error && (
+              {active === "agents" && mcp.error && (
                 <McpSelectionFeedback mcp={mcp} />
               )}
               {active === "agents" && (

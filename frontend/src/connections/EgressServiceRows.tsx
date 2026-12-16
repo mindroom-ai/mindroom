@@ -1,13 +1,14 @@
 import type { ComponentProps } from "react";
 import { EgressServiceRowGroup } from "./EgressServiceRowGroup";
-import { StandaloneConnectionsHost } from "./StandaloneConnectionsHost";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { popupConnections } from "./oauthPopup";
 
 export function EgressServiceRows(
   props: ComponentProps<typeof EgressServiceRowGroup>,
 ) {
   return (
-    <StandaloneConnectionsHost>
+    <ConnectionsHostContext value={popupConnections}>
       <EgressServiceRowGroup {...props} />
-    </StandaloneConnectionsHost>
+    </ConnectionsHostContext>
   );
 }

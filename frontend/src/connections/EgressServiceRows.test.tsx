@@ -1650,11 +1650,7 @@ describe("connected accounts", () => {
           value={{
             request: requestSameOrigin,
             connect,
-            embedded: {
-              navigate: vi.fn(),
-              loadAvatar: async () => null,
-              keysEnabled: true,
-            },
+            authFlow: "return-code",
           }}
         >
           <EgressServiceTable label="Services">

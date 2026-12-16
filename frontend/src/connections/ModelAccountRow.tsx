@@ -7,7 +7,6 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
 import { ConnectionUsage } from "./ConnectionUsage";
 import { ConnectionsExternalLink } from "./ConnectionsLink";
-import { useConnectionsHost } from "./connectionsHost";
 import { errorText, type requestConnection } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
@@ -109,7 +108,6 @@ export function ModelAccountRow({
   updateAccount: UpdateAccount;
   onInvalidateUsage: () => void;
 }) {
-  const { embedded } = useConnectionsHost();
   const { connection } = account;
   const headingId = useId();
   const [busy, setBusy] = useState<Action | null>(null);
@@ -293,8 +291,8 @@ export function ModelAccountRow({
         ? "Reconnect"
         : "Connect Codex";
   const canConnect = !pending && (configured || shared);
-  const showActions = embedded || canConnect || canDisconnect;
-  const Heading = embedded ? "h2" : "h3";
+  const showActions = !shared || canConnect || canDisconnect;
+  const Heading = shared ? "h3" : "h2";
   return (
     <>
       <Card
@@ -355,7 +353,7 @@ export function ModelAccountRow({
                   {connectLabel}
                 </Button>
               )}
-              {embedded && (
+              {!shared && (
                 <Button {...buttonProps} onClick={refreshStatus}>
                   {refresh ? "Refreshing…" : "Refresh status"}
                 </Button>

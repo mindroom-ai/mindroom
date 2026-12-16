@@ -9,7 +9,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
-import { StandaloneConnectionsHost } from "./StandaloneConnectionsHost";
+import { ConnectionsHostContext } from "./connectionsHost";
+import { popupConnections } from "./oauthPopup";
 import type {
   AgentConnections,
   ConnectionService,
@@ -93,18 +94,21 @@ const renderGroup = (
 ) => {
   const onConnectionChange = vi.fn();
   render(
-    <ConsentGroupConnect
-      agent={agent}
-      statuses={statuses}
-      onConnectionChange={onConnectionChange}
-    />,
-    { wrapper: StandaloneConnectionsHost },
+    <ConnectionsHostContext value={popupConnections}>
+      <ConsentGroupConnect
+        agent={agent}
+        statuses={statuses}
+        onConnectionChange={onConnectionChange}
+      />
+    </ConnectionsHostContext>,
   );
   return { onConnectionChange };
 };
 
 const connectAll = () =>
-  screen.getByRole("button", { name: "Connect all Google services" });
+  screen.getByRole("button", {
+    name: "Connect all Google services for Personal assistant",
+  });
 
 let fetchMock: ReturnType<typeof vi.mocked<typeof fetch>>;
 beforeEach(() => {
@@ -119,9 +123,7 @@ describe("Connect all", () => {
   it("offers one Connect all button for two unconnected Google services", () => {
     renderGroup(googleAgent(), statusesFor("google_drive", "google_sheets"));
     expect(connectAll()).toBeVisible();
-    expect(
-      screen.getByText("2 Google services are not connected."),
-    ).toBeVisible();
+    expect(screen.getByText(/google_drive and google_sheets/)).toBeVisible();
     expect(screen.getAllByRole("button", { name: /Connect all/ })).toHaveLength(
       1,
     );
@@ -165,9 +167,7 @@ describe("Connect all", () => {
       ...statusesFor("google_drive", "google_docs", "google_sheets", "mail"),
       google_tasks: { ...unconnected("google_tasks"), reset_required: true },
     });
-    expect(
-      screen.getByText("2 Google services are not connected."),
-    ).toBeVisible();
+    expect(screen.getByText(/google_drive and google_sheets/)).toBeVisible();
   });
 
   it("counts rejected grants, but not saved grants whose checks failed", () => {
@@ -198,9 +198,7 @@ describe("Connect all", () => {
         has_saved_grant: true,
       },
     });
-    expect(
-      screen.getByText("2 Google services are not connected."),
-    ).toBeVisible();
+    expect(screen.getByText(/google_drive and google_sheets/)).toBeVisible();
   });
 
   it("offers one row per consent group", () => {
@@ -224,13 +222,13 @@ describe("Connect all", () => {
     );
     expect(connectAll()).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Connect all Google Work services" }),
+      screen.getByRole("button", {
+        name: "Connect all Google Work services for Personal assistant",
+      }),
     ).toBeVisible();
+    expect(screen.getByText(/google_drive and google_sheets/)).toBeVisible();
     expect(
-      screen.getByText("2 Google services are not connected."),
-    ).toBeVisible();
-    expect(
-      screen.getByText("3 Google Work services are not connected."),
+      screen.getByText(/work_drive, work_sheets, and work_docs/),
     ).toBeVisible();
   });
 
@@ -249,7 +247,9 @@ describe("Connect all", () => {
     expect(within(connectAll()).getByTestId("group-logo")).toBeTruthy();
     expect(
       within(
-        screen.getByRole("button", { name: "Connect all Acme services" }),
+        screen.getByRole("button", {
+          name: "Connect all Acme services for Personal assistant",
+        }),
       ).queryByTestId("group-logo"),
     ).toBeNull();
   });
@@ -281,7 +281,12 @@ describe("Connect all", () => {
     );
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/consent-groups/google/connect"),
-      expect.objectContaining({ method: "POST", body: "{}" }),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          expected_providers: ["google_drive", "google_sheets"],
+        }),
+      }),
     );
     expect(onConnectionChange).not.toHaveBeenCalled();
     answer(window_, "google_drive", "connected");
@@ -353,7 +358,7 @@ describe("Connect all", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("shows the server's refusal and reloads statuses", async () => {
+  it("does not retry a group after the server refuses a changed provider set", async () => {
     vi.spyOn(window, "open").mockReturnValue(popup() as unknown as Window);
     fetchMock.mockImplementation(async () =>
       json({ detail: "Nothing in this group can be connected here" }, 409),
@@ -366,10 +371,11 @@ describe("Connect all", () => {
     expect(
       await screen.findByText("Nothing in this group can be connected here"),
     ).toBeVisible();
-    expect(onConnectionChange).toHaveBeenCalledOnce();
+    expect(onConnectionChange).not.toHaveBeenCalled();
+    expect(connectAll()).toBeDisabled();
   });
 
-  it("sends advertised scopes without imposing embedded provider equality", async () => {
+  it("sends the advertised scopes and exact provider set", async () => {
     vi.spyOn(window, "open").mockReturnValue(popup() as unknown as Window);
     fetchMock.mockResolvedValue(
       json({ detail: "Review who can use this account." }, 412),
@@ -391,6 +397,7 @@ describe("Connect all", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({
+          expected_providers: ["google_drive", "google_sheets"],
           expected_account_scopes: {
             google_drive: "user_agent",
             google_sheets: "user_agent",
@@ -446,9 +453,8 @@ describe("Connect all", () => {
     fetchMock.mockImplementation(async () => new Promise<Response>(() => {}));
     renderGroup(googleAgent(), statusesFor("google_drive", "google_sheets"));
     fireEvent.click(connectAll());
-    expect(
-      await screen.findByRole("button", { name: "Connecting…" }),
-    ).toBeDisabled();
+    expect(connectAll()).toBeDisabled();
+    expect(connectAll()).toHaveTextContent("Connecting…");
   });
 
   describe("on a shared agent", () => {

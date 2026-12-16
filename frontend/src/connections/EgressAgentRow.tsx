@@ -21,14 +21,14 @@ export function EgressAgentRow({
   onToggle: () => void;
   onChanged: () => void;
 }) {
-  const embedded = Boolean(useConnectionsHost().embedded);
+  const { authFlow } = useConnectionsHost();
   const [signInScope, setSignInScope] = useState<AbortSignal>();
   useLayoutEffect(() => {
-    if (!embedded || !open) return;
+    if (authFlow !== "return-code" || !open) return;
     const scope = new AbortController();
     setSignInScope(scope.signal);
     return () => scope.abort();
-  }, [embedded, open]);
+  }, [authFlow, open]);
 
   return (
     <>

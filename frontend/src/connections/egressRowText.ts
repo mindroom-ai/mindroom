@@ -50,7 +50,7 @@ export interface ServiceEditing {
   limitDisabled?: boolean;
   /** Add another account on a row: adds a service with another account of its provider; null where none can be added. */
   addAccount?: (service: EgressCredentialService) => (() => void) | null;
-  /** The current embedded Agent Keys opening; standalone has no such scope. */
+  /** The scope of the agent in the current Agent Keys panel. */
   signInScope?: AbortSignal;
   /**
    * A service just saved with an account of its own, and that account's login: its row asks to sign in once the

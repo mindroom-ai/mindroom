@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { ConnectionsLink } from "./ConnectionsLink";
 import { useConnectionsHost } from "./connectionsHost";
 import { ContactCard, type ContactAction } from "./ContactCard";
 import { errorText } from "./request";
@@ -67,7 +68,7 @@ function useConnectedAccounts(page: ContactsPage | null) {
 }
 
 export function ContactsPanel({ agentName }: { agentName?: string }) {
-  const { request: requestConnection, embedded } = useConnectionsHost();
+  const { request: requestConnection } = useConnectionsHost();
   const [retry, setRetry] = useState(0);
   const [page, setPage] = useState<ContactsPage | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -147,30 +148,27 @@ export function ContactsPanel({ agentName }: { agentName?: string }) {
   );
   return (
     <div className="space-y-6">
-      {embedded && (
-        <details className="rounded-2xl border bg-card px-4 py-3 text-sm">
-          <summary className="cursor-pointer font-medium">
-            How contacts work
-          </summary>
-          <p className="mt-2 text-muted-foreground">
-            Contacts can ask your agent to act with your authority using the
-            tools you approve. Rules and the judge reduce accidental sharing but
-            are not a security boundary.
-          </p>
-        </details>
-      )}
-      {page && agentName && embedded && (
+      <details className="rounded-2xl border bg-card px-4 py-3 text-sm">
+        <summary className="cursor-pointer font-medium">
+          How contacts work
+        </summary>
+        <p className="mt-2 text-muted-foreground">
+          Contacts can ask your agent to act with your authority using the tools
+          you approve. Rules and the judge reduce accidental sharing but are not
+          a security boundary.
+        </p>
+      </details>
+      {page && agentName && (
         <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
           {agents.has(agentName)
             ? `Contacts for ${listed?.[0]?.you.display_name ?? agentName}`
             : "This agent is unavailable."}
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => embedded.navigate("contacts")}
+          <ConnectionsLink
+            view="contacts"
+            className={buttonVariants({ size: "sm", variant: "ghost" })}
           >
             Show all contacts
-          </Button>
+          </ConnectionsLink>
         </div>
       )}
       {error && (
