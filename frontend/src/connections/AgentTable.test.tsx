@@ -340,6 +340,68 @@ it("filters embedded agents by scope without dropping the current tool search", 
   await screen.findByText("Showing 1 of 2 agents");
 });
 
+it("names MCP checkboxes for same-name agents by directory label without changing save IDs", async () => {
+  const configured = {
+    ...office,
+    mcp_available: true,
+    tools: [
+      ...office.tools,
+      {
+        ...office.tools[0],
+        name: "calculator",
+        display_name: "Calculator",
+        provider: null,
+      },
+    ].map((tool) => ({ ...tool, mcp_available: true })),
+  };
+  const { mutations } = renderTable({
+    agents: [
+      { ...agent, agent_display_name: "Pilot", mcp_available: true },
+      configured,
+    ],
+    statuses: officeStatuses,
+    gatewayEnabled: true,
+  });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand Pilot (pilot)" }),
+  );
+  const [scribe, pilot] = screen.getAllByRole("checkbox", {
+    name: /^Expose Pilot.* through MCP$/,
+  });
+  expect.soft(scribe).toHaveAccessibleName("Expose Pilot (scribe) through MCP");
+  expect.soft(pilot).toHaveAccessibleName("Expose Pilot (pilot) through MCP");
+  const linked = { name: /^Expose Write notes for Pilot.* through MCP$/ };
+  expect
+    .soft(screen.getByRole("checkbox", linked))
+    .toHaveAccessibleName("Expose Write notes for Pilot (pilot) through MCP");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Other tools for Pilot (pilot)" }),
+  );
+  expect
+    .soft(
+      screen.getByRole("checkbox", {
+        name: /^Expose Calculator for Pilot.* through MCP$/,
+      }),
+    )
+    .toHaveAccessibleName("Expose Calculator for Pilot (pilot) through MCP");
+
+  fireEvent.click(byService());
+  fireEvent.click(screen.getByRole("button", { name: "Expand Notes" }));
+  const grant = screen.getByRole("checkbox", linked);
+  expect
+    .soft(grant)
+    .toHaveAccessibleName("Expose Write notes for Pilot (pilot) through MCP");
+  fireEvent.click(grant);
+  await waitFor(() =>
+    expect(mutations).toEqual([
+      {
+        path: "/api/connections/mcp/selection",
+        body: { agents: { pilot: ["write_notes"] } },
+      },
+    ]),
+  );
+});
+
 it("remembers explicit grouping per account and server, but not search or a linked agent's override", async () => {
   let page = renderTable();
   await screen.findByRole("searchbox");
@@ -446,6 +508,7 @@ it("filters grants by service and toolkit without retargeting a managed action",
   expect(connect.mock.calls[0][4]).toEqual({
     agentName: "Scribe (pilot)",
     serviceName: "Notes",
+    focusOwner: action,
     audience: "Only you can use this account, and only on Scribe (pilot).",
   });
   await waitFor(() => expect(action).toBeEnabled());
@@ -667,6 +730,7 @@ it.each(["agent", "service"])(
     expect(connect.mock.calls[0][4]).toEqual({
       agentName: "Pilot",
       serviceName: "Notes and Files",
+      focusOwner: group,
       audience: "Only you can use this account, and only on Pilot.",
     });
     await waitFor(() => expect(group).toBeEnabled());

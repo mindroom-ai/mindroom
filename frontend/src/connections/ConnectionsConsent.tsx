@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type {
   ConnectAccount,
-  ConnectionConsentLabel,
+  ConnectionConsentDetails,
   OpenExternalLink,
 } from "./connectionsHost";
 import { listenForConnectionsReceipt } from "./connectionsReceipt";
@@ -55,7 +55,7 @@ export function useConnectionsConsent(
   onExternalLink?: OpenExternalLink,
 ) {
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [label, setLabel] = useState<ConnectionConsentLabel>();
+  const [details, setDetails] = useState<ConnectionConsentDetails>();
   const [hidden, setHidden] = useState(false);
   const [draft, setDraft] = useState("");
   const cancelActive = useRef<(() => void) | null>(null);
@@ -81,7 +81,7 @@ export function useConnectionsConsent(
     authorize,
     signal,
     _confirmConnected,
-    displayLabel,
+    consentDetails,
     pendingScope,
     prepare,
   ) => {
@@ -90,7 +90,7 @@ export function useConnectionsConsent(
       throw new Error(
         "Resume or cancel the sign-in already in progress first.",
       );
-    setLabel(displayLabel);
+    setDetails(consentDetails);
     setHidden(false);
     return new Promise<void>((resolve, reject) => {
       const controller = new AbortController();
@@ -255,8 +255,8 @@ export function useConnectionsConsent(
   const needsReview = panel?.kind === "failed" && !panel.retry;
   const terminal = panel?.kind === "result" || needsReview;
   const canHide = panel?.kind === "ready" && panel.launched;
-  const target = label
-    ? `${label.serviceName} for ${label.agentName}`
+  const target = details
+    ? `${details.serviceName} for ${details.agentName}`
     : "your account";
   // Dismissing the dialog cannot undo a code exchange accepted by the server.
   const dialog = (
@@ -303,9 +303,16 @@ export function useConnectionsConsent(
       <DialogContent
         className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto"
         onCloseAutoFocus={(event) => {
-          if (!resume.current) return;
+          // In a handoff the captured opener can be part of the outgoing review, not the row.
+          const owner = resume.current ?? details?.focusOwner;
+          if (!owner) return;
           event.preventDefault();
-          resume.current.focus();
+          if (
+            owner.isConnected &&
+            !owner.disabled &&
+            owner.ownerDocument.activeElement === owner.ownerDocument.body
+          )
+            owner.focus();
         }}
       >
         <DialogHeader>
@@ -322,7 +329,9 @@ export function useConnectionsConsent(
               : needsReview
                 ? `Review connection status for ${target}.`
                 : `Sign in to connect ${target}. Return here after signing in with your provider.`}
-            {panel?.kind === "ready" && label?.audience && ` ${label.audience}`}
+            {panel?.kind === "ready" &&
+              details?.audience &&
+              ` ${details.audience}`}
           </DialogDescription>
         </DialogHeader>
         {panel?.kind === "result" ? (

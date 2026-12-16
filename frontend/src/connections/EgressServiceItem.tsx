@@ -161,6 +161,7 @@ export function EgressServiceItem({
     "key" | "account" | "service" | "shared" | "reuse" | null
   >(null);
   const operation = useRef<AbortController | null>(null);
+  const focusOwner = useRef<HTMLButtonElement>(null);
   const keyLabel = `${service.display_name} API key`;
   const { oauth, account_scope: scope } = service;
   // A service with its own account or a GitHub App uses only that, so it takes no key.
@@ -331,6 +332,7 @@ export function EgressServiceItem({
             {
               agentName: agent.displayName,
               serviceName: service.display_name,
+              focusOwner: focusOwner.current,
               ...(consentAudience ? { audience: consentAudience } : {}),
             },
             pendingScope,
@@ -609,6 +611,7 @@ export function EgressServiceItem({
           ) : canConnect ? (
             <>
               <Button
+                ref={focusOwner}
                 size="sm"
                 variant="outline"
                 disabled={busy !== null}

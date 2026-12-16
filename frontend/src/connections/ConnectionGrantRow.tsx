@@ -37,6 +37,9 @@ export function ConnectionGrantRow({
   children: ReactNode;
 }) {
   const gateway = mcp.selection?.enabled === true;
+  const exposure = (tool: ConnectionTool) => (
+    <ToolExposure agent={agent} agentLabel={agentLabel} tool={tool} mcp={mcp} />
+  );
   return (
     <tr role="row">
       <th role="rowheader" scope="row" className="text-sm font-normal">
@@ -73,9 +76,7 @@ export function ConnectionGrantRow({
                     )}
                     {tool.description}
                     {showAccess && (
-                      <span className="block">
-                        <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-                      </span>
+                      <span className="block">{exposure(tool)}</span>
                     )}
                   </p>
                 )
@@ -87,23 +88,21 @@ export function ConnectionGrantRow({
       <DirectoryCell label={accountHeading}>{details}</DirectoryCell>
       {gateway && (
         <DirectoryCell label={gatewayHeading}>
-          {tools.length === 1 ? (
-            <ToolExposure agent={agent} tool={tools[0]} mcp={mcp} />
-          ) : (
-            tools.length > 1 && (
-              <ul className="space-y-1 text-xs">
-                {tools.map((tool) => (
-                  <li
-                    key={tool.name}
-                    className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
-                  >
-                    <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-                    <bdi>{tool.display_name}</bdi>
-                  </li>
-                ))}
-              </ul>
-            )
-          )}
+          {tools.length === 1
+            ? exposure(tools[0])
+            : tools.length > 1 && (
+                <ul className="space-y-1 text-xs">
+                  {tools.map((tool) => (
+                    <li
+                      key={tool.name}
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
+                    >
+                      {exposure(tool)}
+                      <bdi>{tool.display_name}</bdi>
+                    </li>
+                  ))}
+                </ul>
+              )}
         </DirectoryCell>
       )}
       <DirectoryCell>

@@ -229,7 +229,7 @@ export function AgentTable({
             <DirectoryCell label={gatewayHeading}>
               {agent.can_use &&
                 (agent.mcp_available ? (
-                  <McpAgentChoice agent={agent} mcp={mcp} />
+                  <McpAgentChoice agent={agent} agentLabel={label} mcp={mcp} />
                 ) : (
                   <span className="text-xs text-muted-foreground">
                     MindRoom only

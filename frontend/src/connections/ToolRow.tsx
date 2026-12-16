@@ -81,10 +81,12 @@ export function ToolName({ tool }: { tool: ConnectionTool }) {
 
 export function ToolExposure({
   agent,
+  agentLabel = agent.agent_display_name,
   tool,
   mcp,
 }: {
   agent: AgentConnections;
+  agentLabel?: string;
   tool: ConnectionTool;
   mcp: McpSelectionState;
 }) {
@@ -98,7 +100,7 @@ export function ToolExposure({
   const selected = mcp.selectedTools(agent.agent_name);
   return (
     <Checkbox
-      aria-label={`Expose ${tool.display_name} for ${agent.agent_display_name} through MCP`}
+      aria-label={`Expose ${tool.display_name} for ${agentLabel} through MCP`}
       checked={selected === null || selected?.includes(tool.name) === true}
       disabled={mcp.loading || mcp.saving || mcp.error !== null}
       onCheckedChange={(checked) =>
@@ -111,16 +113,18 @@ export function ToolExposure({
 /** Select all gateway tools for an agent or summarize a subset. */
 export function McpAgentChoice({
   agent,
+  agentLabel = agent.agent_display_name,
   mcp,
 }: {
   agent: AgentConnections;
+  agentLabel?: string;
   mcp: McpSelectionState;
 }) {
   const choice = mcp.selectedTools(agent.agent_name);
   return (
     <label className="inline-flex items-center gap-2.5 whitespace-nowrap">
       <Checkbox
-        aria-label={`Expose ${agent.agent_display_name} through MCP`}
+        aria-label={`Expose ${agentLabel} through MCP`}
         checked={
           choice === null ? true : choice?.length ? "indeterminate" : false
         }

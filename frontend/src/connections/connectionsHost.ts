@@ -13,17 +13,18 @@ export type OpenExternalLink = (
   url: string,
 ) => void;
 
-export interface ConnectionConsentLabel {
+export interface ConnectionConsentDetails {
   agentName: string;
   serviceName: string;
   audience?: string;
+  focusOwner?: HTMLButtonElement | null;
 }
 
-/** Share the standalone popup's contract, with optional display context for Chat. */
+/** Share the standalone popup's contract, with optional context for Chat. */
 export type ConnectAccount = (
   ...args: [
     ...Parameters<typeof connectWithPopup>,
-    label?: ConnectionConsentLabel,
+    details?: ConnectionConsentDetails,
     pendingScope?: AbortSignal,
     prepare?: () => Promise<void>,
   ]

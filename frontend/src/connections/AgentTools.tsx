@@ -70,7 +70,14 @@ function OtherTools({
       </DirectoryInset>
       {open &&
         tools.map((tool) => {
-          const exposure = <ToolExposure agent={agent} tool={tool} mcp={mcp} />;
+          const exposure = (
+            <ToolExposure
+              agent={agent}
+              agentLabel={agentLabel}
+              tool={tool}
+              mcp={mcp}
+            />
+          );
           return (
             <tr key={tool.name} role="row">
               <th

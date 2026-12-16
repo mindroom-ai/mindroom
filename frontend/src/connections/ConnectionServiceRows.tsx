@@ -103,6 +103,7 @@ export function ConnectionServiceRows({
   const [sharedOpen, setSharedOpen] = useState(false);
   const statusRequest = useRef<AbortController | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const focusOwner = useRef<HTMLButtonElement>(null);
   const basePath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}/${encodeURIComponent(service.provider)}`;
 
   const scope = service.account_scope;
@@ -202,6 +203,7 @@ export function ConnectionServiceRows({
         {
           agentName: agentLabel,
           serviceName: service.display_name,
+          focusOwner: focusOwner.current,
           ...(consentAudience ? { audience: consentAudience } : {}),
         },
       ),
@@ -386,6 +388,7 @@ export function ConnectionServiceRows({
               {!status.connected &&
                 status.issue !== "temporarily_unavailable" && (
                   <Button
+                    ref={focusOwner}
                     size="sm"
                     variant="secondary"
                     className={`${actionStyle} bg-primary/12 text-foreground hover:bg-primary/20`}

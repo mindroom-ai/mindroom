@@ -71,6 +71,7 @@ function ConsentGroupRow({
   const [error, setError] = useState<Error | null>(null);
   const [review, setReview] = useState<ReviewedService[] | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const focusOwner = useRef<HTMLButtonElement>(null);
   useEffect(() => () => operation.current?.abort(), []);
   const agentPath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}`;
   const groupPath = `${agentPath}/consent-groups/${encodeURIComponent(group.key)}`;
@@ -199,6 +200,7 @@ function ConsentGroupRow({
         {
           agentName: agentLabel,
           serviceName,
+          focusOwner: focusOwner.current,
           ...(audience ? { audience } : {}),
         },
       );
@@ -218,6 +220,7 @@ function ConsentGroupRow({
       <div className="flex flex-wrap items-center gap-2">
         {/* Guard activation without blurring the opener the review dialog captures. */}
         <Button
+          ref={focusOwner}
           size="sm"
           variant="secondary"
           className="h-auto min-h-11 max-w-full gap-2 rounded-lg border border-primary/15 bg-primary/12 text-start wrap-anywhere whitespace-normal text-foreground hover:bg-primary/20 aria-disabled:opacity-50 @md:pointer-fine:min-h-9"
