@@ -25,6 +25,7 @@ export type ConnectAccount = (
     ...Parameters<typeof connectWithPopup>,
     label?: ConnectionConsentLabel,
     pendingScope?: AbortSignal,
+    prepare?: () => Promise<void>,
   ]
 ) => ReturnType<typeof connectWithPopup>;
 

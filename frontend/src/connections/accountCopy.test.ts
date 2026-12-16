@@ -43,11 +43,33 @@ describe("account copy", () => {
         "GitHub (a/b)",
       ]),
     ).toBe(
-      "This removes the saved GitHub connection for Personal Mind. These services stop working until an account is connected again: GitHub and GitHub (a/b).",
+      "This removes the saved GitHub connection for Personal Mind. On this agent, these services stop working until an account is connected again: GitHub and GitHub (a/b).",
     );
     expect(disconnectDescription("GitHub", "Personal Mind", [])).toBe(
       "This removes the saved GitHub connection for Personal Mind.",
     );
+  });
+
+  it.each(["user", "unscoped", "user_agent", "shared"] as const)(
+    "describes the agents affected by a %s disconnect even without local dependents",
+    (scope) => {
+      const impact = "This also affects other agents that use this connection.";
+      const text = disconnectDescription("GitHub", "Personal Mind", [], scope);
+      if (scope === "user" || scope === "unscoped")
+        expect(text).toContain(impact);
+      else expect(text).not.toContain(impact);
+    },
+  );
+
+  it("does not warn about other agents for a service with its own account", () => {
+    const text = disconnectDescription(
+      "GitHub",
+      "Personal Mind",
+      [],
+      "user",
+      "Repository",
+    );
+    expect(text).not.toContain("other agents");
   });
 
   it("tells managers and others who can change the keys of a shared agent", () => {

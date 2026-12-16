@@ -83,8 +83,9 @@ export function useConnectionsConsent(
     _confirmConnected,
     displayLabel,
     pendingScope,
+    prepare,
   ) => {
-    if (signal.aborted) throw new Error(CANCELLED);
+    if (signal.aborted || pendingScope?.aborted) throw new Error(CANCELLED);
     if (cancelActive.current)
       throw new Error(
         "Resume or cancel the sign-in already in progress first.",
@@ -238,7 +239,15 @@ export function useConnectionsConsent(
           starting = false;
         }
       };
-      void start();
+      if (prepare) {
+        // The admitted action may write once; browser-start retries never do.
+        setPanel(null);
+        void prepare().then(start, (cause) => {
+          if (controller.signal.aborted) return;
+          detach();
+          reject(cause);
+        });
+      } else void start();
     });
   };
 

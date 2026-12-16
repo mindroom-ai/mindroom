@@ -322,13 +322,6 @@ export function EgressServiceItem({
       // A popup that closed after connecting is a connection, not a cancel.
       const accountConnected = () => paths.accountConnected(signal);
       if (embedded || !allowReuse) {
-        // Chat may retry browser sign-in, not the change the user just confirmed.
-        if (allowReuse) {
-          await allowReuse(signal);
-          if (signal.aborted) return;
-          onChanged(); // The allowance persists even if sign-in is cancelled.
-        }
-        if (pendingScope?.aborted) return false;
         try {
           await authorizeConnect(
             provider,
@@ -341,6 +334,12 @@ export function EgressServiceItem({
               ...(consentAudience ? { audience: consentAudience } : {}),
             },
             pendingScope,
+            allowReuse
+              ? async () => {
+                  await allowReuse(signal);
+                  if (!signal.aborted) onChanged();
+                }
+              : undefined,
           );
         } catch (cause) {
           if (!pendingScope?.aborted) throw cause;

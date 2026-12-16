@@ -2204,7 +2204,7 @@ describe("rows with an agent's wording", () => {
       });
       expect(
         within(dialog).getByText(
-          "This removes the saved GitHub connection for Personal Mind. These services stop working until an account is connected again: GitHub and GitHub (a/b). GitHub tools lose it too. To keep it for them, choose Stop using GitHub account instead.",
+          "This removes the saved GitHub connection for Personal Mind. On this agent, these services stop working until an account is connected again: GitHub and GitHub (a/b). GitHub tools lose it too. To keep it for them, choose Stop using GitHub account instead.",
         ),
       ).toBeVisible();
       fireEvent.click(

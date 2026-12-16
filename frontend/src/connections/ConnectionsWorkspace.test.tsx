@@ -1068,6 +1068,66 @@ it.each(["waiting", "submitting"] as const)(
   },
 );
 
+it("does not write Agent Keys reuse when a hidden sign-in owns admission", async () => {
+  const reuse = vi.fn(() => new Response(null, { status: 204 }));
+  const start = vi.fn((_path: string) =>
+    json({
+      provider: "github",
+      auth_url: "https://auth.example.test/consent",
+      completion_origin: "https://gateway.example.test",
+      flow_id: "sample-flow",
+      completion_secret: "sample-proof",
+    }),
+  );
+  const props = workspaceProps((path) => {
+    if (path === `${api}/egress`)
+      return json({
+        agents: [
+          keyAgent([
+            credentialService({ oauth: oauthStatus() }),
+            credentialService({
+              name: "second",
+              display_name: "Second service",
+              oauth: oauthStatus({ reuse_enabled: false, reuse_access: null }),
+            }),
+          ]),
+        ],
+      });
+    if (path === `${api}/egress/presets`)
+      return json({ presets, validation, oauth_providers: [] });
+    if (path.endsWith("/oauth-reuse")) return reuse();
+    if (path.endsWith("/connect")) return start(path);
+    return baseResponse(path);
+  });
+  render(
+    <ConnectionsWorkspace
+      {...props}
+      view="keys"
+      agentName="reader"
+      identity={{ ...identity, egress_enabled: true }}
+      onExternalLink={(event) => event.preventDefault()}
+    />,
+  );
+  const click = async (name: string) =>
+    fireEvent.click(await screen.findByRole("button", { name }));
+  await click("Connect GitHub for Agent Keys for GitHub");
+  fireEvent.click(
+    await screen.findByRole("link", { name: "Continue in browser" }),
+  );
+  await click("Hide for now");
+  await click("Connect GitHub for Agent Keys for Second service");
+  await click("Continue");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "already in progress",
+  );
+  expect(reuse).not.toHaveBeenCalled();
+  expect(start).toHaveBeenCalledOnce();
+  await click("Resume sign-in");
+  expect(await screen.findByRole("dialog")).toHaveTextContent(
+    "GitHub for Reader agent",
+  );
+});
+
 it.each([
   {
     behavior: "retries browser sign-in without writing Agent Keys reuse again",
