@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from mindroom.config.agent import AgentConfig, TeamConfig
+    from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
     from mindroom.config.memory import MemoryBackend, MemorySearchConfig
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
@@ -57,6 +58,7 @@ __all__ = [
     "file_access",
     "memory_backend",
     "memory_plugin_selectors",
+    "memory_reranker",
     "memory_search",
     "recalls_knowledge_graph",
     "resolve_agent",
@@ -268,6 +270,12 @@ def memory_search(config: Config, name: str | None) -> MemorySearchConfig:
     # exclude_none keeps the "None inherits" tri-state; the deep copy keeps the record from aliasing memory.search.
     update = override.model_dump(exclude_none=True) if override is not None else {}
     return config.memory.search.model_copy(update=update, deep=True)
+
+
+def memory_reranker(config: Config, name: str) -> RerankerConfig | None:
+    """Resolve reranking of recalled memory evidence with the semantic search opt-in and provider defaults."""
+    reranker = config.reranker
+    return reranker if reranker is not None and memory_search(config, name).uses_reranker(reranker.provider) else None
 
 
 def room_activity(config: Config, name: str) -> RoomActivityConfig:

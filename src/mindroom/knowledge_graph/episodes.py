@@ -23,8 +23,13 @@ from mindroom.history.conversation_text import is_draft_run, one_line, run_reque
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.prompt_message_tags import msg_tag_event_id
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY, HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    GRAPH_RECALL_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -186,9 +191,12 @@ def render_episodes(
     settings: KnowledgeGraphIngestConfig,
     names: EntityNames,
     display_names: Mapping[str, str],
+    after: _Progress | None = None,
 ) -> list[RenderedEpisode]:
     """Render one kind of episode from turns in log order, at most ``max_episode_chars`` each, split at run boundaries.
 
+    Pass all visible turns, even those before ``after``: their reply event IDs distinguish copied graph-informed
+    answers from new observations. Only the unfinished pieces after that cursor are returned.
     ``names`` names each agent and person, so each speaks under one name and agents never as people, and
     ``display_names`` holds each person's newest display name outside draft turns, so a turn stored without one,
     such as a stopped turn, names them as earlier turns did.
@@ -214,8 +222,10 @@ def render_episodes(
 
     speaker = partial(names.speaker, display_names=display_names, own_agent=agent_name)
     cap = settings.max_episode_chars
-    for seq, run in turns:
-        items = _episode_items(run, episode_kind, settings, speaker)
+    recalled_replies = _recalled_reply_events(turns) if episode_kind == "conversation" else set()
+    pending = (turn for turn in turns if after is None or (turn.seq, RUN_DONE) > after)
+    for seq, run in pending:
+        items = _episode_items(run, episode_kind, settings, speaker, recalled_replies)
         if not items:
             continue
         # Runs stay whole where they fit and share an episode only with the same day and requester, so relative dates
@@ -243,7 +253,18 @@ def render_episodes(
             newest = run
         progress = (seq, RUN_DONE)
     flush()
-    return rendered
+    return [episode for episode in rendered if after is None or episode.progress > after]
+
+
+def _recalled_reply_events(turns: Sequence[LoggedRun]) -> set[str]:
+    """Which Matrix replies read graph evidence, including replies already past the ingestion cursor."""
+    return {
+        event_id
+        for _, run in turns
+        if (metadata := run.metadata) is not None
+        and metadata.get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+        and isinstance(event_id := metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY), str)
+    }
 
 
 def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:
@@ -266,17 +287,28 @@ def _episode_items(
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig,
     speaker: Callable[[str | None], KnownEntity],
+    recalled_replies: set[str],
 ) -> list[tuple[str, str | None, KnownEntity]]:
     """Return a run's lines of one kind with who said each or called its tool, and the call each tool result lists."""
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
     if episode_kind == "conversation":
         recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+        # Matrix fallback stores a copy of an earlier reply. Check its tag before utterances unwraps it to prose.
+        copied_replies = {
+            message.id
+            for message in run.messages
+            if recalled_replies
+            and message.meta.own_thread_message
+            and isinstance(message.content, str)
+            and msg_tag_event_id(message.content) in recalled_replies
+        }
         # The model can paraphrase or combine recalled facts. Do not let its own prose vouch for them again.
         spoken = [
             (speaker(said.sender), said.unredacted)
             for said in utterances(run)
-            if not recalled or said.kind != "reply" or said.message.meta.own_thread_message
+            if said.message.id not in copied_replies
+            and (not recalled or said.kind != "reply" or said.message.meta.own_thread_message)
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [(f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by) for by, text in spoken]

@@ -6,11 +6,13 @@ import html
 import re
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
-__all__ = ["parse_msg_tags", "render_msg_tag"]
+__all__ = ["msg_tag_event_id", "parse_msg_tags", "render_msg_tag"]
 
 _CDATA_END = "]]>"
 _CDATA_END_ESCAPED = "]]]]><![CDATA[>"
 _MSG_TAG = re.compile(r"<msg\b([^>]*)><!\[CDATA\[(.*?)\]\]></msg>", re.DOTALL)
+# The renderer always puts the event ID first, outside any sender or display-name value.
+_EVENT_ID_ATTR = re.compile(r"""^\s+event_id=(["'])(.*?)\1""")
 _FROM_ATTR = re.compile(r"""\bfrom=(["'])(.*?)\1""")
 _DISPLAY_NAME_ATTR = re.compile(r"""\bdisplay_name=(["'])(.*?)\1""")
 _CONTAINER_TAG = re.compile(r"</?(?:messages|queued_messages|conversation)>")
@@ -53,6 +55,13 @@ def render_msg_tag(
     if sent_by_you:
         attrs.append('sent_by_you="true"')
     return f"<msg {' '.join(attrs)}><![CDATA[{_cdata_body(body)}]]></msg>"
+
+
+def msg_tag_event_id(content: str) -> str | None:
+    """Return the event ID of a single rendered message, never an ID quoted inside its body."""
+    if (tag := _MSG_TAG.fullmatch(content)) and (event := _EVENT_ID_ATTR.match(tag[1])):
+        return html.unescape(event[2])
+    return None
 
 
 def parse_msg_tags(content: str, *, default_sender: str) -> list[tuple[str, str | None, str]]:

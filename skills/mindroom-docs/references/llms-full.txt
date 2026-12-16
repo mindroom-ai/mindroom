@@ -4260,7 +4260,8 @@ agents:
 
 **Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
 Use a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) when requesters' evidence must stay separate.
-On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources, and uses the configured reranker once if present unless `memory.search.rerank` is `false` for the agent.
+On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
+It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph; later turns do not replay the raw evidence.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
@@ -5266,7 +5267,7 @@ Replies and voice calls already running when you raise the generation keep readi
 ## What Goes Into the Graph
 
 - Every finished turn of the agent's Matrix conversations: what people said, what the agent answered, and the tool calls it made with their results.
-  When an answer used [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall), the graph leaves out the agent's answer so a repeated fact does not gain a new source. It still reads what people said and independent tool results.
+  When an answer used [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall), the graph leaves out the answer, including any copies brought in as thread context, so a repeated fact does not gain a new source. It still reads what people said and independent tool results.
 - From [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) threads, tasks another agent delegated to it, and an automation's turn inside an ordinary conversation, only the tool calls and their results, never the agent's own summary.
 
 Not added: threads started by other automations such as `dreaming`, graph lookups and edits, including those through a shell, the graph facts that `search_knowledge_base` returns, knowledge searches through a shell, the `reasoning` tool's thoughts, answers from subagents, workflows, and Claude Code, results collected from background jobs, conversations through the OpenAI-compatible API, team conversations, and context that hooks attach to messages, such as location.

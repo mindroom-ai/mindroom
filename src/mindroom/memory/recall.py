@@ -8,7 +8,7 @@ from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
-from mindroom.config.resolution import memory_search
+from mindroom.config.resolution import memory_reranker
 from mindroom.knowledge.retrieval import Candidate, o200k_tokens, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.knowledge_graph.read import render_fact, search_graph_facts
@@ -77,9 +77,7 @@ async def render_pooled_recall(
     seen: set[str] = set()
     by_source = (_unique(graph, seen), _unique(writer, seen))
     pool = [hit for pair in zip_longest(*by_source) for hit in pair if hit is not None]
-    settings = config.reranker
-    if memory_search(config, agent_name).rerank is False:
-        settings = None
+    settings = memory_reranker(config, agent_name)
     with agent_ai_policy_scope(config, agent_name):
         selected = await retrieve(
             query,
