@@ -5228,7 +5228,7 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.event_types",
     "mindroom.matrix.guarded_rooms",
-    "mindroom.matrix.inline_media",
+    "mindroom.matrix.media",
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
     "mindroom.matrix.provenance",

@@ -279,9 +279,9 @@ class MatrixMessageTools(Toolkit):
     ) -> str:
         """Send, read, edit, or react to Matrix messages.
 
-        `send` and `read` default to this conversation; another room never inherits its thread. When a normal Matrix reply is available, use it for text here without a recipient or attachments.
+        `send` and `read` default to this conversation; another room never inherits its thread. Read only for missing context or new messages, not to recheck the current request. When a normal Matrix reply is available, use it for text here without a recipient or attachments.
 
-        Set recipient to an agent/team name from matrix_room(action="agents") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
+        Set recipient to an agent/team name from matrix_room(action="agents"), including yourself for a human requester. Only the named recipient is dispatched; names in the body don't start agents. Room-mode recipients use the timeline, not new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 
         Send text, attachments, or both. attachments is an ordered list of att_* IDs or file paths inside the agent workspace (max 5). Use ./ for a filename starting with att_. Files arrive before recipient dispatch.
 

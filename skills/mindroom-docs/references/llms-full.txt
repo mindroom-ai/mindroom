@@ -15736,9 +15736,17 @@ The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.
 [Interactive prompts](https://docs.mindroom.chat/interactive/) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
-`read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.
 Each agent, room, and requester may make 12 calls per 30 seconds, and each attached file counts as one more call.
+
+## Reading messages
+
+`read` returns `messages` with one visible `body` per row, plus the sender, timestamps, `event_id` (the original), and `latest_event_id` (the visible revision).
+Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, and `reply_to_event_id`, `attachment_ids`, `filename`, and `has_tool_trace` when present.
+Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
+Consumers of earlier results should use the row fields instead of raw `content` or the separate `edit_options` list; neither is returned.
+For diagnostics, if [`matrix_api_read`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api) is separately available and authorized to read the event, request `matrix_api_read(action="get_event", event_id=latest_event_id, room_id=source_room_id)`, where the source is the row's `room_id` or the result's `room_id` for local rows.
+For an edit, look in the raw event's `content["m.new_content"]` when that content is available; not every encrypted event can be decrypted.
 
 ## Attachments
 
