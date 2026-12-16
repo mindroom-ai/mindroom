@@ -424,6 +424,8 @@ async def test_send_message_outcome_uncached_encrypted_room_fails_without_raw_se
             )
     finally:
         await client.close()
+        if client.store is not None:
+            client.store.database.close()
 
     assert outcome == MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "local delivery exception")
     room_get_state_event.assert_awaited_once_with(room_id, "m.room.encryption")
