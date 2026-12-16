@@ -1,11 +1,13 @@
-"""Plugins hear when an approval card is shown and decided, and can decide one for its requester."""
+"""Plugins can observe, read, and decide tool approvals on behalf of their requesters."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -16,17 +18,22 @@ import pytest_asyncio
 
 from mindroom import orchestrator as orchestrator_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.approval import events as approval_events
 from mindroom.approval import inbound as approval_inbound
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.tool_approval import handle_matrix_approval_action
+from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix.media import prepare_media_upload
+from mindroom.orchestration.plugin_actions import get_plugin_runtime
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -43,6 +50,7 @@ from mindroom.plugin_api import (
     decide_tool_approval,
     get_tool_runtime_context,
     hook,
+    tool_approval_arguments,
 )
 from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
@@ -139,6 +147,7 @@ def approval_runtime(tmp_path: Path) -> SimpleNamespace:
         runtime_paths=test_runtime_paths(tmp_path),
         agent_reply_memberships=AgentReplyMembershipIndex(),
         send_approval_notice=AsyncMock(return_value=True),
+        running=True,
     )
 
 
@@ -398,6 +407,7 @@ async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
     assert requested.approval.arguments_truncated is True
     assert requested.approval.approvable is False
     assert requested.approval.auto_approve_minutes == ()
+    assert await tool_approval_arguments("card-long", acting_user_id=_REQUESTER) is None
 
     with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
         await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=True)
@@ -782,13 +792,13 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
     publish = orchestrator.config_reload.startup_published
 
     def publish_unbound(config: Config) -> None:
-        assert plugin_decisions._RUNTIME is None
+        assert get_plugin_runtime() is None
         publish(config)
         phases.append("config published")
 
     def check_ready() -> None:
         assert orchestrator.config_reload.fully_applied_config is orchestrator.config
-        assert plugin_decisions._RUNTIME is orchestrator
+        assert get_plugin_runtime() is orchestrator
         phases.append("runtime ready")
 
     @hook(EVENT_BOT_READY, scope="service")
@@ -863,6 +873,7 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
     )
     try:
         orchestrator._configure_approval_store_transport()
+        orchestrator.running = True
         bind_tool_approval_decisions(orchestrator)
         assert events._signals is journal_store.approval_signals
         assert await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True) == (
@@ -877,3 +888,223 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
         bind_tool_approval_decisions(None)
         await events.close()
         await approval_manager.shutdown_approval_manager()
+
+
+@pytest.mark.parametrize("command", [{"words": ["echo", "hello"]}, "echo " * 400], ids=["inline", "truncated-preview"])
+async def test_reading_arguments_returns_full_frozen_evidence_for_a_joined_alias(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+    approval_client: SimpleNamespace,
+    command: object,
+) -> None:
+    """The ID of the published card reads its complete evidence, without changing the card or deciding."""
+    journal, manager, heard = approvals
+    alias = "@human_bridge:test"
+    approval_runtime.config.authorization.aliases = {_REQUESTER: [alias]}
+    approval_client.joined_members.return_value = joined_members_response("!room:test", alias)
+    await _card(journal, manager, "first", command=command)
+    await heard.wait_for(1)
+    approval_id = heard.requested()[0].approval.approval_id
+
+    arguments = await tool_approval_arguments(approval_id, acting_user_id=alias)
+    assert arguments is not None
+    assert arguments == {"command": command}
+    if isinstance(arguments["command"], dict):
+        arguments["command"]["words"].clear()
+    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) == {"command": command}
+    assert (await decide_tool_approval(approval_id, acting_user_id=_REQUESTER, approve=True)).status == "decided"
+    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) is None
+
+
+async def test_argument_reads_do_not_reveal_missing_expired_or_resolving_cards(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ineligible cards and wrong requesters fail before any live room lookup."""
+    journal, manager, _heard = approvals
+    card_event_id = await _card(journal, manager, "first", expires_at_ns=_CARD_DEADLINE_NS)
+    assert await tool_approval_arguments("not-a-card", acting_user_id=_REQUESTER) is None
+    assert await tool_approval_arguments("card-first", acting_user_id="@other:test") is None
+    with manager._claimed_resolution(card_event_id):
+        assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+    monkeypatch.setattr(plugin_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+    approval_client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_reading_arguments_requires_live_room_and_responder_access(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """Neither the bot's cached room roster nor live room membership alone grants read access."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+    approval_client.joined_members.return_value = joined_members_response("!room:test")
+    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+
+    approval_client.joined_members.return_value = nio.JoinedMembersError("unavailable", room_id="!room:test")
+    with pytest.raises(RuntimeError, match="Could not verify room membership"):
+        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
+
+    approval_client.joined_members.return_value = joined_members_response("!room:test", _REQUESTER)
+    approval_runtime.config.agents["code"].access = ResponderAccessConfig(
+        current_room_members=False,
+        members_of_rooms=[],
+    )
+    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+    approval_runtime.config.agents["code"].access = ResponderAccessConfig(
+        current_room_members=True,
+        members_of_rooms=[],
+    )
+    with pytest.raises(ReplyMembershipPendingError):
+        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
+    del approval_runtime.config.agents["code"]
+    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+
+
+@pytest.mark.parametrize("override", [{"approval_id": 5}, {"acting_user_id": None}])
+async def test_approval_arguments_reject_non_strings(override: dict[str, Any]) -> None:
+    """Input types are checked before requiring a bound runtime."""
+    with pytest.raises(TypeError, match="must be a str"):
+        await tool_approval_arguments(**({"approval_id": "card-first", "acting_user_id": _REQUESTER} | override))
+
+
+async def test_approval_arguments_reject_blank_ids_and_tool_calls() -> None:
+    """The API is available only in the primary runtime and not from either tool-call context."""
+    with pytest.raises(ValueError, match=r"approval_id.*blank"):
+        await tool_approval_arguments("  ", acting_user_id=_REQUESTER)
+    with pytest.raises(ValueError, match=r"acting_user_id.*blank"):
+        await tool_approval_arguments("card-first", acting_user_id="\n")
+    with pytest.raises(RuntimeError, match="until MindRoom has started"):
+        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
+    with bind_current_tool_call(Mock(spec=ToolCall)), pytest.raises(RuntimeError, match="tool call"):
+        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
+    with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match="tool call"):
+        await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
+
+
+_ARGUMENTS_MXC = "mxc://localhost/full-args"
+_LONG_COMMAND = "echo " * 400
+
+
+async def _publish_sidecar_card(
+    approvals: _Approvals,
+    raw_body: bytes,
+    *,
+    encrypted: bool,
+    hashed: bool = False,
+) -> bytes:
+    journal, manager, _heard = approvals
+    media = prepare_media_upload(raw_body, filename="args.json", mimetype="application/json", encrypt=encrypted)
+
+    async def prepare(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        content.pop("full_arguments")
+        if encrypted:
+            content["full_arguments_file"] = media.encrypted_file_content(url=_ARGUMENTS_MXC)
+        else:
+            info = media.info()
+            if hashed:
+                info["sha256"] = sha256(raw_body).hexdigest()
+            content.update(full_arguments_url=_ARGUMENTS_MXC, full_arguments_info=info)
+        return content
+
+    manager.transport.prepare_approval_event = prepare
+    await _card(journal, manager, "sidecar", command=_LONG_COMMAND)
+    return media.data
+
+
+@pytest.mark.parametrize("mode", ["encrypted", "legacy", "legacy-hashed"])
+async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Only the frozen card evidence survives into a fresh approval manager; no fetch of the event is needed."""
+    expected = {"command": _LONG_COMMAND}
+    raw_body = json.dumps(expected).encode()
+    body = await _publish_sidecar_card(
+        approvals,
+        raw_body,
+        encrypted=mode == "encrypted",
+        hashed=mode == "legacy-hashed",
+    )
+    journal, manager, _heard = approvals
+    await manager.shutdown()
+    replacement = _manager(journal, tmp_path)
+    replacement.transport.sender_bot = manager.transport.sender_bot
+    monkeypatch.setattr(approval_manager, "_MANAGER", replacement)
+    download = AsyncMock(return_value=body)
+    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == expected
+    download.assert_awaited_once_with(approval_client, _ARGUMENTS_MXC, max_bytes=len(raw_body))
+    assert approval_client.joined_members.await_count == 2
+
+
+@pytest.mark.parametrize("failure", ["size", "encrypted hash", "plaintext hash", "json", "non-object", "transport"])
+async def test_approval_argument_sidecar_failures_do_not_surface_secrets(
+    approvals: _Approvals,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """An exact byte count, authenticated digest, and valid JSON object all matter."""
+    private_argument = "never-return-this-secret"
+    raw = b"[]" if failure == "non-object" else (private_argument.encode() if failure == "json" else b'{"exact":true}')
+    body = await _publish_sidecar_card(approvals, raw, encrypted=failure != "plaintext hash", hashed=True)
+    if failure == "size":
+        body += b"x"
+    elif failure in {"encrypted hash", "plaintext hash"}:
+        body = bytes([body[0] ^ 1]) + body[1:]
+    monkeypatch.setattr(
+        approval_events,
+        "download_mxc_bytes",
+        AsyncMock(return_value=body, side_effect=TimeoutError(private_argument) if failure == "transport" else None),
+    )
+    with pytest.raises(RuntimeError, match="Could not read the full arguments") as error:
+        await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+    assert private_argument not in str(error.value)
+    assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("change", ["decided", "left", "lost access", "unbound", "manager replaced"])
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_approval_arguments_recheck_access_after_sidecar_io(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    change: str,
+) -> None:
+    """Download completion cannot publish evidence under a stale authorization or runtime."""
+    body = await _publish_sidecar_card(approvals, b'{"exact":true}', encrypted=True)
+    journal, manager, _heard = approvals
+
+    async def download(_client: nio.AsyncClient, _mxc: str, *, max_bytes: int) -> bytes:
+        assert max_bytes == len(body)
+        if change == "decided":
+            assert (await _approve(manager, "$card-sidecar", seconds=None)).consumed
+        elif change == "left":
+            approval_client.joined_members.return_value = joined_members_response("!room:test")
+        elif change == "lost access":
+            approval_runtime.config.agents["code"].access = ResponderAccessConfig(
+                current_room_members=False,
+                members_of_rooms=[],
+            )
+        elif change == "unbound":
+            bind_tool_approval_decisions(None)
+        else:
+            await manager.shutdown()
+            monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
+        return body
+
+    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    if change in {"unbound", "manager replaced"}:
+        with pytest.raises(RuntimeError, match="after MindRoom has stopped"):
+            await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+    else:
+        assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) is None

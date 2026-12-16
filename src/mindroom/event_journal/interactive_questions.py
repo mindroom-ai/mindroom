@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+import time
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Literal, cast
+from uuid import uuid4
 
 from mindroom.interactive_models import (
     InteractivePrompt,
@@ -13,9 +15,10 @@ from mindroom.interactive_models import (
 )
 from mindroom.matrix_identifiers import storable_matrix_id
 
-from .identity import decode_thread_id, encode_thread_id, journal_principal_id
-from .membership_state import claim_membership_epoch
-from .models import EventClass, EventKind, SemanticConsumer
+from . import outbox
+from .identity import agent_of_principal, decode_thread_id, encode_thread_id, journal_principal_id
+from .membership_state import claim_active_membership_epoch, claim_membership_epoch
+from .models import DeliveryProjectionPendingError, EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
 
 if TYPE_CHECKING:
@@ -25,11 +28,14 @@ if TYPE_CHECKING:
     from .models import InboundEvent
 
 __all__ = [
+    "PluginAnswerLostError",
+    "claim_plugin_answer",
     "claim_reaction",
     "claim_text",
     "has_open_text_prompt",
     "oldest_open_text_prompt",
     "prompt_is_current",
+    "question_owner",
     "record_projected_prompt",
     "snapshot_source_candidate",
     "source_candidate",
@@ -621,3 +627,137 @@ def claim_text(
         expected_kind=EventKind.MESSAGE,
         claimed_consumer=None,
     )
+
+
+class PluginAnswerLostError(Exception):
+    """Roll back all writes when another source consumes the prompt."""
+
+
+def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple[str, str] | None:
+    """Find the owner and room of a visible prompt without consulting its options or consumption."""
+    owners = transaction.fetchall(
+        """
+        SELECT iq.principal_id, iq.room_id FROM interactive_questions AS iq
+        JOIN visible_messages AS vm
+          ON vm.principal_id = iq.principal_id AND vm.room_id = iq.room_id
+         AND vm.logical_event_id = iq.question_event_id AND vm.revision_event_id = iq.revision_event_id
+        WHERE iq.question_event_id = ?
+        LIMIT 2
+        """,
+        (question_event_id,),
+    )
+    if len(owners) > 1:
+        msg = "Interactive question has ambiguous ownership"
+        raise RuntimeError(msg)
+    return (str(owners[0]["principal_id"]), str(owners[0]["room_id"])) if owners else None
+
+
+def _plugin_selection(row: Row, option: int | str) -> InteractiveSelection:
+    options = cast("dict[str, str]", json.loads(str(row["question_json"]))["options"])
+    key = str(option)
+    if isinstance(option, str) and key not in options:
+        # Exact keys (including numbered choices) win; otherwise match an option value.
+        key = next((candidate for candidate, value in options.items() if value == option), key)
+    if (selection := _selection_from_row(row, key)) is not None:
+        return selection
+    msg = "Option does not match a choice on the current interactive question"
+    raise ValueError(msg)
+
+
+def claim_plugin_answer(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    question_event_id: str,
+    option: int | str,
+    physical_sender: str,
+    run_requester_id: str,
+    contact_owner_id: str | None,
+) -> Literal["not_found", "already_answered"] | InteractiveSelection:
+    """Consume the current question and persist a replayable selection in the same transaction."""
+    # Projection, outbox attempts and departure all lock membership first. Keep that order on Postgres.
+    epoch = claim_active_membership_epoch(transaction, principal_id, room_id=room_id)
+    if epoch is None:
+        msg = "Interactive question room membership has ended"
+        raise RuntimeError(msg)
+    visible = transaction.fetchone(
+        """
+        UPDATE visible_messages SET revision_event_id = revision_event_id
+        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
+        RETURNING revision_event_id, content_json, thread_id, membership_epoch
+        """,
+        (principal_id, room_id, question_event_id),
+    )
+    if visible is None or not visible["content_json"]:
+        return "not_found"
+    revision = str(visible["revision_event_id"])
+    row = transaction.fetchone(
+        """
+        SELECT question_event_id, question_json, consumed_by_source_event_id, ? AS thread_id
+        FROM interactive_questions
+        WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ?
+        """,
+        (visible["thread_id"], principal_id, question_event_id, revision),
+    )
+    if row is None:
+        return "not_found"
+    prompt = interactive_prompt_from_content(json.loads(str(visible["content_json"])))
+    if (
+        prompt is None
+        or int(visible["membership_epoch"]) != epoch
+        or _prompt_membership_epoch(transaction, principal_id, room_id=room_id, source_event_id=prompt.source_event_id)
+        != epoch
+    ):
+        msg = "Interactive question belongs to an inactive room membership"
+        raise RuntimeError(msg)
+    if outbox.has_attempted_unacknowledged_prompt_delivery(
+        transaction,
+        principal_id,
+        room_id=room_id,
+        membership_epoch=epoch,
+        target_event_id=question_event_id,
+    ):
+        msg = "Matrix prompt delivery projection is pending"
+        raise DeliveryProjectionPendingError(msg, room_id=room_id)
+    if row["consumed_by_source_event_id"] is not None:
+        return "already_answered"
+
+    selection = _plugin_selection(row, option)
+    source_event_id = f"interactive-answer:{uuid4().hex}"
+    source = asdict(selection) | {
+        "room_id": room_id,
+        "physical_sender": physical_sender,
+        "run_requester_id": run_requester_id,
+        "contact_owner_id": contact_owner_id,
+        "creator_agent": agent_of_principal(principal_id),
+    }
+    transaction.execute(
+        """
+        INSERT INTO journal_events (
+            principal_id, event_id, room_id, thread_id, kind, sender,
+            origin_server_ts, source_json, membership_epoch, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            principal_id,
+            source_event_id,
+            room_id,
+            encode_thread_id(selection.thread_id),
+            EventKind.INTERACTIVE_ANSWER.value,
+            physical_sender,
+            int(time.time() * 1000),
+            json.dumps(source, ensure_ascii=True, separators=(",", ":")),
+            epoch,
+            PENDING_STATE,
+        ),
+    )
+    _snapshot_selection(transaction, principal_id, source_event_id, revision, selection)
+    if not _consume_selection_revision(
+        transaction,
+        principal_id,
+        source_event_id,
+        _StoredSelection(selection, revision),
+    ):
+        raise PluginAnswerLostError
+    return selection

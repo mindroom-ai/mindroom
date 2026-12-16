@@ -132,6 +132,9 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -217,6 +220,7 @@ _EXPORTS = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -263,6 +267,7 @@ _EXPORTS = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
@@ -444,6 +449,7 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "InteractiveAnswerResult": "(status, selected_key, selected_label, selected_value)",
     "ToolApprovalDecisionResult": "(status)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
@@ -502,6 +508,8 @@ _SIGNATURES = {
     "current_call": "()",
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
+    "answer_interactive_question": "(question_event_id, option, *, acting_user_id)",
+    "tool_approval_arguments": "(approval_id, *, acting_user_id)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
@@ -562,6 +570,7 @@ _SIGNATURES = {
 # pinning a constructor's parameters would make every new config, path, or trace field a plugin API change.
 _ANNOTATION_TYPES = [
     "Config",
+    "InteractiveAnswerRefusedError",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
     "MemoryCallContext",
@@ -932,7 +941,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 72), "031e9ec4b25ee4efdb07a4cab4840b3142cd8f355adf751ceff941ebdac36ae0")
 
 
 def _is_enum(obj: object) -> bool:

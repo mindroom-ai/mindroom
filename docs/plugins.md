@@ -224,6 +224,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.72 adds [answering interactive questions](#answering-interactive-questions) and [reading full tool approval arguments](#reading-tool-approval-arguments).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -2622,6 +2623,28 @@ It raises `RuntimeError` if MindRoom is not running, if the agent that posted th
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+
+### Reading tool approval arguments
+
+Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
+It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
+It never returns the truncated preview. It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
+If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
+The plugin must authenticate the requester and show these arguments only to them. Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
+
+## Answering interactive questions
+
+A trusted plugin can call `await answer_interactive_question(question_event_id, option, acting_user_id=user_id)` from `mindroom.plugin_api`.
+Pass the question's Matrix event ID and a one-based index, option emoji, or exact option value.
+The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
+MindRoom checks that one of their Matrix identities both belongs to the room and can send an answer, then applies the responding agent's access and contact rules.
+
+`InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
+Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
+MindRoom queues the normal answer turn in the question's conversation and tries to post a notice; a notice failure does not undo the answer.
+An unauthorized answer raises `InteractiveAnswerRefusedError` without checking the choice or whether the question was already answered.
+Invalid input raises `TypeError` or `ValueError`. No running owner, unavailable Matrix state, or calling from a tool raises `RuntimeError`.
+A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

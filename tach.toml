@@ -709,6 +709,7 @@ visibility = [
     "mindroom.tool_jobs.publication",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.tool_jobs.detached",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -747,6 +748,7 @@ depends_on = []
 visibility = [
     "mindroom.event_journal",
     "mindroom.interactive",
+    "mindroom.turns.interactive_selection",
 ]
 
 [[modules]]
@@ -1741,8 +1743,8 @@ visibility = [
 
 [[modules]]
 path = "mindroom.approval.events"
-depends_on = ["mindroom.matrix.large_messages"]
-visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager"]
+depends_on = ["mindroom.matrix.large_messages", "mindroom.constants", "mindroom.matrix.media"]
+visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager", "mindroom.approval.plugin_decisions"]
 
 [[modules]]
 path = "mindroom.approval.transport"
@@ -2039,7 +2041,11 @@ depends_on = [
     "mindroom.matrix.joined_members",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
-    "mindroom.tool_system.context_scope",
+    "mindroom.approval.events",
+    "mindroom.authorization",
+    "mindroom.constants",
+    "mindroom.orchestration.plugin_actions",
+    "mindroom.reply_lifecycle",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -6808,6 +6814,7 @@ visibility = [
     "mindroom.slack.turns",
     "mindroom.turns.dispatch",
     "mindroom.coalescing.gate",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -7916,6 +7923,7 @@ visibility = [
     "mindroom.matrix.thread_fork_access",
     "mindroom.workflow_runs.answers",
     "mindroom.custom_tools.thread_link_markers",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -7993,6 +8001,7 @@ visibility = [
     "mindroom.thread_tags",
     "mindroom.thread_workflow",
     "mindroom.topic_generator",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -8007,6 +8016,7 @@ visibility = [
     "mindroom.matrix.room_reconciliation",
     "mindroom.plugin_http",
     "mindroom.thread_tags",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -10248,7 +10258,6 @@ visibility = [
     "mindroom.owner_run_options",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.agent_loop",
-    "mindroom.approval.plugin_decisions",
     "mindroom.approval.tool_approval",
     "mindroom.providers.registry",
     "mindroom.reply_scope",
@@ -10322,6 +10331,7 @@ visibility = [
     "mindroom.knowledge.index_reader",
     "mindroom.tool_jobs.detached",
     "mindroom.tool_jobs.settings",
+    "mindroom.orchestration.plugin_actions",
 ]
 
 [[modules]]
@@ -10490,6 +10500,7 @@ depends_on = [
     "mindroom.judgment.observation",
     "mindroom.run_telemetry",
     "mindroom.turn_origin",
+    "mindroom.turns.plugin_answers",
 ]
 visibility = []
 
@@ -11734,6 +11745,28 @@ depends_on = [
 visibility = ["mindroom.bot"]
 
 [[modules]]
+path = "mindroom.turns.plugin_answers"
+depends_on = [
+    "mindroom.authorization",
+    "mindroom.contacts.turns",
+    "mindroom.event_journal",
+    "mindroom.logging_config",
+    "mindroom.matrix.client_delivery",
+    "mindroom.matrix.joined_members",
+    "mindroom.matrix.message_builder",
+    "mindroom.matrix.provenance",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix.room_reconciliation",
+    "mindroom.matrix_identifiers",
+    "mindroom.orchestration.plugin_actions",
+    "mindroom.requester_identity",
+    "mindroom.response_admission",
+]
+visibility = [
+    "mindroom.plugin_api",
+]
+
+[[modules]]
 path = "mindroom.turns.interactive_selection"
 depends_on = [
     "mindroom.ai_run_metadata",
@@ -11754,6 +11787,8 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.reply_presentation",
     "mindroom.hooks.context",
+    "mindroom.interactive_models",
+    "mindroom.turns.facts",
 ]
 visibility = ["mindroom.bot"]
 
@@ -15441,6 +15476,16 @@ depends_on = [
     "mindroom.workers.backend_kinds",
     "mindroom.workers.models",
     "mindroom.logging_config",
+]
+
+[[modules]]
+path = "mindroom.orchestration.plugin_actions"
+depends_on = [
+    "mindroom.tool_system.context_scope",
+]
+visibility = [
+    "mindroom.approval.plugin_decisions",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]

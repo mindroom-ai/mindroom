@@ -25,6 +25,8 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
+A plugin answer instead claims the visible prompt revision and inserts its runtime source in one journal transaction.
+The dispatcher's existing inbox owner replays it through the same selection response path. Its synthetic source has no visible Matrix event to mark as waiting.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
 A callback that runs payload building back inside turn dispatch after the lock was rejected, because data must cross the seam as values, not closures.

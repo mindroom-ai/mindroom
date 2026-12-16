@@ -509,6 +509,10 @@ class ResponseRunner:
         default=None,
         repr=False,
     )
+    run_interactive_answer: Callable[[JournalEvent], Coroutine[Any, Any, None]] | None = field(
+        default=None,
+        repr=False,
+    )
     # Own count, distinct from the shared gate's process-wide total: callers like
     # the todo-poke idle check ask whether *this* entity is busy.
     _in_flight_response_count: int = field(default=0, init=False)
@@ -952,6 +956,7 @@ class ResponseRunner:
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
         EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
+        EventKind.INTERACTIVE_ANSWER: lambda self, event: self._run_interactive_answer(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
@@ -973,7 +978,7 @@ class ResponseRunner:
     def runtime_source_parked(self, event: JournalEvent) -> bool:
         """Keep new folds and reruns pending while this runtime is not accepting work."""
         return (
-            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN, EventKind.INTERACTIVE_ANSWER}
             and self.deps.runtime.phase is not RunPhase.ACCEPTING
         )
 
@@ -983,6 +988,11 @@ class ResponseRunner:
         request = await self.prepare_rerun_replay(event)
         if request is None or isinstance(await self.generate_response(request), Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
+
+    async def _run_interactive_answer(self, event: JournalEvent) -> None:
+        """Replay a claimed plugin answer inside its existing inbox ownership."""
+        assert self.run_interactive_answer is not None
+        await self.run_interactive_answer(event)
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""

@@ -847,8 +847,8 @@ def _advance_membership_epoch(
     # survive, as everything above does, because they are still the proof that
     # these events already had their one turn.
     #
-    # Only the turn-backed kinds and reactions already claimed by an interactive
-    # response. Other reactions do not enqueue an answer and still owe their
+    # Only the turn-backed kinds, plugin answers, and reactions already claimed
+    # by an interactive response. Other reactions do not enqueue an answer and still owe their
     # hook work. A redaction in particular still owes real cleanup -- removing
     # the redacted request from durable turn and session state -- and sweeping
     # it up here would drop that work silently and let the redacted content
@@ -859,7 +859,7 @@ def _advance_membership_epoch(
         SET state = ?, source_json = '', semantic_consumer = NULL
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
-            kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+            kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS}, ?)
             OR (kind = ? AND semantic_consumer = ?)
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
@@ -868,6 +868,7 @@ def _advance_membership_epoch(
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
+            EventKind.INTERACTIVE_ANSWER.value,
             EventKind.REACTION.value,
             SemanticConsumer.INTERACTIVE_REACTION.value,
         ),

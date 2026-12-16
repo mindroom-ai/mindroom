@@ -55,8 +55,8 @@ from mindroom.matrix.reserved_content import validate_plugin_content_keys
 from mindroom.matrix.room_power import (
     ROOM_ADMIN_POWER_LEVEL,
     has_privileged_creators,
+    may_send_event,
     privileged_creators,
-    send_power_level,
     user_power_level,
     valid_power_levels,
 )
@@ -358,10 +358,12 @@ class RoomPower:
         That takes the type's level in ``events``, else ``events_default``; in an encrypted room the message goes out
         as ``m.room.encrypted``, so that type's level must allow it too. Malformed thresholds deny sending.
         """
-        sent_as = {event_type, "m.room.encrypted"} if self.encrypted else {event_type}
-        return all(
-            (required := send_power_level(self.power_levels, sent)) is not None and self.level(user_id) >= required
-            for sent in sent_as
+        return may_send_event(
+            self.power_levels,
+            user_id,
+            event_type,
+            creators=self.creators,
+            encrypted=self.encrypted,
         )
 
 

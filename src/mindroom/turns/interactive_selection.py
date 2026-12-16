@@ -6,7 +6,7 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom import interactive
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
@@ -17,6 +17,7 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
@@ -26,6 +27,7 @@ from mindroom.response_lifecycle import response_lifecycle_reservation_context
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -39,12 +41,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.ingress_validation import IngressValidator
-    from mindroom.interactive_models import InteractiveSelection
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
-    from mindroom.turns.facts import IngressFacts
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
 __all__ = ["InteractiveSelectionDispatch", "InteractiveSelections", "InteractiveSelectionsDeps"]
@@ -135,6 +136,35 @@ class InteractiveSelections:
             conversation_target=response_target,
         )
 
+    async def run_plugin_answer(self, room: nio.MatrixRoom, event: JournalEvent) -> None:
+        """Run one already tracked journal source from its immutable selection and requester facts."""
+        source = event.source
+        selection = InteractiveSelection(
+            question_event_id=cast("str", source["question_event_id"]),
+            question_text=cast("str", source["question_text"]),
+            selection_key=cast("str", source["selection_key"]),
+            selected_label=cast("str", source["selected_label"]),
+            selected_value=cast("str", source["selected_value"]),
+            thread_id=event.thread_id,
+        )
+        requester = cast("str", source["run_requester_id"])
+        contact_owner = cast("str | None", source["contact_owner_id"])
+        facts = IngressFacts(
+            physical_sender=event.sender,
+            physical_sender_is_human=True,
+            source_kind=MESSAGE_SOURCE_KIND,
+            lane_requester_id=requester,
+            acting_requester_id=contact_owner,
+            contact_owner_substituted=contact_owner is not None,
+        )
+        await self._start_interactive_selection(
+            room,
+            InteractiveSelectionDispatch(selection, self._interactive_selection_target(event.room_id, selection)),
+            facts=facts,
+            source_event_id=event.event_id,
+            journal_owned=True,
+        )
+
     async def _start_interactive_selection(
         self,
         room: nio.MatrixRoom,
@@ -142,6 +172,7 @@ class InteractiveSelections:
         *,
         facts: IngressFacts,
         source_event_id: str,
+        journal_owned: bool = False,
     ) -> None:
         """Transfer one selection response from journal dispatch to runner ownership."""
         response_target = dispatch.response_target
@@ -157,9 +188,11 @@ class InteractiveSelections:
             source_event_id=source_event_id,
             selected_value=dispatch.selection.selected_value,
         )
+        visible_event_ids = () if journal_owned else None
         try:
             reservation = await self.deps.response_runner.lifecycle_coordinator.reserve_response_lifecycle(
                 response_envelope,
+                visible_event_ids=visible_event_ids,
             )
         except BaseException:
             self.deps.retry_dispatch_sources(response_target.room_id, (source_event_id,))
@@ -182,6 +215,7 @@ class InteractiveSelections:
                         facts=facts,
                         source_event_id=source_event_id,
                         response_target=response_target,
+                        visible_event_ids=visible_event_ids,
                     )
                 # A reply's terminal delivery settles the selection in its outbox
                 # transaction; a selection no reply took, such as an
@@ -195,6 +229,9 @@ class InteractiveSelections:
             finally:
                 await reservation.release()
 
+        if journal_owned:
+            await run_owned_response()
+            return
         owned_response = run_owned_response()
         try:
             self.deps.response_runner.inbox.track_inbox_response(
@@ -283,6 +320,7 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> bool:
         """Authorize and execute one selection after its caller transfers claim ownership, and own its settlement."""
         try:
@@ -299,6 +337,7 @@ class InteractiveSelections:
                     facts=facts,
                     source_event_id=source_event_id,
                     response_target=response_target,
+                    visible_event_ids=visible_event_ids,
                 )
         except BaseException as error:
             if await run_coroutine_until_complete(self.deps.dispatch_source_is_terminal(source_event_id)):
@@ -315,6 +354,7 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
+        visible_event_ids: tuple[str, ...] | None = None,
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
         if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
@@ -377,6 +417,7 @@ class InteractiveSelections:
                         discovery_event_ids=selection_handled_turn.discovery_event_ids,
                     ),
                     history_boundary_event_id=source_event_id,
+                    visible_event_ids=visible_event_ids,
                     member_display_names=room_member_display_names(room),
                     existing_event_id=ack_event_id,
                     interactive_span_id=interactive_span_id,

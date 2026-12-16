@@ -278,7 +278,12 @@ class _RecordingConversations:
     def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: Iterable[str]) -> bool:  # noqa: ARG002
         return False
 
-    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ImmediateLifecycleReservation:  # noqa: ARG002
+    async def reserve_response_lifecycle(
+        self,
+        response_envelope: MessageEnvelope,  # noqa: ARG002
+        *,
+        visible_event_ids: tuple[str, ...] | None = None,  # noqa: ARG002
+    ) -> _ImmediateLifecycleReservation:
         return _ImmediateLifecycleReservation()
 
     def reserve_waiting_human_message(

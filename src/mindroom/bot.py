@@ -1185,6 +1185,10 @@ class AgentBot:
         )
         self._journal_dispatcher.wake()
 
+    def wake_journal_dispatch(self) -> None:
+        """Wake this bot after an SDK caller commits a runtime source."""
+        self._journal_dispatcher.wake()
+
     async def after_goal_stop(self, stopped: AppliedTransition) -> None:
         """Wake the local span or approval after the goal command committed its Stop."""
         await self._delivery_gateway.after_reply_commit(stopped)
@@ -1244,6 +1248,10 @@ class AgentBot:
         self._response_runner = ResponseRunner(
             locked=locked_turns,
             prepare_rerun_replay=partial(prepare_rerun_replay, self),
+            run_interactive_answer=lambda event: self._interactive_selections.run_plugin_answer(
+                self._room_for_journal_event(event.room_id),
+                event,
+            ),
             approvals=self._approval_runner,
             inbox=inbox,
             lifecycle_coordinator=lifecycle_coordinator,

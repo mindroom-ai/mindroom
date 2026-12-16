@@ -21,6 +21,7 @@ __all__ = [
     "RoomStateSnapshot",
     "read_room_creators",
     "read_room_member_joined",
+    "read_room_send_state",
     "read_room_state",
     "read_state_event",
     "room_state_snapshot_from_events",
@@ -73,6 +74,17 @@ async def read_room_state(
         logger.warning("room_reconciliation_state_unavailable", room_id=room_id, error=str(response))
         return None
     return room_state_snapshot_from_events(room_id, response.events, fetched_types=fetched_types)
+
+
+async def read_room_send_state(client: nio.AsyncClient, room_id: str) -> RoomStateSnapshot:
+    """Read live state needed for event power, refusing an unavailable or incomplete room."""
+    event_types = ("m.room.create", "m.room.power_levels", "m.room.encryption")
+    snapshot = await read_room_state(client, room_id, event_types)
+    if snapshot is None or ("m.room.create", "") not in snapshot.events:
+        msg = "Unable to read live room send state"
+        raise RuntimeError(msg)
+    snapshot.require_fetched(*event_types)
+    return snapshot
 
 
 async def read_room_member_joined(client: nio.AsyncClient, room_id: str, user_ids: Iterable[str]) -> bool | None:

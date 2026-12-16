@@ -50,6 +50,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON, ApprovalCardReservation, terminal_content
@@ -1942,6 +1943,22 @@ def test_card_approvable_reads_sidecar_full_arguments_availability() -> None:
         "mimetype": "application/json",
     }
     assert card_approvable(file_card) is True
+
+
+@pytest.mark.parametrize("size", [0, RETAINED_MEDIA_MAX_BYTES + 1])
+def test_card_approvable_rejects_out_of_bounds_sidecar_size(size: int) -> None:
+    card = _approval_card_content(arguments_truncated=True)
+    card.update(
+        full_arguments_url="mxc://localhost/full-args",
+        full_arguments_info={"size": size, "mimetype": "application/json"},
+    )
+    assert not card_approvable(card)
+
+
+def test_card_approvable_distinguishes_empty_arguments_from_missing_evidence() -> None:
+    assert card_approvable({"arguments": {}})
+    assert not card_approvable({"arguments_truncated": True, "arguments": {}})
+    assert not card_approvable({})
 
 
 def test_card_approvable_defaults_missing_approvable_flag_to_true() -> None:

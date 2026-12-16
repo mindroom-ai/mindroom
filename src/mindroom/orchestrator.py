@@ -1532,6 +1532,7 @@ class _MultiAgentOrchestrator:
                 )
                 self.config_reload.startup_published(config)
                 if not self._stopping:
+                    # Approvals and interactive answers share this primary-runtime binding.
                     bind_tool_approval_decisions(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)

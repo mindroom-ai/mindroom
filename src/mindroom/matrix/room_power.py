@@ -17,6 +17,7 @@ __all__ = [
     "create_content_room_version",
     "has_privileged_creators",
     "invite_power_level",
+    "may_send_event",
     "privileged_creators",
     "send_power_level",
     "state_power_level",
@@ -141,3 +142,20 @@ def invite_power_level(power_levels_content: Mapping[str, object]) -> int | None
     if not isinstance(power_levels_content, Mapping):
         return None
     return _level(power_levels_content["invite"]) if "invite" in power_levels_content else 0
+
+
+def may_send_event(
+    power_levels_content: Mapping[str, object],
+    user_id: str,
+    event_type: str,
+    *,
+    creators: frozenset[str] = frozenset(),
+    encrypted: bool = False,
+) -> bool:
+    """Check non-state event send power, including the encrypted wrapper when used."""
+    sent_as = (event_type, "m.room.encrypted") if encrypted else (event_type,)
+    actual = user_power_level(power_levels_content, user_id, creators)
+    return all(
+        (required := send_power_level(power_levels_content, sent)) is not None and actual >= required
+        for sent in sent_as
+    )

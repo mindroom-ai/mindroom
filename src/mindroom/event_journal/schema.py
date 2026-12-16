@@ -842,6 +842,9 @@ _INDEXES = (
     ON visible_messages (principal_id, room_id, thread_id, logical_event_id, revision_event_id, refresh_token)
     """,
     """
+    CREATE INDEX IF NOT EXISTS interactive_questions_question_lookup ON interactive_questions (question_event_id)
+    """,
+    """
     -- A redaction deletes the prompts of the revision it names, so its cost must
     -- not grow with how many questions a principal holds.
     CREATE INDEX IF NOT EXISTS interactive_questions_revision

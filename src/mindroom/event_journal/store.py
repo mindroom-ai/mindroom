@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from . import (
@@ -177,6 +177,30 @@ class PrincipalStore(
         """Atomically transfer the oldest eligible selection to one text source."""
         return await self._write(interactive_questions.claim_text, source_event_id=source_event_id)
 
+    async def claim_plugin_answer(
+        self,
+        *,
+        room_id: str,
+        question_event_id: str,
+        option: int | str,
+        physical_sender: str,
+        run_requester_id: str,
+        contact_owner_id: str | None,
+    ) -> Literal["not_found", "already_answered"] | InteractiveSelection:
+        """Atomically admit the plugin answer if the current revision is still available."""
+        try:
+            return await self._write(
+                interactive_questions.claim_plugin_answer,
+                room_id=room_id,
+                question_event_id=question_event_id,
+                option=option,
+                physical_sender=physical_sender,
+                run_requester_id=run_requester_id,
+                contact_owner_id=contact_owner_id,
+            )
+        except interactive_questions.PluginAnswerLostError:
+            return "already_answered"
+
     async def deleted_event_ids(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
         """Return which of these events are deleted: redacted, or answering for a relayed message that was."""
         return await self._read(_deleted_events, room_id, event_ids)
@@ -239,6 +263,12 @@ class EventJournalStore:
             _backend=self.backend,
             _principal_id=principal_id,
             _approval_signals=self.approval_signals,
+        )
+
+    async def interactive_question_owner(self, question_event_id: str) -> tuple[str, str] | None:
+        """Find the principal and room holding the current prompt."""
+        return await self.backend.read(
+            partial(interactive_questions.question_owner, question_event_id=question_event_id),
         )
 
     async def has_open_interactive_text_prompt(

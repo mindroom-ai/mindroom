@@ -696,9 +696,18 @@ class ResponseLifecycleCoordinator:
         while (conversation := self._conversations.get(lifecycle_key)) is not None and conversation.has_response_work():
             await conversation.wait_until_idle()
 
-    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ResponseLifecycleReservation:
+    async def reserve_response_lifecycle(
+        self,
+        response_envelope: MessageEnvelope,
+        *,
+        visible_event_ids: tuple[str, ...] | None = None,
+    ) -> _ResponseLifecycleReservation:
         """Reserve FIFO admission on one canonical lifecycle before response preparation."""
-        reservation = self._begin_response_turn(response_envelope, signal_queued_message=True)
+        reservation = self._begin_response_turn(
+            response_envelope,
+            signal_queued_message=True,
+            visible_event_ids=visible_event_ids,
+        )
         try:
             await reservation._wait_until_reserved()
         except BaseException:
