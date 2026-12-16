@@ -27,6 +27,71 @@ if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
 
+@pytest.fixture(scope="module")
+def check_postgres_schemas(postgres_journal_server_url: str) -> Iterator[Callable[[int], None]]:
+    """Observe the worker database outside the function fixture's lifetime."""
+    from psycopg import connect  # noqa: PLC0415
+
+    with connect(postgres_journal_server_url, autocommit=True) as db:
+        db.execute("CREATE SCHEMA harness_untracked")
+
+        def schemas() -> set[str]:
+            return {name for (name,) in db.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_'")}
+
+        original = schemas()
+
+        def check(active: int) -> None:
+            current = schemas()
+            assert original <= current
+            assert len(current - original) == active
+
+        try:
+            yield check
+            check(0)
+        finally:
+            db.execute("DROP SCHEMA harness_untracked")
+
+
+@pytest.mark.usefixtures("journal_store", "conversation_database", "workflow_database")
+@pytest.mark.parametrize(
+    ("journal_database", "conversation_database", "workflow_database"),
+    [("postgres",) * 3],
+    indirect=True,
+)
+@pytest.mark.parametrize("prefix", ["harness_first", "harness_second"])
+def test_postgres_schemas_are_reclaimed_between_cases(
+    postgres_journal_url: str,
+    check_postgres_schemas: Callable[[int], None],
+    request: pytest.FixtureRequest,
+    prefix: str,
+) -> None:
+    """Only this case's parity and direct schemas should remain, until dependent teardown ends."""
+    check_postgres_schemas(3)
+    postgres.postgres_schema_target(postgres_journal_url, prefix=prefix)
+    request.addfinalizer(lambda: check_postgres_schemas(4))
+
+
+class _DeliberateSetupError(Exception):
+    """The schema fixture has been acquired, but the dependent setup failed."""
+
+
+@pytest.fixture
+def fail_after_creating_postgres_schema(
+    request: pytest.FixtureRequest,
+    check_postgres_schemas: Callable[[int], None],
+) -> None:
+    """Simulate setup failing after acquiring the PostgreSQL fixture dynamically."""
+    postgres.postgres_journal_schema_url(request.getfixturevalue("postgres_journal_url"))
+    check_postgres_schemas(1)
+    raise _DeliberateSetupError
+
+
+@pytest.mark.usefixtures("fail_after_creating_postgres_schema")
+@pytest.mark.xfail(raises=_DeliberateSetupError, strict=True, reason="Exercise schema cleanup after failed setup")
+def test_postgres_schema_cleanup_after_failed_setup() -> None:
+    """Even a test whose setup never completes must release its schema."""
+
+
 def test_postgres_port_url_uses_explicit_loopback_binding(mocker: MockerFixture) -> None:
     """Docker's reported host must not override the explicit IPv4 binding."""
     mocker.patch.object(

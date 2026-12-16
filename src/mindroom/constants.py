@@ -61,7 +61,6 @@ __all__ = [
     "FORK_CONTENT_KEY",
     "HOOK_MESSAGE_RECEIVED_DEPTH_KEY",
     "HOOK_SOURCE_KEY",
-    "INTERACTIVE_ANSWER_TARGET_KEY",
     "KNOWLEDGE_FILE_INDEX_CONCURRENCY_ENV",
     "KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV",
     "MAX_ALLOWED_CONCURRENT_KNOWLEDGE_FILE_INDEXES",
@@ -1467,8 +1466,6 @@ def find_config_path(*, process_env: Mapping[str, str]) -> Path:
 VOICE_PREFIX = "🎤 "
 VOICE_STT_POLICY_BLOCKED_MESSAGE = "voice.stt is blocked by AI policy (speech)."
 ORIGINAL_SENDER_KEY = "com.mindroom.original_sender"
-# On a typed option number: the question it answers, in place of the oldest open one, as a reaction on it would.
-INTERACTIVE_ANSWER_TARGET_KEY = "com.mindroom.interactive_answer_target"
 # Says an agent wrote this event, whoever's account sent it: from an account MindRoom does not manage, a message,
 # reaction, approval or job cancel never acts as its sender, and a message stays conversation history. Only the key's
 # presence counts, never its value.

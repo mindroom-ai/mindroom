@@ -58,7 +58,7 @@ from mindroom.providers.openai.errors import (
     provider_error,
     rejected_media,
     sdk_failures,
-    track_direct_openai_send,
+    track_paid_send,
 )
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -573,7 +573,7 @@ class ResponsesAdapter:
         allowance_scope: str | None,
         allowance_generation: int,
     ) -> AsyncIterator[StreamEvent]:
-        with track_direct_openai_send(request):
+        with track_paid_send(request, self.identity):
             sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
         try:
             if self.wire.route == "codex":

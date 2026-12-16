@@ -2602,25 +2602,31 @@ The check does not change billing or reserve usage: a single large request or si
 
 ### Use a paid API after verified Codex exhaustion
 
-Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
-Set `openai`, `openrouter`, or both to exact aliases in `models` without a `@level` suffix.
-For example, with `router_sol` configured for the same model as your Codex connection, this uses only OpenRouter for paid overflow and does not need a direct OpenAI API key:
+Set `extra_kwargs.paid_overflow` to a nonempty ordered list of distinct configured model aliases on a model protected by `require_included_usage`; omit it to stop when the subscription is exhausted.
+Aliases must not name the guarded model itself or include an `@level` suffix; each uses its configured credentials.
+If you select `codex_alias@level`, MindRoom uses `paid_alias@level` for each paid alias that supports that level, and the paid alias's own default otherwise.
+If you select the bare Codex alias, Codex and each paid alias use their own defaults.
+For example, this tries OpenRouter first, then direct OpenAI, then a second OpenRouter alias with its own credentials:
 
 ```yaml
 extra_kwargs:
   auth_scope: user
   connection: work
   require_included_usage: true
-  paid_overflow:
-    openrouter: router_sol
+  paid_overflow: [router_sol, direct_sol, router_sol_secondary]
 ```
 
-The `openai` alias must use the same model ID as Codex (such as `gpt-5.6-sol`), and the `openrouter` alias must prefix that ID with `openai/`.
-Both routes must use their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
+Both routes must use their official endpoints without overriding the model or configuring fallback chains.
+OpenRouter aliases can still set [provider preferences](https://docs.mindroom.chat/configuration/models/#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
+Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
+Loading a legacy mapping does not rewrite the file, but a structured save can convert it to a list that older versions cannot read.
+Keep a backup and restore the previous mapping or a compatible copy of the configuration before downgrading to a version that does not support lists.
 MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom tries the first configured paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-When both aliases are configured, MindRoom tries direct OpenAI first and tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
-With both aliases configured, any prior direct OpenAI attempt that opened a stream (even without output), timed out, or ended in an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
+MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
+If a retried model step still needs paid overflow, MindRoom resumes at the last paid alias it sent to, rather than restarting the list.
+An opened stream, timeout, or uncertain upstream outcome blocks further aliases for that model step, even across retries.
 Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route or one without credentials is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
@@ -7201,7 +7207,6 @@ Users answer where the question was asked, in its thread or in the main room, in
 - **Reaction**: click one of the option emojis on the question.
 - **Text**: send just the option number, a single digit from `1` to `5`.
   When several questions there are unanswered, a number answers the oldest question from each agent that asked one; react to answer a specific question.
-  A plugin that answers for a person, such as a Slack button, answers its own question.
 
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.
@@ -21522,7 +21527,6 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin) and [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -23904,8 +23908,7 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, read from the card, or link to the Matrix card.
-It raises `ToolApprovalDecisionRefusedError` unless `acting_user_id` is the approval's requester, `LookupError` for an unknown or finished approval, and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
+If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -23922,31 +23925,6 @@ It raises `RuntimeError` if MindRoom is not running, if the agent that posted th
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
-
-## Answering interactive questions from a plugin
-
-A plugin can offer the options of an agent's [interactive question](https://docs.mindroom.chat/interactive/) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
-
-```python
-from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
-
-
-async def on_button(question_event_id: str, user_id: str, option: int) -> None:
-    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
-    try:
-        await answer_interactive_question(question_event_id, acting_user_id=user_id, option=option)
-    except InteractiveAnswerRefusedError as error:
-        ...  # Show the person str(error), such as that an older open question needs an answer first.
-```
-
-`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers that question for that person: MindRoom posts the option number in the question's thread on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
-The posted number names its question, so it answers this one as a reaction on it would, even when older questions in the thread are still open.
-`question_event_id` is the Matrix event ID of the agent's message that shows the question, and `option` is the `int` shown beside the chosen option, from 1.
-It returns an `InteractiveAnswerResult` whose `status` is `"answered"` when the answer was posted, `"already_answered"` when the question was already answered, or `"not_found"` for an unknown question or one no longer open.
-It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, or when the question has no such option.
-It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
-MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
-A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

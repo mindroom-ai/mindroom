@@ -29,8 +29,7 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, read from the card, or link to the Matrix card.
-It raises `ToolApprovalDecisionRefusedError` unless `acting_user_id` is the approval's requester, `LookupError` for an unknown or finished approval, and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
+If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -47,31 +46,6 @@ It raises `RuntimeError` if MindRoom is not running, if the agent that posted th
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
-
-## Answering interactive questions from a plugin
-
-A plugin can offer the options of an agent's [interactive question](https://docs.mindroom.chat/interactive/) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
-
-```python
-from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
-
-
-async def on_button(question_event_id: str, user_id: str, option: int) -> None:
-    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
-    try:
-        await answer_interactive_question(question_event_id, acting_user_id=user_id, option=option)
-    except InteractiveAnswerRefusedError as error:
-        ...  # Show the person str(error), such as that an older open question needs an answer first.
-```
-
-`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers that question for that person: MindRoom posts the option number in the question's thread on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
-The posted number names its question, so it answers this one as a reaction on it would, even when older questions in the thread are still open.
-`question_event_id` is the Matrix event ID of the agent's message that shows the question, and `option` is the `int` shown beside the chosen option, from 1.
-It returns an `InteractiveAnswerResult` whose `status` is `"answered"` when the answer was posted, `"already_answered"` when the question was already answered, or `"not_found"` for an unknown question or one no longer open.
-It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, or when the question has no such option.
-It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
-MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
-A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

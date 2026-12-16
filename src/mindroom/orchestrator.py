@@ -73,7 +73,6 @@ from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegi
 from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.http_pool import runtime_http_pool
 from mindroom.integrations import bind_integrations, unbind_integrations
-from mindroom.interactive_answers import bind_interactive_answers
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
@@ -1534,7 +1533,6 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
-                    bind_interactive_answers(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
@@ -2049,7 +2047,6 @@ class _MultiAgentOrchestrator:
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
         bind_tool_approval_decisions(None)
-        bind_interactive_answers(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._tool_job_runtime.begin_shutdown()

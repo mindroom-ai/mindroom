@@ -33,9 +33,8 @@ from mindroom.llm.errors import (
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import AttemptDeadlineError, TurnCompleted, complete
-from mindroom.providers import registry
+from mindroom.providers import model_http_client, registry
 from mindroom.providers.openai import codex_usage
-from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.codex_auth import codex_login_owner, user_codex_home, write_codex_auth
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -175,12 +174,8 @@ async def traffic(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Traffic]:
 
     answer = _reply()
     monkeypatch.setattr(httpx, "AsyncClient", UsageClient)
-    async with httpx2.AsyncClient(transport=httpx2_transport(send)) as client:
-        monkeypatch.setattr(
-            registry,
-            "build_openai_provider",
-            lambda m, r: build_provider(m, replace(r, http_client=client)),
-        )
+    async with httpx2.AsyncClient(transport=httpx2_transport(send), follow_redirects=True) as client:
+        monkeypatch.setattr(model_http_client, "_loop_client", lambda: client)
         yield calls
 
 

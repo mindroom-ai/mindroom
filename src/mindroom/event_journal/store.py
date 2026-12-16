@@ -53,7 +53,6 @@ if TYPE_CHECKING:
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
-    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -261,12 +260,6 @@ class EventJournalStore:
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
             ),
-        )
-
-    async def answerable_interactive_question(self, question_event_id: str) -> AnswerableQuestion | None:
-        """Return one question as an option number typed in its thread would meet it, whichever agent asked it."""
-        return await self.backend.read(
-            partial(interactive_questions.answerable_question, question_event_id=question_event_id),
         )
 
     async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:

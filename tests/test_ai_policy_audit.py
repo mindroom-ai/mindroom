@@ -1903,12 +1903,9 @@ def test_strict_audits_reactive_trigger_triage_under_target_scope(
     assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"
 
 
-@pytest.mark.parametrize("include_direct", [True, False], ids=["both", "broker-only"])
-def test_audit_paid_overflow_respects_authored_chain(include_direct: bool) -> None:
-    """An excluded direct route blocks the broker only when the direct route is configured."""
-    paid = {"openrouter": "broker"}
-    if include_direct:
-        paid["openai"] = "direct"
+@pytest.mark.parametrize("paid", [["broker"], ["direct", "broker"], ["broker", "direct", "broker2"]])
+def test_audit_paid_overflow_respects_authored_chain(paid: list[str]) -> None:
+    """Show destinations in authored order, with no reachable aliases after a denial."""
     config = Config.model_validate(
         {
             "ai_policy": {"default": ["allowed"]},
@@ -1926,6 +1923,7 @@ def test_audit_paid_overflow_respects_authored_chain(include_direct: bool) -> No
                 },
                 "direct": {"provider": "openai", "id": "gpt-5.6-sol"},
                 "broker": {"provider": "openrouter", "id": "openai/gpt-5.6-sol", "tags": ["allowed"]},
+                "broker2": {"provider": "openrouter", "id": "openai/gpt-5.6-sol", "tags": ["allowed"]},
             },
             "agents": {"mind": {"display_name": "Mind", "model": "default", "skill_learning": {"model": "default"}}},
         },
@@ -1933,8 +1931,10 @@ def test_audit_paid_overflow_respects_authored_chain(include_direct: bool) -> No
     rows = audit_ai_policy(config)["entries"]
     assert [(row["destination"], row["verdict"]) for row in rows if row["site"] == "agents.mind"] == [
         ("models.default", "ALLOW"),
-        *([("models.direct", "EXCLUDED")] if include_direct else []),
-        ("models.broker", "UNREACHED" if include_direct else "ALLOW"),
+        *(
+            (f"models.{alias}", ("EXCLUDED" if alias == "direct" else "UNREACHED" if "direct" in paid[:i] else "ALLOW"))
+            for i, alias in enumerate(paid)
+        ),
     ]
     assert config.fallback_references("default") == []
     assert [row["destination"] for row in rows if row["site"] == "defaults.composer_edit_model"] == ["models.default"]

@@ -113,7 +113,6 @@ from mindroom.inbound_turn_normalizer import (
     _VoiceNormalizationResult,
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
-from mindroom.interactive_answers import _answer_relay_content
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _route_as_message
 from mindroom.llm.media import Audio
@@ -7788,52 +7787,6 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
     assert steward.runner.requests == []
     if not already_answered:
         await answer_on_owner()
-
-
-@pytest.mark.asyncio
-async def test_a_plugin_answer_answers_the_question_for_the_person(
-    tmp_path: Path,
-    journal_store: EventJournalStore,
-) -> None:
-    """The owner account's relay of a person's option number answers the question as that person typing it."""
-    config = _two_agent_config(tmp_path)
-    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
-    asker_id = _entity_user_id(config, "general")
-    harness = _build_harness(config, tmp_path, agent_name="general")
-    principal = journal_store.principal(journal_principal_id("general", asker_id))
-    _replace_harness_deps(harness, interactive_questions=principal)
-    await _project_text_prompt(room, principal, asker_id)
-    question = await journal_store.answerable_interactive_question("$question")
-    assert question is not None
-    assert (question.answered, question.numbered_labels) == (False, {"1": "One"})
-    content = _answer_relay_content("$question", question, option=1, requester_id=_SENDER, display_name="User")
-    answer = nio.RoomMessageText.from_dict(
-        {
-            "content": content,
-            "event_id": "$answer",
-            "sender": _entity_user_id(config, ROUTER_AGENT_NAME),
-            "origin_server_ts": 1_000_002,
-            "room_id": _ROOM_ID,
-            "type": "m.room.message",
-        },
-    )
-
-    facts = harness.ingress.deps.ingress.classify(answer, room_id=room.room_id)
-    assert facts.trusted_user_relay
-    assert facts.run_requester_id == _SENDER
-    assert facts.origin.may_answer_interactive_prompt
-    assert not facts.aimed_at_owner
-    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
-    assert await harness.ingress.handle_text_event(room, answer) is TurnDispatchOutcome.DEFERRED
-    await harness.gate.drain_all()
-    await harness.runner.settle_inbox_responses()
-
-    [request] = harness.runner.requests
-    assert request.response_envelope.requester_id == _SENDER
-    assert request.response_envelope.target.reply_to_event_id == "$question"
-    answered = await journal_store.answerable_interactive_question("$question")
-    assert answered is not None
-    assert answered.answered
 
 
 async def _project_text_prompt(

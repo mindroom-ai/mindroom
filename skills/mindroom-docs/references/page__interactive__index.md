@@ -71,7 +71,6 @@ Users answer where the question was asked, in its thread or in the main room, in
 - **Reaction**: click one of the option emojis on the question.
 - **Text**: send just the option number, a single digit from `1` to `5`.
   When several questions there are unanswered, a number answers the oldest question from each agent that asked one; react to answer a specific question.
-  A plugin that answers for a person, such as a Slack button, answers its own question.
 
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.
