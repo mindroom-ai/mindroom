@@ -1183,6 +1183,7 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         ("configured", "ok"),
         ("invited", "ok"),
         ("dm", "ok"),
+        ("observed_dm", "ok"),
         ("removed", "deferred"),
         ("reload", "deferred"),
         ("unknown_dm", "deferred"),
@@ -1204,7 +1205,8 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
         )
         bot.client = client = h.bot.client
         client.user_id = user_id  # Keep the DM cache independent across cases.
-        client.rooms = {_ROOM: nio.MatrixRoom(_ROOM, user_id)}
+        room = nio.MatrixRoom(_ROOM, user_id)
+        client.rooms = {_ROOM: room}
         bot.running = bot._first_sync_done = True
         if retention == "reload":
             config = config.model_copy(update={"agents": {"coder": unconfigured}})
@@ -1216,6 +1218,11 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
                 [{"type": "m.room.member", "content": {"is_direct": True}}],
                 _ROOM,
             )
+        if retention == "observed_dm":
+            room.add_member(user_id, "Coder", None)
+            room.add_member(_OWNER, "Alice", None)
+            client.list_direct_rooms.side_effect = asyncio.Event().wait
+            config.triggers.script_check_timeout_seconds = 5
         if retention == "unknown_dm":
             client.room_get_state.return_value = nio.RoomGetStateError("Unavailable", "M_FORBIDDEN", room_id=_ROOM)
 
@@ -1224,6 +1231,9 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
         with patch.object(h.runner, "bots", return_value={"coder": bot}):
             outcome = await h.runner(rule, cp, config, time.time())
         assert outcome.status == expected
+        if retention == "observed_dm":
+            client.list_direct_rooms.assert_not_awaited()
+            client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         if expected == "deferred":
             assert outcome.error_code == "source_room_retention_unconfirmed"
             assert h.script_store.list_runs() == []
