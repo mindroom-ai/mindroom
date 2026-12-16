@@ -61,11 +61,11 @@ from tests.scheduling_helpers import (
     SharedRoom,
     config_and_ids,
     delivered_workflow,
-    fleet_runtime,
     hold_writes,
     make_workflow,
     restore_schedules,
     save_task,
+    scheduled_task_runtime,
     scheduling_bot,
     slot_content,
 )
@@ -81,6 +81,9 @@ if TYPE_CHECKING:
     type _OwnerAndSteward = tuple[SharedRoom, AgentBot, AgentBot, scheduling_runtime.ScheduledTaskRuntime]
     type _SoleOwner = tuple[SharedRoom, AgentBot, AsyncMock, scheduling_runtime.ScheduledTaskRuntime]
 
+_SOURCE = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
+_MIGRATED_SLOT = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+
 
 @pytest_asyncio.fixture
 async def sole_owner(tmp_path: Path) -> AsyncIterator[_SoleOwner]:
@@ -89,7 +92,7 @@ async def sole_owner(tmp_path: Path) -> AsyncIterator[_SoleOwner]:
     room = SharedRoom({ids["general"]: 100})
     client = room.client(ids["general"])
     bot = scheduling_bot(client, agent_name="general")
-    runtime = fleet_runtime(paths, config, {"general": bot})
+    runtime = scheduled_task_runtime(paths, bot, config=config)
     try:
         yield room, bot, client, runtime
     finally:
@@ -105,7 +108,7 @@ async def owner_and_steward(tmp_path: Path, request: pytest.FixtureRequest) -> A
     steward = scheduling_bot(room.client(ids["helper"]), agent_name="helper")
     payload = {"workflow": make_workflow(due=False).model_dump_json()}
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, payload, ids["general"])
-    runtime = fleet_runtime(paths, config, {"general": owner, "helper": steward})
+    runtime = scheduled_task_runtime(paths, owner, steward, config=config)
     try:
         yield room, owner, steward, runtime
     finally:
@@ -121,12 +124,11 @@ async def test_conversion_rechecks_source_and_epoch_after_awaits(
     """Awaited election and publication proof cannot carry stale conversion authority."""
     room, owner, steward, runtime = owner_and_steward
     client = steward.client
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    slot = _MIGRATED_SLOT
     if boundary == "heir":
         room._put(
-            *source,
-            {**room.events[source]["content"], "owner": owner_matrix_id(runtime.runtime_paths)},
+            *_SOURCE,
+            {**room.events[_SOURCE]["content"], "owner": owner_matrix_id(runtime.runtime_paths)},
             owner.agent_user.user_id,
         )
     position = steward.journal_principal().ingestion_membership_position
@@ -146,7 +148,7 @@ async def test_conversion_rechecks_source_and_epoch_after_awaits(
             boundary in {"verification", "kept-verification"}
             and address == schedule_address(slot)
             and address in room.events
-        ) or (boundary == "kept-epoch" and address == source):
+        ) or (boundary == "kept-epoch" and address == _SOURCE):
             entered.set()
             await release.wait()
         return await read(**kwargs)
@@ -160,7 +162,7 @@ async def test_conversion_rechecks_source_and_epoch_after_awaits(
         if boundary in {"kept-epoch", "kept-verification"}:
             position.return_value = RoomMembershipPosition("join", 8)
         else:
-            room._put(*source, {}, owner.agent_user.user_id)
+            room._put(*_SOURCE, {}, owner.agent_user.user_id)
         release.set()
         await batch
     assert not runtime._runners
@@ -169,7 +171,7 @@ async def test_conversion_rechecks_source_and_epoch_after_awaits(
     else:
         client.room_put_state.assert_awaited_once()  # Verified slot is pending for its actual owner.
         assert room.task(slot)["content"]["status"] == "pending"
-        assert bool(room.events[source]["content"]) == (boundary == "kept-verification")
+        assert bool(room.events[_SOURCE]["content"]) == (boundary == "kept-verification")
         await restore_schedules(runtime, owner, ROOM_ID)
         assert list(runtime._runners) == [slot]
 
@@ -179,9 +181,8 @@ async def test_conversion_rechecks_source_and_epoch_after_awaits(
 async def test_queued_epoch_applies_through_legacy_publication(sole_owner: _SoleOwner, departed: bool) -> None:
     """The ordinary detached join scan converts legacy schedules only within the reported join epoch."""
     room, bot, client, runtime = sole_owner
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    slot_id = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
-    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
+    slot_id = _MIGRATED_SLOT
+    room._put(*_SOURCE, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
     position = bot.journal_principal().ingestion_membership_position
     position.return_value = RoomMembershipPosition("join", 7)
     entered, finish = asyncio.Event(), asyncio.Event()
@@ -204,11 +205,11 @@ async def test_queued_epoch_applies_through_legacy_publication(sole_owner: _Sole
         await batch
     if departed:
         client.room_put_state.assert_not_awaited()
-        assert room.events[source]["content"]
+        assert room.events[_SOURCE]["content"]
         assert slot_id not in runtime._runners
     else:
         assert room.task(slot_id)["content"]["legacy_id"] == LEGACY_TASK_ID
-        assert room.events[source]["content"] == {}
+        assert room.events[_SOURCE]["content"] == {}
         assert slot_id in runtime._runners
 
 
@@ -218,10 +219,11 @@ async def test_restore_moves_pending_legacy_task_once(
 ) -> None:
     """Concurrent stale nominations publish once; a cold owner restart reads the unchanged generation."""
     room, owner, steward, runtime = owner_and_steward
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     workflow = make_workflow(due=False).model_dump_json(indent=2)
     owner_id = owner.agent_user.user_id
-    room._put(*source, {"workflow": workflow, "revision": "original"}, owner_id)
+    room._put(*_SOURCE, {"workflow": workflow, "revision": "original", "legacy_id": "not-the-source-key"}, owner_id)
+    [unresolved] = await get_scheduled_tasks_for_room(owner.client, ROOM_ID, runtime.runtime_paths)
+    assert unresolved.execution_id == LEGACY_TASK_ID
     snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     for bot in (owner, steward):
         bot.client.room_get_state.side_effect = None
@@ -248,7 +250,7 @@ async def test_restore_moves_pending_legacy_task_once(
 
     assert list(runtime._runners) == [slot]
     assert steward.client.room_put_state.await_count == 2
-    assert room.events[source]["content"] == {}
+    assert room.events[_SOURCE]["content"] == {}
     assert room.task(slot)["content"] == {
         "task_id": slot,
         "legacy_id": LEGACY_TASK_ID,
@@ -259,7 +261,7 @@ async def test_restore_moves_pending_legacy_task_once(
     }
     await runtime.stop()
     restarted_owner = scheduling_bot(room.client(owner_id), agent_name="general")
-    restarted = fleet_runtime(runtime.runtime_paths, runtime.config_provider(), {"general": restarted_owner})
+    restarted = scheduled_task_runtime(runtime.runtime_paths, restarted_owner, config=runtime.config_provider())
     try:
         assert await restore_schedules(restarted, restarted_owner, ROOM_ID) == 1
         restarted_owner.client.room_put_state.assert_not_awaited()
@@ -273,7 +275,6 @@ async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join
 ) -> None:
     """A validated owner with an older snapshot must not miss a slot the steward couldn't admit for them."""
     room, owner, steward, runtime = owner_and_steward
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     owner_id, steward_id = owner.agent_user.user_id, steward.agent_user.user_id
     room._put("m.room.member", owner_id, {"membership": "invite"}, steward_id)
     steward_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
@@ -282,9 +283,9 @@ async def test_owners_join_snapshot_can_recover_a_slot_committed_during_the_join
     owner_snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     owner.client.room_get_state = AsyncMock(return_value=owner_snapshot)
     assert await restore_schedules(runtime, steward, ROOM_ID) == 0
-    assert room.events[source]["content"] == {}
+    assert room.events[_SOURCE]["content"] == {}
     assert await restore_schedules(runtime, owner, ROOM_ID) == 1
-    assert list(runtime._runners) == [migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)]
+    assert list(runtime._runners) == [_MIGRATED_SLOT]
 
 
 @pytest.mark.asyncio
@@ -336,7 +337,7 @@ async def test_stop_cancels_and_joins_all_legacy_publications_before_restart(sol
     slow = schedule_address(migrated_slot_id(ROOM_ID, "slower"))[1]
     write = client.room_put_state.side_effect
 
-    async def hold_publication(**kwargs: Any) -> object:  # noqa: ANN401
+    async def hold_publication(**kwargs: Any) -> None:  # noqa: ANN401
         if client.room_put_state.await_count == len(sources):
             held.set()
         try:
@@ -345,7 +346,6 @@ async def test_stop_cancels_and_joins_all_legacy_publications_before_restart(sol
             if kwargs["state_key"] == slow:
                 cancelling.set()
                 await finish.wait()
-        return await write(**kwargs)
 
     client.room_put_state.side_effect = hold_publication
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
@@ -370,7 +370,7 @@ async def test_stop_cancels_and_joins_all_legacy_publications_before_restart(sol
     assert not any(kind == SCHEDULED_SLOT_EVENT_TYPE for kind, _ in room.events)
 
     client.room_put_state.side_effect = write
-    restarted = fleet_runtime(paths, config, {"general": bot})
+    restarted = scheduled_task_runtime(paths, bot, config=config)
     try:
         assert await restore_schedules(restarted, bot, ROOM_ID) == len(sources)
         assert set(restarted._runners) == {migrated_slot_id(ROOM_ID, key) for _, key in sources}
@@ -394,8 +394,7 @@ async def test_stop_joins_in_flight_batch_before_new_writes(sole_owner: _SoleOwn
     old = make_workflow().model_copy(update={"execute_at": datetime.now(UTC) - timedelta(days=2)})
     await save_task(runtime, client, old)
     client.room_put_state.reset_mock()
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
+    room._put(*_SOURCE, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
     entered, unwinding, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def hold(*_args: object, **_kwargs: object) -> None:
@@ -420,7 +419,7 @@ async def test_stop_joins_in_flight_batch_before_new_writes(sole_owner: _SoleOwn
             release.set()
     assert batch.cancelled()
     assert room.task()["content"]["status"] == "pending"
-    assert room.events[source]["content"]
+    assert room.events[_SOURCE]["content"]
     assert not runtime._runners
 
 
@@ -432,7 +431,7 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
 ) -> None:
     """Verify committed writes without repeating ambiguous PUTs, but honor a definite rate limit."""
     room, bot, client, runtime = sole_owner
-    slot_id = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    slot_id = _MIGRATED_SLOT
     room._put(
         SCHEDULED_TASK_EVENT_TYPE,
         LEGACY_TASK_ID,
@@ -492,8 +491,23 @@ async def test_restore_recovers_a_committed_upgrade_after_a_transport_failure(
 
 
 @pytest.mark.asyncio
+async def test_recovery_does_not_nominate_a_source_for_an_invited_reader(sole_owner: _SoleOwner) -> None:
+    """A kept-room read alone must not grant conversion authority to an invited bot."""
+    room, bot, client, runtime = sole_owner
+    room._put("m.room.member", client.user_id, {"membership": "invite"}, client.user_id)
+    room._put(*_SOURCE, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
+    with patch("mindroom.scheduling.runtime.recover_source", new_callable=AsyncMock) as recover:
+        await restore_schedules(runtime, bot, ROOM_ID)
+    recover.assert_not_called()
+    assert _SOURCE in room.events
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("block", ["publication", "retirement"])
-async def test_queued_batch_admits_later_room_while_a_source_is_blocked(sole_owner: _SoleOwner, block: str) -> None:
+async def test_queued_batch_admits_later_room_while_a_source_is_blocked(  # noqa: PLR0915 - shared publication/retirement oracle
+    sole_owner: _SoleOwner,
+    block: str,
+) -> None:
     """One queue call returns immediately; it admits both rooms without joining unrelated conversion I/O."""
     room, bot, client, runtime = sole_owner
     other_id = "!z-later:localhost"
@@ -512,8 +526,7 @@ async def test_queued_batch_admits_later_room_while_a_source_is_blocked(sole_own
         ),
         config=runtime.config_provider(),
     )
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    room._put(*source, {"workflow": workflow.model_dump_json()}, client.user_id)
+    room._put(*_SOURCE, {"workflow": workflow.model_dump_json()}, client.user_id)
     entered, release, later_admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
     snapshot, exact, write = (
         client.room_get_state.side_effect,
@@ -533,12 +546,20 @@ async def test_queued_batch_admits_later_room_while_a_source_is_blocked(sole_own
             return await later.room_get_state_event(room_id=room_id, **address)
         return await exact(room_id=room_id, **address)
 
+    original_send = client._send.side_effect
+
+    async def send(*args: object, **kwargs: Any) -> object:  # noqa: ANN401
+        _, _, request_room = kwargs.get("response_data", (None, None, None))
+        target = later._send if request_room == other_id else original_send
+        return await target(*args, **kwargs)
+
     async def put(**kwargs: Any) -> nio.Response:  # noqa: ANN401
         if (kwargs["event_type"] == SCHEDULED_TASK_EVENT_TYPE) == (block == "retirement"):
             entered.set()
             await release.wait()
         return await write(**kwargs)
 
+    client._send.side_effect = send
     client.room_get_state.side_effect = full
     client.room_get_state_event.side_effect = read
     client.room_put_state.side_effect = put
@@ -562,12 +583,15 @@ async def test_queued_batch_admits_later_room_while_a_source_is_blocked(sole_own
                 assert list(runtime._recoveries) == [batch]
                 bot.create_owned_task.assert_called_once()
                 assert {runner.room_id for runner, _ in runtime._runners.values()} == {ROOM_ID, other_id}
-                assert room.events[source]["content"]
+                pending = await get_scheduled_task(client, other_id, NATIVE_SLOT_ID, runtime.runtime_paths)
+                assert pending is not None
+                assert (pending.room_id, pending.task_id, pending.status) == (other_id, NATIVE_SLOT_ID, "pending")
+                assert room.events[_SOURCE]["content"]
             finally:
                 release.set()
             await batch
             assert len(runtime._runners) == 3
-    assert room.events[source]["content"] == {}
+    assert room.events[_SOURCE]["content"] == {}
 
 
 @pytest.mark.asyncio
@@ -576,13 +600,12 @@ async def test_a_sole_uncached_owner_can_settle_an_ancient_migrated_schedule(sol
     room, bot, client, runtime = sole_owner
     runtime.config_provider().matrix_sync = MatrixSyncConfig(mode="sliding")
     client.rooms.clear()
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     workflow = make_workflow().model_copy(update={"execute_at": datetime.now(UTC) - timedelta(days=2)})
-    room._put(*source, {"workflow": workflow.model_dump_json()}, client.user_id)
+    room._put(*_SOURCE, {"workflow": workflow.model_dump_json()}, client.user_id)
 
     assert await restore_schedules(runtime, bot, ROOM_ID) == 0
-    assert room.task(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID))["content"]["status"] == "failed"
-    assert room.events[source]["content"] == {}
+    assert room.task(_MIGRATED_SLOT)["content"]["status"] == "failed"
+    assert room.events[_SOURCE]["content"] == {}
     assert not runtime._runners
 
 
@@ -609,17 +632,16 @@ async def test_legacy_cancellation_leaves_blocked_state_untouched(
     """An old handle can neither overwrite occupied state nor bypass trust or Matrix write power."""
     room, _, client, runtime = sole_owner
     payload = {"workflow": make_workflow(due=False).model_dump_json()}
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    slot = _MIGRATED_SLOT
     if blocked in {"no event ID", "settled source", "forged source"}:
         payload["workflow"] = "invalid JSON"
     if blocked == "wrong room":
         payload["workflow"] = '{"room_id": "!foreign:localhost"}'
     if blocked == "settled source":
         payload["status"] = "cancelled"
-    room._put(*source, payload, "@other:localhost" if blocked == "forged source" else client.user_id)
+    room._put(*_SOURCE, payload, "@other:localhost" if blocked == "forged source" else client.user_id)
     if blocked == "no event ID":
-        del room.events[source]["event_id"]
+        del room.events[_SOURCE]["event_id"]
     if blocked == "unreadable slot":
         client.room_get_state_event.side_effect = None
         client.room_get_state_event.return_value = nio.RoomGetStateEventError(
@@ -659,10 +681,9 @@ async def test_explicit_cancel_can_retire_only_the_exact_unusable_source(
 ) -> None:
     """Only a fresh, trusted old address can be retired, after withdrawal by its key."""
     room, _, client, runtime = sole_owner
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
-    destination = schedule_address(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID))
+    destination = schedule_address(_MIGRATED_SLOT)
     payload = {"workflow": "invalid JSON", "task_id": "not-the-key", "legacy_id": "not-the-key-either"}
-    room._put(*source, payload, client.user_id)
+    room._put(*_SOURCE, payload, client.user_id)
     if interruption == "write refused":
         room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_TASK_EVENT_TYPE: 101}
 
@@ -670,9 +691,9 @@ async def test_explicit_cancel_can_retire_only_the_exact_unusable_source(
         assert (task_id, reason) == (LEGACY_TASK_ID, SCHEDULE_CANCELLED_REASON)
         client.room_put_state.assert_not_awaited()
         if interruption == "source replaced":
-            room._put(*source, payload, client.user_id)  # Same bytes, different generation.
+            room._put(*_SOURCE, payload, client.user_id)  # Same bytes, different generation.
         if interruption == "source redacted":
-            room.events[source]["unsigned"] = {"redacted_because": {"event_id": "$redaction"}}
+            room.events[_SOURCE]["unsigned"] = {"redacted_because": {"event_id": "$redaction"}}
         if interruption == "slot occupied":
             room._put(*destination, {}, client.user_id)
         if interruption == "withdrawal failed":
@@ -698,13 +719,13 @@ async def test_explicit_cancel_can_retire_only_the_exact_unusable_source(
     if interruption in {"none", "write refused"}:
         client.room_put_state.assert_awaited_once_with(
             room_id=ROOM_ID,
-            event_type=source[0],
-            state_key=source[1],
+            event_type=_SOURCE[0],
+            state_key=_SOURCE[1],
             content={},
         )
     else:
         client.room_put_state.assert_not_awaited()
-    assert room.events[source]["content"] == ({} if interruption == "none" else payload)
+    assert room.events[_SOURCE]["content"] == ({} if interruption == "none" else payload)
     assert (destination in room.events) == (interruption == "slot occupied")
 
 
@@ -800,7 +821,7 @@ async def test_interrupted_upgrade_keeps_other_work_and_does_not_republish_a_new
     finally:
         await current.stop()
     assert room.events[SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID]["content"]["workflow"] == workflow.model_dump_json()
-    restarted = fleet_runtime(paths, config, {"general": bot})
+    restarted = scheduled_task_runtime(paths, bot, config=config)
     try:
         assert await restore_schedules(restarted, bot, ROOM_ID) == 2
         recovered = await get_scheduled_task(client, ROOM_ID, LEGACY_TASK_ID, paths)
@@ -823,10 +844,9 @@ async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup
     """A settled generation keeps its physical address until it has retired the old source."""
     room, bot, client, runtime = sole_owner
     config, paths = runtime.config_provider(), runtime.runtime_paths
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     powers = room.events["m.room.power_levels", ""]["content"]
     powers["events"] = {SCHEDULED_TASK_EVENT_TYPE: 101}
-    room._put(*source, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
+    room._put(*_SOURCE, {"workflow": make_workflow(due=False).model_dump_json()}, client.user_id)
     context = make_test_tool_runtime_context(
         agent_name="general",
         conversation_reader=make_conversation_reader_mock(),
@@ -846,7 +866,7 @@ async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup
     read = client.room_get_state_event.side_effect
 
     async def read_source_if_visible(room_id: str, event_type: str, state_key: str = "") -> nio.Response:
-        if source_read_fails and (event_type, state_key) == source:
+        if source_read_fails and (event_type, state_key) == _SOURCE:
             return nio.RoomGetStateEventError("forbidden", "M_FORBIDDEN")
         return await read(room_id, event_type, state_key)
 
@@ -859,13 +879,13 @@ async def test_creation_reuses_a_settled_migrated_slot_only_after_source_cleanup
 
     assert room.task(migrated_id)["content"]["task_id"] == migrated_id
     assert room.task(migrated_id)["content"]["status"] == "cancelled"
-    assert room.events[source]["content"]
+    assert room.events[_SOURCE]["content"]
     assert len(await get_scheduled_tasks_for_room(client, ROOM_ID, paths)) == 1
 
     client.room_get_state_event.side_effect = read
     powers["events"] = {}
     assert await restore_schedules(runtime, bot, ROOM_ID) == 1
-    assert room.events[source]["content"] == {}
+    assert room.events[_SOURCE]["content"] == {}
 
     await schedule_task(context, message="After cleanup", delay_seconds=60, new_thread=False)
 
@@ -927,23 +947,22 @@ async def test_cancelled_migration_cannot_reanimate_from_a_pending_source_after_
 async def test_unverified_handoff_never_becomes_pending_work(sole_owner: _SoleOwner, damage: str) -> None:
     """Neither a stale snapshot nor a foreign, missing-proof or redacted event authorizes publication."""
     room, bot, client, runtime = sole_owner
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     payload = {"workflow": make_workflow(due=False).model_dump_json(), "status": "pending"}
     if damage == "blank owner":
         payload["owner"] = " \t "
-    room._put(*source, payload, client.user_id)
+    room._put(*_SOURCE, payload, client.user_id)
     snapshot = nio.RoomGetStateResponse(list(room.events.values()), ROOM_ID)
     client.room_get_state.side_effect = None
     client.room_get_state.return_value = snapshot
     redaction = {"redacted_because": {"event_id": "$redact"}}
     if damage in {"changed", "foreign source"}:
-        room._put(*source, payload, client.user_id if damage == "changed" else "@other:localhost")
+        room._put(*_SOURCE, payload, client.user_id if damage == "changed" else "@other:localhost")
     elif damage == "redacted":
-        room.events[source] = {**room.events[source], "unsigned": redaction}
+        room.events[_SOURCE] = {**room.events[_SOURCE], "unsigned": redaction}
     elif damage == "other room":
-        room.events[source] = {**room.events[source], "room_id": "!different:localhost"}
+        room.events[_SOURCE] = {**room.events[_SOURCE], "room_id": "!different:localhost"}
     elif damage == "foreign slot":
-        slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+        slot = _MIGRATED_SLOT
         content = slot_content(slot, {**payload, "legacy_id": LEGACY_TASK_ID}, owner=client.user_id)
         room._put(*schedule_address(slot), content, "@other:localhost")
     elif damage in {"unknown slot", "redacted during lookup"}:
@@ -953,7 +972,7 @@ async def test_unverified_handoff_never_becomes_pending_work(sole_owner: _SoleOw
             if kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE:
                 if damage == "unknown slot":
                     return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", http_status=503)
-                room.events[source] = {**room.events[source], "unsigned": redaction}
+                room.events[_SOURCE] = {**room.events[_SOURCE], "unsigned": redaction}
             return await read(**kwargs)
 
         client.room_get_state_event.side_effect = read_destination
@@ -997,7 +1016,7 @@ async def test_migrated_schedule_uses_its_actual_senders_ready_generation(owner_
     owner.retains_joined_room.return_value = True
     owner.has_initial_room_state.return_value = False
     client = owner.client
-    slot_id = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    slot_id = _MIGRATED_SLOT
     workflow = make_workflow().model_copy(update={"pre_approved_call": True})
     room._put(SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID, {"workflow": workflow.model_dump_json()}, client.user_id)
     waiting = asyncio.Event()
@@ -1139,9 +1158,8 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(legacy_heir: _Lega
             "message": "@helper water the plants",
         },
     )
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     room._put(
-        *source,
+        *_SOURCE,
         {"workflow": workflow.model_dump_json()},
         client.user_id if startup == "running" else ids["router"],
     )
@@ -1165,7 +1183,7 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(legacy_heir: _Lega
         settled.set()
 
     sent = AsyncMock(return_value=SimpleNamespace(event_id="$delivered"))
-    slot = migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)
+    slot = _MIGRATED_SLOT
     with (
         patch.object(bot, "has_initial_room_state", new=AsyncMock(return_value=True)),
         patch.object(client_delivery, "send_frozen_outcome", sent),
@@ -1179,7 +1197,7 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(legacy_heir: _Lega
             restored = await restore_schedules(runtime, steward, ROOM_ID)
             pending = room.task(slot)["content"]
             assert (pending["owner"], pending["status"]) == (client.user_id, "pending")
-            assert room.events[source]["content"] == {}
+            assert room.events[_SOURCE]["content"] == {}
             assert restored == 0
             assert not runtime._runners
             sent.assert_not_awaited()
@@ -1201,12 +1219,11 @@ async def test_upgrade_resumes_the_prepared_legacy_checkpoint(legacy_heir: _Lega
 async def test_upgrade_leaves_a_router_schedule_pending_without_dm_proof(legacy_heir: _LegacyHeir) -> None:
     """Membership alone cannot elect a clientless bot that has no durable retention proof."""
     bot, steward, room, ids = legacy_heir
-    source = SCHEDULED_TASK_EVENT_TYPE, LEGACY_TASK_ID
     workflow = make_workflow(due=False).model_copy(update={"message": "@helper water the plants"})
     content = {"workflow": workflow.model_dump_json()}
-    room._put(*source, content, ids["router"])
+    room._put(*_SOURCE, content, ids["router"])
 
     assert await restore_schedules(bot.orchestrator.scheduled_tasks, steward, ROOM_ID) == 0
-    assert schedule_address(migrated_slot_id(ROOM_ID, LEGACY_TASK_ID)) not in room.events
-    assert room.events[source]["content"] == content
+    assert schedule_address(_MIGRATED_SLOT) not in room.events
+    assert room.events[_SOURCE]["content"] == content
     assert not await bot.retains_joined_room(ROOM_ID)

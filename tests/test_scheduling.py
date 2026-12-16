@@ -57,7 +57,9 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
 )
 from tests.scheduling_helpers import (
+    NATIVE_SLOT_ID,
     SCHEDULE_WRITER_ID,
+    delivered_workflow,
     joined_member_state,
     mixed_schedule_observation_events,
     restore_schedules,
@@ -139,9 +141,6 @@ def _matrix_room(room_id: str, *, members_synced: bool = True) -> nio.MatrixRoom
     return room
 
 
-_NEW_TASK_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
-
-
 def _scheduling_context(
     *,
     client: AsyncMock | None = None,
@@ -177,6 +176,10 @@ def _scheduling_context(
             else None
         ),
     )
+
+
+def _pending_record(task_id: str, workflow: ScheduledWorkflow) -> ScheduledTaskRecord:
+    return ScheduledTaskRecord(task_id, "!test:server", "pending", None, workflow, owner_id=SCHEDULE_WRITER_ID)
 
 
 def _record(task_id: str, workflow: ScheduledWorkflow, *, status: str = "pending") -> ScheduledTaskRecord:
@@ -380,7 +383,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
             {**scheduled_task_state_event("s1_malformed_conten_32efae1917613f09", {}), "content": "not a dict"},
             scheduled_task_state_event("s1_old_cancelled000_ee6a45b5a5f87375", {"status": "cancelled"}),
             scheduled_task_state_event("s1_task_overdue0000_67075461869ad216", content),
-            scheduled_task_state_event(_NEW_TASK_ID, {**content, "task_id": _NEW_TASK_ID, "revision": "r"}),
+            scheduled_task_state_event(NATIVE_SLOT_ID, {**content, "task_id": NATIVE_SLOT_ID, "revision": "r"}),
         ],
     )
 
@@ -392,7 +395,7 @@ async def test_restore_starts_overdue_and_recurring_runners_without_firing(
 
     assert [call.args for call in start.call_args_list] == [
         ("general", "s1_task_overdue0000_67075461869ad216", workflow),
-        ("general", _NEW_TASK_ID, workflow),
+        ("general", NATIVE_SLOT_ID, workflow),
     ]
     execute.assert_not_called()
     client._send.assert_not_awaited()
@@ -947,7 +950,7 @@ async def test_run_cron_task_executes_latest_state_workflow(tmp_path: Path) -> N
     admin = object()
 
     record = _record("s1_task_cron_update_1dbfabce7f679503", updated_workflow)
-    execute_mock = AsyncMock(return_value=ScheduledWorkflowOutcome(status="delivered"))
+    execute_mock = delivered_workflow()
 
     with (
         patch(
@@ -1467,14 +1470,7 @@ async def test_threaded_schedule_edit_preserves_persisted_placement(
     )
     await persist_scheduled_task_state(
         client,
-        ScheduledTaskRecord(
-            "s1_task123000000000_e2a1849abd734128",
-            "!test:server",
-            "pending",
-            None,
-            workflow,
-            owner_id=SCHEDULE_WRITER_ID,
-        ),
+        _pending_record("s1_task123000000000_e2a1849abd734128", workflow),
         config=Config(),
         writers=state_writers,
     )
@@ -1780,14 +1776,7 @@ async def test_persist_scheduled_task_state_raises_on_matrix_error() -> None:
     with pytest.raises(SchedulingError, match=r"^I need moderator rights in this room to save schedules\.$"):
         await persist_scheduled_task_state(
             client,
-            ScheduledTaskRecord(
-                "s1_task123400000000_1f711f38dbc63dfb",
-                "!test:server",
-                "pending",
-                None,
-                workflow,
-                owner_id=SCHEDULE_WRITER_ID,
-            ),
+            _pending_record("s1_task123400000000_1f711f38dbc63dfb", workflow),
             config=Config(),
         )
 
@@ -1905,14 +1894,7 @@ async def test_persist_scheduled_task_state_includes_cron_description(task_timez
 
     await persist_scheduled_task_state(
         client,
-        ScheduledTaskRecord(
-            "s1_task123400000000_1f711f38dbc63dfb",
-            "!test:server",
-            "pending",
-            None,
-            workflow,
-            owner_id=SCHEDULE_WRITER_ID,
-        ),
+        _pending_record("s1_task123400000000_1f711f38dbc63dfb", workflow),
         config=Config(timezone="Asia/Tokyo"),
     )
 
@@ -1939,14 +1921,7 @@ async def test_persist_scheduled_task_state_omits_cron_description_for_one_time_
 
     await persist_scheduled_task_state(
         client,
-        ScheduledTaskRecord(
-            "s1_task123400000000_1f711f38dbc63dfb",
-            "!test:server",
-            "pending",
-            None,
-            workflow,
-            owner_id=SCHEDULE_WRITER_ID,
-        ),
+        _pending_record("s1_task123400000000_1f711f38dbc63dfb", workflow),
         config=Config(),
     )
 
@@ -2891,7 +2866,7 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
     ]:
         await persist_scheduled_task_state(
             client,
-            ScheduledTaskRecord(task_id, "!test:server", "pending", None, wf, owner_id=SCHEDULE_WRITER_ID),
+            _pending_record(task_id, wf),
             config=config,
             writers=state_writers,
         )
@@ -2978,14 +2953,7 @@ async def test_edit_scheduled_task_enforces_cron_timezone_type_and_history_invar
         )
         await persist_scheduled_task_state(
             client,
-            ScheduledTaskRecord(
-                "s1_api_tz1000000000_631815d76e450c12",
-                "!test:server",
-                "pending",
-                None,
-                split_tz_cron,
-                owner_id=SCHEDULE_WRITER_ID,
-            ),
+            _pending_record("s1_api_tz1000000000_631815d76e450c12", split_tz_cron),
             config=config,
             writers=state_writers,
         )

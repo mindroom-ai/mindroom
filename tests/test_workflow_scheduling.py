@@ -21,9 +21,9 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDelivery
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.executor import execute_scheduled_workflow, send_scheduled_failure_notice
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
+from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import (
     CronSchedule,
-    ScheduledTaskRecord,
     ScheduledWorkflow,
     build_edited_scheduled_workflow,
     edit_scheduled_task,
@@ -672,36 +672,29 @@ class TestIntegrationWithScheduling:
 
         task_id = "s1_history000000000_history000000000"
         sender = entity_identity_registry(config, runtime_paths_for(config)).current_id("router").full_id
-        existing_task = ScheduledTaskRecord(
-            task_id=task_id,
+        created_at = datetime.now(UTC) - timedelta(hours=1)
+        workflow = ScheduledWorkflow(
+            schedule_type="once",
+            execute_at=datetime.now(UTC) + timedelta(hours=2),
+            message=original_message,
+            description="Post a test reminder in the current thread.",
+            history_limit=5,
             room_id="!room:server",
-            status="pending",
-            created_at=datetime.now(UTC) - timedelta(hours=1),
-            workflow=ScheduledWorkflow(
-                schedule_type="once",
-                execute_at=datetime.now(UTC) + timedelta(hours=2),
-                message=original_message,
-                description="Post a test reminder in the current thread.",
-                history_limit=5,
-                room_id="!room:server",
-                thread_id="$thread123",
-                created_by="@user:server",
-            ),
+            thread_id="$thread123",
+            created_by="@user:server",
         )
 
-        assert existing_task.created_at is not None
         client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
-            content={
+            {
                 "status": "pending",
                 "task_id": task_id,
                 "owner": sender,
                 "revision": "r",
-                "workflow": existing_task.workflow.model_dump_json(),
-                "created_at": existing_task.created_at.isoformat(),
+                "workflow": workflow.model_dump_json(),
+                "created_at": created_at.isoformat(),
             },
-            event_type="com.mindroom.scheduled.slot",
-            state_key="v1:history000000000",
-            room_id="!room:server",
+            *schedule_address(task_id),
+            "!room:server",
         )
         serve_task_state_events(client, sender=sender)
 

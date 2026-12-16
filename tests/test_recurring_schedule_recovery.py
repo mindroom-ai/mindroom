@@ -152,6 +152,20 @@ async def plan_at(
     )
 
 
+def _daily_slot(task: ScheduledWorkflow, status: str) -> nio.RoomGetStateEventResponse:
+    event_type, key = schedule_address(_DAILY)
+    return nio.RoomGetStateEventResponse.from_dict(
+        slot_content(_DAILY, {"workflow": task.model_dump_json(), "status": status}),
+        room_id="!room:example.org",
+        event_type=event_type,
+        state_key=key,
+    )
+
+
+def _pending_daily(task: ScheduledWorkflow) -> ScheduledTaskRecord:
+    return ScheduledTaskRecord(_DAILY, task.room_id, "pending", None, task)
+
+
 async def run_until_wait(
     task: ScheduledWorkflow,
     client: AsyncMock,
@@ -159,7 +173,6 @@ async def run_until_wait(
     config: Config | None = None,
     hooks: HookRegistryLifetime | None = None,
     *,
-    task_id: str = _DAILY,
     complete_occurrence: Callable[..., Awaitable[None]] = recurring_schedule.complete_recurring_occurrence,
 ) -> None:
     """Run the production scheduler until it sleeps or finishes a delivery."""
@@ -168,7 +181,7 @@ async def run_until_wait(
     with suppress(asyncio.CancelledError):
         await run_cron_task(
             client,
-            task_id,
+            _DAILY,
             task,
             config or Config(),
             paths,
@@ -400,12 +413,7 @@ async def test_cancelled_task_never_replays_pending_trigger(
     await run_until_wait(task, client, tmp_path)
     controlled_clock.now = datetime(2026, 1, 15, 7, 1, tzinfo=UTC)
     await run_until_wait(task, client, tmp_path)
-    client.room_get_state_event.return_value = nio.RoomGetStateEventResponse.from_dict(
-        slot_content(_DAILY, {"workflow": task.model_dump_json(), "status": "cancelled"}),
-        room_id="!room:example.org",
-        event_type=schedule_address(_DAILY)[0],
-        state_key=schedule_address(_DAILY)[1],
-    )
+    client.room_get_state_event.return_value = _daily_slot(task, "cancelled")
     await run_until_wait(task, client, tmp_path)
     assert sent.await_count == 1
 
@@ -623,7 +631,7 @@ async def test_owner_stopped_during_a_durable_wait_leaves_the_full_trigger_to_it
 
     with capture_logs() as logs:
         stopped = await runner._execute(
-            ScheduledTaskRecord(_DAILY, task.room_id, "pending", None, task),
+            _pending_daily(task),
             occurrence,
             sender=old_bot,
         )
@@ -633,7 +641,7 @@ async def test_owner_stopped_during_a_durable_wait_leaves_the_full_trigger_to_it
     new_client.room_send.return_value = nio.RoomSendResponse("$trigger", "!room:example.org")
     runtime.bots()[ROUTER_AGENT_NAME] = replacement = scheduling_bot(new_client)
     resumed = await runner._execute(
-        ScheduledTaskRecord(_DAILY, task.room_id, "pending", None, task),
+        _pending_daily(task),
         await plan_at(tmp_path, task, due),
         sender=replacement,
     )
@@ -677,7 +685,7 @@ async def test_owner_stopped_after_the_freeze_leaves_the_frozen_trigger_without_
 
     with capture_logs() as logs:
         stopped = await runner._execute(
-            ScheduledTaskRecord(_DAILY, task.room_id, "pending", None, task),
+            _pending_daily(task),
             occurrence,
             sender=old_bot,
         )
@@ -755,12 +763,7 @@ async def test_one_time_task_cancelled_or_deleted_while_its_owner_restarts_is_no
     """The replacement reads the task again before sending, so a task cancelled or deleted meanwhile is not sent."""
     task, runner, old_client, new_client = one_time_owner_stop(tmp_path, monkeypatch)
     new_client.room_get_state_event.return_value = (
-        nio.RoomGetStateEventResponse.from_dict(
-            slot_content(_DAILY, {"workflow": task.model_dump_json(), "status": "cancelled"}),
-            room_id="!room:example.org",
-            event_type=schedule_address(_DAILY)[0],
-            state_key=schedule_address(_DAILY)[1],
-        )
+        _daily_slot(task, "cancelled")
         if change == "cancelled"
         else nio.RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
     )
@@ -784,12 +787,7 @@ async def test_one_time_task_edited_while_its_owner_restarts_is_sent_and_stored_
     """The replacement sends the edited task and its final status keeps the edit, not the definition read first."""
     task, runner, old_client, new_client = one_time_owner_stop(tmp_path, monkeypatch)
     edited = task.model_copy(update={"message": "Remind the team the deadline moved to Friday"})
-    new_client.room_get_state_event.return_value = nio.RoomGetStateEventResponse.from_dict(
-        slot_content(_DAILY, {"workflow": edited.model_dump_json(), "status": "pending"}),
-        room_id="!room:example.org",
-        event_type=schedule_address(_DAILY)[0],
-        state_key=schedule_address(_DAILY)[1],
-    )
+    new_client.room_get_state_event.return_value = _daily_slot(edited, "pending")
 
     await asyncio.wait_for(runner.run_once(task), 10)
 
@@ -945,14 +943,9 @@ async def test_checkpoint_retry_rechecks_time_and_task_state(
         else:
             if change == "edited":
                 task.message = "Revised summary"
-            client.room_get_state_event.return_value = nio.RoomGetStateEventResponse.from_dict(
-                slot_content(
-                    _DAILY,
-                    {"workflow": task.model_dump_json(), "status": "cancelled" if change == "cancelled" else "pending"},
-                ),
-                room_id="!room:example.org",
-                event_type=schedule_address(_DAILY)[0],
-                state_key=schedule_address(_DAILY)[1],
+            client.room_get_state_event.return_value = _daily_slot(
+                task,
+                "cancelled" if change == "cancelled" else "pending",
             )
 
     monkeypatch.setattr(recurring_schedule, "_plan", fail_plan_of_due_occurrence)

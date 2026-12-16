@@ -34,6 +34,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.scheduling_helpers import (
+    NATIVE_SLOT_ID,
     SharedRoom,
     run_cron_task,
     run_once_task,
@@ -57,7 +58,6 @@ if TYPE_CHECKING:
 
 _SCHEDULE_WRITER = "@router:server"
 _TASK_ID = "s1_owner00000000000_owner00000000000"
-_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 
 
 @pytest.fixture
@@ -770,7 +770,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         [{"membership": "leave"}],
         schedule_type=schedule_type,
         writer=_ALIAS_SCHEDULE_WRITER,
-        task_id=_SLOT_ID,
+        task_id=NATIVE_SLOT_ID,
     )
     state.clear()
     client.user_id = _ALIAS_SCHEDULE_WRITER
@@ -807,7 +807,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         raise asyncio.CancelledError
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
-    monkeypatch.setattr(scheduling, "new_slot_task_id", lambda: _SLOT_ID)
+    monkeypatch.setattr(scheduling, "new_slot_task_id", lambda: NATIVE_SLOT_ID)
     journal = EventJournalStore.open_sqlite(tmp_path / "schedule-journal.sqlite3")
     principal = journal.principal("@router:server")
     reader = ConversationReader(
@@ -839,8 +839,8 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
             new_thread=False,
             **timing_kwargs,
         )
-        assert f"**Task ID:** `{_SLOT_ID}`" in response, response
-        _runner, task = orchestrator.scheduled_tasks._runners[_SLOT_ID]
+        assert f"**Task ID:** `{NATIVE_SLOT_ID}`" in response, response
+        _runner, task = orchestrator.scheduled_tasks._runners[NATIVE_SLOT_ID]
         await asyncio.wait_for(alias_lookup_started.wait(), timeout=2)
 
         updated_config = config.model_copy(deep=True)

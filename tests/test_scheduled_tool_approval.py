@@ -138,6 +138,7 @@ _AGENT = "code"
 _TOOLKIT = "slack"
 _MIRRORED_TOOLKIT = "slack_mirror"
 _TASK = "task-1"
+_NATIVE_TASK = "s1_approval00000000_approval00000000"
 _SCHEDULED_CARD = "$scheduled-approval:" + _TASK
 _RECEIPT = "scheduled-receipt:" + _TASK
 _ARGUMENTS: dict[str, object] = {"channel": "U123", "text": "Good morning!"}
@@ -1782,31 +1783,22 @@ def test_workflow_digest_survives_matrix_state_round_trip() -> None:
     )
     stored = {"status": "pending", "workflow": workflow.model_dump_json(), "created_at": "2030-01-01T00:00:00+00:00"}
 
-    record = _parse_scheduled_task_record("!room:localhost", "s1_approval00000000_approval00000000", stored)
+    record = _parse_scheduled_task_record("!room:localhost", _NATIVE_TASK, stored)
 
     assert record is not None
-    assert scheduled_call_workflow_digest(
-        "s1_approval00000000_approval00000000",
-        record.workflow,
-    ) == scheduled_call_workflow_digest(
-        "s1_approval00000000_approval00000000",
-        workflow,
-    )
-    original = scheduled_call_workflow_digest("s1_approval00000000_approval00000000", workflow)
+    original = scheduled_call_workflow_digest(_NATIVE_TASK, workflow)
+    assert scheduled_call_workflow_digest(_NATIVE_TASK, record.workflow) == original
     for change in (
         {"message": workflow.message.replace("Grüße", "Hi")},
         {"execute_at": workflow.execute_at + timedelta(minutes=1)},
         {"thread_id": "$other"},
         {"created_by": "@other:localhost"},
     ):
-        assert (
-            scheduled_call_workflow_digest("s1_approval00000000_approval00000000", workflow.model_copy(update=change))
-            != original
-        )
+        assert scheduled_call_workflow_digest(_NATIVE_TASK, workflow.model_copy(update=change)) != original
     # Fields that do not define the call, including ones a later release may add, leave the binding intact.
     assert (
         scheduled_call_workflow_digest(
-            "s1_approval00000000_approval00000000",
+            _NATIVE_TASK,
             workflow.model_copy(update={"description": "Renamed"}),
         )
         == original
@@ -1843,7 +1835,7 @@ async def _fire_once(
         pre_approved_call=pre_approved_call,
     )
     record = ScheduledTaskRecord(
-        task_id="s1_approval00000000_approval00000000",
+        task_id=_NATIVE_TASK,
         room_id="!test:server",
         status="pending",
         created_at=datetime.now(UTC),
@@ -1861,7 +1853,7 @@ async def _fire_once(
     ):
         await run_once_task(
             client,
-            "s1_approval00000000_approval00000000",
+            _NATIVE_TASK,
             workflow,
             Config(),
             resolve_runtime_paths(config_path=Path("config.yaml"), process_env={}),
@@ -1892,8 +1884,8 @@ async def test_firing_task_arms_its_approval_and_skips_a_denied_send(
     fired = await _fire_once(arm_scheduled_call_approval=arm)
 
     arm.assert_awaited_once_with(
-        "s1_approval00000000_approval00000000",
-        scheduled_call_workflow_digest("s1_approval00000000_approval00000000", fired.workflow),
+        _NATIVE_TASK,
+        scheduled_call_workflow_digest(_NATIVE_TASK, fired.workflow),
         any_arguments_allowed=True,
     )
     assert fired.executions == int(fires)
@@ -1935,9 +1927,22 @@ async def _cancel(client: AsyncMock, tmp_path: Path) -> str:
     return await cancel_scheduled_task(
         client=client,
         room_id="!test:server",
-        task_id="s1_approval00000000_approval00000000",
+        task_id=_NATIVE_TASK,
         runtime_paths=schedule_runtime_paths(tmp_path),
     )
+
+
+def _pending_call_content() -> dict[str, object]:
+    workflow = ScheduledWorkflow(
+        schedule_type="once",
+        execute_at=datetime.now(UTC),
+        message="Call",
+        description="Call",
+        room_id="!test:server",
+        created_by="@user:server",
+        pre_approved_call=True,
+    )
+    return {"status": "pending", "workflow": workflow.model_dump_json()}
 
 
 @pytest.mark.asyncio
@@ -1968,20 +1973,11 @@ async def test_cancelling_fails_closed_while_the_approval_cannot_be_withdrawn(
     else:
         initialize_approval_store_for_test(test_runtime_paths(tmp_path))
 
-    workflow = ScheduledWorkflow(
-        schedule_type="once",
-        execute_at=datetime.now(UTC),
-        message="Call",
-        description="Call",
-        room_id="!test:server",
-        created_by="@user:server",
-        pre_approved_call=True,
-    )
     serve_stored_task(
         client,
         "!test:server",
-        "s1_approval00000000_approval00000000",
-        {"status": "pending", "workflow": workflow.model_dump_json()},
+        _NATIVE_TASK,
+        _pending_call_content(),
     )
     with approvals, pytest.raises(SchedulingError) as exc_info:
         await _cancel(client, tmp_path)
@@ -2006,7 +2002,7 @@ async def test_pre_approved_task_cannot_be_edited() -> None:
         pre_approved_call=True,
     )
     existing = ScheduledTaskRecord(
-        task_id="s1_approval00000000_approval00000000",
+        task_id=_NATIVE_TASK,
         room_id="!test:server",
         status="pending",
         created_at=datetime.now(UTC),
@@ -2056,16 +2052,7 @@ async def test_tasks_fire_without_an_armed_approval(
 async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path, legacy: bool) -> None:
     """Cancelling withdraws the approval before the cancellation is published, so a crash between them fails closed."""
     client = AsyncMock()
-    workflow = ScheduledWorkflow(
-        schedule_type="once",
-        execute_at=datetime.now(UTC),
-        message="Call",
-        description="Call",
-        room_id="!test:server",
-        created_by="@user:server",
-        pre_approved_call=True,
-    )
-    existing = {"status": "pending", "workflow": workflow.model_dump_json()}
+    existing = _pending_call_content()
     order: list[str] = []
     cancel = AsyncMock(side_effect=lambda *_args, **_kwargs: order.append("withdraw"))
     client.room_put_state.side_effect = lambda **_kwargs: (
@@ -2073,7 +2060,7 @@ async def test_cancelling_a_task_settles_its_scheduled_call_card(tmp_path: Path,
     )
 
     room_id = "!test:server"
-    native_id = "s1_approval00000000_approval00000000"
+    native_id = _NATIVE_TASK
     handle = "old-call" if legacy else native_id
     slot_id = migrated_slot_id(room_id, handle) if legacy else native_id
     event = scheduled_task_state_event(slot_id, existing)
@@ -2125,7 +2112,7 @@ async def test_cancelling_a_pre_approved_task_says_its_approval_is_withdrawn(tmp
     )
     existing = {"status": "pending", "workflow": workflow.model_dump_json()}
 
-    serve_stored_task(client, "!test:server", "s1_approval00000000_approval00000000", existing)
+    serve_stored_task(client, "!test:server", _NATIVE_TASK, existing)
     with scheduled_call_approvals(withdraw_scheduled_call_approval=AsyncMock()):
         result = await _cancel(client, tmp_path)
 
@@ -2268,7 +2255,7 @@ async def test_cancelling_a_plain_reminder_leaves_call_approvals_alone(tmp_path:
     serve_stored_task(
         client,
         "!test:server",
-        "s1_approval00000000_approval00000000",
+        _NATIVE_TASK,
         {"status": "pending", "workflow": plain.model_dump_json()},
     )
     with scheduled_call_approvals(withdraw_scheduled_call_approval=withdraw):
@@ -3145,7 +3132,7 @@ async def test_editing_a_pre_approved_task_through_tool_is_refused_before_parsin
         pre_approved_call=True,
     )
     record = ScheduledTaskRecord(
-        task_id="s1_approval00000000_approval00000000",
+        task_id=_NATIVE_TASK,
         room_id="!room:localhost",
         status="pending",
         created_at=datetime.now(UTC),
@@ -3158,7 +3145,7 @@ async def test_editing_a_pre_approved_task_through_tool_is_refused_before_parsin
     ):
         await SchedulerTools().scheduler(
             action="edit",
-            task_id="s1_approval00000000_approval00000000",
+            task_id=_NATIVE_TASK,
             message="move it to 10am",
         )
 

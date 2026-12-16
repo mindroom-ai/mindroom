@@ -248,9 +248,7 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
 
 def test_schedule_facts_keep_unresolved_sources_but_not_residuals(tmp_path: Path) -> None:
     """An unresolved legacy schedule still places its thread in Later."""
-    room_id = "!test:server"
-    state = nio.RoomGetStateResponse(mixed_schedule_observation_events(room_id), room_id)
-    facts = room_thread_facts(room_id, state, schedule_runtime_paths(tmp_path), {SCHEDULE_WRITER_ID}, _NOW)
+    facts = _facts(tmp_path, mixed_schedule_observation_events("!test:server"))
     assert {thread: values["scheduled_task_count"] for thread, values in facts.items()} == {
         "$old-open": 1,
         "$edited": 1,

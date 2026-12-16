@@ -317,7 +317,7 @@ def serve_task_state_events(
     *,
     sender: str = SCHEDULE_WRITER_ID,
     events: Mapping[tuple[str, str], dict[str, Any]] | None = None,
-) -> AsyncMock:
+) -> None:
     """Answer the scheduler's ``format=event`` task reads from the client's ``room_get_state_event`` mock.
 
     Homeservers return the whole state event for ``format=event``.
@@ -359,7 +359,6 @@ def serve_task_state_events(
         return nio.RoomGetStateEventResponse(event, event_type, state_key, room_id)
 
     client._send = AsyncMock(side_effect=send)
-    return client._send
 
 
 def serve_empty_schedule_slots(client: AsyncMock) -> None:
@@ -531,8 +530,7 @@ async def runnable_task(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    config_provider: Callable[[], Config] | None = None,
 ) -> ScheduledTaskRecord | None:
     """Return a task's runnable state the way its runner reconciles it before waiting or firing."""
-    runner = task_runner(client, task_id, room_id, config, runtime_paths, config_provider=config_provider)
+    runner = task_runner(client, task_id, room_id, config, runtime_paths)
     return await runner._runnable_task()

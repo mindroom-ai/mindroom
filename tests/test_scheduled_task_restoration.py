@@ -221,7 +221,6 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path,
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
     room = SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
     router.client, helper.client = room.client(router_id), room.client(helper_id)
-    helper.running = True
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
@@ -272,7 +271,6 @@ async def test_failed_router_dm_probe_preserves_eligible_heir_and_independent_sc
     room = SharedRoom({bot.agent_user.user_id: 100 for bot in bots.values()}, room_id=room_id)
     for bot in bots.values():
         bot.client = room.client(bot.agent_user.user_id)
-    candidate.running = owner.running = True
     assert candidate.client is not None
     payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
     source = SCHEDULED_TASK_EVENT_TYPE, "router-source"
@@ -318,7 +316,7 @@ async def test_router_startup_leaves_the_outgoing_owners_overdue_schedule_pendin
     router_id, owner_id = router.agent_user.user_id, owner.agent_user.user_id
     room = SharedRoom({router_id: 100, owner_id: 60}, room_id=room_id)
     router.client, owner.client = room.client(router_id), room.client(owner_id)
-    owner.running = owner._first_sync_done = True
+    owner._first_sync_done = True
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     slot = migrated_slot_id(room_id, source[1])
     payload = {
