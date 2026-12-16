@@ -110,6 +110,11 @@ const personalAccountCopy =
 const sharedWorkerWarning =
   "Everyone using this agent can act with the connected account until its access expires";
 
+const conditionalWorkerWarning =
+  "If a shared worker can use this account, others on that worker can act as you until access expires.";
+const existingAllowance =
+  "Agent Keys services you already allowed can use the account for commands without tool approvals.";
+
 const noContent = () => new Response(null, { status: 204 });
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status });
@@ -1540,61 +1545,85 @@ describe("connected accounts", () => {
     expect(dialog).not.toHaveTextContent(/tools lose|Stop using/i);
   });
 
-  it("fences reuse and sign-in for an opted-in personal account on a shared agent", async () => {
-    fakePopup();
-    const services = [
-      withAccount(
-        { reuse_enabled: false, shared_worker_opt_in: true },
-        { account_scope: "user" },
-      ),
-    ];
-    renderRows(services, {
-      agent: {
-        displayName: "Team assistant",
-        shared: true,
-        scope: "shared",
-        services,
-      },
-    });
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(noContent())
-      .mockResolvedValueOnce(json(authorization));
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Connect GitHub for Agent Keys for GitHub",
-      }),
-    );
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent(sharedWorkerWarning);
-    expect(dialog).toHaveTextContent(personalAccountCopy);
-    expect(dialog).not.toHaveTextContent("Everyone using Team assistant");
-    await pressInDialog("Continue");
-    await waitFor(() =>
-      expect(popup.location.href).toBe(authorization.auth_url),
-    );
-    const expected_account = {
-      provider: "github",
-      scope: "user",
-      separate_account: false,
-      agent_scope: "shared",
-    };
-    expect(
-      vi
-        .mocked(fetch)
-        .mock.calls.map(([path, init]) => [
-          String(path).split("/").pop(),
-          init?.method,
-          JSON.parse(String(init?.body)),
-        ]),
-    ).toEqual([
-      [
-        "oauth-reuse",
-        "PUT",
-        { acknowledge_approval_bypass: true, expected_account },
-      ],
-      ["connect", "POST", { expected_account }],
-    ]);
-  });
+  it.each([false, true])(
+    "fences cross-agent reuse and sign-in (this worker shared: %s)",
+    async (shared) => {
+      fakePopup();
+      const services = [
+        withAccount(
+          { reuse_enabled: false, shared_worker_opt_in: shared },
+          { account_scope: "user", read_only_supported: !shared },
+        ),
+      ];
+      renderRows(services, {
+        agent: {
+          displayName: "Team assistant",
+          shared,
+          scope: shared ? "shared" : "user_agent",
+          services,
+        },
+      });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Connect GitHub for Agent Keys for GitHub",
+        }),
+      );
+      const dialog = await screen.findByRole("dialog");
+      expect
+        .soft(dialog)
+        .toHaveTextContent(
+          "Commands on all your eligible agents that use the GitHub service with this account",
+        );
+      expect(dialog).toHaveTextContent(
+        shared ? "read and write access" : "read-only access",
+      );
+      expect(dialog).toHaveTextContent(
+        "without the approval prompts GitHub tools ask for",
+      );
+      expect(dialog).toHaveTextContent(
+        shared ? sharedWorkerWarning : conditionalWorkerWarning,
+      );
+      expect(dialog).not.toHaveTextContent(
+        shared ? conditionalWorkerWarning : sharedWorkerWarning,
+      );
+      expect(dialog).toHaveTextContent(existingAllowance);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(dialog).not.toHaveTextContent("Everyone using Team assistant");
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(noContent())
+        .mockResolvedValueOnce(json(authorization));
+      await pressInDialog("Continue");
+      await waitFor(() =>
+        expect(popup.location.href).toBe(authorization.auth_url),
+      );
+      const expected_account = {
+        provider: "github",
+        scope: "user",
+        separate_account: false,
+        agent_scope: shared ? "shared" : "user_agent",
+      };
+      expect(
+        vi
+          .mocked(fetch)
+          .mock.calls.map(([path, init]) => [
+            String(path).split("/").pop(),
+            init?.method,
+            JSON.parse(String(init?.body)),
+          ]),
+      ).toEqual([
+        [
+          "oauth-reuse",
+          "PUT",
+          {
+            acknowledge_approval_bypass: true,
+            ...(shared ? {} : { access: "read" }),
+            expected_account,
+          },
+        ],
+        ["connect", "POST", { expected_account }],
+      ]);
+    },
+  );
 
   it("keeps the shared-worker warning in fresh and resumed browser consent for an opted-in personal account", async () => {
     const user = userEvent.setup();
@@ -1654,6 +1683,8 @@ describe("connected accounts", () => {
       name: "Review who can use this account",
     });
     expect.soft(review).toHaveTextContent(sharedWorkerWarning);
+    expect.soft(review).toHaveTextContent(existingAllowance);
+    expect(fetch).not.toHaveBeenCalled();
     fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
     const link = await screen.findByRole("link", {
       name: "Continue in browser",
@@ -1661,13 +1692,21 @@ describe("connected accounts", () => {
     expect
       .soft(screen.getByRole("dialog"))
       .toHaveTextContent(sharedWorkerWarning);
+    expect
+      .soft(screen.getByRole("dialog"))
+      .toHaveTextContent(existingAllowance);
     await user.click(link);
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
     const dialog = screen.getByRole("dialog");
     expect(dialog).toHaveTextContent(sharedWorkerWarning);
     expect(dialog).toHaveTextContent(personalAccountCopy);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dialog).toHaveTextContent(existingAllowance);
+    expect(dialog).not.toHaveTextContent(conditionalWorkerWarning);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      "/api/connections/egress/agents/team/github/connect",
+      expect.objectContaining({ method: "POST" }),
+    );
   });
 
   it("says Agent Keys cannot use a shared service account and offers no connect action", () => {

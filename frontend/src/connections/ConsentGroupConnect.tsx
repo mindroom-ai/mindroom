@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { accountAudience, formatList } from "./accountCopy";
+import {
+  accountAudience,
+  accountSignInAudience,
+  formatList,
+} from "./accountCopy";
 import {
   accountScopeChanged,
   hasExistingConnection,
@@ -112,6 +116,10 @@ function ConsentGroupRow({
           return reach ? [`${service.display_name}: ${reach}`] : [];
         })
         .join(" ") || undefined;
+  const consentAudience = accountSignInAudience(
+    audience,
+    candidates.some((service) => service.account_scope === "user"),
+  );
   const stale = error instanceof PreconditionFailedError;
 
   /** Reload results, except when the advertised audience itself must be reviewed. */
@@ -172,7 +180,7 @@ function ConsentGroupRow({
         {
           agentName: agentLabel,
           serviceName,
-          ...(audience ? { audience } : {}),
+          ...(consentAudience ? { audience: consentAudience } : {}),
         },
       );
       if (!signal.aborted) onConnectionChange();
@@ -254,7 +262,7 @@ function ConsentGroupRow({
         open={sharedOpen}
         agent={agentLabel}
         provider={audience ? serviceName : group.display_name}
-        audience={audience}
+        audience={consentAudience}
         shared={shared}
         onCancel={() => setSharedOpen(false)}
         onContinue={() => {

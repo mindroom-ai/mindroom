@@ -562,6 +562,12 @@ it("reviews the real audience of each service in a group and sends exactly those
   expect(dialog).toHaveTextContent(
     /Files: Anyone using an agent without a scope/,
   );
+  expect(dialog).toHaveTextContent(
+    "Agent Keys services you already allowed can use the account for commands without tool approvals.",
+  );
+  expect(
+    dialog.textContent?.match(/If a shared worker can use this account/g),
+  ).toHaveLength(1);
   expect(mutations).toEqual([]);
   fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
   expect(mutations).toEqual([
@@ -578,6 +584,10 @@ it("reviews the real audience of each service in a group and sends exactly those
     serviceName: "Notes and Files",
     audience: expect.stringContaining("Files:"),
   });
+  expect(connect.mock.calls[0][4]).toHaveProperty(
+    "audience",
+    expect.stringContaining("If a shared worker can use this account"),
+  );
 });
 
 it("does not combine a newly scoped status with an old row or grouped action", async () => {

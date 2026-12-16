@@ -13,7 +13,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   accountAudience,
   accountReuseDescription,
-  SHARED_WORKER_WARNING,
+  accountSignInAudience,
 } from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
@@ -212,11 +212,11 @@ export function EgressServiceItem({
       agent.services,
     );
   const audience = accountAudience(scope, agent.displayName);
-  const warning = oauth?.shared_worker_opt_in
-    ? SHARED_WORKER_WARNING
-    : undefined;
-  const consentAudience =
-    [audience, warning].filter(Boolean).join(" ") || undefined;
+  const consentAudience = accountSignInAudience(
+    audience,
+    scope === "user",
+    oauth?.shared_worker_opt_in,
+  );
   const asksAboutSharedAccount = scope
     ? scope === "shared" || scope === "unscoped"
     : sharesAccount(agent, oauth);
@@ -784,7 +784,9 @@ export function EgressServiceItem({
                 : `the ${oauth.display_name} account you connect`,
               service: name,
               audience,
-              warning,
+              scope,
+              sharedWorkerOptIn: oauth.shared_worker_opt_in,
+              signingIn: !oauth.connected,
               sharedAgent: asksAboutSharedAccount ? agent.displayName : null,
               unscoped: agent.scope === "unscoped",
               readOnly: readOnlyOffered && access === "read",

@@ -208,57 +208,75 @@ it.each(["destination_mismatch", "reauth_required"])(
   },
 );
 
-it("checks the advertised audience before connecting or resetting a standalone account", async () => {
-  const scopedService = {
-    ...service,
-    account_scope: "unscoped" as const,
-    is_shared: true,
-  };
-  let reset = true;
-  installApi({
-    "/api/connections": async () => json(catalog([scopedService])),
-    [`${mailPath}/status`]: async () =>
-      json({ ...status, account_scope: "unscoped", reset_required: reset }),
-    [`${mailPath}/disconnect`]: async () => {
-      reset = false;
-      return json({ status: "disconnected", provider: "mail" });
-    },
-    [`${mailPath}/connect`]: async () =>
-      json({ detail: "Review who can use this account." }, 412),
-  });
-  vi.spyOn(window, "open").mockReturnValue({
-    closed: false,
-    close: vi.fn(),
-    location: { href: "about:blank" },
-    document: document.implementation.createHTMLDocument(),
-  } as unknown as Window);
-  render(<Connections />);
-  await expandAgent();
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Reset connection for Mail" }),
-  );
-  expect(screen.getByRole("dialog")).toHaveTextContent(
-    "Anyone using an agent without a scope",
-  );
-  await pressInDialog("Reset connection");
-  fireEvent.click(await screen.findByRole("button", { name: "Connect Mail" }));
-  expect(screen.getByRole("dialog")).toHaveTextContent(
-    "Anyone using an agent without a scope",
-  );
-  await pressInDialog("Continue");
-  expect(
-    await screen.findByText("Review who can use this account."),
-  ).toBeVisible();
-  for (const action of ["disconnect", "connect"]) {
-    expect(fetch).toHaveBeenCalledWith(
-      `${mailPath}/${action}`,
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({ expected_account_scope: "unscoped" }),
-      }),
+it.each(["unscoped", "user"] as const)(
+  "checks the advertised audience before connecting or resetting a standalone %s account",
+  async (scope) => {
+    const scopedService = {
+      ...service,
+      account_scope: scope,
+      is_shared: scope === "unscoped",
+    };
+    let reset = true;
+    installApi({
+      "/api/connections": async () => json(catalog([scopedService])),
+      [`${mailPath}/status`]: async () =>
+        json({ ...status, account_scope: scope, reset_required: reset }),
+      [`${mailPath}/disconnect`]: async () => {
+        reset = false;
+        return json({ status: "disconnected", provider: "mail" });
+      },
+      [`${mailPath}/connect`]: async () =>
+        json({ detail: "Review who can use this account." }, 412),
+    });
+    vi.spyOn(window, "open").mockReturnValue({
+      closed: false,
+      close: vi.fn(),
+      location: { href: "about:blank" },
+      document: document.implementation.createHTMLDocument(),
+    } as unknown as Window);
+    render(<Connections />);
+    await expandAgent();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Reset connection for Mail" }),
     );
-  }
-});
+    const audience =
+      scope === "user"
+        ? "This is your personal connection across agents that use it."
+        : "Anyone using an agent without a scope";
+    expect(screen.getByRole("dialog")).toHaveTextContent(audience);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(
+      "without tool approvals",
+    );
+    await pressInDialog("Reset connection");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect Mail" }),
+    );
+    const review = screen.getByRole("dialog");
+    expect(review).toHaveTextContent(audience);
+    if (scope === "user") {
+      expect(review).toHaveTextContent(
+        "Agent Keys services you already allowed can use the account for commands without tool approvals.",
+      );
+      expect(review).toHaveTextContent(
+        "If a shared worker can use this account, others on that worker can act as you until access expires.",
+      );
+    }
+    expect(requests(`${mailPath}/connect`)).toBe(0);
+    await pressInDialog("Continue");
+    expect(
+      await screen.findByText("Review who can use this account."),
+    ).toBeVisible();
+    for (const action of ["disconnect", "connect"]) {
+      expect(fetch).toHaveBeenCalledWith(
+        `${mailPath}/${action}`,
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ expected_account_scope: scope }),
+        }),
+      );
+    }
+  },
+);
 
 it("requires the shared-account confirmation before reconnecting", async () => {
   const popup = {

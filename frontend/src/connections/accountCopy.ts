@@ -14,6 +14,31 @@ export const REOPEN_CONNECTIONS =
 export const SHARED_WORKER_WARNING =
   "Everyone using this agent can act with the connected account until its access expires";
 
+const ALLOWED_AGENT_KEYS =
+  "Agent Keys services you already allowed can use the account for commands without tool approvals.";
+
+function sharedWorkerWarning(personal: boolean, optedIn?: boolean) {
+  if (optedIn) return SHARED_WORKER_WARNING;
+  if (personal)
+    return "If a shared worker can use this account, others on that worker can act as you until access expires.";
+}
+
+export function accountSignInAudience(
+  audience: string | undefined,
+  personal: boolean,
+  optedIn?: boolean,
+) {
+  return (
+    [
+      audience,
+      personal && ALLOWED_AGENT_KEYS,
+      sharedWorkerWarning(personal, optedIn),
+    ]
+      .filter(Boolean)
+      .join(" ") || undefined
+  );
+}
+
 /** Who can use the resolved account, not who manages the selected agent. */
 export function accountAudience(
   scope: EgressScope | null | undefined,
@@ -67,16 +92,7 @@ export function disconnectDescription(
     .join(" ");
 }
 
-/**
- * Asked before Agent Keys may use an account: the agent's commands then act
- * as it, with only read access when `readOnly`, without the approval prompts
- * its tools ask for. `sharedAgent` names a shared agent whose own account
- * this is, which everyone using it gets, or with `unscoped` every agent
- * without a scope, which all share one account; otherwise the opt-in covers
- * the user's agents whose service uses this account, unless `oneAgent` says
- * only this agent's service does (a service's own account on a `user_agent`
- * agent).
- */
+/** Explain command access separately from account ownership, with legacy wording when scope is absent. */
 export function accountReuseDescription({
   provider,
   account,
@@ -86,7 +102,9 @@ export function accountReuseDescription({
   readOnly,
   oneAgent,
   audience,
-  warning,
+  scope,
+  sharedWorkerOptIn,
+  signingIn,
 }: {
   provider: string;
   account: string;
@@ -96,10 +114,25 @@ export function accountReuseDescription({
   readOnly: boolean;
   oneAgent: boolean;
   audience?: string;
-  warning?: string;
+  scope?: EgressScope | null;
+  sharedWorkerOptIn?: boolean;
+  signingIn?: boolean;
 }): string {
-  const access = readOnly ? "read-only access" : "its full access";
-  const actsAs = `Commands this agent runs (shell, python) will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
+  const agents =
+    scope === "user"
+      ? "all your eligible agents"
+      : scope === "unscoped"
+        ? "eligible agents without a scope"
+        : null;
+  const commands = agents
+    ? `Commands on ${agents} that use the ${service} service with this account`
+    : "Commands this agent runs (shell, python)";
+  const access = readOnly
+    ? "read-only access"
+    : agents
+      ? "read and write access"
+      : "its full access";
+  const actsAs = `${commands} will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
   const who = oneAgent
     ? undefined
     : !sharedAgent
@@ -107,7 +140,14 @@ export function accountReuseDescription({
       : unscoped
         ? "Every agent without a scope gets this."
         : `Everyone using ${sharedAgent} gets this.`;
-  return [actsAs, audience ?? who, warning].filter(Boolean).join(" ");
+  return [
+    actsAs,
+    !agents && (audience ?? who),
+    signingIn && scope === "user" && ALLOWED_AGENT_KEYS,
+    sharedWorkerWarning(scope === "user", sharedWorkerOptIn),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /**

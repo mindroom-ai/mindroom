@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   accountAudience,
+  accountSignInAudience,
   disconnectDescription,
   formatList,
   REOPEN_CONNECTIONS,
@@ -124,6 +125,7 @@ export function ConnectionServiceRows({
   const scope = service.account_scope;
   const body = scope ? { expected_account_scope: scope } : {};
   const audience = accountAudience(scope, agentLabel);
+  const consentAudience = accountSignInAudience(audience, scope === "user");
   const staleStatus = accountScopeChanged(service, status);
   const needsReview = scope ? scope !== "user_agent" : service.is_shared;
   const blocked = staleStatus || error instanceof PreconditionFailedError;
@@ -217,7 +219,7 @@ export function ConnectionServiceRows({
         {
           agentName: agentLabel,
           serviceName: service.display_name,
-          ...(audience ? { audience } : {}),
+          ...(consentAudience ? { audience: consentAudience } : {}),
         },
       ),
     );
@@ -453,7 +455,7 @@ export function ConnectionServiceRows({
       <SharedAccountDialog
         open={sharedOpen && !blocked}
         agent={agentLabel}
-        audience={audience}
+        audience={consentAudience}
         shared={service.is_shared}
         provider={service.display_name}
         onCancel={() => setSharedOpen(false)}
