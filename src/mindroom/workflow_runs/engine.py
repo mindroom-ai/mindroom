@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import time
 from collections import Counter, deque
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1376,31 +1376,44 @@ class WorkflowEngine:
         a run that reached its cost limit requires a higher `max_cost_usd`, and `admit` must allow a new attempt.
         """
         with self._store_admission():
-            run = await run_blocking_until_complete(self.store.get_run, run_id)
-            if epoch is not None and run.epoch != epoch:
-                raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
-            if run.state not in TERMINAL_RUN_STATES:
-                msg = f"Run {run_id} is still running. Cancel it first."
+            return await self._validate_resume(run_id, caller, rerun, limits, max_cost_usd=max_cost_usd, epoch=epoch)
+
+    async def _validate_resume(
+        self,
+        run_id: str,
+        caller: ToolExecutionContext,
+        rerun: Sequence[str],
+        limits: WorkflowLimits | None,
+        *,
+        max_cost_usd: float | None,
+        epoch: int | None,
+    ) -> frozenset[str]:
+        """Validate a resume while the caller holds store admission."""
+        run = await run_blocking_until_complete(self.store.get_run, run_id)
+        if epoch is not None and run.epoch != epoch:
+            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
+        if run.state not in TERMINAL_RUN_STATES:
+            msg = f"Run {run_id} is still running. Cancel it first."
+            raise WorkflowRunStoreError(msg)
+        effective_limit = run.max_cost_usd if max_cost_usd is None else max_cost_usd
+        if effective_limit is not None:
+            spent = (await run_blocking_until_complete(run_usage, self.store, run_id))["cost_usd"]
+            if limit_reached(spent, effective_limit):
+                msg = (
+                    f"Run {run_id} has already spent ${usd(spent)} (limit ${usd(effective_limit)}). "
+                    f"Pass max_cost_usd above ${usd(spent)} to resume it."
+                )
                 raise WorkflowRunStoreError(msg)
-            effective_limit = run.max_cost_usd if max_cost_usd is None else max_cost_usd
-            if effective_limit is not None:
-                spent = (await run_blocking_until_complete(run_usage, self.store, run_id))["cost_usd"]
-                if limit_reached(spent, effective_limit):
-                    msg = (
-                        f"Run {run_id} has already spent ${usd(spent)} (limit ${usd(effective_limit)}). "
-                        f"Pass max_cost_usd above ${usd(spent)} to resume it."
-                    )
-                    raise WorkflowRunStoreError(msg)
-            keys = set()
-            try:
-                for node_id in rerun:
-                    node = await run_blocking_until_complete(nodes.node_by_id, self, run_id, str(node_id))
-                    keys.add(node.key)
-            except LookupError as exc:
-                raise WorkflowRunStoreError(str(exc)) from exc
-            if not isinstance(admitted := self.admit(run, caller, limits), tuple):
-                raise WorkflowRunStoreError(admitted or OWNER_NOT_READY)
-            return frozenset(keys)
+        keys = set()
+        try:
+            for node_id in rerun:
+                node = await run_blocking_until_complete(nodes.node_by_id, self, run_id, str(node_id))
+                keys.add(node.key)
+        except LookupError as exc:
+            raise WorkflowRunStoreError(str(exc)) from exc
+        if not isinstance(admitted := self.admit(run, caller, limits), tuple):
+            raise WorkflowRunStoreError(admitted or OWNER_NOT_READY)
+        return frozenset(keys)
 
     async def reopen(
         self,
@@ -1421,7 +1434,7 @@ class WorkflowEngine:
         The saved calls stay: the next attempt replays the script, with *source* when given, and reuses them, except
         the calls *rerun* names.
 
-        Nothing changes before the resume takes the run (`resumable`), and it takes it in one write: the run becomes
+        Validation leaves the run unchanged. The resume takes it in one write: the run becomes
         *owner*'s, the invocation that resumes it, with *job_id* when that is a job, names no attempt, and the calls
         of *rerun* are marked. A run that is *owner*'s already was taken by this same invocation, delivered again,
         and is returned as it is. *epoch* is the one the run had when the resume was accepted: a run that another
@@ -1429,20 +1442,26 @@ class WorkflowEngine:
         live runs. A job was accepted with its request, so it waits here while `admit` cannot answer yet. *persona*
         is that of the turn the resume was accepted from: the run keeps what it, *context* and the run all keep.
         """
-        with self._store_admission():
+        with ExitStack() as admission:
+            admission.enter_context(self._store_admission())
             run = await run_blocking_until_complete(self.store.get_run, run_id)
-        if owner is not None and run.owner == owner:
-            return run
-        if epoch is not None and run.epoch != epoch:
-            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
-        expected_epoch = run.epoch if epoch is None else epoch
-        limits = limits or self.owner_limits(context, run.agent_name)
-        while job_id is not None and self.admit(run, context, limits) is None:  # noqa: ASYNC110 - access has no event
-            await asyncio.sleep(RECHECK_SECONDS)
-        # Pending access above can take indefinitely; only the finite validation and take belong to this drain.
-        with self._store_admission():
+            if owner is not None and run.owner == owner:
+                return run
+            if epoch is not None and run.epoch != epoch:
+                raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
+            expected_epoch = run.epoch if epoch is None else epoch
+            limits = limits or self.owner_limits(context, run.agent_name)
+            if job_id is not None and self.admit(run, context, limits) is None:
+                # Access may stay pending indefinitely. Only drain work that can proceed now.
+                admission.close()
+                while True:
+                    await asyncio.sleep(RECHECK_SECONDS)
+                    if self.admit(run, context, limits) is not None:
+                        break
+                admission.enter_context(self._store_admission())
+
             text = run.source if source is None else source
-            rerun_keys = await self.resumable(
+            rerun_keys = await self._validate_resume(
                 run_id,
                 context,
                 rerun,
