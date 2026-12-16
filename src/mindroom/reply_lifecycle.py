@@ -402,7 +402,7 @@ def _end(span: Span, outcome: SpanOutcome) -> Span:
 def _clear_current(reply: Reply, span_id: str) -> Reply:
     if reply.current_span_id != span_id:
         return reply
-    cleared = retire_live_reference(replace(reply, current_span_id=None))
+    cleared = _retire_live_reference(replace(reply, current_span_id=None))
     # A reply that waited in place keeps its Stop button only while its span runs (I8).
     return cleared if cleared.state is ReplyState.ACTIVE else _leaves_active(cleared, cleared.state)
 
@@ -443,7 +443,7 @@ def _with_redactions(reply: Reply, *event_ids: str | None) -> Reply:
     return replace(reply, redaction_pending=tuple(pending))
 
 
-def retire_live_reference(reply: Reply) -> Reply:
+def _retire_live_reference(reply: Reply) -> Reply:
     """Forget the provisional target and queue it and its Stop button for redaction."""
     if reply.live_event_id is None:
         return reply
@@ -460,9 +460,10 @@ def _leaves_active(reply: Reply, new_state: ReplyState) -> Reply:
     A span that waits in place for approval keeps running, so its reply keeps
     the button through the wait (``pause(in_place)`` keeps it).
     """
-    if new_state is not ReplyState.ACTIVE:
-        reply = retire_live_reference(reply)
-    if new_state is not ReplyState.ACTIVE and reply.stop_button_event_id:
+    if new_state is ReplyState.ACTIVE:
+        return reply
+    reply = _retire_live_reference(reply)
+    if reply.stop_button_event_id:
         return replace(_with_redactions(reply, reply.stop_button_event_id), stop_button_event_id=None)
     return reply
 
@@ -947,6 +948,7 @@ def enqueue_initial(
     placeholder_only: bool,
     prepared_revision: int,
     now_ns: int,
+    provisional: bool = False,
 ) -> Transition:
     """Enqueue the reply's first visible create as the span's INITIAL row."""
     stale = _stale_span(reply, span)
@@ -954,7 +956,7 @@ def enqueue_initial(
         return stale
     if reply.event_id is not None:
         return _unmodeled(reply, span, reason="second_initial_row", now_ns=now_ns)
-    if reply.unapplied_stop:
+    if provisional and reply.unapplied_stop:
         return _unchanged(Outcome.STOPPED, reply)
     recompute = _check_revision(reply, prepared_revision)
     if recompute is not None:
@@ -983,8 +985,7 @@ def write_acknowledged(
             or reply.live_event_id not in {None, event_id}
         ):
             return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))
-        reply_with_target = replace(reply, live_event_id=event_id)
-        updated = reply_with_target
+        updated = replace(reply, live_event_id=event_id)
     else:
         updated = reply
     if write.creates_event and write.provisional_span_id is None:
@@ -995,7 +996,7 @@ def write_acknowledged(
         if reply.event_id is None:
             redact_late_create = reply.state is ReplyState.GONE and membership_current
             if not redact_late_create or not write.placeholder_only:
-                updated = replace(retire_live_reference(updated), event_id=event_id)
+                updated = replace(_retire_live_reference(updated), event_id=event_id)
             if redact_late_create:
                 # A late event must be removed, without binding a retired placeholder as an answer.
                 updated = _with_redactions(updated, event_id)
@@ -1868,7 +1869,12 @@ def redactions_done(reply: Reply, event_ids: tuple[str, ...], *, now_ns: int) ->
 
 
 def record_stop_button(
-    reply: Reply, *, event_id: str, target_event_id: str | None = None, membership_current: bool, now_ns: int,
+    reply: Reply,
+    *,
+    event_id: str,
+    target_event_id: str | None = None,
+    membership_current: bool,
+    now_ns: int,
 ) -> Transition:
     """Record the Stop button reaction sent for a running reply, or queue it for removal (I8).
 
@@ -1876,7 +1882,9 @@ def record_stop_button(
     A button the room was left before it landed stays, as everything owed to
     that room is dropped.
     """
-    if not reply.running or (target_event_id is not None and target_event_id not in {reply.event_id, reply.live_event_id}):
+    if not reply.running or (
+        target_event_id is not None and target_event_id not in {reply.event_id, reply.live_event_id}
+    ):
         if not membership_current:
             return _unchanged(Outcome.DUPLICATE, reply)
         return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))

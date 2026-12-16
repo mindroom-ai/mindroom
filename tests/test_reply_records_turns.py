@@ -1705,7 +1705,7 @@ async def test_a_suppressed_reply_settles_its_sources_through_its_records_alone(
 
 
 async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: Path) -> None:
-    """A silent schedule shows nothing until a before-response hook fails; then its failure is sent once."""
+    """A before-response failure creates one public reply, which never edits the provisional reference."""
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
@@ -1729,9 +1729,9 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     reply = await _reply(bot)
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
-    assert _sent_bodies(bot) == ["Response failed. Please retry."]
-    [sent] = bot.client.room_send.await_args_list
-    assert sent.kwargs["message_type"] == "m.room.message"
+    [sent] = [call for call in bot.client.room_send.await_args_list if call.kwargs["message_type"] == "m.room.message"]
+    assert sent.kwargs["content"]["body"] == "Response failed. Please retry."
+    assert "m.new_content" not in sent.kwargs["content"]
     assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert not await bot._reply_runtime.store.is_pending("$event")
 

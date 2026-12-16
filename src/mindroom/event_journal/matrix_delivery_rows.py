@@ -642,7 +642,9 @@ def _span_row(
     """
     if stage not in {rl.WriteStage.INITIAL, rl.WriteStage.FINAL}:
         return None
-    stored = outbox.load(transaction, principal_id, delivery_id=_row_delivery_id(span, provisional=provisional), stage=stage)
+    stored = outbox.load(
+        transaction, principal_id, delivery_id=_row_delivery_id(span, provisional=provisional), stage=stage
+    )
     if stored is None or stored.reply_id != reply.reply_id:
         return None
     if stage is rl.WriteStage.FINAL and stored.span_id != span.span_id:

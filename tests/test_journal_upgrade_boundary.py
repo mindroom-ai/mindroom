@@ -25,6 +25,8 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.schema import schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.response_sources import ResponseSources
+from tests.reply_span_helpers import seed_finished_reply
 from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
@@ -89,6 +91,31 @@ def legacy_database(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[
     execute(schema)
     execute("INSERT INTO journal_identity VALUES (TRUE, 'original-journal-generation')")
     return _LegacyDatabase(execute, query, opener, request.param == "postgres")
+
+
+@pytest.mark.asyncio
+async def test_reply_live_target_upgrade_keeps_the_public_binding(legacy_database: _LegacyDatabase) -> None:
+    """Add a nullable live target and its index to a populated reply table, including on repeat startup."""
+    store = legacy_database.open()
+    try:
+        await seed_finished_reply(
+            store.principal(_ACCOUNT),
+            "$public",
+            sources=ResponseSources(pending_event_ids=("$source",), logical_source_event_ids=("$source",)),
+            room_id="!room:example.org",
+            thread_id=None,
+        )
+    finally:
+        await store.close()
+    legacy_database.execute("DROP INDEX reply_live_event; ALTER TABLE reply_messages DROP COLUMN live_event_id")
+
+    for _ in range(2):
+        store = legacy_database.open()
+        try:
+            reply = await store.principal(_ACCOUNT).replies.for_event("$public")
+            assert reply is not None and reply.event_id == "$public" and reply.live_event_id is None
+        finally:
+            await store.close()
 
 
 @pytest.mark.asyncio

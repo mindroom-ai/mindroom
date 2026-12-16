@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal.models import UnreadableMatrixDelivery
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
@@ -489,7 +490,9 @@ class MatrixDeliveryWorker:
         pending = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
         if pending is None or pending.attempted or pending.resolved or pending.response_intent is None:
             return None
-        if pending.membership_epoch != await self.store.membership_epoch(pending.room_id):
+        if pending.membership_epoch != await self.store.membership_epoch(
+            pending.room_id
+        ) or await self._provisional_outlived_span(pending):
             retired = await self.store.retire_unattempted_intent(pending)
             if retired:
                 self._notify_reply_row_resolved(pending)
@@ -601,7 +604,17 @@ class MatrixDeliveryWorker:
             return _FlushOutcome(event_id=None)
         if claimed.membership_epoch != await self.store.membership_epoch(claimed.room_id):
             return await self._reconcile_stale_delivery(claimed)
+        if await self._provisional_outlived_span(claimed):
+            # A terminal write or replay need not wait for an optional reference. Adopt only if it
+            # actually reached Matrix, so its acknowledgement can queue a redaction without sending it again.
+            return await self._reconcile_stale_delivery(claimed)
         return await self._flush_current_delivery(claimed, cancellation)
+
+    async def _provisional_outlived_span(self, row: MatrixDelivery) -> bool:
+        if row.reply_id is None or row.event_type != SILENT_SCHEDULE_RUN_EVENT_TYPE:
+            return False
+        reply = await self.store.replies.load(row.reply_id)
+        return reply is None or reply.current_span_id != row.span_id or not reply.running or reply.event_id is not None
 
     async def _flush_current_delivery(
         self,

@@ -358,7 +358,7 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
     if request.identity.silent_schedule is None:
         return (), {}
     stream = request.stream_completion
-    trace = stream.span.tool_trace if stream is not None else tuple(request.tool_trace or ())
+    trace = stream.span.tool_trace + stream.audit_tool_trace if stream is not None else tuple(request.tool_trace or ())
     trace = deepcopy(trace + request.hidden_tool_trace)
     ai_run = (request.extra_content or {}).get(run_metadata_keys.AI_RUN_METADATA_KEY)
     return trace, {run_metadata_keys.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
@@ -1251,6 +1251,14 @@ class DeliveryGateway:
             # A create acknowledged after the span left owes a redaction, not a stream target.
             await self.settle_reply_debt(write.reply_id)
             return None
+        if (
+            reply is not None
+            and reply.redaction_pending
+            and write.stage is DeliveryStage.INITIAL
+            and not write.provisional
+        ):
+            # A public approval create retires the quiet reference before the approval starts waiting.
+            await self.settle_reply_debt(write.reply_id)
         # Every public row shows on the reply's original public event, including a late-bound edit.
         event_id = delivery.event_id if write.provisional or reply is None or reply.event_id is None else reply.event_id
         assert delivery.enqueue is not None
@@ -1904,7 +1912,9 @@ class DeliveryGateway:
         config = self.deps.runtime.config
         resolved_target = request.target
         effective_thread_id = (
-            None if request.reply_write is not None and request.reply_write.provisional else resolved_target.resolved_thread_id
+            None
+            if request.reply_write is not None and request.reply_write.provisional
+            else resolved_target.resolved_thread_id
         )
         latest_thread_event_id = None
         if effective_thread_id is not None:
@@ -2189,8 +2199,8 @@ class DeliveryGateway:
         handle = current_span()
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
-        if edited_event_id == handle.reply.live_event_id:
-            edited_event_id = handle.reply.event_id
+        if stream is not None and request.identity.response_envelope.origin.silent:
+            edited_event_id = handle.reply.event_id or request.existing_event_id
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
@@ -2300,7 +2310,8 @@ class DeliveryGateway:
                 tool_trace=answer.trace,
                 extra_content=extra_content,
             )
-        await self.settle_reply_debt(handle.reply_id)
+        if handle.reply.redaction_pending:
+            await self.settle_reply_debt(handle.reply_id)
         prior_event_id = request.existing_event_id if streamed_answer else edited_event_id
         return FinalDeliveryOutcome(
             ending=Completed(),
@@ -2776,6 +2787,12 @@ class DeliveryGateway:
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
         provisional = handle.silent_schedule is not None and handle.reply.event_id is None
 
+        membership_current = self._stream_transport_gate(delivery_turn_id, request.target.room_id)
+
+        async def transport_is_current() -> bool:
+            # An in-place approval can publish a public reply while this progress task is still alive.
+            return (not provisional or handle.reply.event_id is None) and await membership_current()
+
         async def initial_send(
             _client: nio.AsyncClient,
             _room_id: str,
@@ -2823,7 +2840,7 @@ class DeliveryGateway:
             visible_progress_callback=request.visible_progress_callback,
             pending_mid_turn_callback=request.pending_mid_turn_callback,
             latest_thread_event_id=latest_thread_event_id,
-            transport_is_current=self._stream_transport_gate(delivery_turn_id, request.target.room_id),
+            transport_is_current=transport_is_current,
             placeholder_ready=request.placeholder_ready,
             resolved_in_turn=request.resolved_in_turn,
             # The streamer composes this reply base with its span-local answer.
@@ -2971,7 +2988,8 @@ class DeliveryGateway:
             room_encrypted=encryption,
         )
         split = (
-            pending.event_type == "m.room.message" and self.deps.runtime.config.defaults.large_message_strategy == "split"
+            pending.event_type == "m.room.message"
+            and self.deps.runtime.config.defaults.large_message_strategy == "split"
         )
         wire_content = fit_reasoning_to_ordinary_event(
             client,

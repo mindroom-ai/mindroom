@@ -12,9 +12,9 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.reply_lifecycle import (
     CancelSpan,
@@ -846,12 +846,19 @@ def acknowledge_row(
     bound = applied.transition.reply or reply
     if delivery.edits_event_id is not None:
         return applied
-    # A Stop reaction in another room never reaches this reply, whatever event it names.
-    receipt_order = (
-        reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
-        if event_id in {bound.event_id, bound.live_event_id}
-        else None
+    # The last span can have lost its owner before recovering its pre-ACK Stop. Once a newer span
+    # owns the reply, an acknowledgement of the old reference can only retire it, never stop the new span.
+    reaches_interrupted_span = (
+        membership_current
+        and delivery.event_type == SILENT_SCHEDULE_RUN_EVENT_TYPE
+        and bound.current_span_id is None
+        and bound.last_span_id == delivery.span_id
+        and not bound.terminal
+        and bound.event_id is None
     )
+    receipt_order = reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
+    if not reaches_interrupted_span and event_id not in {bound.event_id, bound.live_event_id}:
+        receipt_order = None
     reply_messages.drop_unbindable_stops(transaction, principal_id, bound.room_id)
     if receipt_order is None:
         return applied
@@ -975,8 +982,13 @@ def _record_stop_button(
     return apply(
         transaction,
         principal_id,
-        rl.record_stop_button(reply, event_id=event_id, membership_current=membership_current,
-            target_event_id=target_event_id, now_ns=now_ns),
+        rl.record_stop_button(
+            reply,
+            event_id=event_id,
+            membership_current=membership_current,
+            target_event_id=target_event_id,
+            now_ns=now_ns,
+        ),
     )
 
 
@@ -1100,9 +1112,11 @@ class ReplyStore(PrincipalRows):
         """Apply one reply-only rule to the locked reply, in a transaction of its own."""
         return await self._write(_update, reply_id, decide)
 
-    async def record_stop_button(self, reply_id: str, event_id: str, *, now_ns: int, target_event_id: str | None = None) -> AppliedTransition | None:
+    async def record_stop_button(
+        self, reply_id: str, event_id: str, *, now_ns: int, target_event_id: str | None = None
+    ) -> AppliedTransition | None:
         """Record the Stop button sent for a reply, in the membership the reply was written in."""
-        return await self._write(_record_stop_button, reply_id, event_id, now_ns=now_ns)
+        return await self._write(_record_stop_button, reply_id, event_id, now_ns=now_ns, target_event_id=target_event_id)
 
     async def owner_lost(self, active_generation: str, *, now_ns: int) -> tuple[AppliedTransition, ...]:
         """End what an older bot instance left running on these replies; see ``_owner_lost``."""

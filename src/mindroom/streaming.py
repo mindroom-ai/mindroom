@@ -31,16 +31,17 @@ from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
-    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
     is_standalone_no_reply,
+    without_no_report_lines,
 )
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
@@ -135,6 +136,7 @@ class StreamCompletion:
     live_checkpoint: dict[str, Any] | None = None
     failed_reply: FailedReply | None = None
     record_live_presentation: Callable[[], Awaitable[None]] | None = None
+    audit_tool_trace: tuple[ToolTraceEntry, ...] = ()
 
     def answer(self) -> TerminalStreamAnswer:
         """A stream without a separate terminal draft answers with its span."""
@@ -513,6 +515,7 @@ class _StreamingResponse:
         """Derive Matrix delivery fields from the canonical target."""
         self._presentation = CollectedStreamPresentation(
             show_tool_calls=self.show_tool_calls,
+            track_hidden_tools=self.quiet_progress is not None,
             replaces_text=self.replaces_text,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
             live=True,
@@ -540,12 +543,13 @@ class _StreamingResponse:
 
     @property
     def tool_trace(self) -> list[ToolTraceEntry]:
-        """The span-local tool trace."""
-        return self._presentation.tool_trace
+        """The span-local trace that can appear in progress."""
+        return self._presentation.tool_trace if self.show_tool_calls else []
 
     @tool_trace.setter
     def tool_trace(self, trace: list[ToolTraceEntry]) -> None:
-        self._presentation.tool_trace = trace
+        if self.show_tool_calls:
+            self._presentation.tool_trace = trace
 
     @property
     def presentation_state(self) -> dict[str, object] | None:
@@ -563,7 +567,7 @@ class _StreamingResponse:
 
     @property
     def _tool_trace_version(self) -> int:
-        return self._presentation.tool_trace_version
+        return self._presentation.tool_trace_version if self.show_tool_calls else 0
 
     @property
     def _tool_progress_version(self) -> int:
@@ -594,11 +598,15 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
+        if self.quiet_progress is not None:
+            span = replace(span, text=without_no_report_lines(span.text))
         # Team snapshots already hold prefixes in each member's and the leader's text.
         return project_answer(
             span,
             hold_no_reply=("marker" if self.quiet_progress is not None else "prefix")
-            if (self.hold_no_reply or self.quiet_progress is not None) and not self.replaces_text and self._failed_reply is None
+            if (self.hold_no_reply or self.quiet_progress is not None)
+            and not self.replaces_text
+            and self._failed_reply is None
             else None,
         )
 
@@ -1239,6 +1247,11 @@ class _StreamingResponse:
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
             failed_reply=self._failed_reply,
             record_live_presentation=self.record_live_presentation if self.live is not None else None,
+            audit_tool_trace=(
+                tuple(self._presentation.tool_trace)
+                if self.quiet_progress is not None and not self.show_tool_calls
+                else ()
+            ),
         )
 
     async def _prepare_delivery_async(
@@ -1407,7 +1420,7 @@ class _StreamingResponse:
             display_text,
             provenance=self.provenance,
             transient_failure_recoverable=True,
-            **({"message_type": SILENT_SCHEDULE_RUN_EVENT_TYPE} if self.quiet_progress is not None else {}),
+            message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE if self.quiet_progress is not None else "m.room.message",
         )
         if delivered is not None and self.compactions is not None and not progress.placeholder_only:
             await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
@@ -2144,6 +2157,9 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except StreamingLifecycleSuspensionError as exc:
             _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id)
+            if streaming.quiet_progress is not None and streaming.replaces_text:
+                # A team's public approval uses its canonical pause, not its filtered quiet snapshot.
+                raise
             if (delivery_error := task_errors[1]) is not None:
                 raise PausePresentationError(delivery_error) from delivery_error
             if streaming.has_uncommitted_presentation():

@@ -1411,8 +1411,9 @@ class TestAgentBot(AgentBotTestBase):
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
         assert typing_events == []
-        [initial, *updates] = [send.kwargs for send in bot.client.room_send.await_args_list if
-                               send.kwargs["message_type"] != "m.reaction"]
+        [initial, *updates] = [
+            send.kwargs for send in bot.client.room_send.await_args_list if send.kwargs["message_type"] != "m.reaction"
+        ]
         assert initial["message_type"] == "io.mindroom.scheduled.run"
         assert initial["content"]["io.mindroom.scheduled_run"]["outcome"] == "running"
         assert initial["content"]["io.mindroom.suppress_push"] is True

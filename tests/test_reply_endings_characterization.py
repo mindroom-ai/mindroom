@@ -240,6 +240,9 @@ class _Homeserver:
     events: dict[str, str] = field(default_factory=dict)
     writes: list[dict[str, Any]] = field(default_factory=list)
     audits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    live_writes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    live_transactions: dict[str, str] = field(default_factory=dict)
+    live_checkpoint: asyncio.Event = field(default_factory=asyncio.Event)
     audit_failure: str | None = None
     audit_attempts: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
     hold_text: str | None = None
@@ -278,6 +281,14 @@ class _Homeserver:
             self.fail_completed -= 1
             return nio.RoomSendError(message="homeserver unavailable", status_code="M_UNKNOWN")
         if message_type == SILENT_SCHEDULE_RUN_EVENT_TYPE:
+            replacement = content.get("m.new_content", content)
+            if replacement.get(SILENT_SCHEDULE_RUN_CONTENT_KEY, {}).get("outcome") == "running":
+                key = tx_id or f"anon-{len(self.live_writes)}"
+                event_id = self.live_transactions.setdefault(key, f"$live{len(self.live_transactions)}")
+                self.live_writes[event_id] = content
+                if "m.new_content" in content:
+                    self.live_checkpoint.set()
+                return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
             return await self._send_audit(room_id, content, tx_id)
         event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
         if message_type == "m.room.message":
@@ -1300,6 +1311,75 @@ def _auditable_schedule(request: ResponseRequest, *, visible: bool = False) -> R
         response_envelope=replace(request.response_envelope, origin=origin),
         silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}),
     )
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("in_tool", [False, True], ids=["before-provider-output", "in-tool"])
+async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_public_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_tool: bool,
+) -> None:
+    """The regular Stop reconciler cancels a running silent span, not its thread or the next span."""
+    running = asyncio.Event()
+
+    async def echo(_self: _EchoTools, text: str) -> str:
+        """Wait for cancellation after the tool has begun."""
+        running.set()
+        await asyncio.Event().wait()
+        return text
+
+    monkeypatch.setattr(_EchoTools, "echo", echo)
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "call", text="Hidden arguments"), content="Checking the sample.")
+                if in_tool
+                else [_blocks(running)],
+            ]
+        },
+    )
+    request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
+    response = asyncio.create_task(turn.runner.generate_response(request))
+    try:
+        await asyncio.wait_for(running.wait(), timeout=10)
+        live = (await turn.reply()).live_event_id
+        assert live == "$live0"
+        if in_tool:
+            await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
+            checkpoint = next(content for content in turn.homeserver.live_writes.values() if "m.new_content" in content)
+            assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
+            replacement = checkpoint["m.new_content"]
+            assert _body(replacement) == "Checking the sample."
+            assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
+            assert checkpoint[SILENT_SCHEDULE_CLEARTEXT_KEY] is replacement[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
+        assert not turn.homeserver.writes
+        assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+    finally:
+        if not response.done():
+            response.cancel()
+            await asyncio.gather(response, return_exceptions=True)
+
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.CANCELLED
+    assert reply.live_event_id is None and reply.event_id not in {None, live}
+    [cancelled] = turn.homeserver.writes
+    assert cancelled[STREAM_STATUS_KEY] == "cancelled"
+    assert _body(cancelled).endswith(_CANCEL_NOTE)
+    assert cancelled["m.relates_to"]["rel_type"] == "m.thread"
+    assert all(
+        TOOL_TRACE_CONTENT_KEY not in content.get("m.new_content", content)
+        for content in turn.homeserver.live_writes.values()
+    )
+    assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert not await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
+    assert not turn.homeserver.audits
 
 
 @pytest.mark.parametrize(
@@ -2690,7 +2770,8 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
     assert visible_content_from_content(final)[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert initial["body"] != final["m.new_content"]["body"]
     assert not turn.homeserver.audits
-    turn.bot.client.room_redact.assert_not_awaited()
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert "$live0" in redacted and (await turn.reply()).event_id not in redacted
     turn.bot.client.room_typing.assert_not_awaited()
     assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
 
@@ -2835,7 +2916,7 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
 
     The message keeps what its pause showed, its calls finished, and never shows the no-report token; one that showed
     only its placeholder ends with the nothing-to-show note. It stays, so the run stays in history. Every run the
-    resume starts asks for quiet delivery, as the turn's own did, and nothing streams or shows typing.
+    resume starts asks for quiet delivery, as the turn's own did. Only the temporary reference streams.
     """
     turn = await _turn(
         tmp_path,
@@ -2861,7 +2942,8 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert {call["tool_name"] for call in _trace_events(visible)} == (
         set(re.findall(r"🔧 `(\w+)`", shown_calls)) if show_tool_calls else set()
     )
-    assert turn.bot.client.room_redact.await_args_list == []
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert "$live0" in redacted and reply.event_id not in redacted
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
@@ -3255,6 +3337,7 @@ async def test_a_silent_schedule_s_team_waiting_message_never_shows_a_member_s_n
     else:
         waiting = ["Thinking...", "Thinking..."]
     assert turn.homeserver.bodies == [*waiting, "Done."]
+    assert "NO_REPLY" not in json.dumps(turn.homeserver.live_writes)
 
 
 @pytest.mark.usefixtures("echo_tool")

@@ -853,7 +853,7 @@ class _TeamTurn:
                 async for event in events:
                     if not attempt.apply(event):
                         continue
-                    chunk = attempt.chunk(finished=False)
+                    chunk = attempt.chunk(finished=False, quiet=quiet)
                     if chunk.content:
                         shown = chunk.content
                         yield chunk
@@ -876,10 +876,14 @@ class _TeamTurn:
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
             if paused.response_text or shown is not None:
-                yield StructuredStreamChunk(
-                    content=paused.response_text,
-                    tool_trace=list(paused.tool_trace),
-                    presentation_state=paused.response_presentation_state,
+                yield (
+                    attempt.chunk(finished=False, quiet=True)
+                    if quiet
+                    else StructuredStreamChunk(
+                        content=paused.response_text,
+                        tool_trace=list(paused.tool_trace),
+                        presentation_state=paused.response_presentation_state,
+                    )
                 )
             yield AttemptResolved(paused)
             return
@@ -891,7 +895,11 @@ class _TeamTurn:
         )
         # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
         if not visible_check:
-            chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
+            chunk = (
+                StructuredStreamChunk(silent_answer, terminal_only=True)
+                if silent_answer is not None
+                else attempt.chunk(finished=True)
+            )
             if (chunk.content or silent_answer is not None) and chunk.content != shown:
                 shown = chunk.content
                 yield chunk

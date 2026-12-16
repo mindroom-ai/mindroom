@@ -315,7 +315,9 @@ async def response_typing_indicator(
                     client,
                     request.room_id,
                     log_context=_response_typing_log_context(request, response_run_id=response_run_id),
-                ) if not request.quiet else nullcontext(),
+                )
+                if not request.quiet
+                else nullcontext(),
             ):
                 yield
 

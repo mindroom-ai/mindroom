@@ -29,9 +29,8 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
@@ -1091,7 +1090,12 @@ def unresolved_reply_rows(
           AND acknowledged_event_id IS NULL AND retired = 0 AND permanent_failure_reason IS NULL{bound}
         ORDER BY reply_sequence
         """,  # noqa: S608 - a fixed clause, not input
-        (principal_id, reply_id, SILENT_SCHEDULE_RUN_EVENT_TYPE, *(() if before_sequence is None else (before_sequence,))),
+        (
+            principal_id,
+            reply_id,
+            SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            *(() if before_sequence is None else (before_sequence,)),
+        ),
     )
     return tuple((str(row["delivery_id"]), DeliveryStage(str(row["stage"]))) for row in rows)
 

@@ -189,9 +189,12 @@ class TeamAttempt:
         apply_team_event(self.presentation, event)
         return True
 
-    def chunk(self, *, finished: bool) -> StructuredStreamChunk:
+    def chunk(self, *, finished: bool, quiet: bool = False) -> StructuredStreamChunk:
         """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
         shown = self.presentation.document(progress=not finished)
+        if quiet:
+            shown = replace(shown)
+            shown.hide_no_report_lines()
         return StructuredStreamChunk(
             content=shown.render_body(finished=finished, provisional_tools=self.hold_no_reply),
             tool_trace=shown.tool_trace.copy(),

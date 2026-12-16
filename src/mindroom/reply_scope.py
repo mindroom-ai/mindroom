@@ -1009,18 +1009,23 @@ def pause_write(
 
 
 def initial_write(
-    handle: SpanHandle, shown: Presentation, *, placeholder_only: bool, provisional: bool = False,
+    handle: SpanHandle,
+    shown: Presentation,
+    *,
+    placeholder_only: bool,
+    provisional: bool = False,
 ) -> ReplyWrite:
     """Return the reply's first visible create as the span's ``INITIAL`` row."""
     encoded = encode_presentation(shown)
     revision = handle.reply.revision
+    provisional = provisional or (placeholder_only and handle.silent_schedule is not None)
     return ReplyWrite(
         span=handle.span,
         handle=handle,
         stage=rl.WriteStage.INITIAL,
         shown=shown,
         placeholder_only=placeholder_only,
-        provisional=provisional or (placeholder_only and handle.silent_schedule is not None),
+        provisional=provisional,
         decide=lambda reply, span: rl.enqueue_initial(
             reply,
             span,
@@ -1028,6 +1033,7 @@ def initial_write(
             placeholder_only=placeholder_only,
             prepared_revision=revision,
             now_ns=time.time_ns(),
+            provisional=provisional,
         ),
     )
 

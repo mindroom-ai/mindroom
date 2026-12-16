@@ -2240,8 +2240,9 @@ class TestAgentBot(AgentBotTestBase):
         assert reply is not None and reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
-        initial, *updates = [send.kwargs for send in bot.client.room_send.await_args_list if
-                             send.kwargs["message_type"] != "m.reaction"]
+        initial, *updates = [
+            send.kwargs for send in bot.client.room_send.await_args_list if send.kwargs["message_type"] != "m.reaction"
+        ]
         assert initial["message_type"] == "io.mindroom.scheduled.run"
         content = initial["content"]
         assert content["io.mindroom.silent_scheduled"] is True
@@ -2268,9 +2269,16 @@ class TestAgentBot(AgentBotTestBase):
         else:
             assert reply.event_id is None
             assert all(write["message_type"] == "io.mindroom.scheduled.run" for write in updates)
-            [audit] = [write for write in updates if write["content"].get("io.mindroom.scheduled_run", {}).get(
-                "outcome",
-            ) == "no_report"]
+            [audit] = [
+                write
+                for write in updates
+                if write["content"]
+                .get("io.mindroom.scheduled_run", {})
+                .get(
+                    "outcome",
+                )
+                == "no_report"
+            ]
             assert audit["content"]["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
         receipt_path = (
             runtime_paths_for(config).storage_root

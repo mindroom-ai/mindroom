@@ -454,6 +454,57 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert reply.event_id is None and reply.live_event_id == "$live"
             assert not await gateway.accepts_reply_stop("$not-this-run", _ROOM_ID)
 
+    @pytest.mark.parametrize("resumed", [False, True], ids=["interrupted", "successor-completed"])
+    async def test_silent_live_ack_recovery_fences_stop_and_retires_the_interrupted_reference(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        resumed: bool,
+    ) -> None:
+        """Recover an accepted create without resending it or stopping the successor."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
+            old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=_failed_delivery()):
+                assert (
+                    await gateway.send_text(
+                        SendTextRequest(
+                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
+                            "Thinking...",
+                            provenance=SYSTEM_OUTPUT,
+                            reply_write=initial_write(old, old.base, placeholder_only=True),
+                        ),
+                    )
+                    is None
+                )
+            assert await gateway.stop_reply("$old-live", 20, room_id=_ROOM_ID, may_wait=True)
+
+        old.runtime.generation += "-restarted"
+        assert "$cause" in await old.runtime.start()
+        finding = self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+        with (
+            patch(
+                "mindroom.delivery_gateway.send_frozen_outcome", return_value=DeliveredMatrixEvent("$public", {})
+            ) as send,
+            patch(
+                "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages", return_value="$old-live"
+            ),
+        ):
+            if resumed:
+                async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime):
+                    assert (await gateway.deliver_final(finding)).ending == Completed()
+            assert (await gateway.recover_deliveries()).complete
+        send.assert_awaited_once()
+        assert send.await_args.kwargs["message_type"] == "m.room.message"
+        assert "m.relates_to" not in send.await_args.args[2]
+        assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
+        reply = await alice.replies.load(old.reply_id)
+        assert reply is not None and reply.event_id == "$public" and reply.live_event_id is None
+        assert reply.state is (rl.ReplyState.COMPLETED if resumed else rl.ReplyState.CANCELLED)
+        assert not await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
+
     @pytest.mark.parametrize(
         "text",
         [

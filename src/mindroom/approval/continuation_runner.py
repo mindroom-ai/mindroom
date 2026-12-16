@@ -1015,7 +1015,7 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if request.progress_allowed
+            if not request.quiet
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1547,13 +1547,13 @@ class ApprovalContinuationRunner:
         if tool_context.execution_identity != execution_identity:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
-        # The continued reply applies the same disclosure policy as the initial turn.
+        # Silent resumes keep the public approval message whole rather than publishing quiet tool progress there.
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls and request.progress_allowed,
-            _matrix_reply_available=request.progress_allowed,
+            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
+            _matrix_reply_available=request.contact is None and not request.quiet,
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
