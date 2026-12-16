@@ -88,9 +88,9 @@ _HELLO_CHILD = with_sigterm_wait("""
 import time
 
 block_sigterm()
-signal.alarm(600)
+wait = arm_sigterm_timeout(600)
 open('child-ready', 'w').close()
-wait_for_sigterm()
+wait()
 time.sleep(0.3)
 open('child-term', 'w').close()
 """)
