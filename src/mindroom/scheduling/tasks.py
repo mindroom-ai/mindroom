@@ -1018,7 +1018,7 @@ async def put_schedule_state(
     writers: ScheduledTaskRuntime | None = None,
     *,
     snapshot: nio.MatrixRoom | None = None,
-    prepared_removal: bool = False,
+    prepared_writers: Collection[tuple[object, nio.AsyncClient]] = (),
 ) -> None:
     """Use one schedule writer, without trying another account after a refusal."""
     event_type, state_key = address
@@ -1031,7 +1031,7 @@ async def put_schedule_state(
             event_type,
             snapshot=snapshot,
             migrated=event_type == SCHEDULED_SLOT_EVENT_TYPE and "legacy_id" in content,
-            prepared_removal=prepared_removal,
+            prepared_writers=prepared_writers,
         )
     )
     async with loan as writer:
@@ -1062,7 +1062,7 @@ async def persist_scheduled_task_state(
     *,
     config: Config,
     writers: ScheduledTaskRuntime | None = None,
-    prepared_removal: bool = False,
+    prepared_writers: Collection[tuple[object, nio.AsyncClient]] = (),
 ) -> str:
     """Write a new revision, keeping the slot's ownership and execution identity together."""
     revision = str(uuid.uuid4())
@@ -1086,7 +1086,7 @@ async def persist_scheduled_task_state(
         schedule_address(task.task_id),
         content,
         writers,
-        prepared_removal=prepared_removal,
+        prepared_writers=prepared_writers,
     )
     return revision
 

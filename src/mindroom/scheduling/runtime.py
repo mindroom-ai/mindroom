@@ -386,6 +386,9 @@ class ScheduledTaskRuntime:
         """Mark one pending task failed because its owner was removed, and say so where it posts; log any failure."""
         client = bot.client
         assert client is not None
+        prepared_writers = tuple(
+            (peer, other) for peer in (prepared or {}).values() if (other := peer.client) is not None
+        )
         try:
             async with scheduled_task_state_lock(client, room_id, task_id):
                 task = await _get_pending_task_record(client, room_id, task_id, self.runtime_paths)
@@ -393,15 +396,15 @@ class ScheduledTaskRuntime:
                     return
                 if task.workflow.pre_approved_call:
                     await withdraw_scheduled_call(task.execution_id, reason=_OWNER_REMOVED_REASON)
-                # Admit the prepared steward alongside non-fenced bots for this write alone.
-                steward = room_steward(prepared, room_id) if prepared is not None else None
+                # Only the native writer uses the prepared steward's cache; migrated authority is read by the owner.
+                steward = room_steward(prepared, room_id) if prepared is not None and task.legacy_id is None else None
                 prepared_client = steward.client if steward is not None else None
                 await _save_task_status(
                     prepared_client or client,
                     task,
                     "failed",
                     writers=self,
-                    prepared_removal=prepared is not None,
+                    prepared_writers=prepared_writers,
                 )
             logger.warning("scheduled_task_failed_owner_removed", room_id=room_id, task_id=task_id, owner=owner)
             await scheduling_executor.send_scheduled_failure_notice(
@@ -495,15 +498,16 @@ class ScheduledTaskRuntime:
         *,
         snapshot: nio.MatrixRoom | None = None,
         migrated: bool = False,
-        prepared_removal: bool = False,
+        prepared_writers: Collection[tuple[object, nio.AsyncClient]] = (),
     ) -> AsyncIterator[nio.AsyncClient | None]:
         """Lend one tracked writer; only a fresh room view can authorize an uncached peer."""
         if snapshot is None and not migrated:
             with self.lend_client(room_id, client) as writer:
                 yield writer
             return
-        allow_prepared = snapshot is None and prepared_removal
-        if snapshot is None:
+        if snapshot is not None:
+            prepared_writers = ()  # Conversion cannot lend a fenced client.
+        else:
             try:
                 async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                     state = await read_filtered_room_state(
@@ -538,7 +542,11 @@ class ScheduledTaskRuntime:
                 and powers.can_user_send_state(other.user_id, event_type)
                 and (
                     self._active_recovery_bot(peer, other)
-                    or (allow_prepared and other is client and peer.running and not self._stopping)
+                    or (
+                        peer.running
+                        and not self._stopping
+                        and any(peer is candidate and other is loan for candidate, loan in prepared_writers)
+                    )
                 )
             ),
             key=lambda peer: (-powers.get_user_level(peer.agent_user.user_id), peer.agent_user.user_id),
@@ -1000,7 +1008,7 @@ async def _save_task_status(
     status: str,
     *,
     writers: ScheduledTaskRuntime,
-    prepared_removal: bool = False,
+    prepared_writers: Collection[tuple[object, nio.AsyncClient]] = (),
 ) -> None:
     """Persist a task's new status, keeping its stored owner, without touching its runner."""
     await persist_scheduled_task_state(
@@ -1008,7 +1016,7 @@ async def _save_task_status(
         replace(task, status=status),
         config=writers.config_provider(),
         writers=writers,
-        prepared_removal=prepared_removal,
+        prepared_writers=prepared_writers,
     )
 
 

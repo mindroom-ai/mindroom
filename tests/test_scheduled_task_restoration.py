@@ -215,7 +215,10 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["low-power-heir", "refused-writer", "remove-low-power", "remove-sole-writer"])
+@pytest.mark.parametrize(
+    "scenario",
+    ["low-power-heir", "refused-writer", "remove-low-power", "remove-sole-writer", "remove-batch", "remove-unprepared"],
+)
 async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR0915 - share the late-join flow
     tmp_path: Path,
     bot_factory: _BotFactory,
@@ -234,10 +237,10 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
     helper_power = 60 if scenario in {"refused-writer", "remove-sole-writer"} else 0
     room = SharedRoom({router_id: 100, helper_id: helper_power}, room_id=room_id)
-    room.events["m.room.power_levels", ""]["content"]["events"] = dict.fromkeys(
-        (SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE),
-        50,
-    )
+    room.events["m.room.power_levels", ""]["content"]["events"] = {
+        SCHEDULED_TASK_EVENT_TYPE: 0 if scenario in {"remove-batch", "remove-unprepared"} else 50,
+        SCHEDULED_SLOT_EVENT_TYPE: 50,
+    }
     router_client, helper_client = room.client(router_id), room.client(helper_id)
     router.client, helper.client = router_client, helper_client
     router_client.rooms.clear()
@@ -292,14 +295,31 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
             if removing:
                 if scenario == "remove-sole-writer":
                     router.running = False
-                await runtime.release({helper.agent_name})
-                await runtime.fail_removed({helper.agent_name})
+                removed = {helper.agent_name}
+                if scenario in {"remove-batch", "remove-unprepared"}:
+                    removed.add(router.agent_name)
+                await runtime.release(removed)
+                if scenario == "remove-unprepared":
+                    removed.remove(router.agent_name)
+                authority_reads = helper_client.room_get_state.await_count
+                await runtime.fail_removed(removed)
                 assert runner.cancelled()
+                if scenario == "remove-unprepared":
+                    assert room.task(slot)["content"]["status"] == "pending"
+                    assert router_client.room_put_state.await_count == 2  # Only conversion and retirement.
+                    notice.assert_not_awaited()
+                    send.assert_not_awaited()
+                    return
                 assert room.task(slot)["content"]["status"] == "failed"
                 assert room.task(slot)["sender"] == (router_id if router.running else helper_id)
                 notice.assert_awaited_once()
                 assert notice.await_args.args[0] is helper_client
                 send.assert_not_awaited()
+                if scenario == "remove-batch":
+                    assert helper_client.room_get_state.await_count == authority_reads + 1
+                    router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
+                    router.client = room.client(router_id)
+                    router.client.rooms.clear()
                 router.running = True
                 async with asyncio.timeout(2):
                     batch = runtime.queue_room_recovery(router, {room_id})
