@@ -203,7 +203,8 @@ it("opens the agent directory immediately and lets an RTL phone choose a section
   ).toBeEnabled();
 
   const picker = phoneSectionPicker();
-  expect(picker).toHaveTextContent("Agents & tools");
+  expect(picker).toHaveAccessibleDescription("Agents & tools");
+  expect(picker).not.toHaveTextContent("Agents & tools");
   picker.focus();
   await user.keyboard("{ArrowDown}");
   const menu = screen.getByRole("menu", { name: "Connections sections" });
@@ -219,7 +220,7 @@ it("opens the agent directory immediately and lets an RTL phone choose a section
   await user.keyboard("{ArrowDown}{End}{Enter}");
   expect(picker).toHaveAttribute("aria-expanded", "false");
   expect(screen.getByRole("heading", { name: "External apps" })).toHaveFocus();
-  expect(picker).toHaveTextContent("External apps");
+  expect(picker).toHaveAccessibleDescription("External apps");
   const back = screen.getByRole("button", { name: "Back to Connections" });
   fireEvent.click(back);
   expect(screen.getByRole("heading", { name: "Agents & tools" })).toHaveFocus();
@@ -240,11 +241,13 @@ it("keeps an unavailable phone deep link readable and lets the user leave it", a
   expect(screen.getByRole("alert")).toHaveTextContent(
     "This section is not available for your account on this server.",
   );
+  expect(screen.getByRole("heading", { name: "Agent Keys" })).toBeVisible();
   const picker = phoneSectionPicker();
-  expect(picker).toHaveTextContent("Agent Keys");
+  expect(picker).toHaveAccessibleDescription("Agent Keys");
   const menu = () =>
     within(screen.getByRole("menu", { name: "Connections sections" }));
   await user.click(picker);
+  expect(menu().getByRole("menuitemradio", { name: "Agent Keys" })).toBeChecked();
   await user.click(
     menu().getByRole("menuitemradio", { name: "Agents & tools" }),
   );
