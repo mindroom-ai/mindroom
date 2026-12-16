@@ -482,11 +482,13 @@ def _cooldown_key(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> str:
-    """Return the route key, partitioned by credential owner for Codex models."""
+    """Return the route key, partitioned by Codex credential scope and allowance policy."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
     if is_user_scoped_codex_model(model):
+        if model.requires_included_usage:
+            key += ":included-usage-only"
         owner = _codex_owner(config, runtime_paths, execution_identity)
         key += user_codex_cooldown_scope(owner, model.codex_connection)
     elif uses_dashboard_shared_codex(model):

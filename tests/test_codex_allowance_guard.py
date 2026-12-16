@@ -114,8 +114,9 @@ def _usage_provider(paths: RuntimePaths, extra: dict[str, object], **model_kwarg
 _API_MODEL = ModelConfig(provider="openrouter", id="anthropic/example", api="responses", api_key="test-key")
 
 
-def _provider_with_fallbacks(paths: RuntimePaths, *, second_login: bool = False) -> ModelProvider:
-    models = {"default": _model(_EXTRA, fallbacks=["work-2" if second_login else "api"]), "api": _API_MODEL}
+def _provider_with_fallbacks(paths: RuntimePaths, *, second_login: bool = False, guarded: bool = True) -> ModelProvider:
+    primary = _model(_EXTRA | {"require_included_usage": guarded}, fallbacks=["work-2" if second_login else "api"])
+    models = {"default": primary, "api": _API_MODEL}
     if second_login:
         models["work-2"] = _model(_EXTRA | {"connection": "work-2"}, fallbacks=["api"])
     identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
@@ -1180,6 +1181,25 @@ async def test_verified_exhaustion_skips_probes_until_the_primary_reset(
     wall[0] += 1
     assert (await complete(provider, _REQUEST)).message.meta.fallback_model is None
     assert traffic.order[-2:] == ["usage", "chatgpt.com"]
+
+
+@pytest.mark.asyncio
+async def test_disabling_the_guard_does_not_inherit_its_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+) -> None:
+    _fake_clock(monkeypatch, 1_900_000_000)
+    paths = _signed_in_paths(tmp_path)
+    traffic.allow_api = True
+    traffic.usage.append(httpx.Response(200, json=_PAYLOAD | {"rate_limit": _DENIED}))
+
+    assert (await complete(_provider_with_fallbacks(paths), _REQUEST)).message.meta.fallback_model == "api"
+    assert (await complete(_provider_with_fallbacks(paths), _REQUEST)).message.meta.fallback_model == "api"
+
+    reloaded = _provider_with_fallbacks(paths, guarded=False)
+    assert (await complete(reloaded, _REQUEST)).message.meta.fallback_model is None
+    assert traffic.order == ["usage", "openrouter.ai", "openrouter.ai", "chatgpt.com"]
 
 
 @pytest.mark.asyncio
