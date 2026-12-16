@@ -2747,8 +2747,7 @@ async def test_responses_cyber_policy_rolls_back_thinking_after_a_proposed_tool_
         built.provider,
         partial(
             fallback_stream,
-            model_name="responses",
-            cooldown_key="responses:cyber-policy-test",
+            primary=ChainModel("responses", None, lambda: built.provider, "responses:cyber-policy-test"),
             chain=(ChainModel("backup", None, lambda: backup.provider, "responses:backup-test"),),
         ),
     )

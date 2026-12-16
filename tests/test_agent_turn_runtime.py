@@ -2029,9 +2029,8 @@ async def test_zero_token_fallback_refusal_names_the_refusing_model(
         reply.model,
         partial(
             fallback_stream,
-            model_name="default",
+            primary=ChainModel("default", None, lambda: reply.model, "refusal-test-primary"),
             chain=(ChainModel("backup", None, lambda: backup, "refusal-test-backup"),),
-            cooldown_key="refusal-test-primary",
         ),
     )
     install_model_providers(monkeypatch, {"default": primary})

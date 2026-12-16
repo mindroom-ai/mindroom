@@ -1914,7 +1914,11 @@ async def test_warm_fork_pins_the_primary_and_uses_fallback_only_for_cold_xml(er
     chain = (ChainModel("fallback", None, lambda: fallback, "fork-outer-backup"),)
     wrapped = WrappedProvider(
         primary,
-        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key=f"fork-primary:{error}"),
+        partial(
+            fallback_stream,
+            primary=ChainModel("primary", None, lambda: primary, f"fork-primary:{error}"),
+            chain=chain,
+        ),
     )
     run = _warm_run(primary, ModelRequest(messages=()), 1_000)
     fork = SummaryFork(

@@ -205,8 +205,7 @@ async def test_budget_selection_and_provider_failover_have_distinct_predecessors
         pipeline_provider(turn.models["budget"]),
         partial(
             fallback_stream,
-            model_name="budget",
-            cooldown_key="turn-telemetry-budget",
+            primary=ChainModel("budget", None, lambda: turn.models["budget"], "turn-telemetry-budget"),
             chain=[ChainModel("backup", None, lambda: backup, "turn-telemetry-backup")],
         ),
     )

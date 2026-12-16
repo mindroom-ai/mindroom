@@ -68,7 +68,6 @@ from mindroom.config.models import (
     ModelConfig,
     ModelTable,
     RouterConfig,
-    allows_connection_fallback,
     effective_model_reference,
     fallback_references,
     reject_unmergeable_spellings,
@@ -139,7 +138,6 @@ from mindroom.prompt_templates import render_prompt_template, validate_prompt_te
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
 from mindroom.providers.identity import configured_model_prices, model_identity
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.settings import validate_paid_destination, validate_paid_model_overrides
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
@@ -361,35 +359,6 @@ def _allows_unexpanded_personal_agents(info: ValidationInfo) -> bool:
     return isinstance(info.context, dict) and bool(info.context.get("allow_unexpanded_personal_agents"))
 
 
-def _legacy_paid_aliases(raw: dict[object, object], models: dict[str, ModelConfig], field: str) -> list[str]:
-    # LEGACY_COMPAT: per-provider paid overflow slots.
-    # Legacy format: {openai: alias, openrouter: alias}, with either slot optional.
-    # Last legacy release: openai-first mapping in v2026.12.521; OpenRouter-only maps also landed after that tag.
-    # Handling: null openrouter meant omitted; preserve provider pairing and order before validating base aliases.
-    # Coverage: tests/test_codex_paid_overflow.py::test_paid_overflow_normalizes_only_the_loaded_config,
-    #   tests/test_codex_paid_overflow.py::test_invalid_overflow_config.
-    ordered = ("openai", "openrouter")
-    if raw.keys() - set(ordered):
-        msg = f"{field} legacy mapping accepts only openai and openrouter"
-        raise ValueError(msg)
-    aliases: list[str] = []
-    for route in ordered:
-        if route not in raw:
-            continue
-        alias = raw[route]
-        if alias is None and route == "openrouter":
-            continue
-        if (
-            not isinstance(alias, str)
-            or (target := models.get(alias)) is None
-            or provider_route(target.provider) != route
-        ):
-            msg = f"{field}.{route} must name a configured {route} model alias"
-            raise ValueError(msg)
-        aliases.append(alias)
-    return aliases
-
-
 class Config(BaseModel):
     """Complete configuration from YAML."""
 
@@ -597,48 +566,7 @@ class Config(BaseModel):
             if guarded.setdefault(slot, model.requires_included_usage) != model.requires_included_usage:
                 msg = f"Models on Codex connection {slot!r} must agree on require_included_usage"
                 raise ValueError(msg)
-        self._validate_paid_overflow()
         return self
-
-    def _validate_paid_overflow(self) -> None:
-        """Validate the authored chain and keep only ordered base aliases in the loaded config."""
-        for name, model in self.models.items():
-            extra = model.extra_kwargs or {}
-            if "paid_overflow" not in extra:
-                continue
-            field = f"models.{name}.extra_kwargs.paid_overflow"
-            route = provider_route(model.provider)
-            authored = extra["paid_overflow"]
-            # LEGACY_COMPAT: explicit top-level null disabled paid overflow on Codex.
-            # Legacy format: extra_kwargs.paid_overflow: null; last legacy release: v2026.12.523 (pre-list schema).
-            # Handling: omit the key on the loaded copy only; nested legacy slot validation is unchanged.
-            # Coverage: tests/test_codex_paid_overflow.py::test_top_level_null_disables_paid_overflow.
-            if route == "codex" and authored is None:
-                settings = dict(extra)
-                del settings["paid_overflow"]
-                self.models[name] = model.model_copy(update={"extra_kwargs": settings or None})
-                continue
-            if route != "codex" or not model.requires_included_usage:
-                msg = f"{field} requires a Codex model with require_included_usage: true"
-                raise ValueError(msg)
-            validate_paid_model_overrides(model, field)
-            aliases = _legacy_paid_aliases(authored, self.models, field) if isinstance(authored, dict) else authored
-            if not isinstance(aliases, list) or not aliases or not all(isinstance(alias, str) for alias in aliases):
-                msg = f"{field} must be a nonempty list of configured model aliases"
-                raise ValueError(msg)
-            if len(aliases) != len(set(aliases)) or any(
-                alias == name or "@" in alias or alias not in self.models for alias in aliases
-            ):
-                msg = f"{field} must name distinct configured model aliases without a reasoning level or self-reference"
-                raise ValueError(msg)
-            model_id = model_identity(model).id
-            for alias in aliases:
-                target = self.models[alias]
-                if target.fallbacks or "paid_overflow" in (target.extra_kwargs or {}):
-                    msg = f"{field} targets cannot configure fallbacks or paid_overflow"
-                    raise ValueError(msg)
-                validate_paid_destination(target, field, codex_model_id=model_id)
-            self.models[name] = model.model_copy(update={"extra_kwargs": extra | {"paid_overflow": list(aliases)}})
 
     @model_validator(mode="after")
     def validate_model_fallbacks(self) -> Config:
@@ -689,20 +617,19 @@ class Config(BaseModel):
         if fallback not in self.models:
             msg = self._unknown_model_message("budgets fallback_model", fallback)
             raise ValueError(msg)
-        # Substitution starts a new chain. Check it only for named routes the budget can actually substitute.
-        destination = self.models[fallback]
-        chain = (destination, *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        # An automatic budget substitution must not enter a named login or leave one for another Codex login.
+        chain = (self.models[fallback], *(self.models[ref] for ref in fallback_references(self.models, fallback)))
         priced = {identity for identity, _, _ in configured_model_prices(self.models)}
-        if destination.codex_connection is not None or any(
+        if any(candidate.codex_connection is not None for candidate in chain) or any(
             model.codex_connection is not None
-            and any(not allows_connection_fallback(model, candidate) for candidate in chain)
             and model_identity(model) in priced
+            and any(
+                provider_route(candidate.provider) == "codex" and candidate.codex_connection != model.codex_connection
+                for candidate in chain
+            )
             for model in self.models.values()
         ):
-            msg = (
-                "budgets.fallback_model and its fallbacks cannot switch Codex connections "
-                "or substitute for models that require included Codex usage"
-            )
+            msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)
         return self
 
@@ -1574,14 +1501,6 @@ class Config(BaseModel):
     def fallback_references(self, model_name: str) -> list[str]:
         """Return the configured chain of fallback model references in order."""
         return fallback_references(self.models, model_name)
-
-    def paid_overflow_references(self, model_name: str) -> list[str]:
-        """Return configured paid overflow routes in dispatch order."""
-        name, level = split_model_reference(model_name)
-        return [
-            ref if level is not None and (ref := f"{alias}@{level}") in self.models else alias
-            for alias in self.models[name].codex_paid_overflow
-        ]
 
     def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
         """Return the model alias and its effective reasoning level."""

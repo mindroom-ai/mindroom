@@ -414,7 +414,7 @@ models:
     id: gpt-6.2-sol
     display_name: Sol (Work)
     extra_kwargs: {auth_scope: user, connection: work}
-    fallbacks: [approved_api]
+    fallbacks: [personal_sol, approved_api]
   personal_sol:
     provider: codex
     id: gpt-6.2-sol
@@ -426,13 +426,12 @@ models:
 ```
 
 Connect both accounts in [Connections](../connections-portal.md#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
-The work model can use `approved_api` only when configured as shown and allowed by [AI policy](../ai-policy.md) and [budgets](../budgets.md); that sends the conversation to the API and can incur charges.
-The personal model has no fallback in this example.
-Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+When the work model cannot serve a request, [model fallbacks](#fallback-models) can try the personal login, then the API, subject to [AI policy](../ai-policy.md) and [monthly budgets](../budgets.md).
+Each alias uses its own configured login or credentials; the API can incur charges.
 A dedicated [compaction model](history.md#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
 [Idle compaction](history.md#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
-For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
-`budgets.fallback_model` cannot target a named connection.
+For a named Codex summary model, configure any approved fallback login or provider explicitly in its `fallbacks` instead of relying on the active turn's model.
+`budgets.fallback_model` and its chain cannot target a named Codex connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
@@ -444,7 +443,7 @@ Quota readings update with Codex use and can include other Codex clients; reconn
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
-This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
+This requires a named user sign-in on the official endpoint.
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
@@ -457,40 +456,14 @@ The check supports personal plans and fixed-seat Business plans that report an i
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
 
-### Use a paid API after verified Codex exhaustion
+If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
+It tries the exhausted route last until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
-Set `extra_kwargs.paid_overflow` to a nonempty ordered list of distinct configured model aliases on a model protected by `require_included_usage`; omit it to stop when the subscription is exhausted.
-Aliases must not name the guarded model itself or include an `@level` suffix; each uses its configured credentials.
-If you select `codex_alias@level`, MindRoom uses `paid_alias@level` for each paid alias that supports that level, and the paid alias's own default otherwise.
-If you select the bare Codex alias, Codex and each paid alias use their own defaults.
-For example, this tries OpenRouter first, then direct OpenAI, then a second OpenRouter alias with its own credentials:
-
-```yaml
-extra_kwargs:
-  auth_scope: user
-  connection: work
-  require_included_usage: true
-  paid_overflow: [router_sol, direct_sol, router_sol_secondary]
-```
-
-Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
-Both routes must use their official endpoints without overriding the model or configuring fallback chains.
-OpenRouter aliases can still set [provider preferences](https://docs.mindroom.chat/configuration/models/#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
-Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
-Loading a legacy mapping does not rewrite the file, but a structured save can convert it to a list that older versions cannot read.
-Keep a backup and restore the previous mapping or a compatible copy of the configuration before downgrading to a version that does not support lists.
-MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
-If a retried model step still needs paid overflow, MindRoom resumes at the last paid alias it sent to, rather than restarting the list.
-An opened stream, timeout, or uncertain upstream outcome blocks further aliases for that model step, even across retries.
-Each paid destination must pass [AI policy](../ai-policy.md) and [USD budget](../budgets.md) checks before every send, including retries; a blocked route or one without credentials is not skipped.
-With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
-When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
-For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
-Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
-OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
-Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.
+If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
+These aliases follow standard failover, AI policy, and monthly budget rules, not a separate paid-only eligibility check.
+Configure prices for any API use you want monthly budgets to track; an unpriced API model can still bill you.
 
 ## Kimi Models with Kimi Code Login
 
@@ -800,7 +773,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `paid_overflow`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |

@@ -307,10 +307,8 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
         *,
         execution_identity: ToolExecutionIdentity | None,
         codex_requester_id: str | None,
-        paid_overflow_target: bool,
     ) -> ScriptedModel:
         assert codex_requester_id is None
-        assert not paid_overflow_target
         assert execution_identity is None
         return providers[model_config.id]
 

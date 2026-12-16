@@ -10,22 +10,11 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.failure_text import failure_text
-from mindroom.llm.errors import (
-    QUOTA_EXHAUSTED,
-    AuthenticationFailed,
-    ContextWindowExceeded,
-    InlineFileRejection,
-    InvalidRequest,
-    ModelSafeguardRefusal,
-    ProviderError,
-    ProviderUnavailable,
-    RateLimited,
-)
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
+from mindroom.llm.errors import InlineFileRejection, InvalidRequest, ProviderError
+from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
     IMAGE_DOWNLOAD_ERROR_CODES,
     classify_provider_error,
@@ -43,10 +32,8 @@ from mindroom.redaction import redact_sensitive_text
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from openai import APIStatusError
-
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import MediaKind, ModelIdentity, ModelRequest
+    from mindroom.llm.provider import MediaKind, ModelIdentity
 
 __all__ = [
     "attribute_openrouter_file_rejection",
@@ -56,7 +43,6 @@ __all__ = [
     "rejected_download_media",
     "rejected_media",
     "sdk_failures",
-    "track_paid_send",
 ]
 
 # The media kind of each part type the Chat and Responses wires send.
@@ -93,8 +79,6 @@ _OPENROUTER_FILE_VALIDATOR = re.compile(
     r"but got unsupported MIME type '(?P<mime>[\w.+-]+/[\w.+-]+)'\."
     r"(?: Please see \S+ for supported file types\.)?",
 )
-_TIMEOUT_CODES = {"timeout", "timeout_error", "upstream_timeout", "vector_store_timeout", "408", "504"}
-_TIMEOUT_MESSAGE = re.compile(r"\b(?:time[- ]?out|timed out)\b", re.IGNORECASE)
 
 
 def sdk_failures() -> type[Exception]:
@@ -221,94 +205,6 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
         )
         return quota_display_error(failure, message=message, body=error.body) if error.body is not None else failure
     return ProviderError(failure_text(error), provider=provider)
-
-
-# Codes that add no contradiction to these HTTP statuses. Quota names also use the shared classifier below.
-_PAID_REJECTION_CODES = {
-    402: {"402", "payment_required"},
-    429: {"429", "rate_limit_exceeded", "rate_limit_error", "requests", "tokens"},
-    503: {"503", "service_unavailable", "overloaded", "overloaded_error"},
-}
-
-
-def _clear_http_rejection(error: APIStatusError, identity: ModelIdentity) -> bool:
-    status = error.status_code
-    if status != 503 and not (400 <= status < 500 and status not in {408, 409}):
-        return False
-    message, code, error_type, _ = _error_fields(error.body)
-    # This exact direct OpenAI 503 rejects admission; a generic server_error does not.
-    if (
-        status == 503
-        and identity.provider.casefold() == "openai"
-        and identity.endpoint == OPENAI_BASE_URL_DEFAULT
-        and error_type == "server_error"
-        and message == "The server is overloaded or not ready yet."
-    ):
-        error_type = "overloaded"
-    text = message or error.response.text
-    names = {name.strip().casefold() for name in (code, error_type) if name and name.strip()}
-    metadata = error.body.get("metadata") if isinstance(error.body, Mapping) else None
-    # OpenRouter's 402 credit gate returns only a null provider name, before trying any upstream.
-    ambiguous_metadata = metadata is not None and not (status == 402 and metadata == {"provider_name": None})
-    if (
-        names & _TIMEOUT_CODES
-        or _TIMEOUT_MESSAGE.search(text)
-        or (
-            _is_openrouter(identity.provider, identity.endpoint)
-            and (ambiguous_metadata or text.casefold().startswith(_OPENROUTER_PROVIDER_ERROR.casefold()))
-        )
-    ):
-        return False
-    allowed = _PAID_REJECTION_CODES.get(status)
-    if allowed is None:
-        return True  # A clear client rejection, but not one that can authorize another alias.
-    if isinstance(error.body, Mapping) and (
-        "error" in error.body
-        or (error.body.get("code") is not None and code is None)
-        or (error.body.get("type") is not None and error_type is None)
-    ):
-        return False
-    details = classify_provider_error(text, provider=identity.provider)
-    if (
-        isinstance(details, (AuthenticationFailed, ContextWindowExceeded, ModelSafeguardRefusal))
-        or (status == 503 and (details.code == QUOTA_EXHAUSTED or isinstance(details, RateLimited)))
-        or (status != 503 and isinstance(details, ProviderUnavailable))
-    ):
-        return False
-    # A bare 503 status does not distinguish an admission rejection from a gateway failure.
-    return (status != 503 or bool(names - {"503"})) and all(
-        name in allowed
-        or (
-            status in {402, 429}
-            and classify_provider_error("", provider=identity.provider, code=name).code == QUOTA_EXHAUSTED
-        )
-        for name in names
-    )
-
-
-@contextmanager
-def track_paid_send(request: ModelRequest, identity: ModelIdentity) -> Iterator[None]:
-    """Prove a rejection at the SDK send boundary, never from a stream event or a local pipeline failure."""
-    history = request.paid_overflow_history
-    if request.fallback_model is None or history is None:
-        yield
-        return
-
-    import openai  # noqa: PLC0415 - keep the SDK out of module import time
-
-    history.paid_alias = request.fallback_model
-    history.rejection = None
-    # Success here opens the stream, even if it never yields an event. Transport failures are also uncertain.
-    already_uncertain = history.uncertain
-    history.uncertain = True
-    try:
-        yield
-    except openai.APIStatusError as error:
-        if not already_uncertain and _clear_http_rejection(error, identity):
-            history.uncertain = False
-            if error.status_code in _PAID_REJECTION_CODES:
-                history.rejection = error
-        raise
 
 
 def rejected_download_media(

@@ -164,8 +164,7 @@ async def test_retry_and_fallback_keep_three_unmerged_records_and_the_same_run_t
         pipeline_provider(primary),
         partial(
             fallback_stream,
-            model_name="primary",
-            cooldown_key="provider-call-ids-primary",
+            primary=ChainModel("primary", None, lambda: primary, "provider-call-ids-primary"),
             chain=[ChainModel("backup", None, lambda: backup_provider, "provider-call-ids-backup")],
         ),
     )

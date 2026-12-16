@@ -80,8 +80,6 @@ class Capabilities:
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
-    # Whether the adapter's final body requests the usage accounting required under a paid cap.
-    paid_usage_requested: Callable[[Mapping[str, Any]], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -225,18 +223,6 @@ class AttemptDeadlineError:
     error: ProviderError | None = None
 
 
-@dataclass(slots=True)
-class PaidOverflowHistory:
-    """Send history for a single logical model step, including reconnects and corrective reissues."""
-
-    primary_dispatched: bool = False
-    # These facts survive retries and reissues, even when no output was emitted.
-    paid_alias: str | None = None
-    uncertain: bool = False
-    # Only the provider can attest to the exact SDK rejection of the latest send.
-    rejection: Exception | None = None
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -277,7 +263,6 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
-    paid_overflow_history: PaidOverflowHistory | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
@@ -710,7 +695,6 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
-    "PaidOverflowHistory",
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",

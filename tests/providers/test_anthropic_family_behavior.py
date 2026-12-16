@@ -3759,9 +3759,8 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
         primary,
         partial(
             fallback_stream,
-            model_name="primary",
+            primary=ChainModel("primary", None, lambda: primary, "primary"),
             chain=(ChainModel("bedrock", None, lambda: bedrock, "bedrock"),),
-            cooldown_key="primary",
         ),
     )
     assert provider.capabilities.strict_thinking_prefix is not None

@@ -1491,7 +1491,13 @@ def retired_tool_override(
 #   system to every other Chat Completions endpoint, and every other role as it is.
 # Handling: Reject it at config load on every provider, naming the key and saying what to do instead.
 # Coverage: tests/test_extra_kwargs.py::test_a_retired_role_map_fails_config_load_with_its_reason.
+# LEGACY_COMPAT: Retired Codex paid_overflow setting.
+# Legacy format: models.<name>.extra_kwargs.paid_overflow as a list, earlier provider mapping, or explicit null.
+# Last legacy release: v2026.12.526; replacement: models.<name>.fallbacks for all configured fallback routes.
+# Handling: Reject the key at config load on every provider, including null; do not migrate it silently.
+# Coverage: tests/test_extra_kwargs.py::test_a_retired_paid_overflow_fails_config_load_with_its_reason.
 _RETIRED_MODEL_SETTINGS = {
+    "paid_overflow": "remove the setting and configure any intended fallback routes in `models.<name>.fallbacks:`",
     "max_retries": "MindRoom retries a failed model request itself, so remove the setting",
     "role_map": (
         "Chat Completions requests send the system prompt as developer to OpenAI's own API and as system to every "

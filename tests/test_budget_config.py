@@ -65,7 +65,8 @@ def test_adding_unpriced_named_codex_preserves_legacy_budget_fallback(via_api: b
             extra_kwargs={"auth_scope": "user", "connection": "work"},
         ),
     }
-    models["luna"].fallbacks = ["shared"]
+    models["luna"].fallbacks = ["bridge"]
+    models["bridge"] = ModelConfig(provider="openrouter", id="other", fallbacks=["shared"])
     fallback = "luna" if via_api else "shared"
     assert Config(models=models, budgets=BudgetsConfig(fallback_model=fallback)).budgets is not None
 
@@ -74,6 +75,29 @@ def test_adding_unpriced_named_codex_preserves_legacy_budget_fallback(via_api: b
     assert models["work"].pricing is None
     with pytest.raises(ValidationError, match="cannot switch Codex connections"):
         Config(models=models, budgets=BudgetsConfig(fallback_model=fallback))
+
+
+@pytest.mark.parametrize("fallback", ["work", "luna"], ids=["direct", "transitive"])
+def test_budget_fallback_never_enters_a_named_codex_login(fallback: str) -> None:
+    models = _models() | {
+        "work": ModelConfig(provider="codex", id="test", extra_kwargs={"auth_scope": "user", "connection": "work"}),
+        "bridge": ModelConfig(provider="openrouter", id="other", fallbacks=["work"]),
+    }
+    models["luna"].fallbacks = ["bridge"]
+    with pytest.raises(ValidationError, match="cannot switch Codex connections"):
+        Config(models=models, budgets=BudgetsConfig(fallback_model=fallback))
+
+
+def test_priced_guarded_codex_can_use_an_api_budget_fallback() -> None:
+    models = _models() | {
+        "work": ModelConfig(
+            provider="codex",
+            id="test",
+            pricing=ModelPricing(input=1.0, output=1.0),
+            extra_kwargs={"auth_scope": "user", "connection": "work", "require_included_usage": True},
+        ),
+    }
+    assert Config(models=models, budgets=BudgetsConfig(fallback_model="luna")).budgets is not None
 
 
 def test_budgets_reject_per_user_caps_in_config() -> None:

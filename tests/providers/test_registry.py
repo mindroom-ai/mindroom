@@ -1778,8 +1778,8 @@ async def test_named_codex_borrows_and_attributes_the_slot_actually_dispatched(
     await complete(personal, request)
     events = [event async for event in work.stream(request)]
     assert [event.login_required_connection for event in events if isinstance(event, ModelSelected)] == [None, "work"]
-    assert [sent.headers["authorization"] for sent in wire.requests] == [f"Bearer {token}", "Bearer sk-approved"]
-    assert [call.codex_usage_scope for call in attempts] == [user_codex_usage_scope(user, "personal"), None]
+    assert [sent.headers["authorization"] for sent in wire.requests] == [f"Bearer {token}"] * 2
+    assert [call.codex_usage_scope for call in attempts] == [user_codex_usage_scope(user, "personal")] * 2
     assert all(call.tokens is not None for call in attempts)
     (log_file,) = (runtime_paths.storage_root / "logs" / "llm_requests").glob("llm-requests-*.jsonl")
     logged = log_file.read_text(encoding="utf-8")

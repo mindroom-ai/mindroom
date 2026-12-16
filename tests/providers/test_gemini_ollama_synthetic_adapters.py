@@ -1280,7 +1280,7 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
     primary = build_adapter(GEMINI_VERTEX, tmp_path, primary_wire.respond)
     backup = build_adapter(GEMINI, tmp_path, backup_wire.respond)
     chain = [ChainModel("backup", None, lambda: backup, "backup")]
-    stream = partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="primary")
+    stream = partial(fallback_stream, primary=ChainModel("primary", None, lambda: primary, "primary"), chain=chain)
     messages = [Message(role="user", content="Weather?")]
 
     async def step() -> Message:

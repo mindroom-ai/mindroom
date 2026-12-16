@@ -126,9 +126,8 @@ def _chained(
             primary,
             partial(
                 fallback_stream,
-                model_name="p",
+                primary=ChainModel("p", None, lambda: primary, f"{key}-p"),
                 chain=(ChainModel("s", None, lambda: secondary, f"{key}-s"),),
-                cooldown_key=f"{key}-p",
             ),
         ),
         _stage(runtime_paths),

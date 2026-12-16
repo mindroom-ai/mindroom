@@ -333,9 +333,8 @@ async def test_complete_prompt_fails_over_between_unlike_structured_output_provi
         primary,
         partial(
             fallback_stream,
-            model_name="primary",
+            primary=ChainModel("primary", None, lambda: primary, "primary"),
             chain=(ChainModel("fallback", None, lambda: fallback, "fallback"),),
-            cooldown_key="primary",
         ),
     )
 

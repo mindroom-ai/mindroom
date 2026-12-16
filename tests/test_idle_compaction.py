@@ -1231,9 +1231,8 @@ async def test_fork_failure_never_tries_a_cold_model(
         case.model,
         partial(
             fallback_stream,
-            model_name="default",
+            primary=ChainModel("default", None, lambda: case.model, f"idle-{failure}"),
             chain=[ChainModel("fallback", 12_000, lambda: fallback, failure)],
-            cooldown_key=f"idle-{failure}",
         ),
     )
     install_model_providers(monkeypatch, {"default": provider, "summary": case.xml})

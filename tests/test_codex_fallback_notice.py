@@ -70,18 +70,18 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
 
 
-def _model(error: ProviderError, *, turns: int = 1) -> WrappedProvider:
+def _model(error: ProviderError, *, turns: int = 1, connection: str | None = None) -> WrappedProvider:
     async def fail() -> None:
         raise error
 
     fallback = ScriptedModel([answer("The fallback answered.") for _ in range(turns)])
+    primary = ScriptedModel([[Await(fail)] for _ in range(turns)])
     return WrappedProvider(
-        ScriptedModel([[Await(fail)] for _ in range(turns)]),
+        primary,
         partial(
             fallback_stream,
-            model_name="codex-primary",
+            primary=ChainModel("codex-primary", None, lambda: primary, "login-test-primary", connection=connection),
             chain=(ChainModel("backup", None, lambda: fallback, "login-test-backup"),),
-            cooldown_key="login-test-primary",
         ),
     )
 
@@ -90,10 +90,11 @@ def _model(error: ProviderError, *, turns: int = 1) -> WrappedProvider:
 @pytest.mark.parametrize("login_required", [True, False])
 async def test_pipeline_marks_login_failover_only(login_required: bool) -> None:
     error = login_required_error() if login_required else RateLimited("wait", provider="codex")
-    events = [event async for event in _model(error).stream(ModelRequest(messages=()))]
+    events = [event async for event in _model(error, connection="work").stream(ModelRequest(messages=()))]
     selected = [event for event in events if isinstance(event, ModelSelected)]
     assert [item.model_name for item in selected] == ["codex-primary", "backup"]
     assert selected[-1].login_required_provider == ("codex" if login_required else None)
+    assert selected[-1].login_required_connection == ("work" if login_required else None)
 
 
 def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:

@@ -58,7 +58,6 @@ from mindroom.providers.openai.errors import (
     provider_error,
     rejected_media,
     sdk_failures,
-    track_paid_send,
 )
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -569,12 +568,10 @@ class ResponsesAdapter:
         accumulator: ResponsesStream,
         timer: TurnTimer,
         auth: CodexClientAuth | None,
-        request: ModelRequest,
         allowance_scope: str | None,
         allowance_generation: int,
     ) -> AsyncIterator[StreamEvent]:
-        with track_paid_send(request, self.identity):
-            sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
+        sdk_stream = await client.responses.create(**with_large_fields_untyped(kwargs, ("input", "tools")))
         try:
             if self.wire.route == "codex":
                 headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
@@ -697,7 +694,7 @@ class ResponsesAdapter:
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
-            events = self._streamed(client, kwargs, accumulator, timer, auth, request, allowance_scope, generation)
+            events = self._streamed(client, kwargs, accumulator, timer, auth, allowance_scope, generation)
             async with closing_async_stream(events):
                 async for event in events:
                     yield event
