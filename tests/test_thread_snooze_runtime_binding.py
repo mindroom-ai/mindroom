@@ -922,6 +922,7 @@ async def test_thread_tag_callback_never_raises_into_nio() -> None:
 async def test_joining_a_room_restores_its_schedules_and_snoozes() -> None:
     """A room a bot joins hands both its scheduled tasks and its snoozes to the runtime."""
     bot = MagicMock()
+    bot._ingestion_session = None
     bot.orchestrator.scheduled_tasks.queue_room_recovery = Mock()
     bot.orchestrator.thread_snooze.restore_room = AsyncMock()
     bot.orchestrator.reactive_triggers.restore_room = AsyncMock()
