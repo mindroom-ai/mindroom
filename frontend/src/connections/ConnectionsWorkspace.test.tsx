@@ -762,6 +762,73 @@ it("discards a late receipt when search removes the sign-in action, not when sea
   ).not.toBeInTheDocument();
 });
 
+it("refreshes a real tool row when a hidden return-code exchange is unconfirmed", async () => {
+  const flowId = "example_files_123";
+  const { receiver } = mockReturnChannel();
+  const warning =
+    "Could not confirm whether the account connected. Check connection status before trying again.";
+  let saved = false;
+  const answer = vi.fn<Answer>((path, init) => {
+    if (path === api) return json({ agents: [groupedAgent] });
+    if (path.endsWith("/status"))
+      return json({
+        connected: saved && path.endsWith("/files/status"),
+        can_connect: true,
+        reset_required: false,
+        service_account: false,
+      });
+    if (path.endsWith("/files/connect"))
+      return json({
+        provider: "files",
+        auth_url: "https://auth.example.test/consent",
+        completion_origin: window.location.origin,
+        flow_id: flowId,
+        completion_secret: "sample-proof",
+      });
+    if (path === `${api}/oauth/complete` && init.method === "POST") {
+      saved = true;
+      throw new Error(warning);
+    }
+    return baseResponse(path);
+  });
+  render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand Reader agent" }),
+  );
+  const connect = { name: "Connect Files for Reader agent" };
+  fireEvent.click(await screen.findByRole("button", connect));
+  fireEvent.click(
+    await screen.findByRole("link", { name: "Continue in browser" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+  await act(async () => {
+    const data = { flow_id: flowId, receipt: "r".repeat(43) };
+    const origin = window.location.origin;
+    receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
+    receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
+  });
+  expect(
+    await screen.findByRole("button", {
+      name: "Disconnect Files for Reader agent",
+    }),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", connect)).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /^(Cancel|Resume) sign-in$/ }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Review sign-in issue" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("alert")).toHaveTextContent(warning);
+  expect(dialog.queryByRole("button", { name: "Try again" })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(
+    answer.mock.calls
+      .filter(([, init]) => init.method === "POST")
+      .map(([path]) => path),
+  ).toEqual([`${api}/agents/reader/files/connect`, `${api}/oauth/complete`]);
+});
+
 it("completes the original grouped consent after resizing the default Agents pane", async () => {
   resizeWorkspace(1100);
   let granted = false;

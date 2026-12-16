@@ -334,8 +334,8 @@ it.each(["Cancel", "Close", "Escape", "outside click"])(
   },
 );
 
-it("asks to check connection status after a missing return code", async () => {
-  const { authorize, complete, accepted } = setup();
+it("ends a missing-code exchange and requires a fresh start from the row", async () => {
+  const { authorize, complete, accepted, rejected } = setup();
   complete.mockImplementationOnce(
     adaptConnectionsRequest(async (_path, _init, read) =>
       read(new Response(null, { status: 404 })),
@@ -350,20 +350,20 @@ it("asks to check connection status after a missing return code", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "This return code is invalid, expired, or already used. Check connection status before trying again.",
   );
-  expect(accepted).not.toHaveBeenCalled();
-  expect(complete).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(
+    screen.queryByRole("button", { name: /^(Cancel|Try again)$/ }),
+  ).not.toBeInTheDocument();
+  expect(accepted).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(rejected).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(authorize).toHaveBeenCalledOnce();
+
+  start();
   await screen.findByRole("link", { name: "Continue in browser" });
   expect(code()).toHaveValue("");
-  submit("new-receipt");
-  await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
-  expect(complete).toHaveBeenLastCalledWith(
-    expect.any(String),
-    expect.any(AbortSignal),
-    "POST",
-    expect.objectContaining({ flow_id: "new-flow", receipt: "new-receipt" }),
-    expect.anything(),
-  );
+  expect(authorize).toHaveBeenCalledTimes(2);
+  expect(complete).toHaveBeenCalledOnce();
 });
 
 it("drops a late authorization after Cancel", async () => {

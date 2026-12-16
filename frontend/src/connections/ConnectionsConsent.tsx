@@ -108,8 +108,7 @@ export function useConnectionsConsent(
       };
       signal.addEventListener("abort", close, { once: true });
 
-      const retry = () => void start();
-      const fail = (cause: unknown, fallback: string) => {
+      const fail = (cause: unknown, fallback: string, retry?: () => void) => {
         if (controller.signal.aborted) return;
         const stale = cause instanceof PreconditionFailedError;
         setPanel({
@@ -117,10 +116,10 @@ export function useConnectionsConsent(
           message: errorText(cause, fallback),
           retry: stale ? undefined : retry,
         });
-        if (stale) {
-          detach();
-          reject(cause);
-        }
+        if (retry && !stale) return;
+        detach();
+        if (stale) reject(cause);
+        else resolve(); // Refresh status; the warning stays in the dialog.
       };
       const start = async () => {
         if (controller.signal.aborted || starting) return;
@@ -234,18 +233,18 @@ export function useConnectionsConsent(
           };
           setPanel(ready);
         } catch (cause) {
-          fail(cause, START_FAILED);
+          fail(cause, START_FAILED, () => void start());
         } finally {
           starting = false;
         }
       };
-      retry();
+      void start();
     });
   };
 
   const submitting = panel?.kind === "submitting";
-  const stale = panel?.kind === "failed" && !panel.retry;
-  const terminal = panel?.kind === "result" || stale;
+  const needsReview = panel?.kind === "failed" && !panel.retry;
+  const terminal = panel?.kind === "result" || needsReview;
   const canHide = panel?.kind === "ready" && panel.launched;
   const target = label
     ? `${label.serviceName} for ${label.agentName}`
@@ -265,8 +264,8 @@ export function useConnectionsConsent(
           <p role="status" className="min-w-0 wrap-anywhere text-sm">
             {panel.kind === "result"
               ? `Review access for ${target}.`
-              : panel.kind === "failed"
-                ? `Sign-in needs attention: ${target}.`
+              : needsReview
+                ? `Connection status needs review: ${target}.`
                 : submitting
                   ? `Finishing sign-in: ${target}.`
                   : `Browser sign-in in progress: ${target}. Keep this service open to finish.`}
@@ -280,11 +279,11 @@ export function useConnectionsConsent(
             >
               {panel.kind === "result"
                 ? "Review results"
-                : stale
-                  ? "Review account access"
+                : needsReview
+                  ? "Review sign-in issue"
                   : "Resume sign-in"}
             </Button>
-            {!submitting && panel.kind !== "result" && (
+            {!submitting && !terminal && (
               <Button type="button" variant="ghost" onClick={close}>
                 Cancel sign-in
               </Button>
@@ -304,15 +303,15 @@ export function useConnectionsConsent(
           <DialogTitle>
             {panel?.kind === "result"
               ? "Connection results"
-              : stale
+              : needsReview
                 ? "Review account access"
                 : "Connect an account"}
           </DialogTitle>
           <DialogDescription className="wrap-anywhere">
             {panel?.kind === "result"
               ? "Review what was connected and what still needs access."
-              : stale
-                ? `Sign-in for ${target} could not continue.`
+              : needsReview
+                ? `Review connection status for ${target}.`
                 : `Sign in to connect ${target}. Return here after signing in with your provider.`}
             {panel?.kind === "ready" && label?.audience && ` ${label.audience}`}
           </DialogDescription>
