@@ -10137,6 +10137,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.access_policy",
+    "mindroom.matrix.state",
     "mindroom.scheduling.legacy_upgrade",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",

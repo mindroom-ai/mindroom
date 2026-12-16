@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING
 import nio
 from aiohttp import ClientError
 
+from mindroom.access_policy import resolve_room_policy
 from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
+from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPES,
@@ -604,12 +606,20 @@ class _TaskRunner:
         )
 
     async def _delivery_room_ready(self, bot: AgentBot, client: nio.AsyncClient) -> bool:
-        sliding = self.runtime.config_provider().matrix_sync.mode == "sliding"
-        cached = self.room_id in client.rooms
-        if not cached and not sliding:
+        config = self.runtime.config_provider()
+        sliding = config.matrix_sync.mode == "sliding"
+        room = client.rooms.get(self.room_id)
+        # Publication can precede policy reconciliation, and only the sender's own cache can prove encryption.
+        awaiting_encryption = False
+        if (room is None or not room.encrypted) and (managed_keys := config.managed_room_keys()):
+            awaiting_encryption = any(
+                key in managed_keys and mapped.room_id == self.room_id and resolve_room_policy(config, key).encrypted
+                for key, mapped in matrix_state_for_runtime(self.runtime.runtime_paths).rooms.items()
+            )
+        if room is None and not sliding and not awaiting_encryption:
             return True  # Classic can deliver through its uncached HTTP path.
         try:
-            if cached and await bot.has_initial_room_state(self.room_id):
+            if room is not None and not awaiting_encryption and await bot.has_initial_room_state(self.room_id):
                 return True
             if sliding:
                 await bot.ensure_sliding_room_subscription(self.room_id)

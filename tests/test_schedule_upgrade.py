@@ -13,12 +13,14 @@ import pytest
 import pytest_asyncio
 from aiohttp import ClientResponse
 
+from mindroom.config.agent import RoomConfig
 from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.entity_resolution import owner_matrix_id
 from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.matrix import client_delivery
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
+from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.matrix.state import MatrixState
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
 
     type _LegacyHeir = tuple[AgentBot, AgentBot, SharedRoom, dict[str, str]]
@@ -1040,6 +1043,88 @@ async def test_migrated_schedule_uses_its_actual_senders_ready_generation(owner_
         assert send.await_args.args[6] == LEGACY_TASK_ID
         assert room.task(slot_id)["content"]["status"] == "completed"
         steward.ensure_sliding_room_subscription.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_early_legacy_handoff_waits_for_sender_encryption(owner_and_steward: _OwnerAndSteward) -> None:
+    """A steward can upgrade before policy reconciles, but the plaintext owner cannot arm or send."""
+    room, owner, steward, runtime = owner_and_steward
+    config = runtime.config_provider()
+    config.matrix_sync = MatrixSyncConfig(mode="sliding")
+    config.rooms.update(plain=RoomConfig(encrypted=False), managed=RoomConfig(encrypted=True))
+
+    def map_rooms(state: MatrixState) -> None:
+        for key in config.rooms:
+            state.add_room(key, ROOM_ID, f"#{key}:localhost", key)
+
+    update_matrix_state(runtime.runtime_paths, map_rooms)
+    owner.retains_joined_room.return_value = True
+    workflow = make_workflow().model_copy(update={"pre_approved_call": True})
+    room._put(*_SOURCE, {"workflow": workflow.model_dump_json()}, owner.client.user_id)
+    probes, retry = asyncio.Queue[str](), asyncio.Queue[None]()
+
+    async def refresh(room_id: str) -> None:
+        probes.put_nowait(room_id)
+        await retry.get()
+
+    async def arm_call(*_args: object) -> str:
+        probes.put_nowait("armed")
+        return "armed"
+
+    owner.ensure_sliding_room_subscription.side_effect = refresh
+    with (
+        patch.object(scheduling_runtime, "_arm_scheduled_call", side_effect=arm_call) as arm,
+        patch.object(scheduling_executor, "execute_scheduled_workflow", delivered_workflow()) as send,
+        patch.object(scheduling_runtime, "_TASK_STATE_POLL_INTERVAL_SECONDS", 0.01),
+    ):
+        async with asyncio.timeout(2):
+            batch = runtime.queue_room_recovery(steward, {ROOM_ID})
+            assert batch is not None
+            await batch
+            assert not room.events[_SOURCE]["content"]
+            assert room.task(_MIGRATED_SLOT)["sender"] == steward.client.user_id
+            assert await probes.get() == ROOM_ID  # The policy PUT has not landed yet.
+            runner = runtime._runners[_MIGRATED_SLOT][1]
+            room._put("m.room.encryption", "", {"algorithm": "m.megolm.v1.aes-sha2"}, steward.client.user_id)
+            steward.client.rooms[ROOM_ID].encrypted = True
+            retry.put_nowait(None)
+            assert await probes.get() == ROOM_ID  # The actual sender has not synced the writer's change.
+            arm.assert_not_awaited()
+            send.assert_not_awaited()
+            assert room.task(_MIGRATED_SLOT)["content"]["status"] == "pending"
+            owner.client.rooms[ROOM_ID].encrypted = True
+            owner.has_initial_room_state.return_value = False
+            retry.put_nowait(None)
+            assert await probes.get() == ROOM_ID  # Encryption alone does not establish the baseline.
+            owner.has_initial_room_state.return_value = True
+            retry.put_nowait(None)
+            await runner
+    arm.assert_awaited_once_with(LEGACY_TASK_ID, workflow, config)
+    send.assert_awaited_once()
+    assert send.await_args.args[0] is owner.client
+    assert room.task(_MIGRATED_SLOT)["content"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["inherited", "plaintext-override", "unmanaged-id"])
+async def test_classic_uncached_shortcut_respects_managed_policy(sole_owner: _SoleOwner, policy: str) -> None:
+    """Classic's uncached delivery applies only when this room has no managed encryption requirement."""
+    _room, bot, client, runtime = sole_owner
+    config = runtime.config_provider()
+    config.matrix_sync = MatrixSyncConfig(mode="classic")
+    config.room_defaults.encrypted = True
+    if policy == "unmanaged-id":
+        config.agents[bot.agent_name].rooms = [ROOM_ID]
+    else:
+        config.rooms["managed"] = RoomConfig(encrypted=False if policy == "plaintext-override" else None)
+    update_matrix_state(
+        runtime.runtime_paths,
+        lambda state: state.add_room("managed", ROOM_ID, "#managed:localhost", "Room"),
+    )
+    client.rooms.clear()
+    runner = scheduling_runtime._TaskRunner(runtime, bot.agent_name, ROOM_ID, TASK_ID)
+
+    assert await runner._delivery_room_ready(bot, client) is (policy != "inherited")
 
 
 @pytest.mark.asyncio

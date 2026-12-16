@@ -211,6 +211,7 @@ A run waits rather than proceeding when membership cannot be confirmed.
 ## Persistence and Missed Runs
 
 Schedules are stored in Matrix room state and survive restarts.
+The schedule state itself is not encrypted, even in an encrypted room.
 In a room MindRoom did not create, a room admin may need to raise one MindRoom account's power level to the room's state-event level, usually 50, before schedules can be saved; the account with the most power in the room stores the schedules of every agent there, and an agent that cannot save one answers `I need moderator rights in this room to save schedules.`
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
@@ -239,11 +240,13 @@ A schedule that the router ran in an earlier release moves to the first mentione
 If it mentions no eligible responder, it goes to the eligible agent or team with the lowest Matrix ID.
 It stays pending while no such agent or team is available.
 With Sliding Sync, the sender waits for its own initial room state before posting a due trigger, even in an unencrypted room.
+If a managed room is configured for encryption, its due triggers wait until the sending agent sees the room as encrypted and ready.
+If the homeserver refuses to enable encryption, check the room administrator's permission to enable it; triggers wait rather than posting in plaintext.
 For other pending schedules, the upgrade keeps the stored owner.
 If the owner is still configured but no longer expected to stay in that room, the schedule waits for the owner to restore the room again.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](https://docs.mindroom.chat/rooms/#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
 Schedules keep running when their agent restarts, for example after a config edit: a one-time task that came due during the restart runs once the agent is back, and a recurring task runs the occurrence that came due if it is still within the catch-up window.
-A one-time task missed by less than 24 hours runs once its agent's Matrix sync is ready; an older one is marked failed instead.
+A missed one-time task runs once its agent and room are ready, but is marked failed if it is already more than 24 hours late at restore or waits for room readiness past that cutoff.
 When an agent is removed from the config while MindRoom runs, each schedule it runs is marked failed and the agent says so in the schedule's thread, or in the room for a schedule without one; its schedules never move to another agent.
 When it is removed while MindRoom is stopped, a bot that may save schedule state in a room marks the agent's schedules there failed and says so when it rejoins that room, and schedules in the agent's DMs stay pending.
 
