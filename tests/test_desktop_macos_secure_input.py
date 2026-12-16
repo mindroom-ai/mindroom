@@ -5,22 +5,24 @@ from __future__ import annotations
 import ctypes
 import sys
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 from mindroom.desktop import macos_secure_input
-from mindroom.desktop.macos_secure_input import (
-    SecureInputState,
-    ensure_not_secure_input,
-    secure_input_state,
-)
+from mindroom.desktop.macos_secure_input import SecureInputState, ensure_not_secure_input, secure_input_state
 from mindroom.desktop.os_safety import DesktopGUIError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 @pytest.fixture(autouse=True)
-def _reset_secure_input_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(macos_secure_input, "_libs", {})
-    monkeypatch.setattr(macos_secure_input, "_symbols", {})
+def _reset_secure_input_cache() -> Iterator[None]:
+    macos_secure_input._resolve_secure_input_fn.cache_clear()
+    yield
+    macos_secure_input._resolve_secure_input_fn.cache_clear()
 
 
 def _install_fake_hitoolbox(
@@ -72,8 +74,8 @@ def test_fail_soft_when_carbon_libraries_missing_or_raise_oserror(monkeypatch: p
     monkeypatch.setattr(ctypes, "CDLL", missing_cdll)
 
     assert secure_input_state() == SecureInputState(enabled=False, owner_pid=None)
-    assert attempted == [macos_secure_input._HITOOLBOX_PATH, macos_secure_input._CARBON_PATH]
     ensure_not_secure_input()
+    assert attempted == [macos_secure_input._HITOOLBOX_PATH, macos_secure_input._CARBON_PATH]
 
 
 def test_falls_back_to_carbon_framework_when_hitoolbox_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,14 +97,12 @@ def test_disabled_skips_session_owner_pid_lookup(monkeypatch: pytest.MonkeyPatch
     """When IsSecureEventInputEnabled() returns False, session dictionary lookup is skipped."""
     _install_fake_hitoolbox(monkeypatch, enabled=False)
 
-    def fail_quartz() -> object:
-        msg = "Quartz should not be queried when Secure Event Input is disabled"
-        raise AssertionError(msg)
-
-    monkeypatch.setattr(macos_secure_input, "_load_quartz", fail_quartz)
+    load_quartz = Mock()
+    monkeypatch.setattr(macos_secure_input, "_load_quartz", load_quartz)
 
     assert secure_input_state() == SecureInputState(enabled=False, owner_pid=None)
     ensure_not_secure_input()
+    load_quartz.assert_not_called()
 
 
 def test_enabled_with_owner_pid_raises_actionable_desktop_gui_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,7 +185,8 @@ def test_enabled_when_owner_pid_lookup_raises_fails_soft(monkeypatch: pytest.Mon
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS-only smoke test")
 def test_real_macos_secure_input_state_smoke() -> None:
-    """Real macOS HIToolbox/Carbon lookup executes cleanly and returns a SecureInputState."""
+    """Real macOS lookup must find the Carbon symbol, not silently fall back to disabled."""
+    assert callable(macos_secure_input._resolve_secure_input_fn())
     state = secure_input_state()
     assert isinstance(state, SecureInputState)
     assert isinstance(state.enabled, bool)

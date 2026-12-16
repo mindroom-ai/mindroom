@@ -27,13 +27,6 @@ _MODIFIER_SPECS: tuple[tuple[str, str, int], ...] = (
     ("shift", "kCGEventFlagMaskShift", 0x00020000),
 )
 
-_MODIFIER_LABELS: dict[str, str] = {
-    "command": "Command",
-    "control": "Control",
-    "option": "Option",
-    "shift": "Shift",
-}
-
 _MOUSE_BUTTON_SPECS: tuple[tuple[str, str, int], ...] = (
     ("left", "kCGMouseButtonLeft", 0),
     ("right", "kCGMouseButtonRight", 1),
@@ -52,7 +45,7 @@ class PhysicalInputConflict:
         """Return a concise human-readable description of the held physical inputs."""
         parts: list[str] = []
         if self.modifiers:
-            modifier_names = "+".join(_MODIFIER_LABELS.get(name, name.capitalize()) for name in self.modifiers)
+            modifier_names = "+".join(name.capitalize() for name in self.modifiers)
             parts.append(f"{modifier_names} key(s)")
         if self.mouse_buttons:
             noun = "button" if len(self.mouse_buttons) == 1 else "buttons"
@@ -72,11 +65,7 @@ def _load_quartz() -> Any | None:
     return Quartz
 
 
-def create_synthetic_event_source(
-    quartz: Any,
-    *,
-    suppression_interval: float = 0.0,
-) -> object | None:
+def create_synthetic_event_source(quartz: Any) -> object | None:
     """Create a Quartz CGEventSource with local-event suppression disabled and MindRoom's synthetic tag stamped."""
     create = getattr(quartz, "CGEventSourceCreate", None)
     if not callable(create):
@@ -104,7 +93,7 @@ def create_synthetic_event_source(
 
     set_suppression = getattr(quartz, "CGEventSourceSetLocalEventsSuppressionInterval", None)
     if callable(set_suppression):
-        set_suppression(source, float(suppression_interval))
+        set_suppression(source, 0.0)
 
     set_user_data = getattr(quartz, "CGEventSourceSetUserData", None)
     if callable(set_user_data):
@@ -116,13 +105,9 @@ def create_synthetic_event_source(
 def detect_physical_input_conflict(
     quartz: Any | None = None,
     *,
-    check_modifiers: bool = True,
     check_mouse_buttons: bool = False,
 ) -> PhysicalInputConflict | None:
     """Inspect live macOS hardware HID state for physically held modifier keys or mouse buttons."""
-    if not check_modifiers and not check_mouse_buttons:
-        return None
-
     api = _load_quartz() if quartz is None else quartz
     if api is None:
         return None
@@ -130,7 +115,7 @@ def detect_physical_input_conflict(
     hid_state = int(getattr(api, "kCGEventSourceStateHIDSystemState", _HID_SYSTEM_STATE))
 
     held_modifiers: list[str] = []
-    if check_modifiers and callable(flags_state := getattr(api, "CGEventSourceFlagsState", None)):
+    if callable(flags_state := getattr(api, "CGEventSourceFlagsState", None)):
         flags = int(flags_state(hid_state))
         for name, attr, default_mask in _MODIFIER_SPECS:
             mask = int(getattr(api, attr, default_mask))

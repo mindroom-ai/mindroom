@@ -154,10 +154,10 @@ def _install_fake_carbon_layout(
 
 
 def test_us_qwerty_table_contains_all_letters_and_fixed_keys() -> None:
-    """_US_QWERTY_KEYCODES covers all 26 lowercase ASCII letters and all fixed navigation/control keys."""
+    """The US fallback covers all lowercase ASCII letters, and navigation/control keys are fixed."""
     for letter in string.ascii_lowercase:
-        assert letter in macos_keycodes._US_QWERTY_KEYCODES
-        assert 0 <= macos_keycodes._US_QWERTY_KEYCODES[letter] < 128
+        assert letter in macos_keycodes._US_QWERTY_LETTER_KEYCODES
+        assert 0 <= macos_keycodes._US_QWERTY_LETTER_KEYCODES[letter] < 128
 
     expected_fixed = {
         "return": 36,
@@ -177,8 +177,8 @@ def test_us_qwerty_table_contains_all_letters_and_fixed_keys() -> None:
         "down": 125,
         "up": 126,
     }
-    for key, code in expected_fixed.items():
-        assert macos_keycodes._US_QWERTY_KEYCODES[key] == code
+    for key, expected in expected_fixed.items():
+        assert macos_keycodes.resolve_macos_keycode(key) == expected
 
 
 def test_fixed_keys_never_invoke_carbon_scanning(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -200,12 +200,12 @@ def test_fixed_keys_never_invoke_carbon_scanning(monkeypatch: pytest.MonkeyPatch
 
 
 def test_non_darwin_falls_back_to_us_qwerty_without_carbon(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-macOS platforms return _US_QWERTY_KEYCODES without touching Carbon."""
+    """Non-macOS platforms return _US_QWERTY_LETTER_KEYCODES without touching Carbon."""
     monkeypatch.setattr(sys, "platform", "linux")
     loaded: list[str] = []
     monkeypatch.setattr(macos_keycodes, "_load_library", lambda path: loaded.append(path))
 
-    for key, expected in macos_keycodes._US_QWERTY_KEYCODES.items():
+    for key, expected in macos_keycodes._US_QWERTY_LETTER_KEYCODES.items():
         assert macos_keycodes.resolve_macos_keycode(key) == expected
     assert macos_keycodes.resolve_macos_keycode("F1") is None
     assert loaded == []
@@ -305,9 +305,9 @@ def test_non_latin_layout_falls_back_to_us_qwerty(monkeypatch: pytest.MonkeyPatc
         data_ptr_ref=0x8000,
     )
 
-    assert macos_keycodes.resolve_macos_keycode("a") == macos_keycodes._US_QWERTY_KEYCODES["a"]
-    assert macos_keycodes.resolve_macos_keycode("c") == macos_keycodes._US_QWERTY_KEYCODES["c"]
-    assert macos_keycodes.resolve_macos_keycode("z") == macos_keycodes._US_QWERTY_KEYCODES["z"]
+    assert macos_keycodes.resolve_macos_keycode("a") == macos_keycodes._US_QWERTY_LETTER_KEYCODES["a"]
+    assert macos_keycodes.resolve_macos_keycode("c") == macos_keycodes._US_QWERTY_LETTER_KEYCODES["c"]
+    assert macos_keycodes.resolve_macos_keycode("z") == macos_keycodes._US_QWERTY_LETTER_KEYCODES["z"]
     assert fake.translate_calls == 128
     assert fake.released == [0x7000] * 3
 
@@ -337,7 +337,7 @@ def test_live_macos_keycode_lookup_smoke(monkeypatch: pytest.MonkeyPatch, *, com
     """Read the active layout through Carbon; non-Latin layouts need not map any ASCII letters."""
     layout = macos_keycodes._current_layout_letters(command=command)
     assert layout is not None
-    monkeypatch.setattr(macos_keycodes, "_US_QWERTY_KEYCODES", {})
+    monkeypatch.setattr(macos_keycodes, "_US_QWERTY_LETTER_KEYCODES", {})
     for key, code in layout.items():
         assert 0 <= code <= 127
         assert macos_keycodes.resolve_macos_keycode(key, command=command) == code

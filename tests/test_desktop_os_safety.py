@@ -17,7 +17,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from PIL import Image
 
-from mindroom.desktop import macos_imageio, macos_input
+from mindroom.desktop import macos_imageio, macos_input, macos_secure_input
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -1398,8 +1398,7 @@ def _make_macos_chunked_input_bridge(
 
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
     monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
-    monkeypatch.setattr("mindroom.desktop.provider.secure_input_state", lambda: SecureInputState(enabled=False))
-    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", lambda *, state=None: state and None)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: SecureInputState(enabled=False))
     monkeypatch.setattr("mindroom.desktop.provider.detect_physical_input_conflict", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         "mindroom.desktop.provider._macos_window_id",
@@ -2609,7 +2608,8 @@ def test_primary_paste_preflights_keyboard_safety_without_touching_clipboard(
         ),
     )
     monkeypatch.setattr(
-        "mindroom.desktop.macos_secure_input.secure_input_state",
+        macos_secure_input,
+        "secure_input_state",
         lambda: SecureInputState(enabled=block == "secure-input"),
     )
 

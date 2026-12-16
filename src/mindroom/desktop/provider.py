@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste
+from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste, macos_secure_input
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -42,7 +42,6 @@ from mindroom.desktop.input import (
     normalize_key_chord,
 )
 from mindroom.desktop.macos_event_source import create_synthetic_event_source, detect_physical_input_conflict
-from mindroom.desktop.macos_secure_input import ensure_not_secure_input, secure_input_state
 from mindroom.desktop.native_config import MAX_JPEG_QUALITY, MIN_JPEG_QUALITY
 from mindroom.desktop.os_safety import DesktopGUIError, UserInterruptedError, tag_macos_synthetic_event
 from mindroom.desktop.protocol import DEFAULT_WAIT_FOR_TIMEOUT_MS
@@ -461,25 +460,17 @@ class LocalDesktopProvider:
     def _check_macos_keyboard_safety(self, *, background_pid: int | None = None) -> None:
         if sys.platform != "darwin":
             return
-        if background_pid is None:
-            ensure_not_secure_input()
-            if (
-                conflict := detect_physical_input_conflict(check_modifiers=True, check_mouse_buttons=False)
-            ) is not None:
-                msg = (
-                    f"Cannot send foreground keyboard input while {conflict.describe()}; "
-                    "release physical keys and retry."
-                )
-                raise DesktopProviderError(msg)
-            return
-        state = secure_input_state()
-        if state.enabled and state.owner_pid == background_pid:
-            ensure_not_secure_input(state=state)
+        state = macos_secure_input.secure_input_state()
+        if background_pid is None or state.owner_pid == background_pid:
+            macos_secure_input.ensure_not_secure_input(state=state)
+        if background_pid is None and (conflict := detect_physical_input_conflict()) is not None:
+            msg = f"Cannot send foreground keyboard input while {conflict.describe()}; release physical keys and retry."
+            raise DesktopProviderError(msg)
 
     def _check_macos_foreground_pointer_safety(self) -> None:
         if sys.platform != "darwin":
             return
-        if (conflict := detect_physical_input_conflict(check_modifiers=True, check_mouse_buttons=True)) is not None:
+        if (conflict := detect_physical_input_conflict(check_mouse_buttons=True)) is not None:
             msg = f"Cannot send foreground pointer input while {conflict.describe()}; release physical input and retry."
             raise DesktopProviderError(msg)
 

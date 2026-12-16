@@ -7,6 +7,7 @@ import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 from mindroom.desktop.os_safety import DesktopGUIError
@@ -21,9 +22,6 @@ _SECURE_INPUT_SYMBOL = "IsSecureEventInputEnabled"
 _SECURE_INPUT_PID_KEY = "kCGSSessionSecureInputPID"
 _SECURE_INPUT_PID_ALT_KEY = "CGSSessionSecureInputPID"
 
-_libs: dict[str, Any] = {}
-_symbols: dict[str, Any] = {}
-
 
 @dataclass(frozen=True, slots=True)
 class SecureInputState:
@@ -33,29 +31,20 @@ class SecureInputState:
     owner_pid: int | None = None
 
 
-def _load_library(path: str) -> Any:  # noqa: ANN401 - Dynamic ctypes handle for macOS system frameworks.
-    if path not in _libs:
-        try:
-            _libs[path] = ctypes.CDLL(path)
-        except OSError:
-            _libs[path] = None
-    return _libs[path]
-
-
+@cache
 def _resolve_secure_input_fn() -> Any:  # noqa: ANN401 - Dynamic ctypes callable for IsSecureEventInputEnabled.
-    if _SECURE_INPUT_SYMBOL in _symbols:
-        return _symbols[_SECURE_INPUT_SYMBOL]
     for path in _FRAMEWORK_PATHS:
-        lib = _load_library(path)
-        fn = getattr(lib, _SECURE_INPUT_SYMBOL, None) if lib is not None else None
+        try:
+            lib = ctypes.CDLL(path)
+        except OSError:
+            continue
+        fn = getattr(lib, _SECURE_INPUT_SYMBOL, None)
         if fn is None:
             continue
         with suppress(AttributeError):
             fn.argtypes = []
             fn.restype = ctypes.c_bool
-        _symbols[_SECURE_INPUT_SYMBOL] = fn
         return fn
-    _symbols[_SECURE_INPUT_SYMBOL] = None
     return None
 
 
@@ -110,16 +99,11 @@ def ensure_not_secure_input(*, state: SecureInputState | None = None) -> None:
     resolved = secure_input_state() if state is None else state
     if not resolved.enabled:
         return
-    if resolved.owner_pid is not None and resolved.owner_pid > 0:
-        msg = (
-            f"macOS Secure Event Input is active (PID {resolved.owner_pid}), so keyboard input is blocked. "
-            "Unfocus the password field or disable Secure Keyboard Entry and retry."
-        )
-    else:
-        msg = (
-            "macOS Secure Event Input is active, so keyboard input is blocked. "
-            "Unfocus the password field or disable Secure Keyboard Entry and retry."
-        )
+    owner = f" (PID {resolved.owner_pid})" if resolved.owner_pid is not None and resolved.owner_pid > 0 else ""
+    msg = (
+        f"macOS Secure Event Input is active{owner}, so keyboard input is blocked. "
+        "Unfocus the password field or disable Secure Keyboard Entry and retry."
+    )
     raise DesktopGUIError(msg)
 
 

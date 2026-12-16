@@ -24,11 +24,10 @@ def _make_quartz(
     *,
     flags: int = 0,
     pressed_buttons: set[int] | None = None,
-    source_obj: object | None = None,
 ) -> SimpleNamespace:
     buttons = pressed_buttons or set()
     calls: list[tuple[str, tuple[object, ...]]] = []
-    created_source = object() if source_obj is None else source_obj
+    created_source = object()
 
     def create(state: int) -> object | None:
         calls.append(("create", (state,)))
@@ -78,14 +77,6 @@ def test_create_synthetic_event_source_configures_suppression_and_user_data() ->
         ("set_suppression", (quartz.source, 0.0)),
         ("set_user_data", (quartz.source, MINDROOM_SYNTHETIC_EVENT_USER_DATA)),
     ]
-
-
-def test_create_synthetic_event_source_accepts_custom_suppression_interval() -> None:
-    """Custom suppression interval is passed as float to Quartz."""
-    quartz = _make_quartz()
-    source = create_synthetic_event_source(quartz, suppression_interval=0.125)
-    assert source is quartz.source
-    assert ("set_suppression", (quartz.source, 0.125)) in quartz.calls
 
 
 def test_create_synthetic_event_source_falls_back_to_combined_session_state() -> None:
@@ -194,17 +185,16 @@ def test_detect_physical_input_conflict_mouse_buttons_opt_in() -> None:
 def test_detect_physical_input_conflict_multiple_mouse_buttons() -> None:
     """Multiple pressed mouse buttons preserve canonical left/right/middle order."""
     quartz = _make_quartz(pressed_buttons={2, 0})
-    conflict = detect_physical_input_conflict(quartz, check_modifiers=False, check_mouse_buttons=True)
+    conflict = detect_physical_input_conflict(quartz, check_mouse_buttons=True)
     assert conflict == PhysicalInputConflict(mouse_buttons=("left", "middle"))
     assert conflict is not None
     assert conflict.describe() == "physical left+middle mouse buttons held"
-    assert all(name != "flags_state" for name, _args in quartz.calls)
 
 
 def test_detect_physical_input_conflict_combined_modifiers_and_mouse_button() -> None:
     """Simultaneous physical modifiers and mouse buttons produce a combined conflict description."""
     quartz = _make_quartz(flags=_CMD, pressed_buttons={0})
-    conflict = detect_physical_input_conflict(quartz, check_modifiers=True, check_mouse_buttons=True)
+    conflict = detect_physical_input_conflict(quartz, check_mouse_buttons=True)
     assert conflict == PhysicalInputConflict(modifiers=("command",), mouse_buttons=("left",))
     assert conflict is not None
     assert conflict.describe() == "physical Command key(s) and left mouse button held"
@@ -229,7 +219,7 @@ def test_detect_physical_input_conflict_on_macos_lazy_imports_quartz(monkeypatch
 
 def test_detect_physical_input_conflict_fail_soft_when_state_functions_absent() -> None:
     """Stubs missing CGEventSourceFlagsState or CGEventSourceButtonState return None safely."""
-    assert detect_physical_input_conflict(SimpleNamespace(), check_modifiers=True, check_mouse_buttons=True) is None
+    assert detect_physical_input_conflict(SimpleNamespace(), check_mouse_buttons=True) is None
 
 
 def test_detect_physical_input_conflict_uses_default_constants_on_minimal_stub() -> None:
@@ -238,14 +228,7 @@ def test_detect_physical_input_conflict_uses_default_constants_on_minimal_stub()
         CGEventSourceFlagsState=lambda state: _OPT if state == 1 else 0,
         CGEventSourceButtonState=lambda state, button: state == 1 and button == 1,
     )
-    conflict = detect_physical_input_conflict(quartz, check_modifiers=True, check_mouse_buttons=True)
+    conflict = detect_physical_input_conflict(quartz, check_mouse_buttons=True)
     assert conflict == PhysicalInputConflict(modifiers=("option",), mouse_buttons=("right",))
     assert conflict is not None
     assert conflict.describe() == "physical Option key(s) and right mouse button held"
-
-
-def test_detect_physical_input_conflict_disabled_checks_returns_none() -> None:
-    """Disabling both checks returns None without touching Quartz."""
-    quartz = _make_quartz(flags=_CMD, pressed_buttons={0})
-    assert detect_physical_input_conflict(quartz, check_modifiers=False, check_mouse_buttons=False) is None
-    assert quartz.calls == []

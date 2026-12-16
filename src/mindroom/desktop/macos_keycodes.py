@@ -72,11 +72,6 @@ _US_QWERTY_LETTER_KEYCODES: dict[str, int] = {
     "z": 6,
 }
 
-_US_QWERTY_KEYCODES: dict[str, int] = {
-    **_US_QWERTY_LETTER_KEYCODES,
-    **_FIXED_KEYCODES,
-}
-
 _SPECS: dict[str, tuple[tuple[str, ...], list[Any], Any]] = {
     "TISCopyCurrentKeyboardLayoutInputSource": ((_HITOOLBOX, _CARBON), [], c_void_p),
     "TISGetInputSourceProperty": ((_HITOOLBOX, _CARBON), [c_void_p, c_void_p], c_void_p),
@@ -237,12 +232,11 @@ def resolve_macos_keycode(key: str, *, command: bool = False) -> int | None:
         return fixed
     if len(key) != 1 or not ("a" <= key <= "z"):
         return None
-    if sys.platform != "darwin":
-        return _US_QWERTY_KEYCODES.get(key)
-    layout = _current_layout_letters(command=command)
-    if layout is not None and key in layout:
-        return layout[key]
-    return _US_QWERTY_KEYCODES.get(key)
+    if sys.platform == "darwin":
+        layout = _current_layout_letters(command=command)
+        if layout is not None and key in layout:
+            return layout[key]
+    return _US_QWERTY_LETTER_KEYCODES.get(key)
 
 
 __all__ = ["resolve_macos_keycode"]

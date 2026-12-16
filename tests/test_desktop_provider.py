@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from PIL import Image
 
-from mindroom.desktop import macos_input
+from mindroom.desktop import macos_input, macos_secure_input
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -31,7 +31,6 @@ from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
 from mindroom.desktop.macos_event_source import PhysicalInputConflict
 from mindroom.desktop.macos_secure_input import SecureInputState
-from mindroom.desktop.macos_secure_input import ensure_not_secure_input as real_ensure
 from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, DesktopGUIError, UserInterruptedError
 from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
@@ -56,8 +55,7 @@ def _default_to_fake_pointer_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default to a fake pointer backend and isolated macOS OS guards for simulated tests."""
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
-    monkeypatch.setattr("mindroom.desktop.provider.secure_input_state", lambda: SecureInputState(enabled=False))
-    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", lambda *, state=None: state and None)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: SecureInputState(enabled=False))
     monkeypatch.setattr(
         "mindroom.desktop.provider.detect_physical_input_conflict",
         lambda *_args, **_kwargs: None,
@@ -2401,15 +2399,8 @@ def test_macos_secure_input_blocks_foreground_and_matching_background_pid(monkey
     """Secure Event Input blocks foreground typing and matching background PID, but allows unrelated background PIDs."""
     provider, _, accessibility = _provider()
     monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "darwin")
-    monkeypatch.setattr("mindroom.desktop.provider.ensure_not_secure_input", real_ensure)
-    monkeypatch.setattr(
-        "mindroom.desktop.provider.secure_input_state",
-        lambda: SecureInputState(enabled=True, owner_pid=42),
-    )
-    monkeypatch.setattr(
-        "mindroom.desktop.macos_secure_input.secure_input_state",
-        lambda: SecureInputState(enabled=True, owner_pid=42),
-    )
+    state = SecureInputState(enabled=True, owner_pid=42)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: state)
     monkeypatch.setattr(
         "mindroom.desktop.provider._macos_window_id",
         lambda _pid, _region, *, expected_window_id=None: 3 if expected_window_id is None else expected_window_id,
@@ -2434,6 +2425,11 @@ def test_macos_secure_input_blocks_foreground_and_matching_background_pid(monkey
     accessibility.process_id = 99
     provider.type_text(destination=_DESTINATION, text="ok")
     assert typed == [(99, "ok")]
+
+    state = SecureInputState(enabled=True)
+    accessibility.process_id = 42
+    provider.type_text(destination=_DESTINATION, text="unknown owner")
+    assert typed[-1] == (42, "unknown owner")
 
     # Foreground typing is always blocked while Secure Event Input is active.
     accessibility.process_id = None
@@ -2465,8 +2461,8 @@ def test_macos_physical_input_conflict_blocks_foreground_but_not_background(
     )
     monkeypatch.setattr(
         "mindroom.desktop.provider.detect_physical_input_conflict",
-        lambda *, check_modifiers=True, check_mouse_buttons=False: PhysicalInputConflict(
-            modifiers=("command",) if check_modifiers else (),
+        lambda *, check_mouse_buttons=False: PhysicalInputConflict(
+            modifiers=("command",),
             mouse_buttons=("left",) if check_mouse_buttons else (),
         ),
     )
