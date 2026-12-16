@@ -134,11 +134,13 @@ extra_kwargs:
 ```
 
 Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
-Both routes must use their official endpoints with no model or routing overrides or fallback chains.
+Both routes must use their official endpoints without overriding the model or configuring fallback chains.
+OpenRouter aliases can still set [provider preferences](#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
 Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
 MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom tries the first configured paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
 MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
+If a retried model step still needs paid overflow, MindRoom resumes at the last paid alias it sent to, rather than restarting the list.
 An opened stream, timeout, or uncertain upstream outcome blocks further aliases for that model step, even across retries.
 Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route or one without credentials is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.

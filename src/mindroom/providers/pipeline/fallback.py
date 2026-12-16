@@ -301,14 +301,9 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
-def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, first_paid: str, primary: bool) -> bool:
+def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, primary: bool) -> bool:
     if primary:
-        # Corrective reissues can retry the first paid alias, but cannot rewind an advanced chain.
-        return (
-            not history.primary_dispatched
-            and history.paid_alias in (None, first_paid)
-            and isinstance(error, CodexIncludedUsageExhausted)
-        )
+        return not history.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
     return not history.uncertain and history.rejection is not None and history.rejection is error.__cause__
 
 
@@ -349,14 +344,21 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
 
     primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
+    history = request.paid_overflow_history if paid_overflow and not pinned else None
+    last_paid = history.paid_alias if history is not None else None
+    # Resume at the last paid destination; if the alias is missing, try no paid destinations.
+    cursor = (
+        next((index for index, member in enumerate(chain) if member.name == last_paid), len(chain))
+        if last_paid is not None
+        else 0
+    )
     members = (
         [primary]
         if pinned
-        else [primary, *chain]
+        else [primary, *chain[cursor:]]
         if paid_overflow
         else _in_turn(primary, chain, request.refused_routes)
     )
-    history = request.paid_overflow_history if paid_overflow and not pinned else None
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
@@ -461,7 +463,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 can_fail_over = (
                     history is not None
                     and request.overrides.transient_retries != "caller"
-                    and _may_overflow(history, error, first_paid=chain[0].name, primary=not is_fallback)
+                    and _may_overflow(history, error, primary=not is_fallback)
                 )
             else:
                 can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))

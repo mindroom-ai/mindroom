@@ -75,7 +75,7 @@ def validate_paid_model_overrides(model: ModelConfig, field: str) -> None:
         raise ValueError(msg)
     forbidden = {"model"}
     if provider_route(model.provider) == "openrouter":
-        forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks", "provider"}
+        forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks"}
     if any(layer is not None and forbidden.intersection(layer) for layer in (extra, params, *bodies)):
         msg = f"{field} cannot override the configured model or use dynamic routing"
         raise ValueError(msg)

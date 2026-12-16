@@ -198,7 +198,8 @@ def test_top_level_null_disables_paid_overflow(tmp_path: Path, settings: dict[st
         ("broker", {"extra_kwargs": {"request_params": UserDict({"route": "fallback"})}}),
         ("broker", {"extra_kwargs": {"extra_body": UserDict({"route": "fallback"})}}),
         ("broker", {"extra_kwargs": {"request_params": UserDict({"extra_body": UserDict({"route": "fallback"})})}}),
-        ("broker", {"extra_kwargs": {"extra_body": {"provider": {"only": ["other"]}}}}),
+        ("broker", {"extra_kwargs": {"extra_body": {"models": ["other"]}}}),
+        ("broker", {"extra_kwargs": {"client_params": {"data_residency": "eu"}}}),
     ],
 )
 def test_invalid_overflow_config(name: str, patch: dict[str, object] | ModelConfig) -> None:
@@ -472,15 +473,19 @@ async def test_paid_sdk_does_not_follow_redirects_but_ordinary_use_of_the_alias_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize("nested", [False, True])
 async def test_openrouter_only_requires_verified_exhaustion(
     paths: RuntimePaths,
     traffic: _Traffic,
     verified: bool,
+    nested: bool,
 ) -> None:
     models = _models()
     del models["direct"]
     del models["broker"]["api"]  # Use OpenRouter's default Chat Completions transport.
-    models["default"]["extra_kwargs"]["paid_overflow"] = _BROKER_ONLY
+    models["default"]["extra_kwargs"]["paid_overflow"] = {"openrouter": "broker"}
+    preferences = {"extra_body": {"provider": {"only": ["openai"]}}}
+    models["broker"]["extra_kwargs"] = {"request_params": preferences} if nested else preferences
     for model in models.values():
         model["reasoning"] = {"levels": ["medium", "high"], "default": "medium"}
     config = validate_config_with_runtime({"models": models}, paths)
@@ -499,7 +504,9 @@ async def test_openrouter_only_requires_verified_exhaustion(
     assert traffic.order == ["usage", "openrouter.ai"]
     (send,) = traffic.sends
     assert send.url.path == "/api/v1/chat/completions"
-    assert json.loads(send.content)["reasoning_effort"] == "high"
+    body = json.loads(send.content)
+    assert body["reasoning_effort"] == "high"
+    assert body["provider"] == {"only": ["openai"]}
 
 
 @pytest.mark.asyncio
@@ -1046,20 +1053,61 @@ async def test_direct_opened_stream_blocks_openrouter_after_reconnect(
 
 
 @pytest.mark.asyncio
-async def test_reconnect_does_not_resend_an_earlier_alias_after_advancing(
+@pytest.mark.parametrize("status", [402, 429])
+async def test_reconnect_reissues_the_current_paid_alias_without_rewinding_or_advancing(
     paths: RuntimePaths,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
+    status: int,
 ) -> None:
     _reconnect_on_drop(monkeypatch)
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
     traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
-    traffic.replies.extend([_reject(402), httpx.Response(200, stream=PacedBytes((), drop=True))])
+    traffic.replies.extend([_reject(402), httpx.Response(200, stream=PacedBytes((), drop=True)), _reject(status)])
     request = replace(_REQUEST, overrides=replace(_REQUEST.overrides, wait_for_connectivity=True))
 
-    with pytest.raises(ProviderError, match="included usage is exhausted"):
-        await run_loop(spec(_provider(paths)), list(_REQUEST.messages), request_template=request)
+    with pytest.raises(ProviderError) as failed:
+        await run_loop(spec(provider), list(_REQUEST.messages), request_template=request)
 
-    assert traffic.order == ["usage", "api.openai.com", "openrouter.ai", "usage"]
+    assert failed.value.status_code == status
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com", "usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reissue", ["output_limit", "optional_tail"])
+async def test_second_paid_alias_corrective_reissue(paths: RuntimePaths, traffic: _Traffic, reissue: str) -> None:
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
+    traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
+
+    async def optional_input(_state: LoopState) -> Message:
+        return Message(role="user", content="Optional tail")
+
+    if reissue == "output_limit":
+        traffic.replies.extend([_reject(402), _output_limit_response()])
+        hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+    else:
+        traffic.replies.extend([_reject(402), _reject(400, "context_length_exceeded")])
+        hooks = LoopHooks(optional_input=optional_input)
+
+    messages = list(_REQUEST.messages)
+    _, record = await run_loop(spec(provider), messages, hooks=hooks)
+
+    assert record.content == "Answered"
+    assert messages[-1].meta.fallback_model == "direct"
+    assert traffic.order == ["usage", "openrouter.ai", "api.openai.com", "usage", "api.openai.com"]
+    if reissue == "optional_tail":
+        assert b"Optional tail" in traffic.sends[-2].content
+        assert b"Optional tail" not in traffic.sends[-1].content
+
+
+@pytest.mark.asyncio
+async def test_a_missing_paid_cursor_does_not_rewind(paths: RuntimePaths, traffic: _Traffic) -> None:
+    request = replace(_REQUEST, paid_overflow_history=PaidOverflowHistory(paid_alias="absent"))
+
+    with pytest.raises(ProviderError, match="included usage is exhausted"):
+        await complete(_provider(paths), request)
+
+    assert traffic.order == ["usage"]
 
 
 @pytest.mark.asyncio
