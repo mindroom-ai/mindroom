@@ -1097,8 +1097,8 @@ class AgentBot:
     def active_working_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
         """Use the Working signal, not lifecycle occupancy, which includes durable approval holds.
 
-        Quiet contact and silent-schedule turns don't publish progress; router/contact voice preparation and
-        selection acknowledgements also opt out of publishing a live run.
+        Silent wakes can publish Working without typing. Contact turns, router/contact voice preparation,
+        and selection acknowledgements do not publish a live run.
         """
         return self._active_runs.active_thread_ids_for_room(room_id)
 

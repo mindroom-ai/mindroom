@@ -119,9 +119,13 @@ A successful run whose final response is empty, whitespace, or has `NO_REPLY` (a
 A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings, failures, and messages that tools send explicitly remain visible.
 A running silent check appears as collapsed progress when you open its conversation, without typing, an unread message, or a notification.
+On a fresh open, MindRoom Chat looks up progress linked to a thread by its reference.
+In room mode, older running entries may not appear until normal room history has loaded far enough back.
 Expand it to inspect the progress the agent is allowed to show, or select Stop to cancel that run when the control is enabled.
 The progress entry goes away when the run ends. A finding or visible cancellation is posted as a regular message.
-When a silent run pauses for a [tool approval](tool-approval.md), it shows a waiting message; when the run continues after the decision with nothing to report, that message ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
+A silent run paused for a foreground [tool approval](tool-approval.md) is not active work: MindRoom Chat shows **Needs you** with approval controls for the approver instead of **Working**.
+**Working** returns when the run actually resumes.
+If the resumed run has nothing to report, it finishes the waiting message with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and posts no new message.
 A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible, without any `NO_REPLY` line, even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
 With `new_thread=True`, a silent schedule posts any finding or failure as a new room-level message.
