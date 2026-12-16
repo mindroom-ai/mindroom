@@ -14,14 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
-    QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     STREAM_DEGENERATE,
     AuthenticationFailed,
@@ -30,7 +28,6 @@ from mindroom.llm.errors import (
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
-    RateLimited,
     RequiredInputUnavailableError,
     fails_over,
 )
@@ -55,7 +52,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
     from typing import Any
 
@@ -96,14 +93,10 @@ def _guard_paid_dispatch(
     request: ModelRequest,
     model_name: str,
     allowed: FallbackEligibility,
+    usage_requested: Callable[[Mapping[str, Any]], bool],
 ) -> ModelRequest:
     async def on_send(body: Mapping[str, Any]) -> None:
-        # Both APIs need to stream; Chat Completions (`messages`) must also ask for the usage chunk.
-        options = body.get("stream_options")
-        usage_requested = body.get("stream") is True and (
-            "messages" not in body or (isinstance(options, Mapping) and options.get("include_usage") is True)
-        )
-        if not allowed(model_name, usage_requested=usage_requested):
+        if not allowed(model_name, usage_requested=usage_requested(body)):
             raise _PaidDispatchDeniedError
         await request.on_send(body)
 
@@ -308,19 +301,15 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
-def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, primary: bool) -> bool:
+def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, first_paid: str, primary: bool) -> bool:
     if primary:
-        return not history.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
-    # The direct SDK send boundary records all opened streams and uncertain outcomes, including retried attempts.
-    return (
-        not history.openrouter_blocked
-        and error.explicit_rejection
-        and (
-            (error.status_code in {402, 429} and error.code == QUOTA_EXHAUSTED)
-            or (error.status_code == 429 and isinstance(error, RateLimited))
-            or (error.status_code == 503 and isinstance(error, ProviderUnavailable))
+        # Corrective reissues can retry the first paid alias, but cannot rewind an advanced chain.
+        return (
+            not history.primary_dispatched
+            and history.paid_alias in (None, first_paid)
+            and isinstance(error, CodexIncludedUsageExhausted)
         )
-    )
+    return not history.uncertain and history.rejection is not None and history.rejection is error.__cause__
 
 
 def _track_codex_send(request: ModelRequest, history: PaidOverflowHistory) -> ModelRequest:
@@ -391,15 +380,16 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 break
             continue
         provider, sent = target
-        # Only the first hop of an OpenAI → OpenRouter chain must qualify a second paid send.
-        direct_with_broker = paid_overflow and is_fallback and len(chain) > 1 and member is chain[0]
-        if paid_overflow and is_fallback and allow_fallback is not None:
-            # The route's retries and reissues must not reuse stale eligibility from chain entry.
-            sent = _guard_paid_dispatch(sent, member.name, allow_fallback)
         if history is not None:
+            history.rejection = None
             if not is_fallback:
                 sent = _track_codex_send(sent, history)
-            elif direct_with_broker:
+            else:
+                usage_requested = provider.capabilities.paid_usage_requested
+                if allow_fallback is None or usage_requested is None:
+                    break
+                # Retries and reissues must not reuse stale eligibility from chain entry.
+                sent = _guard_paid_dispatch(sent, member.name, allow_fallback, usage_requested)
                 sent = replace(sent, paid_overflow_history=history)
         selected = ModelSelected(
             identity=provider.identity,
@@ -470,9 +460,8 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             if paid_overflow:
                 can_fail_over = (
                     history is not None
-                    and (not is_fallback or direct_with_broker)
                     and request.overrides.transient_retries != "caller"
-                    and _may_overflow(history, error, primary=not is_fallback)
+                    and _may_overflow(history, error, first_paid=chain[0].name, primary=not is_fallback)
                 )
             else:
                 can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))

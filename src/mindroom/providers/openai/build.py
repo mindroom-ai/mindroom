@@ -42,7 +42,7 @@ from mindroom.providers.errors import CliLoginError, missing_api_key_error, prov
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_keys
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_families import parse_openai_gpt_version
-from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
+from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT, PAID_MODEL_HTTP_CLIENT
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import (
     SDKClients,
@@ -79,6 +79,7 @@ from mindroom.providers.openai.settings import (
     RESPONSES_FIELDS,
     ChatSettings,
     ResponsesSettings,
+    paid_usage_requested,
     validate_paid_destination,
 )
 from mindroom.providers.openai.tool_search import openai_native_tool_search_supported
@@ -216,6 +217,7 @@ class ProviderRuntime:
     codex_default_instructions: str
     http_client: httpx2.AsyncClient = MODEL_HTTP_CLIENT
     codex_requester_id: str | None = None
+    paid_overflow_target: bool = False
 
 
 def _configured_key(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> str | None:
@@ -329,7 +331,10 @@ def validate_paid_overflow_endpoint(model: ModelConfig, runtime_paths: RuntimePa
     validate_paid_destination(model, field)
     extra = model.extra_kwargs or {}
     endpoint = _route_base_url(
-        provider_route(model.provider), extra.get("client_params"), extra.get("base_url"), runtime_paths
+        provider_route(model.provider),
+        extra.get("client_params"),
+        extra.get("base_url"),
+        runtime_paths,
     )
     validate_paid_destination(model, field, endpoint=endpoint)
 
@@ -513,6 +518,8 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         if route_key == "azure"
         else base_url
     )
+    if runtime.paid_overflow_target:
+        validate_paid_destination(model_config, "paid_overflow targets", endpoint=endpoint)
     identity = model_identity(model_config, endpoint=endpoint.rstrip("/") if endpoint else None)
     sent_model_id = settings.sent_model_id(
         identity.id,
@@ -524,6 +531,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         # DeepSeek rejects a forced tool call in thinking mode (https://api-docs.deepseek.com/api/create-chat-completion).
         structured_output = "json_mode"
     capabilities = Capabilities(
+        paid_usage_requested=partial(paid_usage_requested, chat=True) if runtime.paid_overflow_target else None,
         structured_output=structured_output,
         omitted_media=route.omitted_media,
         url_media=frozenset({"image"}),
@@ -741,6 +749,8 @@ def _build_responses(
     else:
         base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
     endpoint = base_url.rstrip("/")
+    if runtime.paid_overflow_target:
+        validate_paid_destination(model_config, "paid_overflow targets", endpoint=endpoint)
     identity = model_identity(model_config, endpoint=endpoint)
     model_id = identity.id
     # Both keyed providers use the OpenAI Responses wire; only the actual OpenRouter endpoint needs sticky replay.
@@ -767,6 +777,7 @@ def _build_responses(
         and not settings.has_body_overrides(("input",))
     )
     capabilities = Capabilities(
+        paid_usage_requested=partial(paid_usage_requested, chat=False) if runtime.paid_overflow_target else None,
         structured_output="native",
         omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
         url_media=frozenset({"file", "image"}),
@@ -892,6 +903,8 @@ def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatA
     if route_key not in OPENAI_FAMILY_PROVIDERS:
         msg = f"Provider {model_config.provider!r} is not an OpenAI-family provider"
         raise ValueError(msg)
+    if runtime.paid_overflow_target:
+        runtime = replace(runtime, http_client=PAID_MODEL_HTTP_CLIENT)
     if (responses_route := _responses_route(model_config, runtime.runtime_paths)) is not None:
         return _build_responses(responses_route, model_config, runtime)
     return _build_chat(route_key, model_config, runtime)

@@ -51,7 +51,7 @@ from mindroom.providers.openai.errors import (
     rejected_download_media,
     rejected_media,
     sdk_failures,
-    track_direct_openai_send,
+    track_paid_send,
 )
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
@@ -359,7 +359,7 @@ class ChatAdapter:
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             # Made as the request goes out: its reasoning's start is the send.
             accumulator = ChatStream(self.wire, breakpoint_cache=self._cache_control(request) is not None)
-            with track_direct_openai_send(request):
+            with track_paid_send(request, self.identity):
                 sdk_stream = await client.chat.completions.create(
                     **with_large_fields_untyped(kwargs, ("messages", "tools")),
                 )

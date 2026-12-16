@@ -37,6 +37,7 @@ __all__ = [
     "ChatSettings",
     "CodexAuthScope",
     "ResponsesSettings",
+    "paid_usage_requested",
     "validate_paid_destination",
     "validate_paid_model_overrides",
 ]
@@ -92,6 +93,7 @@ def validate_paid_destination(
     if (
         official is None
         or model.host is not None
+        or any((client_params or {}).get(key) is not None for key in ("provider", "data_residency"))
         or any(
             value is not None and (not isinstance(value, str) or value.rstrip("/") != official)
             for value in (extra.get("base_url"), (client_params or {}).get("base_url"), endpoint)
@@ -106,6 +108,14 @@ def validate_paid_destination(
         msg = f"{field} requires the same model as Codex for the {route} route"
         raise ValueError(msg)
     validate_paid_model_overrides(model, field)
+
+
+def paid_usage_requested(body: Mapping[str, Any], *, chat: bool) -> bool:
+    """Check the final SDK body, after all overrides, for streaming and (on Chat) the usage chunk."""
+    options = body.get("stream_options")
+    return body.get("stream") is True and (
+        not chat or (isinstance(options, Mapping) and options.get("include_usage") is True)
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
