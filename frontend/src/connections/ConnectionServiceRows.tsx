@@ -25,13 +25,6 @@ import type {
 } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
 
-const STATUS_CHIP = {
-  set: "border-transparent bg-emerald-500/12 text-emerald-800 dark:text-emerald-300",
-  attention:
-    "border-transparent bg-amber-500/12 text-amber-800 dark:text-amber-300",
-  unset: "bg-muted text-muted-foreground",
-} as const;
-
 const ISSUE_LABEL: Record<ConnectionIssue, string> = {
   temporarily_unavailable: "Check unavailable",
   reauth_required: "Reconnect required",
@@ -247,22 +240,19 @@ export function ConnectionServiceRows({
   const removeLabel = status?.reset_required
     ? "Reset connection"
     : "Disconnect";
-  const tone =
-    service.can_manage && (status?.reset_required || status?.issue)
-      ? "attention"
-      : status?.connected
-        ? "set"
-        : "unset";
-  const actionStyle = "h-auto min-h-11 whitespace-normal @2xl:min-h-9";
+  const attention =
+    service.can_manage && (status?.reset_required || status?.issue);
+  const actionStyle =
+    "h-auto min-h-11 max-w-full rounded-lg whitespace-normal @md:pointer-fine:min-h-9";
   const actionName = (action: string) =>
     `${action} ${service.display_name} for ${agentLabel}`;
   const removeButton = (
     <Button
       size="sm"
-      variant="outline"
-      className={actionStyle}
-      disabled={busy !== null}
+      variant="ghost"
       aria-label={actionName(removeLabel)}
+      className={`${actionStyle} border border-border bg-card`}
+      disabled={busy !== null}
       onClick={() => setConfirmOpen(true)}
     >
       {removeLabel}
@@ -274,7 +264,7 @@ export function ConnectionServiceRows({
       index,
   );
   const details = (
-    <div className="min-w-0 wrap-anywhere">
+    <div className="space-y-1 text-[0.8125rem] text-muted-foreground">
       {loading ? (
         <span
           role="status"
@@ -290,31 +280,72 @@ export function ConnectionServiceRows({
         !staleStatus &&
         status && (
           <>
-            <Badge
-              variant="outline"
-              className={`whitespace-normal ${STATUS_CHIP[tone]}`}
-            >
-              {label}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              {attention ? (
+                <Badge
+                  variant="outline"
+                  className="border-transparent whitespace-normal bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                >
+                  {label}
+                </Badge>
+              ) : (
+                <span
+                  className={
+                    status.connected ? "font-medium text-foreground" : undefined
+                  }
+                >
+                  {label}
+                </span>
+              )}
+              {status.service_account !== undefined && (
+                <span>
+                  <span aria-hidden="true" className="me-1.5">
+                    ·
+                  </span>
+                  {status.service_account
+                    ? "Server service account"
+                    : service.is_shared
+                      ? "Shared account"
+                      : "Personal account"}
+                </span>
+              )}
+            </div>
             {service.can_manage &&
               !status.reset_required &&
               status.issue &&
-              status.issue_detail && (
-                <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-                  {status.issue_detail}
-                </p>
-              )}
+              status.issue_detail && <p>{status.issue_detail}</p>}
             {status.account_label &&
               (service.can_manage || status.connected) && (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {status.account_label}
+                <p>
+                  <bdi>{status.account_label}</bdi>
                 </p>
               )}
             {!status.service_account && (audience || sharedConnected) && (
-              <p className="mt-1 text-xs text-muted-foreground">
-                {audience ?? `Shared with everyone using ${agentLabel}.`}
-              </p>
+              <p>{audience ?? `Shared with everyone using ${agentLabel}.`}</p>
             )}
+            {!blocked && !service.can_manage && (
+              <>
+                {!status.connected && (
+                  <p>Ask a credential manager to check this connection.</p>
+                )}
+                <p>
+                  {scope === "unscoped"
+                    ? "Only authorized credential managers can change this installation-wide account."
+                    : `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`}
+                </p>
+              </>
+            )}
+            {!blocked &&
+              service.can_manage &&
+              !status.connected &&
+              !status.can_connect &&
+              !status.reset_required && (
+                <p>
+                  {status.service_account
+                    ? "This service uses a shared service account, so there is no account to connect here."
+                    : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
+                </p>
+              )}
           </>
         )
       )}
@@ -339,75 +370,58 @@ export function ConnectionServiceRows({
       >
         Retry status
       </Button>
-    ) : !service.can_manage ? (
-      <span className="text-xs text-muted-foreground">
-        {!status.connected && (
-          <span className="block">
-            Ask a credential manager to check this connection.
-          </span>
-        )}
-        <span>
-          {scope === "unscoped"
-            ? "Only authorized credential managers can change this installation-wide account."
-            : `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`}
-        </span>
-      </span>
     ) : (
-      <div className="flex flex-wrap items-center gap-2 @2xl:justify-end">
-        {status.reset_required ? (
-          removeButton
-        ) : (
-          <>
-            {status.issue === "temporarily_unavailable" && (
-              <Button
-                size="sm"
-                variant="outline"
-                className={actionStyle}
-                disabled={busy !== null}
-                aria-label={actionName("Retry check for")}
-                onClick={() => void loadStatus()}
-              >
-                Retry check
-              </Button>
-            )}
-            {!status.connected &&
-              status.issue !== "temporarily_unavailable" && (
+      service.can_manage && (
+        <div className="flex flex-wrap items-center gap-2 @xl:justify-end">
+          {status.reset_required ? (
+            removeButton
+          ) : (
+            <>
+              {status.issue === "temporarily_unavailable" && (
                 <Button
                   size="sm"
-                  variant="secondary"
-                  className={`${actionStyle} bg-primary/10 text-primary hover:bg-primary/20`}
-                  disabled={busy !== null || !status.can_connect}
-                  aria-label={actionName(connectLabel)}
-                  onClick={() =>
-                    needsReview ? setSharedOpen(true) : connect()
-                  }
+                  variant="outline"
+                  className={actionStyle}
+                  disabled={busy !== null}
+                  aria-label={actionName("Retry check for")}
+                  onClick={() => void loadStatus()}
                 >
-                  {busy === "connect" ? "Connecting…" : connectLabel}
+                  Retry check
                 </Button>
               )}
-            {hasExistingConnection(status) && removeButton}
-          </>
-        )}
-        {authFlow === "popup" && busy === "connect" && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              operation.current?.abort();
-              setBusy(null);
-            }}
-          >
-            Cancel
-          </Button>
-        )}
-        {!status.connected && !status.can_connect && !status.reset_required && (
-          <p className="w-full text-xs text-muted-foreground">
-            {status.service_account
-              ? "This service uses a shared service account, so there is no account to connect here."
-              : "This service needs its OAuth client saved in the MindRoom dashboard before it can connect."}
-          </p>
-        )}
-      </div>
+              {!status.connected &&
+                status.issue !== "temporarily_unavailable" && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className={`${actionStyle} bg-primary/12 text-foreground hover:bg-primary/20`}
+                    disabled={busy !== null || !status.can_connect}
+                    aria-label={actionName(connectLabel)}
+                    onClick={() =>
+                      needsReview ? setSharedOpen(true) : connect()
+                    }
+                  >
+                    {busy === "connect" ? "Connecting…" : connectLabel}
+                  </Button>
+                )}
+              {hasExistingConnection(status) && removeButton}
+            </>
+          )}
+          {authFlow === "popup" && busy === "connect" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className={actionStyle}
+              onClick={() => {
+                operation.current?.abort();
+                setBusy(null);
+              }}
+            >
+              Cancel
+            </Button>
+          )}
+        </div>
+      )
     ));
   const dialogs = (
     <>
@@ -444,9 +458,6 @@ export function ConnectionServiceRows({
       agentLabel={agentLabel}
       byService={byService}
       service={service}
-      serviceAccount={
-        loading || staleStatus ? undefined : status?.service_account
-      }
       tools={tools}
       mcp={mcp}
       details={details}

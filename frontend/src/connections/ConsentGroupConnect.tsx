@@ -25,7 +25,7 @@ function GroupLogo({ groupKey }: { groupKey: string }) {
   const props = {
     "aria-hidden": true,
     "data-testid": "group-logo",
-    className: "mr-2 h-4 w-4",
+    className: "size-4 shrink-0 text-primary",
   };
   if (groupKey === "google" || groupKey.startsWith("google_"))
     return <FaGoogle {...props} />;
@@ -206,12 +206,13 @@ function ConsentGroupRow({
   const label = `Check ${group.display_name} sign-in options`;
   const checkingOrReviewing = pending === "checking" || review !== null;
   return (
-    <div className="border-t border-border/60 bg-primary/5 px-4 py-3">
+    <div className="border-t border-border/75 bg-primary/5 px-4 py-2.5 @md:px-5">
       <div className="flex flex-wrap items-center gap-2">
         {/* Guard activation without blurring the opener the review dialog captures. */}
         <Button
           size="sm"
-          className="h-auto min-h-11 max-w-full whitespace-normal aria-disabled:opacity-50 @2xl:min-h-9"
+          variant="secondary"
+          className="h-auto min-h-11 max-w-full gap-2 rounded-lg border border-primary/15 bg-primary/12 text-start wrap-anywhere whitespace-normal text-foreground hover:bg-primary/20 aria-disabled:opacity-50 @md:pointer-fine:min-h-9"
           aria-label={`${label} for ${agentLabel}`}
           disabled={pending === "connecting" || stale}
           aria-disabled={checkingOrReviewing}
@@ -229,6 +230,7 @@ function ConsentGroupRow({
           <Button
             size="sm"
             variant="ghost"
+            className="h-auto min-h-11 @md:pointer-fine:min-h-9"
             onClick={() => {
               operation.current?.abort();
               operation.current = null;

@@ -128,7 +128,7 @@ export function StandaloneConnectionsHost() {
   const address = new URL(href);
   const notice = !dismissed &&
     address.searchParams.get("notice") === "admin-only" && (
-      <Alert role="status" className="rounded-none border-x-0 border-b-0">
+      <Alert role="status" className="rounded-none border-x-0 border-t-0">
         <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
           The dashboard is for administrators. Manage your agents' keys and
           accounts here.
@@ -136,6 +136,7 @@ export function StandaloneConnectionsHost() {
             type="button"
             size="sm"
             variant="ghost"
+            className="min-h-11"
             onClick={() => {
               setDismissed(true);
               try {
@@ -153,7 +154,7 @@ export function StandaloneConnectionsHost() {
 
   if (!identity)
     return (
-      <main className="mx-auto max-w-6xl space-y-3 p-4 sm:p-6">
+      <main className="mx-auto max-w-[55rem] space-y-4 p-4 sm:p-8">
         {notice}
         {error ? (
           <Alert variant="destructive" role="alert">
@@ -205,8 +206,9 @@ export function StandaloneConnectionsHost() {
             identity.is_administrator && (
               <a
                 className={buttonVariants({
-                  variant: "outline",
-                  className: "min-h-11 whitespace-normal",
+                  variant: "ghost",
+                  className:
+                    "h-auto min-h-11 rounded-lg px-3 text-start whitespace-normal",
                 })}
                 href={identity.dashboard_url}
               >

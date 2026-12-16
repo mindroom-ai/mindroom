@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
 import { Users, UserRound } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { useConnectionsHost } from "./connectionsHost";
 import { AvatarImage } from "@/components/shared/AvatarImage";
 import type { AgentConnections } from "./types";
 
 export function AgentAvatar({
   agent,
+  className,
 }: {
   agent: Pick<AgentConnections, "agent_name" | "is_shared">;
+  className?: string;
 }) {
   const Icon = agent.is_shared ? Users : UserRound;
   const { loadAvatar } = useConnectionsHost();
@@ -41,11 +44,19 @@ export function AgentAvatar({
     ? "bg-primary/10 text-primary"
     : undefined;
   return src ? (
-    <AvatarImage src={src} fallback={fallback} className={personalTone} />
+    <AvatarImage
+      src={src}
+      fallback={fallback}
+      className={cn(personalTone, className)}
+    />
   ) : (
     <span
       aria-hidden="true"
-      className={`flex size-9 shrink-0 items-center justify-center rounded-[28%] ${personalTone ?? "bg-secondary text-muted-foreground"} border border-border`}
+      className={cn(
+        "flex size-9 shrink-0 items-center justify-center rounded-[28%] border border-border",
+        personalTone ?? "bg-secondary text-muted-foreground",
+        className,
+      )}
     >
       {fallback}
     </span>

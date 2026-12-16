@@ -3,3 +3,45 @@
     @slot;
   }
 }
+
+/* Shared by the standalone route and the scoped library stylesheet. */
+.glass-input.connections-search {
+  @apply rounded-[12px] border-border/75 bg-muted/65;
+}
+
+.connections-directory > * + *::before {
+  content: "";
+  display: block;
+  margin-inline: 1rem;
+  @apply border-t border-border/75;
+}
+
+.connections-account > :is(button, a),
+.connections-account select {
+  max-inline-size: 100%;
+  min-block-size: 2.75rem;
+}
+
+.connections-account > :is(button, a) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@container connections-workspace (width >= 62rem) {
+  .connections-account > :is(button, a) {
+    margin-inline-start: 2.625rem;
+    max-inline-size: calc(100% - 2.625rem);
+  }
+}
+
+@container connections-workspace (width < 62rem) {
+  .connections-pending-sign-in > :has(> [role="status"]) {
+    padding-block: 0.25rem;
+    padding-inline: 1rem;
+    row-gap: 0.25rem;
+  }
+
+  .connections-pending-sign-in button {
+    min-block-size: 2.75rem;
+  }
+}

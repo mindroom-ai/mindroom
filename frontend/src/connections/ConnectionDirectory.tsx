@@ -1,6 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { AgentTools, type AgentToolsProps } from "./AgentTools";
 import { ConnectionIcon } from "./ConnectionIcon";
 import { ToolName } from "./ToolRow";
@@ -76,50 +77,52 @@ export function DirectoryDisclosure({
   label,
   open,
   controls,
-  describedBy,
+  nameId,
   onToggle,
   summary,
-  children,
+  icon,
 }: {
   label: string;
   open: boolean;
   controls: string;
-  describedBy?: string;
+  nameId?: string;
   onToggle: () => void;
-  summary?: ReactNode;
-  children: ReactNode;
+  summary: ReactNode;
+  icon: ReactNode;
 }) {
   const Chevron = open ? ChevronDown : ChevronRight;
   const summaryId = useId();
-  const description = [describedBy, summary ? summaryId : undefined]
-    .filter(Boolean)
-    .join(" ");
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
       aria-label={`${open ? "Collapse" : "Expand"} ${label}`}
       aria-expanded={open}
       aria-controls={open ? controls : undefined}
-      aria-describedby={description || undefined}
+      aria-describedby={summaryId}
       onClick={onToggle}
-      className="flex min-h-14 w-full items-center gap-2 rounded-md px-3 py-2.5 text-start text-sm wrap-anywhere outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @md:px-4"
+      className="flex h-auto min-h-[4.5rem] w-full justify-start gap-3 rounded-none px-4 py-3 text-start font-normal wrap-anywhere whitespace-normal hover:bg-muted/45 focus-visible:ring-inset focus-visible:ring-offset-0 aria-expanded:bg-muted/35 @md:gap-3.5 @md:px-5"
     >
-      <span className="flex min-w-0 flex-1 items-center gap-2.5">
-        {children}
-      </span>
-      {summary && (
+      {icon}
+      <span className="min-w-0 flex-1 space-y-0.5">
+        <bdi
+          id={nameId}
+          className="block text-base leading-tight font-semibold"
+        >
+          {label}
+        </bdi>
         <span
           id={summaryId}
-          className="flex max-w-[48%] flex-wrap items-center justify-end gap-x-2 gap-y-1 text-end text-xs text-muted-foreground tabular-nums"
+          className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.8125rem] text-muted-foreground tabular-nums"
         >
           {summary}
         </span>
-      )}
+      </span>
       <Chevron
         className={`size-4 shrink-0 text-muted-foreground ${open ? "" : "rtl:rotate-180"}`}
         aria-hidden="true"
       />
-    </button>
+    </Button>
   );
 }
 
@@ -181,7 +184,7 @@ export function ServiceDirectory({
     : [];
   if (!results.length && !noSignInTools.length)
     return (
-      <p className="rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground">
+      <p className="px-4 py-8 text-center text-sm text-muted-foreground text-pretty">
         {query
           ? "No services or tools match your search."
           : providers.size
@@ -201,47 +204,44 @@ export function ServiceDirectory({
           ({ service }) => service.connected === true,
         ).length;
         return (
-          <article
-            key={provider}
-            className="rounded-xl border bg-card shadow-sm"
-          >
+          <article key={provider}>
             <h3>
               <DirectoryDisclosure
                 label={label}
                 open={open}
                 controls={controls}
                 onToggle={() => setExpanded(open ? undefined : provider)}
+                icon={
+                  <ConnectionIcon
+                    names={[provider, service.display_name]}
+                    iconName={service.icon}
+                    className="size-10 rounded-full bg-muted ring-0 [&_svg]:size-5"
+                  />
+                }
                 summary={
                   <>
+                    <span>
+                      {grants.length} {grants.length === 1 ? "agent" : "agents"}
+                    </span>{" "}
+                    {grants.every(
+                      ({ service }) => service.connected !== undefined,
+                    ) && (
+                      <span>
+                        <span aria-hidden="true" className="me-1.5">
+                          ·
+                        </span>{" "}
+                        {connected} of {grants.length} connected
+                      </span>
+                    )}
                     {grants.some(({ agent, service }) =>
                       hasIssue(agent, service),
                     ) && <IssueBadge />}
-                    {grants.every(
-                      ({ service }) => service.connected !== undefined,
-                    ) &&
-                      connected > 0 && (
-                        <Badge variant="secondary">
-                          {connected}/{grants.length} connected
-                        </Badge>
-                      )}
                   </>
                 }
-              >
-                <ConnectionIcon
-                  names={[provider, service.display_name]}
-                  iconName={service.icon}
-                  className="size-9 rounded-lg [&_svg]:size-4"
-                />
-                <span className="min-w-0">
-                  <span className="block font-medium">{label}</span>
-                  <span className="block text-xs text-muted-foreground">
-                    {grants.length} {grants.length === 1 ? "agent" : "agents"}
-                  </span>
-                </span>
-              </DirectoryDisclosure>
+              />
             </h3>
             {open && (
-              <section id={controls} aria-label={label}>
+              <section id={controls} aria-label={label} className="bg-muted/25">
                 {grants.map(({ agent }) => (
                   <AgentTools
                     key={agent.agent_name}
@@ -258,10 +258,7 @@ export function ServiceDirectory({
         );
       })}
       {noSignInTools.length > 0 && (
-        <section
-          aria-labelledby={`${id}-no-sign-in`}
-          className="rounded-xl border bg-card shadow-sm"
-        >
+        <section aria-labelledby={`${id}-no-sign-in`}>
           <h3
             id={`${id}-no-sign-in`}
             className="px-4 py-2.5 text-xs text-muted-foreground"

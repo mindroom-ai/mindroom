@@ -38,7 +38,7 @@ function OtherTools({
   const heading = (
     <button
       type="button"
-      className="flex min-h-11 w-full flex-wrap items-center gap-2 px-4 py-3 text-start text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      className="flex min-h-11 w-full flex-wrap items-center gap-2 px-4 py-2 text-start text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @md:px-5"
       aria-expanded={open}
       aria-label={`Other tools for ${agentLabel}`}
       onClick={() => setOpen((shown) => !shown)}
@@ -48,16 +48,16 @@ function OtherTools({
         aria-hidden="true"
       />
       <span className="font-medium">Other tools</span>
-      <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+      <span className="text-[0.8125rem] text-muted-foreground tabular-nums">
         {tools.length}
       </span>
-      <span className="ms-2 text-xs text-muted-foreground">
+      <span className="text-[0.8125rem] text-muted-foreground">
         No additional setup
       </span>
     </button>
   );
   return (
-    <div className="border-t border-border/60">
+    <div className="border-t border-border/75">
       {heading}
       {open && (
         <ul className="divide-y divide-border/60">

@@ -132,34 +132,6 @@
   box-shadow: 0 16px 44px -14px rgb(0 0 0 / 35%);
 }
 
-@container connections-workspace (width < 62rem) {
-  .connections-toolbar-details > :is(button, a) {
-    max-inline-size: 100%;
-    min-block-size: 2.75rem;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-
-  .connections-toolbar-server select {
-    inline-size: 100%;
-  }
-
-  .connections-pending-sign-in > :has(> [role="status"]) {
-    padding-block: 0.25rem;
-    padding-inline: 0.75rem;
-    row-gap: 0.25rem;
-  }
-
-  .connections-pending-sign-in > * > [role="status"] {
-    font-size: 0.75rem;
-    line-height: 1rem;
-  }
-
-  .connections-pending-sign-in button {
-    min-block-size: 2.75rem;
-  }
-}
-
 /* Radix Overlay carries these position utilities inside the embed portal. */
 [data-connections-overlays] > .fixed.inset-0[data-state] {
   background: color-mix(in srgb, var(--embed-scrim) 94%, var(--embed-card));

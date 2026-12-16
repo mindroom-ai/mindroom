@@ -471,6 +471,16 @@ it("shows matching tools without sign-in alongside services in the selected scop
   expect(connect).not.toHaveBeenCalled();
 });
 
+it("shows a zero connection count without opening the service", async () => {
+  const { paths } = renderTable({ agents: [office], statuses: officeStatuses });
+  await screen.findByRole("searchbox");
+  fireEvent.click(byService());
+  const row = screen.getByRole("button", { name: "Expand Notes" });
+  expect(await within(row).findByText("0 of 1 connected")).toBeVisible();
+  expect(row).toHaveAccessibleDescription("1 agent 0 of 1 connected");
+  expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
+});
+
 it("labels a server service account only after checking status", async () => {
   renderTable({
     agents: [{ ...office, services: [office.services[0]] }],

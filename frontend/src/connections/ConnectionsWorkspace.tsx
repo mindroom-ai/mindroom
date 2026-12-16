@@ -54,7 +54,7 @@ export interface ConnectionsWorkspaceProps {
 const sections = {
   agents: {
     label: "Agents & tools",
-    description: "Manage the services and accounts your agents can use.",
+    description: null,
     icon: Bot,
   },
   models: {
@@ -208,132 +208,93 @@ export function WorkspaceLayout({
     return true;
   };
   const backToOverview = active !== "agents" || Boolean(scopedAgentName);
-  const [initial] = identity.display_name.trim();
+  const [initial] = identity.display_name.trim().toUpperCase();
   const section = sections[active];
-  const SectionIcon = section.icon;
   const direction =
     globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr";
   return (
     <div className="@container/connections-workspace h-full min-h-0 min-w-0 bg-background text-foreground">
-      <div className="grid h-full min-h-0 grid-rows-[fit-content(50%)_minmax(0,1fr)]">
-        <div className="min-h-0 min-w-0 overflow-auto border-b bg-card">
-          <div className="flex min-w-0 flex-col gap-x-4 gap-y-1.5 px-3 py-1.5 connections-wide:flex-row connections-wide:items-center connections-wide:px-5 connections-wide:py-2">
-            <div className="flex min-w-0 items-center gap-2">
-              {onBack && (
+      <div className="grid h-full min-h-0 grid-rows-[fit-content(48%)_minmax(0,1fr)] connections-wide:grid-cols-[14.5rem_minmax(0,1fr)] connections-wide:grid-rows-1">
+        <header className="flex min-h-0 min-w-0 flex-col overflow-auto border-b bg-muted/70 connections-wide:border-e connections-wide:border-b-0">
+          <div className="flex min-w-0 items-center justify-between gap-1 px-3 py-1 connections-wide:px-4 connections-wide:pt-4">
+            {onBack && (
+              <Button
+                variant="ghost"
+                className={`h-auto min-h-11 justify-start gap-2 rounded-lg px-2 text-start whitespace-normal text-muted-foreground connections-wide:w-full ${backToOverview ? "hidden connections-wide:inline-flex" : ""}`}
+                onClick={onBack}
+              >
+                <ArrowLeft
+                  aria-hidden="true"
+                  className="size-4 shrink-0 rtl:rotate-180"
+                />
+                Back to chat
+              </Button>
+            )}
+            {backToOverview && (
+              <Button
+                variant="ghost"
+                aria-label="Back to Connections"
+                className="min-h-11 gap-2 rounded-lg px-2 text-muted-foreground connections-wide:hidden"
+                onClick={() => navigate("overview")}
+              >
+                <ArrowLeft
+                  aria-hidden="true"
+                  className="size-4 shrink-0 rtl:rotate-180"
+                />
+                Back
+              </Button>
+            )}
+            <DropdownMenu dir={direction} modal={false}>
+              <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
-                  className={`min-h-11 gap-2 px-2.5 text-muted-foreground ${backToOverview ? "hidden connections-wide:inline-flex" : ""}`}
-                  onClick={onBack}
+                  aria-label={sectionPickerLabel}
+                  aria-description={section.label}
+                  className="ms-auto h-auto min-h-11 min-w-0 gap-2 rounded-lg px-2 text-start font-semibold whitespace-normal data-[state=open]:bg-primary/10 connections-wide:hidden"
                 >
-                  <ArrowLeft
+                  <span className="wrap-anywhere">Connections</span>
+                  <ChevronDown
                     aria-hidden="true"
-                    className="size-4 shrink-0 rtl:rotate-180"
+                    className="ms-auto size-4 shrink-0 text-muted-foreground"
                   />
-                  Back to chat
                 </Button>
-              )}
-              {backToOverview && (
-                <Button
-                  variant="ghost"
-                  aria-label="Back to Connections"
-                  className="min-h-11 gap-2 px-2.5 text-muted-foreground connections-wide:hidden"
-                  onClick={() => navigate("overview")}
-                >
-                  <ArrowLeft
-                    aria-hidden="true"
-                    className="size-4 shrink-0 rtl:rotate-180"
-                  />
-                  Back
-                </Button>
-              )}
-              <DropdownMenu dir={direction} modal={false}>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="outline"
-                    aria-label={sectionPickerLabel}
-                    aria-description={section.label}
-                    className="h-auto min-h-11 min-w-0 flex-1 justify-start gap-2 px-2.5 text-start font-semibold whitespace-normal data-[state=open]:bg-primary/10 connections-wide:hidden"
-                  >
-                    <SectionIcon
-                      aria-hidden="true"
-                      className="size-4 shrink-0 text-primary"
-                    />
-                    <span className="min-w-0 wrap-anywhere">
-                      {section.label}
-                    </span>
-                    <ChevronDown
-                      aria-hidden="true"
-                      className="ms-auto size-4 shrink-0 text-muted-foreground"
-                    />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  align="end"
-                  collisionPadding={8}
-                  hideWhenDetached
-                  className="max-h-(--radix-dropdown-menu-content-available-height) min-w-[min(12rem,var(--radix-dropdown-menu-content-available-width))] max-w-(--radix-dropdown-menu-content-available-width) overflow-y-auto overscroll-contain"
-                  onCloseAutoFocus={(event) => {
-                    if (!pickerNavigated.current) return;
-                    pickerNavigated.current = false;
-                    event.preventDefault();
-                    heading.current?.focus({ preventScroll: true });
-                  }}
-                >
-                  <DropdownMenuRadioGroup value={active}>
-                    {visible.map((item) => (
-                      <DropdownMenuRadioItem
-                        key={item}
-                        value={item}
-                        onSelect={() => {
-                          pickerNavigated.current = pickSection(item);
-                        }}
-                        className="min-h-11 rounded-md pe-3 font-medium wrap-anywhere data-[state=checked]:bg-primary/10 data-[state=checked]:text-primary rtl:pr-8 rtl:pl-3 rtl:[&>span:first-child]:right-2 rtl:[&>span:first-child]:left-auto"
-                      >
-                        {sections[item].label}
-                      </DropdownMenuRadioItem>
-                    ))}
-                  </DropdownMenuRadioGroup>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-            <div className="connections-toolbar-details flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
-              <div className="flex min-w-0 grow basis-36 flex-col gap-0.5 connections-wide:contents">
-                <div className="flex min-w-0 grow items-center gap-2">
-                  <span
-                    aria-hidden="true"
-                    className="hidden size-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-xs font-semibold text-primary connections-wide:grid"
-                  >
-                    {initial ? (
-                      <bdi>{initial.toUpperCase()}</bdi>
-                    ) : (
-                      <UserRound className="size-4" />
-                    )}
-                  </span>
-                  <div className="min-w-0 wrap-anywhere">
-                    <p className="text-xs font-semibold connections-wide:text-sm">
-                      <span className="sr-only">Signed in as </span>
-                      <bdi>{identity.display_name}</bdi>
-                    </p>
-                    <bdi className="block text-xs text-muted-foreground">
-                      {identity.matrix_user_id}
-                    </bdi>
-                  </div>
-                </div>
-                <div className="connections-toolbar-server min-w-0 max-w-full wrap-anywhere text-xs text-muted-foreground connections-wide:text-sm [&>*]:max-w-full">
-                  {serverPicker ?? <bdi>{backendOrigin}</bdi>}
-                </div>
-              </div>
-              {browserAction}
-            </div>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                collisionPadding={8}
+                hideWhenDetached
+                className="max-h-(--radix-dropdown-menu-content-available-height) min-w-[min(12rem,var(--radix-dropdown-menu-content-available-width))] max-w-(--radix-dropdown-menu-content-available-width) overflow-y-auto overscroll-contain"
+                onCloseAutoFocus={(event) => {
+                  if (!pickerNavigated.current) return;
+                  pickerNavigated.current = false;
+                  event.preventDefault();
+                  heading.current?.focus({ preventScroll: true });
+                }}
+              >
+                <DropdownMenuRadioGroup value={active}>
+                  {visible.map((item) => (
+                    <DropdownMenuRadioItem
+                      key={item}
+                      value={item}
+                      onSelect={() => {
+                        pickerNavigated.current = pickSection(item);
+                      }}
+                      className="min-h-11 rounded-md pe-3 font-medium wrap-anywhere data-[state=checked]:bg-primary/10 data-[state=checked]:text-primary rtl:pr-8 rtl:pl-3 rtl:[&>span:first-child]:right-2 rtl:[&>span:first-child]:left-auto"
+                    >
+                      {sections[item].label}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
-          {notice}
-          <div className="connections-pending-sign-in contents">{dialog}</div>
-        </div>
-        <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] connections-wide:grid-cols-[12.5rem_minmax(0,1fr)]">
           <nav
             aria-label={sectionPickerLabel}
-            className="hidden min-h-0 space-y-1 overflow-y-auto border-e bg-linear-to-b from-muted/70 to-muted/30 px-3 py-4 connections-wide:block"
+            className="hidden space-y-1 px-4 pt-3 pb-6 connections-wide:block"
           >
+            <p aria-hidden="true" className="px-2 pb-2 text-sm font-semibold">
+              Connections
+            </p>
             {visible.map((item) => {
               const { icon: Icon, label } = sections[item];
               return (
@@ -344,36 +305,70 @@ export function WorkspaceLayout({
                   onNavigate={() => pickSection(item)}
                   className={cn(
                     buttonVariants({ variant: "ghost" }),
-                    "h-auto min-h-11 w-full justify-start gap-2.5 rounded-lg px-2.5 py-1.5 text-start font-semibold whitespace-normal aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary",
+                    "h-auto min-h-9 w-full justify-start gap-2 rounded-lg px-2 py-1.5 text-start font-normal wrap-anywhere whitespace-normal text-muted-foreground aria-[current=page]:bg-primary/10 aria-[current=page]:font-semibold aria-[current=page]:text-foreground pointer-coarse:min-h-11",
                   )}
                 >
-                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-muted/80">
-                    <Icon className="size-4" aria-hidden="true" />
-                  </span>
+                  <Icon className="size-4 shrink-0" aria-hidden="true" />
                   {label}
                 </ConnectionsLink>
               );
             })}
           </nav>
+          <div className="connections-account mx-4 mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border/75 py-2 connections-wide:items-start connections-wide:py-4">
+            <div className="flex min-w-0 grow basis-36 items-start gap-2.5">
+              <span
+                aria-hidden="true"
+                className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/12 text-sm font-semibold text-foreground"
+              >
+                {initial ? (
+                  <bdi>{initial}</bdi>
+                ) : (
+                  <UserRound className="size-4" />
+                )}
+              </span>
+              <div className="min-w-0 space-y-0.5 wrap-anywhere">
+                <p className="text-sm leading-tight font-semibold">
+                  <span className="sr-only">Signed in as </span>
+                  <bdi>{identity.display_name}</bdi>
+                </p>
+                <bdi className="block text-xs text-muted-foreground">
+                  {identity.matrix_user_id}
+                </bdi>
+                <div className="min-w-0 max-w-full text-xs text-muted-foreground [&>*]:max-w-full">
+                  {serverPicker ?? <bdi>{backendOrigin}</bdi>}
+                </div>
+              </div>
+            </div>
+            {browserAction}
+          </div>
+        </header>
+        <div className="grid min-h-0 min-w-0 grid-rows-[fit-content(50%)_minmax(0,1fr)]">
+          <div
+            className="connections-pending-sign-in min-w-0 overflow-auto"
+            hidden={!notice && !dialog}
+          >
+            {notice}
+            {dialog}
+          </div>
           <section
             ref={pane}
             aria-label="Connections"
             className="min-h-0 min-w-0 overflow-y-auto"
           >
-            <div className="mx-auto max-w-6xl space-y-3 px-4 py-3 connections-wide:space-y-4 connections-wide:px-7 connections-wide:py-6">
+            <div className="mx-auto max-w-[55rem] space-y-4 px-4 py-5 connections-wide:space-y-5 connections-wide:px-8 connections-wide:py-8">
               <header className="space-y-1">
                 <h1
                   ref={heading}
                   tabIndex={-1}
-                  className="text-xl font-semibold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-ring connections-wide:text-3xl"
+                  className="w-fit rounded-sm text-[1.375rem] leading-tight font-semibold tracking-tight focus:outline-none focus-visible:ring-2 focus-visible:ring-ring connections-wide:text-2xl"
                 >
                   {section.label}
                 </h1>
-                <p
-                  className={`text-sm text-muted-foreground ${active === "agents" ? "hidden connections-wide:block" : ""}`}
-                >
-                  {section.description}
-                </p>
+                {section.description && (
+                  <p className="text-sm text-muted-foreground">
+                    {section.description}
+                  </p>
+                )}
               </header>
               {active === "agents" && mcp.error && (
                 <McpSelectionFeedback mcp={mcp} />
