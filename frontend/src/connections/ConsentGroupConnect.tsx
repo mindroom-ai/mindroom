@@ -55,11 +55,13 @@ function ConsentGroupRow({
   agent,
   agentLabel,
   group,
+  showAgentLabel,
   onConnectionChange,
 }: {
   agent: AgentConnections;
   agentLabel: string;
   group: ConnectionConsentGroup;
+  showAgentLabel: boolean;
   onConnectionChange: () => void;
 }) {
   const { request, connect: authorizeConnect, authFlow } = useConnectionsHost();
@@ -205,6 +207,12 @@ function ConsentGroupRow({
 
   const label = `Check ${group.display_name} sign-in options`;
   const checkingOrReviewing = pending === "checking" || review !== null;
+  const action =
+    pending === "checking"
+      ? "Checking…"
+      : pending === "connecting"
+        ? "Connecting…"
+        : label;
   return (
     <div className="border-t border-border/75 bg-primary/5 px-4 py-2.5 @md:px-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -219,11 +227,13 @@ function ConsentGroupRow({
           onClick={() => !checkingOrReviewing && prepare()}
         >
           <GroupLogo groupKey={group.key} />
-          {pending === "checking"
-            ? "Checking…"
-            : pending === "connecting"
-              ? "Connecting…"
-              : label}
+          {showAgentLabel ? (
+            <span>
+              {action} for <bdi>{agentLabel}</bdi>
+            </span>
+          ) : (
+            action
+          )}
         </Button>
         {(pending === "checking" ||
           (pending === "connecting" && authFlow === "popup")) && (
@@ -263,11 +273,13 @@ function ConsentGroupRow({
 export function ConsentGroupConnect({
   agent,
   agentLabel = agent.agent_display_name,
+  showAgentLabel = false,
   relevantProviders,
   onConnectionChange,
 }: {
   agent: AgentConnections;
   agentLabel?: string;
+  showAgentLabel?: boolean;
   relevantProviders?: ReadonlySet<string>;
   onConnectionChange: () => void;
 }) {
@@ -292,6 +304,7 @@ export function ConsentGroupConnect({
           agent={agent}
           agentLabel={agentLabel}
           group={group}
+          showAgentLabel={showAgentLabel}
           onConnectionChange={onConnectionChange}
         />
       )

@@ -436,6 +436,11 @@ it("filters grants by service and toolkit without retargeting a managed action",
     name: "Connect Notes for Scribe (pilot)",
   });
   expect(byService()).toBeChecked();
+  expect(
+    screen.getByRole("button", {
+      name: "Check Office sign-in options for Scribe (pilot)",
+    }),
+  ).toHaveTextContent("Check Office sign-in options for Scribe (pilot)");
   fireEvent.click(action);
   expect(starts).toEqual(["/api/connections/agents/pilot/notes/connect"]);
   expect(connect.mock.calls[0][4]).toEqual({
@@ -494,6 +499,10 @@ it("shows matching tools without sign-in alongside services in the selected scop
   expect(screen.queryByText("Calculate totals")).not.toBeInTheDocument();
 
   search("calculator");
+  const services = within(
+    screen.getByRole("heading", { name: "Services" }).parentElement!,
+  );
+  expect(services.getByText("1")).toBeVisible();
   const results = within(
     screen.getByRole("region", { name: "No sign-in needed" }),
   );
@@ -512,6 +521,7 @@ it("shows matching tools without sign-in alongside services in the selected scop
   );
   fireEvent.click(scope.getByRole("radio", { name: "Personal" }));
   expect(results.getByText("Calculate totals")).toBeVisible();
+  expect(services.queryByText("0")).not.toBeInTheDocument();
   expect(screen.queryByText("Shared calculator")).not.toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Expand Notes" }),
@@ -561,6 +571,7 @@ it.each([true, false])(
     );
     fireEvent.click(byService());
     expect(screen.getAllByText("Billing API")).toHaveLength(2);
+    expect(screen.queryByText("0")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("radio", { name: "Personal" }));
     for (const query of ["billing.example.test", "Billing API", "pilot"]) {

@@ -67,7 +67,7 @@ Deployment-wide credentials stay shared whatever the agent's scope, such as a co
 
 Users choose what the gateway exposes on the Connections page, which lists agents in a searchable table with filters for personal, shared, and MCP-enabled agents.
 Agents a user can only manage credentials for have no MCP selection controls.
-Expand an agent to see each tool with a connection, and expand **Other tools** for tools that need no setup.
+Expand an agent to see tools with a connection, and expand **Other tools** for tools that do not use browser sign-in.
 In **Connections → External apps → Tool access**, open an agent and select **All tools** or choose tools individually.
 
 - Each selection applies to one agent, even when another agent has the same tool.

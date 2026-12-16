@@ -11,7 +11,6 @@ import {
   agentSearchMatch,
   directoryLabel,
   serviceDirectoryResults,
-  serviceSearchMatches,
 } from "./ConnectionDirectory";
 import {
   DirectoryCell,
@@ -64,13 +63,14 @@ function AgentSummary({ agent }: { agent: AgentConnections }) {
     : total === 1
       ? "account"
       : "accounts";
-  const summary = `${set} of ${total} ${counted} set`;
+  const summary =
+    total === 0
+      ? "No accounts or keys listed"
+      : `${set} of ${total} ${counted} set`;
   return (
     <>
       <bdi>{tools}</bdi>
-      <bdi>
-        {pending ? pendingLabel : total === 0 ? "No setup needed" : summary}
-      </bdi>
+      <bdi>{pending ? pendingLabel : summary}</bdi>
     </>
   );
 }
@@ -111,7 +111,7 @@ function AgentDetails(props: AgentToolsProps) {
 
 type AgentTableProps = Omit<
   AgentToolsProps,
-  "agent" | "agentLabel" | "visibleProviders"
+  "agent" | "agentLabel" | "query"
 > & {
   agents: AgentConnections[];
   agentName?: string;
@@ -178,6 +178,7 @@ export function AgentTable({
     grouping === "service"
       ? serviceDirectoryResults(agents, scoped, query)
       : undefined;
+  const resultCount = services ? services.results.length : matches.length;
   const headings = [
     "Agent",
     agentToolsHeading,
@@ -242,17 +243,7 @@ export function AgentTable({
             <AgentDetails
               agent={agent}
               agentLabel={label}
-              visibleProviders={
-                query
-                  ? new Set(
-                      agent.services
-                        .filter((service) =>
-                          serviceSearchMatches(agent, service, query),
-                        )
-                        .map((service) => service.provider),
-                    )
-                  : undefined
-              }
+              query={query}
               {...actions}
             />
           </DirectoryInset>
@@ -281,9 +272,11 @@ export function AgentTable({
           <h2 className="text-sm font-semibold">
             {services ? "Services" : "Agents"}
           </h2>
-          <span className="rounded-md border bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
-            {services ? services.results.length : matches.length}
-          </span>
+          {(!services || resultCount > 0) && (
+            <span className="rounded-md border bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
+              {resultCount}
+            </span>
+          )}
         </div>
         <ToggleGroup
           type="single"
@@ -308,7 +301,7 @@ export function AgentTable({
           <Input
             type="search"
             aria-label="Search agents, tools, or services"
-            placeholder="Agents, tools, services"
+            placeholder="Search…"
             className="connections-search h-9 ps-9 text-xs pointer-coarse:h-11"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
@@ -322,15 +315,25 @@ export function AgentTable({
           onValueChange={(next) => next && setScope(next)}
           className={`${segments} grow @lg:grow-0`}
         >
-          {Object.entries(
-            gateway
-              ? { ...agentScopes, exposed: "On MCP gateway" }
-              : agentScopes,
-          ).map(([value, label]) => (
+          {Object.entries(agentScopes).map(([value, label]) => (
             <ToggleGroupItem key={value} value={value} className={segment}>
               {label}
             </ToggleGroupItem>
           ))}
+          {gateway && (
+            <ToggleGroupItem
+              value="exposed"
+              aria-label="On MCP gateway"
+              className={segment}
+            >
+              <span>
+                On MCP
+                <span className="hidden @min-[19rem]/connections-directory:inline">
+                  {" gateway"}
+                </span>
+              </span>
+            </ToggleGroupItem>
+          )}
         </ToggleGroup>
       </div>
       {services ? (

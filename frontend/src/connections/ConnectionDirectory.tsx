@@ -23,6 +23,18 @@ const includes = (query: string, ...names: string[]) =>
 const matchesAgent = (agent: AgentConnections, query: string) =>
   includes(query, agent.agent_name, agent.agent_display_name);
 
+export function matchingOtherTools(agent: AgentConnections, query: string) {
+  const filtered = query !== "" && !matchesAgent(agent, query);
+  return {
+    filtered,
+    tools: agent.tools.filter(
+      (tool) =>
+        tool.provider === null &&
+        (!filtered || includes(query, tool.name, tool.display_name)),
+    ),
+  };
+}
+
 const matchingKeyServices = (agent: AgentConnections, query: string) =>
   agent.egress_services?.filter(
     (service) =>
@@ -178,7 +190,7 @@ export function ServiceDirectory({
   agentLabel,
   hasIssue,
   ...actions
-}: Omit<AgentToolsProps, "agent" | "agentLabel" | "visibleProviders"> & {
+}: Omit<AgentToolsProps, "agent" | "agentLabel" | "query"> & {
   directory: ReturnType<typeof serviceDirectoryResults>;
   scoped: AgentConnections[];
   query: string;
@@ -196,14 +208,10 @@ export function ServiceDirectory({
   // Keep searchable non-provider results agent-scoped, outside the provider grants.
   const otherMatches = query
     ? scoped.flatMap((agent) => [
-        ...agent.tools
-          .filter(
-            (tool) =>
-              tool.provider === null &&
-              (matchesAgent(agent, query) ||
-                includes(query, tool.name, tool.display_name)),
-          )
-          .map((tool) => ({ agent, tool })),
+        ...matchingOtherTools(agent, query).tools.map((tool) => ({
+          agent,
+          tool,
+        })),
         ...matchingKeyServices(agent, query).map((keyService) => ({
           agent,
           keyService,
@@ -293,6 +301,7 @@ export function ServiceDirectory({
                               <ConsentGroupConnect
                                 agent={agent}
                                 agentLabel={agentLabel(agent)}
+                                showAgentLabel
                                 relevantProviders={new Set([provider])}
                                 onConnectionChange={actions.onConnectionChange}
                               />

@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   credentialService,
@@ -1549,11 +1550,22 @@ describe("MCP agent selection", () => {
     ],
   });
 
-  it("lists tools without authentication and marks room-dependent tools", async () => {
+  it("lists tools without browser sign-in and marks room-dependent tools", async () => {
+    const user = userEvent.setup();
     installApi({ "/api/connections": async () => json(withTools()) });
     render(<StandaloneConnectionsHost />);
     await expandAgent();
-    expect(await screen.findByText("Calculator")).toBeVisible();
+    expect(screen.queryByText("Calculator")).not.toBeInTheDocument();
+    const other = screen.getByRole("button", {
+      name: "Other tools for Personal assistant",
+    });
+    expect(other).toHaveAttribute("aria-expanded", "false");
+    expect(within(other).getByText("2")).toBeVisible();
+    expect(within(other).getByText("No browser sign-in")).toBeVisible();
+    other.focus();
+    await user.keyboard("{Enter}");
+    expect(other).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Calculator")).toBeVisible();
     expect(screen.getByText("Matrix Message")).toBeInTheDocument();
     expect(screen.getByText("MindRoom only")).toBeInTheDocument();
     expect(
@@ -1563,6 +1575,37 @@ describe("MCP agent selection", () => {
     expect(
       screen.queryByRole("columnheader", { name: "MCP gateway" }),
     ).not.toBeInTheDocument();
+    await user.keyboard(" ");
+    expect(other).toHaveFocus();
+    expect(other).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Calculator")).not.toBeInTheDocument();
+  });
+
+  it("reveals only matching other tools for a tool search", async () => {
+    installApi({ "/api/connections": async () => json(withTools()) });
+    render(<StandaloneConnectionsHost />);
+    await screen.findByRole("button", { name: "Expand Personal assistant" });
+    const search = screen.getByRole("searchbox", {
+      name: "Search agents, tools, or services",
+    });
+    fireEvent.change(search, { target: { value: " CALCULATOR " } });
+    await expandAgent();
+    const disclosure = () =>
+      screen.getByRole("button", {
+        name: "Other tools for Personal assistant",
+      });
+    expect(disclosure()).toHaveAttribute("aria-expanded", "true");
+    expect(within(disclosure()).getByText("1")).toBeVisible();
+    expect(screen.getByText("Calculator")).toBeVisible();
+    expect(screen.queryByText("Matrix Message")).not.toBeInTheDocument();
+    expect(search).toHaveAttribute("placeholder", "Search…");
+
+    fireEvent.change(search, { target: { value: "Personal assistant" } });
+    expect(disclosure()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Calculator")).not.toBeInTheDocument();
+    fireEvent.click(disclosure());
+    expect(screen.getByText("Calculator")).toBeVisible();
+    expect(screen.getByText("Matrix Message")).toBeVisible();
   });
 
   it("keeps individual tool choices separate per agent and supports all or off", async () => {
@@ -1582,6 +1625,11 @@ describe("MCP agent selection", () => {
     render(<StandaloneConnectionsHost />);
     await expandAgent();
     await expandAgent("Research Team");
+    for (const name of ["Personal assistant", "Research Team"]) {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Other tools for ${name}` }),
+      );
+    }
     const personalTool = screen.getByRole("checkbox", {
       name: "Expose Calculator for Personal assistant through MCP",
     });
@@ -2141,7 +2189,9 @@ describe("agent table summary, search, and order", () => {
     await statesLoaded();
     for (const name of ["Personal assistant", "Research Team"]) {
       expect(within(agentRow(name)).getByText("1 tool")).toBeInTheDocument();
-      expect(within(agentRow(name)).getByText("No setup needed")).toBeVisible();
+      expect(
+        within(agentRow(name)).getByText("No accounts or keys listed"),
+      ).toBeVisible();
       expect(agentRow(name)).not.toHaveTextContent(/ of \d/);
     }
   });
