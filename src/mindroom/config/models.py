@@ -1143,8 +1143,16 @@ class ReasoningConfig(BaseModel):
 class CodexPaidOverflowConfig(BaseModel, extra="forbid"):
     """Exact model aliases for paid routes after verified subscription exhaustion."""
 
-    openai: str
+    openai: str | None = None
     openrouter: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_paid_aliases(self) -> Self:
+        # Omitting direct OpenAI is allowed; an authored null must not silently drop that route.
+        if self.openai is None and (self.openrouter is None or "openai" in self.model_fields_set):
+            msg = "Specify an openai or openrouter alias; omit openai when unused"
+            raise ValueError(msg)
+        return self
 
 
 class ModelConfig(BaseModel):

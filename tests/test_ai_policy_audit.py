@@ -1903,8 +1903,12 @@ def test_strict_audits_reactive_trigger_triage_under_target_scope(
     assert primary["reactive_triggers.watch_local_ok.triage"]["verdict"] == "ALLOW"
 
 
-def test_audit_paid_overflow_cannot_skip_excluded_direct_route() -> None:
-    """Broker permission is not enough when the ordered direct route is excluded."""
+@pytest.mark.parametrize("include_direct", [True, False], ids=["both", "broker-only"])
+def test_audit_paid_overflow_respects_authored_chain(include_direct: bool) -> None:
+    """An excluded direct route blocks the broker only when the direct route is configured."""
+    paid = {"openrouter": "broker"}
+    if include_direct:
+        paid["openai"] = "direct"
     config = Config.model_validate(
         {
             "ai_policy": {"default": ["allowed"]},
@@ -1917,7 +1921,7 @@ def test_audit_paid_overflow_cannot_skip_excluded_direct_route() -> None:
                         "connection": "work",
                         "auth_scope": "user",
                         "require_included_usage": True,
-                        "paid_overflow": {"openai": "direct", "openrouter": "broker"},
+                        "paid_overflow": paid,
                     },
                 },
                 "direct": {"provider": "openai", "id": "gpt-5.6-sol"},
@@ -1929,8 +1933,8 @@ def test_audit_paid_overflow_cannot_skip_excluded_direct_route() -> None:
     rows = audit_ai_policy(config)["entries"]
     assert [(row["destination"], row["verdict"]) for row in rows if row["site"] == "agents.mind"] == [
         ("models.default", "ALLOW"),
-        ("models.direct", "EXCLUDED"),
-        ("models.broker", "UNREACHED"),
+        *([("models.direct", "EXCLUDED")] if include_direct else []),
+        ("models.broker", "UNREACHED" if include_direct else "ALLOW"),
     ]
     assert config.fallback_references("default") == []
     assert [row["destination"] for row in rows if row["site"] == "defaults.composer_edit_model"] == ["models.default"]
