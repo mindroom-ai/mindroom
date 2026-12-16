@@ -79,6 +79,7 @@ from mindroom.providers.openai.settings import (
     RESPONSES_FIELDS,
     ChatSettings,
     ResponsesSettings,
+    validate_paid_destination,
 )
 from mindroom.providers.openai.tool_search import openai_native_tool_search_supported
 from mindroom.providers.prompt_cache_key import derive_agent_prompt_cache_key, derive_session_routing_key
@@ -324,20 +325,13 @@ def _route_base_url(
 
 def validate_paid_overflow_endpoint(model: ModelConfig, runtime_paths: RuntimePaths) -> None:
     """Reject a paid route redirected by a runtime endpoint override."""
-    route = provider_route(model.provider)
+    field = "paid_overflow targets"
+    validate_paid_destination(model, field)
     extra = model.extra_kwargs or {}
-    if (
-        route not in {"openai", "openrouter"}
-        or _route_base_url(
-            route,
-            extra.get("client_params"),
-            extra.get("base_url"),
-            runtime_paths,
-        ).rstrip("/")
-        != _CHAT_ROUTES[route].base_url
-    ):
-        msg = "paid_overflow targets must use the official OpenAI or OpenRouter endpoint"
-        raise ValueError(msg)
+    endpoint = _route_base_url(
+        provider_route(model.provider), extra.get("client_params"), extra.get("base_url"), runtime_paths
+    )
+    validate_paid_destination(model, field, endpoint=endpoint)
 
 
 def configured_openai_local_tokenizer(model: ModelConfig, model_id: str, runtime_paths: RuntimePaths) -> bool:

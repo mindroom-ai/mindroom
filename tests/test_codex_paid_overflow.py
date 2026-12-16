@@ -57,8 +57,9 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.test_codex_allowance_guard import _Traffic
 
-_PAID = {"openai": "direct", "openrouter": "broker"}
-_BROKER_ONLY = {"openrouter": "broker"}
+_PAID = ["direct", "broker"]
+_BROKER_ONLY = ["broker"]
+_LEGACY_PAID = {"openai": "direct", "openrouter": "broker"}
 _EXHAUSTED = _PAYLOAD | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}}
 _DEFAULT_EXHAUSTED = _EXHAUSTED | {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default"}}
 
@@ -93,6 +94,31 @@ def _reply_request() -> ModelRequest:
 
 
 @pytest.mark.parametrize(
+    ("authored", "expected"),
+    [
+        (["broker", "direct", "broker2"], ["broker", "direct", "broker2"]),
+        ({"openrouter": "broker", "openai": "direct"}, ["direct", "broker"]),
+        ({"openai": "direct", "openrouter": None}, ["direct"]),
+    ],
+)
+def test_paid_overflow_normalizes_only_the_loaded_config(
+    authored: list[str] | dict[str, str | None],
+    expected: list[str],
+) -> None:
+    models = _models()
+    models["broker2"] = models["broker"] | {"api_key": "other-fake"}
+    guarded = ModelConfig.model_validate(models["default"])
+    assert guarded.extra_kwargs is not None
+    guarded.extra_kwargs["paid_overflow"] = authored
+
+    config = Config.model_validate({"models": models | {"default": guarded}})
+
+    assert config.paid_overflow_references("default") == expected
+    assert config.model_dump()["models"]["default"]["extra_kwargs"]["paid_overflow"] == expected
+    assert guarded.extra_kwargs["paid_overflow"] is authored
+
+
+@pytest.mark.parametrize(
     ("name", "patch"),
     [
         ("default", {"provider": "openai", "extra_kwargs": {"paid_overflow": _PAID}}),
@@ -100,15 +126,22 @@ def _reply_request() -> ModelRequest:
         *(
             ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": paid}})
             for paid in (
+                [],
+                ["broker", "broker"],
+                ["default"],
+                ["direct@high"],
+                ["missing"],
+                [123],
                 {},
+                {"openai": "broker", "openrouter": "direct"},
                 {"openrouter": None},
-                _BROKER_ONLY | {"openai": None},
-                _BROKER_ONLY | {"openai": ""},
-                _BROKER_ONLY | {"openai": 123},
+                _LEGACY_PAID | {"openai": None},
+                _LEGACY_PAID | {"openai": ""},
+                _LEGACY_PAID | {"openai": 123},
             )
         ),
         *(
-            ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": _PAID | patch}})
+            ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": _LEGACY_PAID | patch}})
             for patch in (
                 {"openai": "missing"},
                 {"openai": "default"},
@@ -118,6 +151,7 @@ def _reply_request() -> ModelRequest:
             )
         ),
         ("direct", {"id": "other"}),
+        ("direct", {"provider": "anthropic", "api": None}),
         ("direct", {"host": "https://example.org"}),
         ("direct", {"fallbacks": ["broker"]}),
         ("direct", {"extra_kwargs": {"paid_overflow": _PAID}}),
@@ -141,6 +175,7 @@ def _reply_request() -> ModelRequest:
         ),
         ("broker", {"id": "other/gpt-5.6-sol"}),
         ("broker", {"extra_kwargs": {"request_params": {"route": "fallback"}}}),
+        ("broker", {"extra_kwargs": {"extra_body": {"provider": {"only": ["other"]}}}}),
     ],
 )
 def test_invalid_overflow_config(name: str, patch: dict[str, object] | ModelConfig) -> None:
@@ -429,7 +464,7 @@ async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, tr
 async def test_run_cap_blocks_unpriced_paid_overflow(
     paths: RuntimePaths,
     traffic: _Traffic,
-    paid: dict[str, str],
+    paid: list[str],
 ) -> None:
     models = _models()
     models["default"]["extra_kwargs"]["paid_overflow"] = paid

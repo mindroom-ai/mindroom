@@ -11,7 +11,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.extra_kwargs import SECRET
+from mindroom.providers.names import provider_route
 from mindroom.providers.wire_options import (
     merge_headers,
     non_secret_routing_headers,
@@ -21,6 +23,8 @@ from mindroom.providers.wire_options import (
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
+
+    from mindroom.config.models import ModelConfig
 
 __all__ = [
     "CEREBRAS_FIELDS",
@@ -33,6 +37,8 @@ __all__ = [
     "ChatSettings",
     "CodexAuthScope",
     "ResponsesSettings",
+    "validate_paid_destination",
+    "validate_paid_model_overrides",
 ]
 
 type CodexAuthScope = Literal["shared", "user"]
@@ -50,6 +56,56 @@ _CLIENT_FIELDS = frozenset(
         "client_params",
     },
 )
+
+
+_PAID_ENDPOINTS = {"openai": OPENAI_BASE_URL_DEFAULT, "openrouter": OPENROUTER_BASE_URL_DEFAULT}
+
+
+def validate_paid_model_overrides(model: ModelConfig, field: str) -> None:
+    """Keep authored request options from changing the selected wire model or routing it dynamically."""
+    extra = model.extra_kwargs or {}
+    params = extra.get("request_params")
+    layers = (extra, extra.get("extra_body"), params, params.get("extra_body") if isinstance(params, dict) else None)
+    forbidden = {"model"}
+    if provider_route(model.provider) == "openrouter":
+        forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks", "provider"}
+    if any(isinstance(layer, dict) and forbidden.intersection(layer) for layer in layers):
+        msg = f"{field} cannot override the configured model or use dynamic routing"
+        raise ValueError(msg)
+
+
+def validate_paid_destination(
+    model: ModelConfig,
+    field: str,
+    *,
+    codex_model_id: str | None = None,
+    endpoint: str | None = None,
+) -> None:
+    """Require a matching wire model on an official paid endpoint, including the resolved endpoint when built."""
+    route = provider_route(model.provider)
+    official = _PAID_ENDPOINTS.get(route)
+    extra = model.extra_kwargs or {}
+    client_params = extra.get("client_params")
+    if client_params is not None and not isinstance(client_params, dict):
+        msg = f"{field} requires extra_kwargs.client_params to be a mapping"
+        raise ValueError(msg)
+    if (
+        official is None
+        or model.host is not None
+        or any(
+            value is not None and (not isinstance(value, str) or value.rstrip("/") != official)
+            for value in (extra.get("base_url"), (client_params or {}).get("base_url"), endpoint)
+        )
+    ):
+        msg = f"{field} must use the official OpenAI or OpenRouter endpoint"
+        raise ValueError(msg)
+    prefix = "openai/" if route == "openrouter" else ""
+    if (codex_model_id is not None and model.id != f"{prefix}{codex_model_id}") or (
+        route == "openrouter" and "@preset/" in model.id.casefold()
+    ):
+        msg = f"{field} requires the same model as Codex for the {route} route"
+        raise ValueError(msg)
+    validate_paid_model_overrides(model, field)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -275,7 +331,7 @@ class ResponsesSettings(_WireSettings):
     codex_home: str | None = field(default=None, metadata=SECRET)
     connection: str | None = field(default=None, metadata=SECRET)
     require_included_usage: bool = False
-    paid_overflow: dict[str, str | None] | None = None
+    paid_overflow: list[str] | None = None
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None

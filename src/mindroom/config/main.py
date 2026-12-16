@@ -135,12 +135,11 @@ from mindroom.matrix_identifiers import (
     server_emoji_alias_localpart,
 )
 from mindroom.mcp.config import MCPServerConfig, normalize_mcp_server_id
-from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.prompt_templates import render_prompt_template, validate_prompt_template_fields
 from mindroom.prompts import PROMPT_DEFAULT_NAMES, PROMPT_DEFAULTS
 from mindroom.providers.identity import configured_model_prices, model_identity
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.settings import OPENROUTER_DYNAMIC_ROUTING_KEYS
+from mindroom.providers.openai.settings import validate_paid_destination, validate_paid_model_overrides
 from mindroom.room_settings import REPLY_MODE, THREAD_MODE, resolve_room_setting
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
@@ -362,48 +361,33 @@ def _allows_unexpanded_personal_agents(info: ValidationInfo) -> bool:
     return isinstance(info.context, dict) and bool(info.context.get("allow_unexpanded_personal_agents"))
 
 
-def _validate_paid_overflow_target(
-    target: ModelConfig,
-    route: str,
-    endpoint: str,
-    model_id: str,
-    field: str,
-) -> None:
-    extra = target.extra_kwargs or {}
-    client_params = extra.get("client_params")
-    if client_params is not None and not isinstance(client_params, dict):
-        msg = f"{field} requires extra_kwargs.client_params to be a mapping"
+def _legacy_paid_aliases(raw: dict[object, object], models: dict[str, ModelConfig], field: str) -> list[str]:
+    # LEGACY_COMPAT: per-provider paid overflow slots.
+    # Legacy format: {openai: alias, openrouter: alias}, with either slot optional.
+    # Last legacy release: openai-first mapping in v2026.12.521; OpenRouter-only maps also landed after that tag.
+    # Handling: null openrouter meant omitted; preserve provider pairing and order before validating base aliases.
+    # Coverage: tests/test_codex_paid_overflow.py::test_paid_overflow_normalizes_only_the_loaded_config,
+    #   tests/test_codex_paid_overflow.py::test_invalid_overflow_config.
+    ordered = ("openai", "openrouter")
+    if raw.keys() - set(ordered):
+        msg = f"{field} legacy mapping accepts only openai and openrouter"
         raise ValueError(msg)
-    for authored in (extra.get("base_url"), (client_params or {}).get("base_url")):
-        if authored is not None and (not isinstance(authored, str) or authored.rstrip("/") != endpoint):
-            msg = f"{field} requires the official {route} endpoint"
+    aliases: list[str] = []
+    for route in ordered:
+        if route not in raw:
+            continue
+        alias = raw[route]
+        if alias is None and route == "openrouter":
+            continue
+        if (
+            not isinstance(alias, str)
+            or (target := models.get(alias)) is None
+            or provider_route(target.provider) != route
+        ):
+            msg = f"{field}.{route} must name a configured {route} model alias"
             raise ValueError(msg)
-    if (
-        target.host is not None
-        or provider_route(target.provider) != route
-        or model_identity(target).id != model_id
-        or target.fallbacks
-        or target.codex_paid_overflow is not None
-    ):
-        msg = f"{field} requires a matching {route} model on its official endpoint, without fallbacks or paid_overflow"
-        raise ValueError(msg)
-    _validate_paid_overflow_overrides(target, field)
-
-
-def _validate_paid_overflow_overrides(model: ModelConfig, field: str) -> None:
-    """Keep authored request settings from replacing a paid chain member's configured model."""
-    extra = model.extra_kwargs or {}
-    params = extra.get("request_params")
-    layers = (extra, extra.get("extra_body"), params, params.get("extra_body") if isinstance(params, dict) else None)
-    openrouter = provider_route(model.provider) == "openrouter"
-    forbidden = {"model"}
-    if openrouter:
-        forbidden |= OPENROUTER_DYNAMIC_ROUTING_KEYS | {"fallbacks"}
-    if (openrouter and "@preset/" in model.id.casefold()) or any(
-        isinstance(layer, dict) and forbidden.intersection(layer) for layer in layers
-    ):
-        msg = f"{field} cannot override the configured model or use dynamic routing"
-        raise ValueError(msg)
+        aliases.append(alias)
+    return aliases
 
 
 class Config(BaseModel):
@@ -617,36 +601,34 @@ class Config(BaseModel):
         return self
 
     def _validate_paid_overflow(self) -> None:
-        """Require each paid route to match the Codex model, without redirect or chain settings."""
+        """Validate the authored chain and keep only ordered base aliases in the loaded config."""
         for name, model in self.models.items():
-            field = f"models.{name}.extra_kwargs.paid_overflow"
-            try:
-                overflow = model.codex_paid_overflow
-            except ValidationError as exc:
-                msg = f"{field} must contain an openai alias, an openrouter alias, or both; omit openai when unused"
-                raise ValueError(msg) from exc
-            if overflow is None:
+            extra = model.extra_kwargs or {}
+            if "paid_overflow" not in extra:
                 continue
+            field = f"models.{name}.extra_kwargs.paid_overflow"
             if provider_route(model.provider) != "codex" or not model.requires_included_usage:
                 msg = f"{field} requires a Codex model with require_included_usage: true"
                 raise ValueError(msg)
-            _validate_paid_overflow_overrides(model, field)
-            model_id = model_identity(model).id
-            for route, ref, endpoint, expected_id in (
-                ("openai", overflow.openai, OPENAI_BASE_URL_DEFAULT, model_id),
-                ("openrouter", overflow.openrouter, OPENROUTER_BASE_URL_DEFAULT, f"openai/{model_id}"),
+            validate_paid_model_overrides(model, field)
+            authored = extra["paid_overflow"]
+            aliases = _legacy_paid_aliases(authored, self.models, field) if isinstance(authored, dict) else authored
+            if not isinstance(aliases, list) or not aliases or not all(isinstance(alias, str) for alias in aliases):
+                msg = f"{field} must be a nonempty list of configured model aliases"
+                raise ValueError(msg)
+            if len(aliases) != len(set(aliases)) or any(
+                alias == name or "@" in alias or alias not in self.models for alias in aliases
             ):
-                if ref is None:
-                    continue
-                if (
-                    ref == name
-                    or (route == "openrouter" and ref == overflow.openai)
-                    or "@" in ref
-                    or ref not in self.models
-                ):
-                    msg = f"{field}.{route} must name a distinct configured model alias without a reasoning level"
+                msg = f"{field} must name distinct configured model aliases without a reasoning level or self-reference"
+                raise ValueError(msg)
+            model_id = model_identity(model).id
+            for alias in aliases:
+                target = self.models[alias]
+                if target.fallbacks or "paid_overflow" in (target.extra_kwargs or {}):
+                    msg = f"{field} targets cannot configure fallbacks or paid_overflow"
                     raise ValueError(msg)
-                _validate_paid_overflow_target(self.models[ref], route, endpoint, expected_id, f"{field}.{route}")
+                validate_paid_destination(target, field, codex_model_id=model_id)
+            self.models[name] = model.model_copy(update={"extra_kwargs": extra | {"paid_overflow": list(aliases)}})
 
     @model_validator(mode="after")
     def validate_model_fallbacks(self) -> Config:
@@ -1586,12 +1568,9 @@ class Config(BaseModel):
     def paid_overflow_references(self, model_name: str) -> list[str]:
         """Return configured paid overflow routes in dispatch order."""
         name, level = split_model_reference(model_name)
-        if (overflow := self.models[name].codex_paid_overflow) is None:
-            return []
         return [
             ref if level is not None and (ref := f"{alias}@{level}") in self.models else alias
-            for alias in (overflow.openai, overflow.openrouter)
-            if alias is not None
+            for alias in self.models[name].codex_paid_overflow
         ]
 
     def effective_model_reference(self, model_name: str) -> tuple[str, str | None]:
