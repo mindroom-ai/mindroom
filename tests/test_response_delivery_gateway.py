@@ -422,6 +422,38 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             extra_content=None,
         )
 
+    async def test_a_stop_before_a_silent_live_create_acknowledges_binds_only_that_target(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """The unresolved quiet INITIAL participates in normal Stop receipt fencing, not public binding."""
+        gateway = _gateway(tmp_path, alice)
+        async with reply_span(alice, room_id=_ROOM_ID, thread_id="$root", source_event_id="$cause") as handle:
+            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause", "thread_id": "$root"}
+
+            async def accept_before_ack(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
+                assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
+                assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
+                return DeliveredMatrixEvent("$live", {})
+
+            send = AsyncMock(side_effect=accept_before_ack)
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
+                await gateway.send_text(
+                    SendTextRequest(
+                        MessageTarget.resolve(_ROOM_ID, "$root", "$cause"),
+                        "Thinking...",
+                        provenance=SYSTEM_OUTPUT,
+                        reply_write=initial_write(handle, handle.base, placeholder_only=True),
+                    ),
+                )
+            row = await _turn_row(alice, DeliveryStage.INITIAL)
+            assert row.event_type == "io.mindroom.scheduled.run"
+            reply = await alice.replies.load(handle.reply_id)
+            assert reply is not None and reply.unapplied_stop
+            assert reply.event_id is None and reply.live_event_id == "$live"
+            assert not await gateway.accepts_reply_stop("$not-this-run", _ROOM_ID)
+
     @pytest.mark.parametrize(
         "text",
         [

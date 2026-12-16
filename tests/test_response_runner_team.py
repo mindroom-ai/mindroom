@@ -1355,12 +1355,12 @@ class TestAgentBot(AgentBotTestBase):
         assert send_kwargs["adopt_existing_placeholder"] is True
 
     @pytest.mark.asyncio
-    async def test_silent_schedule_team_response_is_blocking_and_allows_no_report(
+    async def test_silent_schedule_team_response_starts_quietly_and_creates_finding(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """Silent scheduled team turns bypass an enabled stream and accept empty completion."""
+        """A team shows quiet progress on the same path as an agent and creates a finding."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -1374,7 +1374,6 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = _make_matrix_client_mock()
         unique_room_send_responses(bot.client, prefix="$response")
         team_stream = scripted_team_stream("Finding")
-        send_streaming_response = AsyncMock()
 
         with (
             patch_response_runner_module(
@@ -1382,7 +1381,6 @@ class TestAgentBot(AgentBotTestBase):
                 typing_indicator=record_typing,
                 team_response_stream=team_stream,
             ),
-            patch("mindroom.delivery_gateway.send_streaming_response", new=send_streaming_response),
         ):
             await bot._response_runner.generate_team_response_helper(
                 ResponseRequest(
@@ -1396,28 +1394,33 @@ class TestAgentBot(AgentBotTestBase):
                     response_envelope=request_envelope(
                         room_id="!test:localhost",
                         reply_to_event_id="$event",
+                        thread_id="$root",
                         prompt="Check for updates",
                         user_id="@alice:localhost",
                         agent_name=bot.agent_name,
                         source_kind=SILENT_SCHEDULE_SOURCE_KIND,
                     ),
                     correlation_id="corr-silent-team",
+                    silent_schedule={"task_id": "check", "trigger_event_id": "$event", "thread_id": "$root"},
                 ),
                 member_names=[bot.agent_name],
                 team_mode="coordinate",
             )
 
-        # The turn's stream is collected and delivered whole, never streamed into the room.
-        send_streaming_response.assert_not_awaited()
         team_stream.assert_called_once()
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
         assert typing_events == []
-        # One message, the final answer: no placeholder to edit or redact, and no stop button.
-        [send] = bot.client.room_send.await_args_list
-        assert send.kwargs["message_type"] == "m.room.message"
-        assert send.kwargs["content"]["body"] == "Finding"
-        bot.client.room_redact.assert_not_awaited()
+        [initial, *updates] = [send.kwargs for send in bot.client.room_send.await_args_list if
+                               send.kwargs["message_type"] != "m.reaction"]
+        assert initial["message_type"] == "io.mindroom.scheduled.run"
+        assert initial["content"]["io.mindroom.scheduled_run"]["outcome"] == "running"
+        assert initial["content"]["io.mindroom.suppress_push"] is True
+        assert initial["content"]["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
+        [finding] = [write for write in updates if write["message_type"] == "m.room.message"]
+        assert finding["content"]["body"] == "Finding"
+        assert finding["content"]["m.relates_to"]["rel_type"] == "m.thread"
+        assert "m.new_content" not in finding["content"]
 
     @pytest.mark.asyncio
     async def test_silent_schedule_ad_hoc_team_writes_receipt_to_each_member(

@@ -2110,18 +2110,18 @@ class TestAgentBot(AgentBotTestBase):
     @pytest.mark.parametrize(
         ("source_kind", "expects_streaming"),
         [
-            (SILENT_SCHEDULE_SOURCE_KIND, False),
+            (SILENT_SCHEDULE_SOURCE_KIND, True),
             (SCHEDULED_SOURCE_KIND, True),
         ],
     )
-    async def test_generate_response_disables_streaming_only_for_silent_schedules(
+    async def test_generate_response_can_stream_silent_and_visible_schedules(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         source_kind: str,
         expects_streaming: bool,
     ) -> None:
-        """Silent scheduled turns override an enabled room without changing ordinary schedules."""
+        """An enabled room can stream scheduled turns regardless of their presentation."""
 
         async def run_cancellable_response(*_args: object, **kwargs: object) -> FinalDeliveryOutcome:
             response_function = cast(
@@ -2183,20 +2183,20 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("response_text", "expected_event_id"),
+        ("response_text", "reported"),
         [
-            ("Finding", "$response"),
-            (SILENT_SCHEDULE_NO_REPLY_TOKEN, None),
+            ("Finding", True),
+            (SILENT_SCHEDULE_NO_REPLY_TOKEN, False),
         ],
     )
-    async def test_silent_schedule_agent_default_path_emits_only_final_finding(
+    async def test_silent_schedule_agent_retires_live_reference_and_creates_finding_or_audit(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         response_text: str,
-        expected_event_id: str | None,
+        reported: bool,
     ) -> None:
-        """Default agent progress stays hidden, including explicit no-report acknowledgments."""
+        """Quiet progress has its own reference; a finding creates a normal message, not an edit."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -2210,6 +2210,8 @@ class TestAgentBot(AgentBotTestBase):
         assert config.defaults.show_tool_calls is True
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        schedule = {"task_id": "check", "trigger_event_id": "$event", "thread_id": "$root"}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_ai_response = AsyncMock(return_value=response_text)
 
@@ -2220,18 +2222,6 @@ class TestAgentBot(AgentBotTestBase):
                 stream_agent_response=streamed_answer(mock_ai_response),
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._send_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as send_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as edit_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
-                new=AsyncMock(),
-            ) as add_stop_button,
         ):
             fate = await bot._response_runner.generate_response(
                 ResponseRequest(
@@ -2245,29 +2235,54 @@ class TestAgentBot(AgentBotTestBase):
                     response_envelope=request_envelope(
                         room_id="!test:localhost",
                         reply_to_event_id="$event",
+                        thread_id="$root",
                         prompt="Check for updates",
                         user_id="@alice:localhost",
                         agent_name=bot.agent_name,
                         source_kind=SILENT_SCHEDULE_SOURCE_KIND,
                     ),
                     correlation_id="corr-silent-agent-defaults",
+                    silent_schedule=schedule,
                 ),
             )
 
-        # The reply's records hold its source; the patched send shows whether it answered, and with what.
         assert fate == Owned()
         reply = await bot._reply_runtime.store.replies.for_sources(("$event",))
-        assert reply is not None
-        assert reply.terminal
+        assert reply is not None and reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
-        assert send_text.await_count == int(expected_event_id is not None)
-        if expected_event_id is not None:
-            assert send_text.await_args.args[2]["body"] == "Finding"
-        edit_text.assert_not_awaited()
-        bot.client.room_redact.assert_not_awaited()
-        add_stop_button.assert_not_awaited()
-        bot.client.room_send.assert_not_awaited()
+        initial, *updates = [send.kwargs for send in bot.client.room_send.await_args_list if
+                             send.kwargs["message_type"] != "m.reaction"]
+        assert initial["message_type"] == "io.mindroom.scheduled.run"
+        content = initial["content"]
+        assert content["io.mindroom.silent_scheduled"] is True
+        assert content["io.mindroom.suppress_push"] is True
+        assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
+        metadata = content["io.mindroom.scheduled_run"]
+        assert metadata == {
+            "version": 1,
+            "outcome": "running",
+            "started_at_ms": reply.created_at_ns // 1_000_000,
+            "agent_name": "calculator",
+            **schedule,
+        }
+        assert "Check for updates" not in json.dumps(content)
+        assert any(redact.args[1] == "$response0" for redact in bot.client.room_redact.await_args_list)
+        assert reply.live_event_id is None
+        if reported:
+            [finding] = [write for write in updates if write["message_type"] == "m.room.message"]
+            assert finding["content"]["body"] == "Finding"
+            assert finding["content"]["m.relates_to"]["rel_type"] == "m.thread"
+            assert "m.new_content" not in finding["content"]
+            assert "io.mindroom.suppress_push" not in finding["content"]
+            assert reply.event_id not in {None, "$response0"}
+        else:
+            assert reply.event_id is None
+            assert all(write["message_type"] == "io.mindroom.scheduled.run" for write in updates)
+            [audit] = [write for write in updates if write["content"].get("io.mindroom.scheduled_run", {}).get(
+                "outcome",
+            ) == "no_report"]
+            assert audit["content"]["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
         receipt_path = (
             runtime_paths_for(config).storage_root
             / "agents"
@@ -2279,7 +2294,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         assert receipt["status"] == "completed"
-        assert receipt["result"] == ("reported" if expected_event_id is not None else "no_report")
+        assert receipt["result"] == ("reported" if reported else "no_report")
         assert receipt["response_text"] == response_text
         assert receipt["started_at"] <= receipt["completed_at"]
 
