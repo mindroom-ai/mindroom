@@ -2374,16 +2374,18 @@ class DeliveryGateway:
     ) -> None:
         stream = request.stream_completion
         checkpoint = request.live_checkpoint
+        # Do not move quiet progress metadata into the permanent public reply.
+        silent = request.identity.response_envelope.origin.silent
         if stream is not None:
             checkpoint = stream.live_checkpoint if stream.live_checkpoint is not None else checkpoint
-            if stream.reasoning_content is not None:
+            if not silent and stream.reasoning_content is not None:
                 extra_content[content_keys.REASONING_CONTENT_KEY] = stream.reasoning_content
             if (
                 content_keys.COMPACTIONS_CONTENT_KEY not in extra_content
                 and (compactions := handle.compactions.content()) is not None
             ):
                 extra_content[content_keys.COMPACTIONS_CONTENT_KEY] = compactions
-        if checkpoint is not None and not request.identity.response_envelope.origin.silent:
+        if checkpoint is not None and not silent:
             extra_content[LIVE_CHECKPOINT_KEY] = dict(checkpoint)
         if edited_existing or stream is not None:
             extra_content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_COMPLETED

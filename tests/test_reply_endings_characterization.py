@@ -83,13 +83,14 @@ from mindroom.ingress_validation import IngressValidator
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ReasoningDelta, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.large_messages import fits_one_event, prepare_large_message
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
+    REASONING_CONTENT_KEY,
     SCHEDULED_TASK_ID_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
@@ -1360,15 +1361,16 @@ def _silent_job_follow_up(request: ResponseRequest) -> ResponseRequest:
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tool-hidden", "tool-in-quiet-progress"])
-async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_separately(
+async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_separately(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     show_tool_calls: bool,
 ) -> None:
-    """The durable checkpoint is inspectable during a tool call, but is never the finding."""
+    """The quiet reference can show reasoning and permitted tools, but is never the public finding."""
     running = asyncio.Event()
     release = asyncio.Event()
+    reasoning = "Consider the sample before reporting."
 
     async def echo(_self: _EchoTools, text: str) -> str:
         """Keep the call active until its quiet checkpoint is inspectable."""
@@ -1377,6 +1379,9 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
         return text
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
+    scripted_call = calls(tool_call("echo", "call", text="Sensitive arguments"), content="Checking the sample.")
+    if show_tool_calls:
+        scripted_call.insert(0, ReasoningDelta(reasoning))
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1385,12 +1390,7 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
         show_tool_calls=show_tool_calls,
         track_tools_shown=True,
         tools=[_ECHO_TOOL],
-        scripts={
-            "default": [
-                calls(tool_call("echo", "call", text="Sensitive arguments"), content="Checking the sample."),
-                answer("Disk full."),
-            ],
-        },
+        scripts={"default": [scripted_call, answer("Disk full.")]},
     )
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
     response = asyncio.create_task(turn.runner.generate_response(request))
@@ -1411,6 +1411,8 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
         )
         assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
         replacement = checkpoint["m.new_content"]
+        if show_tool_calls:
+            assert replacement[REASONING_CONTENT_KEY]["text"] == reasoning
         body = _body(replacement)
         assert (body.split("\n\n", maxsplit=1)[0] if show_tool_calls else body) == "Checking the sample."
         assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
@@ -1432,6 +1434,7 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
     [finding] = turn.homeserver.writes
     assert _body(finding).endswith("Disk full.")
     assert finding["m.relates_to"]["rel_type"] == "m.thread"
+    assert REASONING_CONTENT_KEY not in finding
     assert not finding.get(SUPPRESS_PUSH_KEY)
     assert any(_trace_events(content) for content in turn.homeserver.live_writes.values()) is show_tool_calls
     assert turn.hooks.tools_shown == [False]
