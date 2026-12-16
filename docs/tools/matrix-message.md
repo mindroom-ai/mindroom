@@ -112,8 +112,9 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](execution-and-coding.md#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
-A successful send from one thread to a different thread, including a new thread, automatically [links the two threads](matrix-and-attachments.md#thread_links) when both rooms are verified as unencrypted and both audiences can read the linked roots.
-This also applies to attachment sends. Linking is best-effort and does not change message delivery or its receipt.
+After a fresh successful send from one thread to another, MindRoom tries to [link the two threads](matrix-and-attachments.md#thread_links) when both rooms are verified as unencrypted and the requester and both audiences can read the linked roots.
+This applies to new threads and attachment sends.
+Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](polls.md) instead.
 [Interactive prompts](../interactive.md) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
@@ -153,8 +154,7 @@ Errors that end in `retry with the same idempotency_key.`, such as the 60-second
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.
 
-Automatic thread links are best-effort on the first send attempt only.
-Retrying with the same key does not rebuild a missing link, even if it confirms that the first message arrived.
+Replaying a send with the same key does not create or repair thread links, even if it confirms that the message arrived.
 
 Keys cannot be used with `read`, `edit`, `react`, or attachments.
 They need persistent MindRoom storage and the same Matrix device across retries, so keep the storage across restarts.

@@ -133,10 +133,13 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 - `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way link without adding a reply or copying history.
 - `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes links to the counterpart from either end, including links created by [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/).
 
-Select a counterpart by its root or reply event ID. `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
+Select a counterpart by its root or reply event ID.
+`room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
 Lists report `coverage: "partial"`: discovery checks recent markers in the current room and at most eight other rooms, not the full room list or history.
-The original human requester must be joined to both unencrypted rooms, and the requester and output audience must be able to read the linked roots and their markers.
-Contact rooms are excluded. Pasted URLs and forks do not create links.
+The original human requester must be joined to both unencrypted rooms.
+The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Contact rooms are excluded.
+Pasted URLs and forks do not create links.
 
 ## [`thread_tags`]
 
