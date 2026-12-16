@@ -9,11 +9,134 @@
   @apply rounded-[12px] border-border/75 bg-muted/65;
 }
 
-.connections-directory > * + *::before {
-  content: "";
+.connections-directory {
+  container: connections-directory / inline-size;
+  --directory-columns: minmax(0, 40fr) minmax(0, 38fr) minmax(0, 22fr);
+  --directory-padding: 0.75rem;
+}
+
+.connections-directory[data-gateway="true"] {
+  --directory-columns: minmax(0, 36fr) minmax(0, 29fr) minmax(0, 16fr)
+    minmax(0, 19fr);
+}
+
+.directory-table,
+.directory-table > :is(thead, tbody) {
   display: block;
-  margin-inline: 1rem;
+  inline-size: 100%;
+}
+
+.directory-table > :is(thead, tbody) > tr {
+  display: grid;
+  grid-template-columns: var(--directory-columns);
+  align-items: center;
   @apply border-t border-border/75;
+}
+
+.directory-table > :is(thead, tbody) > tr > :is(th, td) {
+  min-inline-size: 0;
+  padding: 0.5rem var(--directory-padding);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.directory-table > thead > tr {
+  @apply bg-muted/30 text-xs font-medium text-muted-foreground;
+}
+
+.directory-primary > thead > tr > th:first-child {
+  padding-inline-start: calc(var(--directory-padding) + 1.5rem);
+}
+
+.directory-primary > tbody > tr:not(.directory-inset):hover,
+.directory-primary > tbody > tr[data-open="true"] {
+  @apply bg-muted/40;
+}
+
+.directory-table > tbody > .directory-inset > td {
+  grid-column: 1 / -1;
+  padding: 0;
+  @apply bg-background/65;
+}
+
+.directory-table > tbody > .directory-inset:has(> td:empty) {
+  display: none;
+}
+
+.directory-mobile-label {
+  display: none;
+}
+
+.directory-tool p {
+  @apply whitespace-normal;
+}
+
+@media (pointer: coarse) {
+  .directory-table [role="checkbox"] {
+    @apply size-6;
+  }
+}
+
+@container connections-directory (width >= 39rem) {
+  .directory-primary > :is(thead, tbody) > tr > :nth-child(2):last-child {
+    grid-column: 2 / -1;
+  }
+
+  .directory-primary > :is(thead, tbody) > tr > :nth-child(3):last-child {
+    grid-column: 3 / -1;
+  }
+
+  .directory-table:not(.directory-primary)
+    > :is(thead, tbody)
+    > tr
+    > :first-child:not(:only-child) {
+    padding-inline-start: calc(var(--directory-padding) + 1.5rem);
+  }
+
+  .directory-table:not(.directory-primary)
+    > :is(thead, tbody)
+    > tr
+    > :last-child:not(:only-child) {
+    text-align: end;
+  }
+
+  .directory-actions {
+    justify-content: end;
+  }
+}
+
+@container connections-directory (width < 39rem) {
+  .directory-table > thead {
+    @apply sr-only;
+  }
+
+  .directory-table > :is(thead, tbody) > tr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .directory-table > tbody > tr:not(.directory-inset) {
+    padding-block: 0.375rem;
+  }
+
+  .directory-table > tbody > tr > .directory-cell {
+    padding-block: 0.25rem;
+  }
+
+  .directory-cell:has(> .directory-mobile-label) {
+    display: grid;
+    grid-template-columns: minmax(0, 5.5rem) minmax(0, 1fr);
+    gap: 0.5rem;
+    align-items: baseline;
+  }
+
+  .directory-cell:has(> div:empty):not(:first-child) {
+    display: none;
+  }
+
+  .directory-mobile-label {
+    display: block;
+    @apply text-xs font-medium text-muted-foreground;
+  }
 }
 
 .connections-account > :is(button, a),

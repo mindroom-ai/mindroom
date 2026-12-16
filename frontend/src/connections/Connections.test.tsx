@@ -585,10 +585,11 @@ it("keeps agents that are not available through MCP out of the MCP selection", a
   ).toHaveLength(0);
   expect(
     within(
-      screen.getByRole("button", { name: "Collapse Personal assistant" }),
+      screen
+        .getByRole("button", { name: "Collapse Personal assistant" })
+        .closest("tr")!,
     ).getByText("MindRoom only"),
   ).toBeVisible();
-  fireEvent.click(screen.getByText("MCP tool access"));
   expect(
     within(
       screen.getByRole("region", { name: "Personal assistant" }),
@@ -1448,7 +1449,7 @@ describe("shared agent connections", () => {
     expect(
       screen
         .getByRole("button", { name: "Collapse Research Team" })
-        .closest("article"),
+        .closest("tr"),
     ).toHaveTextContent("Shared");
     fireEvent.click(
       await within(shared).findByRole("button", {
@@ -1552,19 +1553,16 @@ describe("MCP agent selection", () => {
     installApi({ "/api/connections": async () => json(withTools()) });
     render(<StandaloneConnectionsHost />);
     await expandAgent();
-    expect(screen.queryByText("Calculator")).not.toBeInTheDocument();
-    const other = screen.getByRole("button", {
-      name: "Other tools for Personal assistant",
-    });
-    expect(other).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(other);
-    expect(await screen.findByText("Calculator")).toBeInTheDocument();
+    expect(await screen.findByText("Calculator")).toBeVisible();
     expect(screen.getByText("Matrix Message")).toBeInTheDocument();
     expect(screen.getByText("MindRoom only")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Connect Calculator" }),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("columnheader", { name: "MCP gateway" }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps individual tool choices separate per agent and supports all or off", async () => {
@@ -1584,11 +1582,6 @@ describe("MCP agent selection", () => {
     render(<StandaloneConnectionsHost />);
     await expandAgent();
     await expandAgent("Research Team");
-    for (const name of ["Personal assistant", "Research Team"]) {
-      fireEvent.click(
-        screen.getByRole("button", { name: `Other tools for ${name}` }),
-      );
-    }
     const personalTool = screen.getByRole("checkbox", {
       name: "Expose Calculator for Personal assistant through MCP",
     });
@@ -2044,9 +2037,11 @@ describe("agent table summary, search, and order", () => {
     ...extra,
   });
   const agentRow = (name: string) =>
-    screen.getByRole("button", {
-      name: new RegExp(`^(Expand|Collapse) ${name}$`),
-    });
+    screen
+      .getByRole("button", {
+        name: new RegExp(`^(Expand|Collapse) ${name}$`),
+      })
+      .closest("tr")!;
   const statesLoaded = () =>
     waitFor(() => expect(screen.queryByText(/Checking accounts/)).toBeNull());
   const withCalculator = () => {

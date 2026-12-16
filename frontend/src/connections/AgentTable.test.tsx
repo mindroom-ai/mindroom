@@ -76,12 +76,14 @@ function renderTable({
   agents = [agent, pilot],
   statuses = { "/scribe/notes": status },
   keysEnabled = false,
+  gatewayEnabled = false,
 }: {
   agentName?: string;
   scope?: string;
   agents?: AgentConnections[];
   statuses?: Record<string, ConnectionStatus>;
   keysEnabled?: boolean;
+  gatewayEnabled?: boolean;
 } = {}) {
   const paths: string[] = [];
   const starts: string[] = [];
@@ -164,7 +166,7 @@ function renderTable({
             }
             if (path.endsWith("/connect")) starts.push(path);
             if (method === "POST") mutations.push({ path, body });
-            return { enabled: false } as T;
+            return { enabled: gatewayEnabled, agents: {} } as T;
           },
           connect,
           authFlow: "return-code",
@@ -251,6 +253,65 @@ afterEach(() => {
   localStorage.clear();
 });
 
+it("exposes tools directly while retaining one action per account in both table groupings", async () => {
+  const configured = {
+    ...office,
+    mcp_available: true,
+    tools: office.tools.map((tool) => ({ ...tool, mcp_available: true })),
+  };
+  const { mutations } = renderTable({
+    agents: [configured],
+    statuses: officeStatuses,
+    gatewayEnabled: true,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Expand Pilot" }));
+  const write = await screen.findByRole("checkbox", {
+    name: "Expose Write notes for Pilot through MCP",
+  });
+  expect(write).toBeVisible();
+  const parent = screen.getByRole("table", { name: "Agents" });
+  expect(
+    within(parent).getByRole("columnheader", { name: "Agent" }),
+  ).toBeVisible();
+  const tools = screen.getByRole("table", { name: "Pilot tools" });
+  expect(
+    within(tools).getByRole("columnheader", { name: "Tool" }),
+  ).toBeVisible();
+  expect(within(tools).getByText("Save a note to the notebook")).toBeVisible();
+  expect(
+    await within(tools).findByRole("button", {
+      name: "Connect Notes for Pilot",
+    }),
+  ).toBeVisible();
+  fireEvent.click(write);
+  await waitFor(() =>
+    expect(mutations).toContainEqual({
+      path: "/api/connections/mcp/selection",
+      body: { agents: { pilot: ["write_notes"] } },
+    }),
+  );
+
+  fireEvent.click(byService());
+  fireEvent.click(screen.getByRole("button", { name: "Expand Notes" }));
+  const service = screen.getByRole("table", { name: "Notes connections" });
+  expect(
+    within(service).getByRole("columnheader", { name: "Agent" }),
+  ).toBeVisible();
+  expect(
+    within(service).getByRole("checkbox", {
+      name: "Expose Write notes for Pilot through MCP",
+    }),
+  ).toBeVisible();
+  expect(
+    await within(service).findByRole("button", {
+      name: "Connect Notes for Pilot",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("checkbox", { name: "Expose Pilot through MCP" }),
+  ).not.toBeInTheDocument();
+});
+
 it("filters embedded agents by scope without dropping the current tool search", async () => {
   renderTable();
   const scope = within(
@@ -293,7 +354,9 @@ it("remembers explicit grouping per account and server, but not search or a link
   page = renderTable({ agentName: "scribe" });
   const linked = await screen.findByRole("button", { name: "Collapse Scribe" });
   expect(byAgent()).toBeChecked();
-  expect(linked).toHaveTextContent("1 of 1 account set");
+  expect(linked).toHaveAccessibleDescription(
+    expect.stringContaining("1 of 1 account set"),
+  );
   expect(await screen.findByText("Team notebook")).toBeVisible();
   expect(screen.getByText("Shared with everyone using Scribe.")).toBeVisible();
   page.unmount();
@@ -493,7 +556,9 @@ it.each([true, false])(
     search("billing.example.test");
     expect(
       await screen.findByRole("button", { name: "Expand Scribe (pilot)" }),
-    ).toHaveTextContent("Matches Billing API");
+    ).toHaveAccessibleDescription(
+      expect.stringContaining("Matches Billing API"),
+    );
     fireEvent.click(byService());
     expect(screen.getAllByText("Billing API")).toHaveLength(2);
 
@@ -523,8 +588,9 @@ it("shows a zero connection count without opening the service", async () => {
   await screen.findByRole("searchbox");
   fireEvent.click(byService());
   const row = screen.getByRole("button", { name: "Expand Notes" });
-  expect(await within(row).findByText("0 of 1 connected")).toBeVisible();
-  expect(row).toHaveAccessibleDescription("1 agent 0 of 1 connected");
+  await waitFor(() =>
+    expect(row).toHaveAccessibleDescription("1 agent 0 of 1 connected"),
+  );
   expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
 });
 
@@ -614,10 +680,8 @@ it("surfaces only verified issues after changing projection", async () => {
   expect(await screen.findByText("Reconnect required")).toBeVisible();
   fireEvent.click(byService());
   expect(
-    within(screen.getByRole("button", { name: "Expand Notes" })).getByText(
-      "Needs attention",
-    ),
-  ).toBeVisible();
+    screen.getByRole("button", { name: "Expand Notes" }),
+  ).toHaveAccessibleDescription(expect.stringContaining("Needs attention"));
   expect(screen.getAllByText("Needs attention")).toHaveLength(1);
 });
 

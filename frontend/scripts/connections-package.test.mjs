@@ -17,6 +17,7 @@ test("packed CSS includes the workspace rules without styling the host", async (
     ".bg-primary",
     ".animate-spin",
     ".glass-overlay",
+    ".directory-mobile-label",
     "[data-theme",
   ]) {
     assert.ok(
@@ -24,6 +25,13 @@ test("packed CSS includes the workspace rules without styling the host", async (
       `missing workspace styling: ${rule}`,
     );
   }
+  let stacksByContainer = false;
+  css.walkAtRules("container", (rule) => {
+    if (/^connections-directory\s*\(width\s*<\s*39rem\)$/.test(rule.params)) {
+      stacksByContainer ||= rule.toString().includes(".directory-table");
+    }
+  });
+  assert.ok(stacksByContainer, "directory must stack by available pane width");
   css.walkRules((rule) => {
     for (let parent = rule.parent; parent; parent = parent.parent) {
       if (parent.type === "atrule" && parent.name === "keyframes") return;

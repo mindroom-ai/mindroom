@@ -243,7 +243,7 @@ export function ConnectionServiceRows({
   const attention =
     service.can_manage && (status?.reset_required || status?.issue);
   const actionStyle =
-    "h-auto min-h-11 max-w-full rounded-lg whitespace-normal @md:pointer-fine:min-h-9";
+    "h-auto min-h-8 max-w-full rounded-lg px-2.5 text-xs whitespace-normal pointer-coarse:min-h-11";
   const actionName = (action: string) =>
     `${action} ${service.display_name} for ${agentLabel}`;
   const removeButton = (
@@ -264,12 +264,9 @@ export function ConnectionServiceRows({
       index,
   );
   const details = (
-    <div className="space-y-1 text-[0.8125rem] text-muted-foreground">
+    <div className="space-y-1 text-xs text-muted-foreground">
       {loading ? (
-        <span
-          role="status"
-          className="flex items-center gap-2 text-sm text-muted-foreground"
-        >
+        <span role="status" className="flex items-center gap-2">
           <Loader2
             className="size-3.5 shrink-0 animate-spin"
             aria-hidden="true"
@@ -369,7 +366,7 @@ export function ConnectionServiceRows({
       </Button>
     ) : (
       service.can_manage && (
-        <div className="flex flex-wrap items-center gap-2 @xl:justify-end">
+        <div className="directory-actions flex flex-wrap items-center gap-1.5">
           {status.reset_required ? (
             removeButton
           ) : (

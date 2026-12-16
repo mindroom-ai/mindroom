@@ -1,10 +1,18 @@
-import { useId, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, CircleAlert } from "lucide-react";
+import { Fragment, useId, useState, type ReactNode } from "react";
+import { ChevronRight, CircleAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { AgentTools, type AgentToolsProps } from "./AgentTools";
+import type { AgentToolsProps } from "./AgentTools";
 import { ConnectionIcon } from "./ConnectionIcon";
+import { ConnectionServiceRows } from "./ConnectionServiceRows";
 import { ConnectionsLink } from "./ConnectionsLink";
+import { ConsentGroupConnect } from "./ConsentGroupConnect";
+import {
+  DirectoryCell,
+  DirectoryInset,
+  DirectoryTable,
+  toolHeadings,
+} from "./DirectoryTable";
 import { ToolName } from "./ToolRow";
 import { useConnectionsHost } from "./connectionsHost";
 import type { AgentConnections, ConnectionService } from "./types";
@@ -85,20 +93,21 @@ export function DirectoryDisclosure({
   open,
   controls,
   nameId,
+  summaryId,
   onToggle,
-  summary,
+  caption,
   icon,
 }: {
   label: string;
   open: boolean;
   controls: string;
   nameId?: string;
+  summaryId: string;
   onToggle: () => void;
-  summary: ReactNode;
+  caption?: string;
   icon: ReactNode;
 }) {
-  const Chevron = open ? ChevronDown : ChevronRight;
-  const summaryId = useId();
+  const captionId = useId();
   return (
     <Button
       type="button"
@@ -106,29 +115,25 @@ export function DirectoryDisclosure({
       aria-label={`${open ? "Collapse" : "Expand"} ${label}`}
       aria-expanded={open}
       aria-controls={open ? controls : undefined}
-      aria-describedby={summaryId}
+      aria-describedby={caption ? `${captionId} ${summaryId}` : summaryId}
       onClick={onToggle}
-      className="flex h-auto min-h-[4.5rem] w-full justify-start gap-3 rounded-none px-4 py-3 text-start font-normal wrap-anywhere whitespace-normal hover:bg-muted/45 focus-visible:ring-inset focus-visible:ring-offset-0 aria-expanded:bg-muted/35 @md:gap-3.5 @md:px-5"
+      className="flex h-auto min-h-11 w-full justify-start gap-2 px-0 py-0 text-start font-normal wrap-anywhere whitespace-normal hover:bg-transparent focus-visible:ring-offset-0"
     >
-      {icon}
-      <span className="min-w-0 flex-1 space-y-0.5">
-        <bdi
-          id={nameId}
-          className="block text-base leading-tight font-semibold"
-        >
-          {label}
-        </bdi>
-        <span
-          id={summaryId}
-          className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[0.8125rem] text-muted-foreground tabular-nums"
-        >
-          {summary}
-        </span>
-      </span>
-      <Chevron
-        className={`size-4 shrink-0 text-muted-foreground ${open ? "" : "rtl:rotate-180"}`}
+      <ChevronRight
+        className={`size-4 shrink-0 ${open ? "rotate-90 text-primary" : "text-muted-foreground rtl:rotate-180"}`}
         aria-hidden="true"
       />
+      {icon}
+      <span className="min-w-0 flex-1 space-y-0.5">
+        <bdi id={nameId} className="block text-sm leading-tight font-semibold">
+          {label}
+        </bdi>
+        {caption && (
+          <span id={captionId} className="block text-xs text-muted-foreground">
+            {caption}
+          </span>
+        )}
+      </span>
     </Button>
   );
 }
@@ -138,26 +143,11 @@ interface Grant {
   service: ConnectionService;
 }
 
-export function ServiceDirectory({
-  agents,
-  scoped,
-  query,
-  agentLabel,
-  hasIssue,
-  ...actions
-}: Omit<
-  AgentToolsProps,
-  "agent" | "agentLabel" | "byService" | "visibleProviders"
-> & {
-  agents: AgentConnections[];
-  scoped: AgentConnections[];
-  query: string;
-  agentLabel: (agent: AgentConnections) => string;
-  hasIssue: (agent: AgentConnections, service: ConnectionService) => boolean;
-}) {
-  const [expanded, setExpanded] = useState<string>();
-  const id = useId();
-  const { navigation } = useConnectionsHost();
+export function serviceDirectoryResults(
+  agents: AgentConnections[],
+  scoped: AgentConnections[],
+  query: string,
+) {
   const providers = new Map<string, Grant[]>();
   for (const agent of agents) {
     for (const service of agent.services) {
@@ -178,6 +168,31 @@ export function ServiceDirectory({
     );
     return grants.length ? [{ provider, service: all[0].service, grants }] : [];
   });
+  return { results, labels, hasProviders: providers.size > 0 };
+}
+
+export function ServiceDirectory({
+  directory: { results, labels, hasProviders },
+  scoped,
+  query,
+  agentLabel,
+  hasIssue,
+  ...actions
+}: Omit<AgentToolsProps, "agent" | "agentLabel" | "visibleProviders"> & {
+  directory: ReturnType<typeof serviceDirectoryResults>;
+  scoped: AgentConnections[];
+  query: string;
+  agentLabel: (agent: AgentConnections) => string;
+  hasIssue: (agent: AgentConnections, service: ConnectionService) => boolean;
+}) {
+  const [expanded, setExpanded] = useState<string>();
+  const id = useId();
+  const { navigation } = useConnectionsHost();
+  const headings = toolHeadings(
+    "Agent",
+    actions.mcp.selection?.enabled === true,
+  );
+  const serviceSummary = "Agents & connections";
   // Keep searchable non-provider results agent-scoped, outside the provider grants.
   const otherMatches = query
     ? scoped.flatMap((agent) => [
@@ -197,10 +212,10 @@ export function ServiceDirectory({
     : [];
   if (!results.length && !otherMatches.length)
     return (
-      <p className="px-4 py-8 text-center text-sm text-muted-foreground text-pretty">
+      <p className="border-t px-4 py-8 text-center text-sm text-muted-foreground text-pretty">
         {query
           ? "No services or tools match your search."
-          : providers.size
+          : hasProviders
             ? "No services with a sign-in match."
             : "No tool accounts are available."}
         {!query &&
@@ -209,69 +224,103 @@ export function ServiceDirectory({
     );
   return (
     <>
-      {results.map(({ provider, service, grants }) => {
-        const label = directoryLabel(service.display_name, provider, labels);
-        const open = expanded === provider;
-        const controls = `${id}-${encodeURIComponent(provider)}`;
-        const connected = grants.filter(
-          ({ service }) => service.connected === true,
-        ).length;
-        return (
-          <article key={provider}>
-            <h3>
-              <DirectoryDisclosure
-                label={label}
-                open={open}
-                controls={controls}
-                onToggle={() => setExpanded(open ? undefined : provider)}
-                icon={
-                  <ConnectionIcon
-                    names={[provider, service.display_name]}
-                    iconName={service.icon}
-                    className="size-10 rounded-full bg-muted ring-0 [&_svg]:size-5"
-                  />
-                }
-                summary={
-                  <>
-                    <bdi>
-                      {grants.length} {grants.length === 1 ? "agent" : "agents"}
-                    </bdi>{" "}
-                    {grants.every(
-                      ({ service }) => service.connected !== undefined,
-                    ) && (
+      {results.length > 0 && (
+        <DirectoryTable
+          primary
+          label="Services"
+          headings={["Service", serviceSummary]}
+        >
+          {results.map(({ provider, service, grants }) => {
+            const label = directoryLabel(
+              service.display_name,
+              provider,
+              labels,
+            );
+            const open = expanded === provider;
+            const controls = `${id}-${encodeURIComponent(provider)}`;
+            const summaryId = `${controls}-summary`;
+            const connected = grants.filter(
+              ({ service }) => service.connected === true,
+            ).length;
+            return (
+              <Fragment key={provider}>
+                <tr role="row" data-open={open}>
+                  <th role="rowheader" scope="row">
+                    <DirectoryDisclosure
+                      label={label}
+                      open={open}
+                      controls={controls}
+                      summaryId={summaryId}
+                      onToggle={() => setExpanded(open ? undefined : provider)}
+                      icon={
+                        <ConnectionIcon
+                          names={[provider, service.display_name]}
+                          iconName={service.icon}
+                          className="size-10 rounded-[10px] [&_svg]:size-5"
+                        />
+                      }
+                    />
+                  </th>
+                  <DirectoryCell label={serviceSummary} id={summaryId}>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
                       <bdi>
-                        {connected} of {grants.length} connected
-                      </bdi>
-                    )}
-                    {grants.some(({ agent, service }) =>
-                      hasIssue(agent, service),
-                    ) && <IssueBadge />}
-                  </>
-                }
-              />
-            </h3>
-            {open && (
-              <section id={controls} aria-label={label} className="bg-muted/25">
-                {grants.map(({ agent }) => (
-                  <AgentTools
-                    key={agent.agent_name}
-                    agent={agent}
-                    agentLabel={agentLabel(agent)}
-                    byService
-                    visibleProviders={new Set([provider])}
-                    {...actions}
-                  />
-                ))}
-              </section>
-            )}
-          </article>
-        );
-      })}
+                        {grants.length}{" "}
+                        {grants.length === 1 ? "agent" : "agents"}
+                      </bdi>{" "}
+                      {grants.every(
+                        ({ service }) => service.connected !== undefined,
+                      ) && (
+                        <bdi>
+                          {connected} of {grants.length} connected
+                        </bdi>
+                      )}
+                      {grants.some(({ agent, service }) =>
+                        hasIssue(agent, service),
+                      ) && <IssueBadge />}
+                    </div>
+                  </DirectoryCell>
+                </tr>
+                {open && (
+                  <DirectoryInset columns={2}>
+                    <section id={controls} aria-label={label}>
+                      <DirectoryTable
+                        label={`${label} connections`}
+                        headings={headings}
+                      >
+                        {grants.map(({ agent, service }) => (
+                          <Fragment key={agent.agent_name}>
+                            <DirectoryInset columns={headings.length}>
+                              <ConsentGroupConnect
+                                agent={agent}
+                                agentLabel={agentLabel(agent)}
+                                relevantProviders={new Set([provider])}
+                                onConnectionChange={actions.onConnectionChange}
+                              />
+                            </DirectoryInset>
+                            <ConnectionServiceRows
+                              agent={agent}
+                              agentLabel={agentLabel(agent)}
+                              service={service}
+                              byService
+                              {...actions}
+                              onStatus={actions.onAccountStatus}
+                            />
+                          </Fragment>
+                        ))}
+                      </DirectoryTable>
+                    </section>
+                  </DirectoryInset>
+                )}
+              </Fragment>
+            );
+          })}
+        </DirectoryTable>
+      )}
       {otherMatches.length > 0 && (
         <section aria-labelledby={`${id}-no-sign-in`}>
           <h3
             id={`${id}-no-sign-in`}
-            className="px-4 py-2.5 text-xs text-muted-foreground"
+            className="border-t px-4 py-2.5 text-xs text-muted-foreground"
           >
             {otherMatches.some((match) => "keyService" in match)
               ? "Tools and Agent Keys"

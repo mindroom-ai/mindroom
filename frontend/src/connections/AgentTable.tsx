@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -10,10 +10,19 @@ import {
   ServiceDirectory,
   agentSearchMatch,
   directoryLabel,
+  serviceDirectoryResults,
   serviceSearchMatches,
 } from "./ConnectionDirectory";
+import {
+  DirectoryCell,
+  DirectoryInset,
+  DirectoryTable,
+  agentToolsHeading,
+  gatewayHeading,
+} from "./DirectoryTable";
 import { keyCounts, keysSetText } from "./egressRowText";
 import { ConnectionsLink } from "./ConnectionsLink";
+import { McpAgentChoice } from "./ToolRow";
 import { useConnectionsHost } from "./connectionsHost";
 import type { AgentConnections, ConnectionService } from "./types";
 
@@ -58,13 +67,7 @@ function AgentSummary({ agent }: { agent: AgentConnections }) {
   const summary = `${set} of ${total} ${counted} set`;
   return (
     <>
-      <bdi className="whitespace-nowrap">
-        {agent.is_shared ? "Shared" : "Personal"}{" "}
-        <span aria-hidden="true" className="mx-0.5">
-          ·
-        </span>{" "}
-        <span>{tools}</span>
-      </bdi>
+      <bdi>{tools}</bdi>
       <bdi>
         {pending ? pendingLabel : total === 0 ? "No setup needed" : summary}
       </bdi>
@@ -80,7 +83,6 @@ function AgentDetails(props: AgentToolsProps) {
     <section
       id={`agent-tools-${agent.agent_name}`}
       aria-labelledby={`agent-${agent.agent_name}`}
-      className="bg-muted/25"
     >
       <AgentTools {...props} />
       {Array.isArray(services) && (
@@ -109,7 +111,7 @@ function AgentDetails(props: AgentToolsProps) {
 
 type AgentTableProps = Omit<
   AgentToolsProps,
-  "agent" | "agentLabel" | "byService" | "visibleProviders"
+  "agent" | "agentLabel" | "visibleProviders"
 > & {
   agents: AgentConnections[];
   agentName?: string;
@@ -125,6 +127,7 @@ export function AgentTable({
   ...actions
 }: AgentTableProps) {
   const { mcp } = actions;
+  const gateway = mcp.selection?.enabled === true;
   const [grouping, setGrouping] = useState<Grouping>(() =>
     !agentName ? readGrouping(preferenceScope) : "agent",
   );
@@ -143,7 +146,7 @@ export function AgentTable({
   const [expanded, setExpanded] = useState(
     () => new Set(agentName ? [agentName] : []),
   );
-  const linkedRow = useRef<HTMLElement>(null);
+  const linkedRow = useRef<HTMLTableRowElement>(null);
   useEffect(() => {
     linkedRow.current?.scrollIntoView({ block: "nearest" });
   }, [agentName]);
@@ -171,38 +174,90 @@ export function AgentTable({
   const agentLabels = agents.map((agent) => agent.agent_display_name);
   const agentLabel = (agent: AgentConnections) =>
     directoryLabel(agent.agent_display_name, agent.agent_name, agentLabels);
+  const services =
+    grouping === "service"
+      ? serviceDirectoryResults(agents, scoped, query)
+      : undefined;
+  const headings = [
+    "Agent",
+    agentToolsHeading,
+    ...(gateway ? [gatewayHeading] : []),
+  ];
   const agentRow = (agent: AgentConnections, hint?: string) => {
     const open = expanded.has(agent.agent_name);
     const label = agentLabel(agent);
+    const nameId = `agent-${agent.agent_name}`;
+    const summaryId = `${nameId}-summary`;
     return (
-      <DirectoryDisclosure
-        label={label}
-        open={open}
-        controls={`agent-tools-${agent.agent_name}`}
-        nameId={`agent-${agent.agent_name}`}
-        icon={
-          <AgentAvatar
-            agent={agent}
-            className="size-10 rounded-full border-0 outline-none"
-          />
-        }
-        onToggle={() => toggle(agent.agent_name)}
-        summary={
-          <>
-            <AgentSummary agent={agent} />
-            {agent.services.some((service) => hasIssue(agent, service)) && (
-              <IssueBadge />
-            )}
-            {!agent.can_use && <span>Credential management only</span>}
-            {agent.can_use &&
-              mcp.selection?.enabled &&
-              !agent.mcp_available && <span>MindRoom only</span>}
-            {!open && hint && (
-              <span className="basis-full">Matches {hint}</span>
-            )}
-          </>
-        }
-      />
+      <Fragment key={agent.agent_name}>
+        <tr
+          role="row"
+          data-open={open}
+          ref={agent.agent_name === agentName ? linkedRow : undefined}
+        >
+          <th role="rowheader" scope="row">
+            <DirectoryDisclosure
+              label={label}
+              open={open}
+              controls={`agent-tools-${agent.agent_name}`}
+              nameId={nameId}
+              summaryId={summaryId}
+              icon={
+                <AgentAvatar
+                  agent={agent}
+                  className="size-10 rounded-[10px] outline-none"
+                />
+              }
+              caption={agent.is_shared ? "Shared" : "Personal"}
+              onToggle={() => toggle(agent.agent_name)}
+            />
+          </th>
+          <DirectoryCell label={agentToolsHeading} id={summaryId}>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+              <AgentSummary agent={agent} />
+              {agent.services.some((service) => hasIssue(agent, service)) && (
+                <IssueBadge />
+              )}
+              {!agent.can_use && <span>Credential management only</span>}
+              {!open && hint && (
+                <span className="basis-full">Matches {hint}</span>
+              )}
+            </div>
+          </DirectoryCell>
+          {gateway && (
+            <DirectoryCell label={gatewayHeading}>
+              {agent.can_use &&
+                (agent.mcp_available ? (
+                  <McpAgentChoice agent={agent} mcp={mcp} />
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    MindRoom only
+                  </span>
+                ))}
+            </DirectoryCell>
+          )}
+        </tr>
+        {open && (
+          <DirectoryInset columns={headings.length}>
+            <AgentDetails
+              agent={agent}
+              agentLabel={label}
+              visibleProviders={
+                query
+                  ? new Set(
+                      agent.services
+                        .filter((service) =>
+                          serviceSearchMatches(agent, service, query),
+                        )
+                        .map((service) => service.provider),
+                    )
+                  : undefined
+              }
+              {...actions}
+            />
+          </DirectoryInset>
+        )}
+      </Fragment>
     );
   };
   const empty =
@@ -212,28 +267,23 @@ export function AgentTable({
   const dir =
     globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr";
   const segments =
-    "h-auto max-w-full flex-wrap items-stretch gap-0.5 self-start rounded-[10px] p-0.5 ring-1 ring-border ring-inset";
+    "h-auto max-w-full flex-wrap items-stretch gap-0.5 rounded-lg p-0.5 ring-1 ring-border ring-inset";
   const segment =
-    "min-h-11 min-w-11 flex-auto rounded-[8px] px-1 text-center text-[0.8125rem] wrap-normal whitespace-normal data-[state=on]:shadow-none @md:px-2 @md:pointer-fine:min-h-9";
+    "min-h-8 min-w-8 flex-auto rounded-md px-2 text-center text-xs whitespace-normal data-[state=on]:shadow-none pointer-coarse:min-h-11";
   return (
     <section
-      className="@container min-w-0 space-y-3"
+      className="connections-directory @container min-w-0 overflow-clip rounded-xl border bg-card shadow-sm"
       aria-label="Agent connections"
+      data-gateway={gateway}
     >
-      <div className="flex min-w-0 flex-wrap items-stretch gap-2">
-        <div className="relative min-w-0 grow basis-64">
-          <Search
-            className="absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <Input
-            type="search"
-            aria-label="Search agents, tools, or services"
-            placeholder="Agents, tools, services"
-            className="connections-search h-full min-h-11 ps-9 @md:pointer-fine:min-h-10"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5 @md:px-4">
+        <div className="me-auto flex items-center gap-2">
+          <h2 className="text-sm font-semibold">
+            {services ? "Services" : "Agents"}
+          </h2>
+          <span className="rounded-md border bg-muted/40 px-1.5 py-0.5 text-xs text-muted-foreground tabular-nums">
+            {services ? services.results.length : matches.length}
+          </span>
         </div>
         <ToggleGroup
           type="single"
@@ -241,7 +291,7 @@ export function AgentTable({
           dir={dir}
           value={grouping}
           onValueChange={updateGrouping}
-          className={`${segments} grow @lg:grow-0`}
+          className={segments}
         >
           <ToggleGroupItem value="agent" className={segment}>
             By agent
@@ -250,75 +300,64 @@ export function AgentTable({
             By service
           </ToggleGroupItem>
         </ToggleGroup>
-      </div>
-      <ToggleGroup
-        type="single"
-        aria-label="Filter agents"
-        dir={dir}
-        value={scope}
-        onValueChange={(next) => next && setScope(next)}
-        className={`${segments} w-full @md:w-auto`}
-      >
-        {Object.entries(
-          mcp.selection?.enabled
-            ? { ...agentScopes, exposed: "On MCP gateway" }
-            : agentScopes,
-        ).map(([value, label]) => (
-          <ToggleGroupItem key={value} value={value} className={segment}>
-            {label}
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
-      <div className="connections-directory overflow-clip rounded-[12px] border bg-card">
-        {grouping === "service" ? (
-          <ServiceDirectory
-            agents={agents}
-            scoped={scoped}
-            query={query}
-            agentLabel={agentLabel}
-            hasIssue={hasIssue}
-            {...actions}
+        <div className="relative min-w-0 grow basis-44 @2xl:max-w-xs">
+          <Search
+            className="absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+            aria-hidden="true"
           />
-        ) : (
-          <>
-            {matches.map(({ agent, hint }) => (
-              <article
-                key={agent.agent_name}
-                ref={agent.agent_name === agentName ? linkedRow : undefined}
-              >
-                <h3>{agentRow(agent, hint)}</h3>
-                {expanded.has(agent.agent_name) && (
-                  <AgentDetails
-                    agent={agent}
-                    agentLabel={agentLabel(agent)}
-                    visibleProviders={
-                      query
-                        ? new Set(
-                            agent.services
-                              .filter((service) =>
-                                serviceSearchMatches(agent, service, query),
-                              )
-                              .map((service) => service.provider),
-                          )
-                        : undefined
-                    }
-                    {...actions}
-                  />
-                )}
-              </article>
-            ))}
-            {!matches.length && (
+          <Input
+            type="search"
+            aria-label="Search agents, tools, or services"
+            placeholder="Agents, tools, services"
+            className="connections-search h-9 ps-9 text-xs pointer-coarse:h-11"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        </div>
+        <ToggleGroup
+          type="single"
+          aria-label="Filter agents"
+          dir={dir}
+          value={scope}
+          onValueChange={(next) => next && setScope(next)}
+          className={`${segments} grow @lg:grow-0`}
+        >
+          {Object.entries(
+            gateway
+              ? { ...agentScopes, exposed: "On MCP gateway" }
+              : agentScopes,
+          ).map(([value, label]) => (
+            <ToggleGroupItem key={value} value={value} className={segment}>
+              {label}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+      </div>
+      {services ? (
+        <ServiceDirectory
+          directory={services}
+          scoped={scoped}
+          query={query}
+          agentLabel={agentLabel}
+          hasIssue={hasIssue}
+          {...actions}
+        />
+      ) : (
+        <DirectoryTable primary label="Agents" headings={headings}>
+          {matches.map(({ agent, hint }) => agentRow(agent, hint))}
+          {!matches.length && (
+            <DirectoryInset columns={headings.length}>
               <p className="px-4 py-8 text-center text-sm text-muted-foreground">
                 {empty}
               </p>
-            )}
-          </>
-        )}
-      </div>
+            </DirectoryInset>
+          )}
+        </DirectoryTable>
+      )}
       {grouping === "agent" &&
         matches.length > 0 &&
         matches.length < agents.length && (
-          <p className="px-1 text-xs text-muted-foreground tabular-nums">
+          <p className="border-t px-3 py-2 text-xs text-muted-foreground tabular-nums">
             Showing {matches.length} of {agents.length} agents
           </p>
         )}

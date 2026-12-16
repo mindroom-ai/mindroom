@@ -352,7 +352,12 @@ export function WorkspaceLayout({
             aria-label="Connections"
             className="min-h-0 min-w-0 overflow-y-auto"
           >
-            <div className="mx-auto max-w-[55rem] space-y-4 px-4 py-5 connections-wide:space-y-5 connections-wide:px-8 connections-wide:py-8">
+            <div
+              className={cn(
+                "mx-auto space-y-4 px-4 py-5 connections-wide:space-y-5 connections-wide:px-8 connections-wide:py-8",
+                active === "agents" ? "max-w-[78rem]" : "max-w-[55rem]",
+              )}
+            >
               <header className="space-y-1">
                 <h1
                   ref={heading}
