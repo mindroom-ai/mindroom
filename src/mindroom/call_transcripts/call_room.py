@@ -11,13 +11,13 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import nio
 from fastapi import HTTPException
 
-from mindroom.api.verified_room_state import verified_create, verified_room_state_events
+from mindroom.api.verified_room_state import indexed_external_room_state, verified_create
 from mindroom.call_transcripts.access import ExternalRoom
 from mindroom.call_transcripts.service import external_call_title, iso_time
 from mindroom.constants import SKIP_MENTIONS_KEY
@@ -156,17 +156,17 @@ class CallRoom:
         if not self.ready(room_id) or self.reader(room_id) is not client:
             return None
         poster_power = None
-        if (poster := self.poster(room_id)) is not None:
-            poster_joined = state.joined(poster.user_id)
-            poster_power = poster_joined and state.may_post(poster.user_id)
-            if (
-                not personal
-                and poster_joined
-                and self.pending_posters is not None
-                and any(state.joined(user) for user in self.pending_posters(poster.user_id))
-            ):
-                # A joined predecessor has the same election precedence whether or not it can post.
-                poster_power = None
+        # Check power only after the local election agrees with fresh membership and precedence.
+        if (
+            (poster := self.poster(room_id)) is not None
+            and state.joined(poster.user_id)
+            and (
+                personal
+                or self.pending_posters is None
+                or not any(state.joined(user) for user in self.pending_posters(poster.user_id))
+            )
+        ):
+            poster_power = state.may_post(poster.user_id)
         return ExternalRoom(
             joined=joined,
             may_post=state.may_post(user_id),
@@ -426,25 +426,7 @@ def _external_state(
     room_id: str,
     types: Collection[str],
 ) -> _RoomState | None:
-    transport = cast("aiohttp.ClientResponse | None", response.transport_response)
-    if transport is not None and (transport.status != 200 or transport.history):
-        return None
-    events = verified_room_state_events(response, room_id, types, _EXTERNAL_STATE_UNAVAILABLE)
-    indexed: dict[tuple[str, str], dict[str, object]] = {}
-    for event in events:
-        if (
-            not isinstance(event, dict)
-            or not isinstance(kind := event.get("type"), str)
-            or not kind
-            or not isinstance(key := event.get("state_key"), str)
-            or not isinstance(event.get("content"), dict)
-        ):
-            return None
-        if kind in types:
-            # Never let indexing erase contradictory state or a malformed encryption event.
-            if (kind, key) in indexed or (kind != "m.room.member" and key):
-                return None
-            indexed[kind, key] = event
+    indexed = indexed_external_room_state(response, room_id, types, _EXTERNAL_STATE_UNAVAILABLE)
     version, _ = verified_create(indexed.get(("m.room.create", "")), _EXTERNAL_STATE_UNAVAILABLE)
     state = _RoomState(indexed, strict_filtered=True)  # External reads are never cached.
     levels = state.content("m.room.power_levels")

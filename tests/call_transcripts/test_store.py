@@ -373,6 +373,7 @@ def test_opening_an_old_database_preserves_native_calls(tmp_path: Path) -> None:
             "ALTER TABLE calls DROP COLUMN source_kind;"
             "ALTER TABLE calls DROP COLUMN app_name;"
             "ALTER TABLE calls DROP COLUMN owner_user_id;"
+            "ALTER TABLE calls DROP COLUMN private_assistant_user_id;"
             "ALTER TABLE calls DROP COLUMN privacy_revoked;"
             "ALTER TABLE lines DROP COLUMN speaker_role;",
         )

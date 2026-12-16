@@ -355,9 +355,13 @@ async def test_external_permission_uses_one_fresh_state_read_even_with_a_warm_ca
     access = await room.external_room(ROOM, ANN)
     assert access is not None
     assert access.encrypted
-    assert not access.poster_may_post
+    assert access.poster_may_post is None
     assert client.state_reads == 4
 
+    client.state[ROOM] = [*joined, _power_levels(events_default=50, users={ANN: 50, ROUTER: 100})]
+    access = await room.external_room(ROOM, ANN)
+    assert access is not None
+    assert access.poster_may_post is False
     client.state[ROOM] = [*joined, _power_levels(users={ANN: "not a power level"})]
     assert await room.external_room(ROOM, ANN) is None
 
@@ -399,6 +403,20 @@ async def test_external_state_does_not_discard_conflicting_evidence(ambiguous: d
     """Conflicting membership or malformed encryption is not evidence for external admission."""
     client = FakeRouterClient(state={ROOM: [_create("11"), ambiguous, _member(ANN), _member(ROUTER)]})
     assert await _room(client).external_room(ROOM, ANN) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("membership", [None, "unknown", [], "leave", "ban", "invite", "knock"])
+async def test_external_membership_distinguishes_unreadable_evidence_from_non_join(membership: object) -> None:
+    """An unusable membership is not proof that the recorder left."""
+    member = {**_member(ANN), "content": {} if membership is None else {"membership": membership}}
+    client = FakeRouterClient(state={ROOM: [_create("11"), member, _member(ROUTER)]})
+    access = await _room(client).external_room(ROOM, ANN)
+    if membership in ("leave", "ban", "invite", "knock"):
+        assert access is not None
+        assert not access.joined
+    else:
+        assert access is None
 
 
 @pytest.mark.asyncio

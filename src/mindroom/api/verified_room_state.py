@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AUTH_STATE_TYPES",
     "POWER_STATE_TYPES",
+    "indexed_external_room_state",
     "valid_matrix_user_id",
     "verified_create",
     "verified_room_state_events",
@@ -93,6 +94,40 @@ def verified_room_state_events(
     ):
         raise HTTPException(503, failed)
     return response.events
+
+
+def indexed_external_room_state(
+    response: nio.RoomGetStateResponse | nio.RoomGetStateError,
+    room_id: str,
+    types: Collection[str],
+    failed: str,
+) -> dict[tuple[str, str], dict[str, object]]:
+    """Index a complete external capture snapshot without discarding conflicting or malformed evidence."""
+    transport = cast("aiohttp.ClientResponse | None", response.transport_response)
+    if transport is not None and (transport.status != 200 or transport.history):
+        raise HTTPException(503, failed)
+    state: dict[tuple[str, str], dict[str, object]] = {}
+    for event in verified_room_state_events(response, room_id, types, failed):
+        if (
+            not isinstance(event, dict)
+            or not isinstance(kind := event.get("type"), str)
+            or not kind
+            or not isinstance(key := event.get("state_key"), str)
+            or not isinstance(content := event.get("content"), dict)
+        ):
+            raise HTTPException(503, failed)
+        if kind not in types:
+            continue
+        # Ambiguous state is absence of proof, not proof that access was lost.
+        if (kind, key) in state or (kind not in {"m.room.member", "m.room.third_party_invite"} and key):
+            raise HTTPException(503, failed)
+        if kind == "m.room.member" and (
+            not valid_matrix_user_id(key)
+            or content.get("membership") not in ("join", "leave", "ban", "invite", "knock")
+        ):
+            raise HTTPException(503, failed)
+        state[kind, key] = event
+    return state
 
 
 def verified_create(create: dict[str, object] | None, failed: str) -> tuple[str, frozenset[str]]:
@@ -189,23 +224,30 @@ async def _verify_private_personal_room(client: nio.AsyncClient, room_id: str, r
     if visibility.visibility != "private":
         return False
     response = await read_filtered_room_state(client, room_id, _PERSONAL_ROOM_STATE_TYPES)
-    transport = cast("aiohttp.ClientResponse | None", response.transport_response)
-    if transport is not None and (transport.status != 200 or transport.history):
-        raise HTTPException(503, _PERSONAL_ROOM_READ_FAILED)
-    events = verified_room_state_events(response, room_id, _PERSONAL_ROOM_STATE_TYPES, _PERSONAL_ROOM_READ_FAILED)
+    state = indexed_external_room_state(response, room_id, _PERSONAL_ROOM_STATE_TYPES, _PERSONAL_ROOM_READ_FAILED)
     agent_id, user_id = client.user_id, record.user_id
-    state = _private_room_state(events, {agent_id, user_id})
-    if state is None or any(kind == "m.room.encryption" for kind, _ in state):
-        return False
     adoption = record.adoption
     creator = agent_id if adoption is None else adoption.creator_user_id
     history = "invited" if adoption is None else adoption.expected_history_visibility
     ownership = state.get((PERSONAL_ROOM_OWNERSHIP_EVENT, ""), {})
     create = state.get(("m.room.create", ""), {})
 
-    def content_for(kind: str) -> Mapping[str, object]:
-        return cast("Mapping[str, object]", state.get((kind, ""), {}).get("content", {}))
+    def content_for(kind: str, key: str = "") -> Mapping[str, object]:
+        return cast("Mapping[str, object]", state.get((kind, key), {}).get("content", {}))
 
+    members = {key: content_for(kind, key)["membership"] for kind, key in state if kind == "m.room.member"}
+    if (
+        agent_id == user_id
+        or {user for user, membership in members.items() if membership == "join"} != {agent_id, user_id}
+        or any(membership in ("invite", "knock") for membership in members.values())
+        or any(kind in {"m.room.encryption", "m.room.third_party_invite"} for kind, _ in state)
+    ):
+        return False
+
+    version, creators = verified_create(create, _PERSONAL_ROOM_READ_FAILED)
+    levels = content_for("m.room.power_levels")
+    if not valid_power_levels(levels, room_version=version):
+        raise HTTPException(503, _PERSONAL_ROOM_READ_FAILED)
     if (
         history == "shared"
         or (adoption is not None and adoption.agent_user_id != agent_id)
@@ -216,41 +258,9 @@ async def _verify_private_personal_room(client: nio.AsyncClient, room_id: str, r
         or content_for("m.room.history_visibility").get("history_visibility") != history
     ):
         return False
-    version, creators = verified_create(create, _PERSONAL_ROOM_READ_FAILED)
-    levels = content_for("m.room.power_levels")
     required = send_power_level(levels, "m.room.message")
     return (
         ("m.room.power_levels", "") in state
-        and valid_power_levels(levels, room_version=version)
         and required is not None
         and all(user_power_level(levels, member, creators) >= required for member in (user_id, agent_id))
     )
-
-
-def _private_room_state(
-    events: list[dict[str, object]],
-    participants: set[str],
-) -> dict[tuple[str, str], dict[str, object]] | None:
-    """Index relevant state only for the two current participants, with no unresolved invitations."""
-    state: dict[tuple[str, str], dict[str, object]] = {}
-    joined: set[str] = set()
-    for event in events:
-        if not isinstance(event, dict):
-            return None
-        kind, key, content = event.get("type"), event.get("state_key"), event.get("content")
-        if not isinstance(kind, str) or not isinstance(key, str) or not isinstance(content, dict):
-            return None
-        if kind not in _PERSONAL_ROOM_STATE_TYPES:
-            continue
-        if (kind, key) in state or kind == "m.room.third_party_invite":
-            return None
-        state[kind, key] = event
-        if kind == "m.room.member":
-            membership = content.get("membership")
-            if not valid_matrix_user_id(key) or membership not in ("join", "leave", "ban"):
-                return None
-            if membership == "join":
-                joined.add(key)
-
-    # Requiring the assistant's own join also rules out its departure snapshot.
-    return state if len(participants) == 2 and joined == participants else None

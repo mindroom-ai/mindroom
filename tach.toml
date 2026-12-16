@@ -3720,13 +3720,18 @@ visibility = ["mindroom.plugin_http", "mindroom.orchestration.call_transcripts_r
 
 [[interfaces]]
 from = ["mindroom.api.verified_room_state"]
-expose = ["AUTH_STATE_TYPES", "POWER_STATE_TYPES", "valid_matrix_user_id"]
+expose = ["AUTH_STATE_TYPES", "POWER_STATE_TYPES", "valid_matrix_user_id", "verified_room_state_events"]
 visibility = ["mindroom.plugin_http"]
 
 [[interfaces]]
 from = ["mindroom.api.verified_room_state"]
-expose = ["verified_create", "verified_room_state_events"]
+expose = ["verified_create"]
 visibility = ["mindroom.plugin_http", "mindroom.call_transcripts.call_room"]
+
+[[interfaces]]
+from = ["mindroom.api.verified_room_state"]
+expose = ["indexed_external_room_state"]
+visibility = ["mindroom.call_transcripts.call_room"]
 
 [[interfaces]]
 from = ["mindroom.api.verified_room_state"]

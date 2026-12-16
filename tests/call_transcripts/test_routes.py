@@ -886,8 +886,9 @@ async def test_external_consent_controls_live_and_delivery_after_a_guest_joins(a
 
 
 @pytest.mark.asyncio
-async def test_live_response_discards_lines_after_revocation_during_names(api: Api) -> None:
-    """A delayed shared-room poll must not return text captured before a concurrent revocation."""
+@pytest.mark.parametrize("departure", [False, True], ids=["revoked-capture", "departed-viewer"])
+async def test_live_response_discards_lines_after_access_changes_during_names(api: Api, *, departure: bool) -> None:
+    """A shared poll cannot release speech after its viewer leaves or its recorder loses posting power."""
     world = api.world
     call_id = (await _post_external(api, ANN)).json()["call"]["id"]
     world.transcriber.text = "Already read from the store"
@@ -898,17 +899,21 @@ async def test_live_response_discards_lines_after_revocation_during_names(api: A
     try:
         async with asyncio.timeout(5):
             await world.room.names_started.wait()
-            world.room.posters.remove(ANN)
-            _refusal(await _post_external(api, ANN, call_id=call_id), 403, "forbidden")
-            assert world.store.lines(call_id) == []
-            world.room.posters.add(ANN)
+            if departure:
+                world.room.members.remove(BOB)
+            else:
+                world.room.posters.remove(ANN)
+                _refusal(await _post_external(api, ANN, call_id=call_id), 403, "forbidden")
+                world.room.posters.add(ANN)
     finally:
         names_gate.set()
         response = await pending
 
     _refusal(response, 404, "not-found")
     assert "Already read from the store" not in response.text
-    assert (await api.live(BOB)).json()["lines"] == []
+    assert bool(world.store.lines(call_id)) is departure
+    if departure:
+        assert (await _post_external(api, ANN, call_id=call_id)).json()["call"]["id"] == call_id
 
 
 @pytest.mark.asyncio
@@ -1028,25 +1033,34 @@ async def test_external_uploads_have_separate_slots_and_cannot_impersonate(api: 
     api.world.clock.advance(10)
     transcriber = api.world.transcriber
     transcriber.gate = asyncio.Event()
-    self_upload = asyncio.create_task(api.speech(call_id, ANN))
-    await transcriber.started.wait()
-    transcriber.started.clear()
-    remote_upload = asyncio.create_task(
-        api.client.post(
-            f"{PREFIX}/calls/{call_id}/speech",
-            headers=api.headers(ANN),
-            data={"source": "remote", "startedAt": "1970-01-01T00:16:47Z", "userId": BOB, "displayName": "Bob"},
-            files={"audio": ("speech.wav", _wav(), "audio/wav")},
-        ),
-    )
-    started = asyncio.create_task(transcriber.started.wait())
-    await asyncio.wait({started, remote_upload}, return_when=asyncio.FIRST_COMPLETED)
-    third = await api.speech(call_id, ANN)
-    started.cancel()
-    transcriber.gate.set()
-    local, remote = await asyncio.gather(self_upload, remote_upload)
+    uploads = [asyncio.create_task(api.speech(call_id, ANN))]
+    try:
+        async with asyncio.timeout(5):
+            await transcriber.started.wait()
+            transcriber.started.clear()
+            uploads.append(
+                asyncio.create_task(
+                    api.client.post(
+                        f"{PREFIX}/calls/{call_id}/speech",
+                        headers=api.headers(ANN),
+                        data={
+                            "source": "remote",
+                            "startedAt": "1970-01-01T00:16:47Z",
+                            "userId": BOB,
+                            "displayName": "Bob",
+                        },
+                        files={"audio": ("speech.wav", _wav(), "audio/wav")},
+                    ),
+                ),
+            )
+            await transcriber.started.wait()
+            for source in ("self", "remote"):
+                _refusal(await api.speech(call_id, ANN, source=source), 429, "too-many-requests")
+    finally:
+        transcriber.gate.set()
+        responses = await asyncio.gather(*uploads)
 
-    _refusal(third, 429, "too-many-requests")
+    local, remote = responses
     assert (local.status_code, remote.status_code) == (200, 200)
     ours, theirs = local.json()["line"], remote.json()["line"]
     assert "speaker" not in ours

@@ -423,8 +423,8 @@ def database_path(storage_root: Path) -> Path:
 
 
 # LEGACY_COMPAT: Call databases without capture metadata.
-# Legacy format: calls and lines lacked source, app, owner and speaker role columns.
-# Last legacy release: v2026.12.460, before external capture.
+# Legacy format: calls and lines lacked capture provenance, private consent, and speaker role columns.
+# Last legacy release: v2026.12.526 at review; external capture is not yet released.
 # Handling: add columns at store startup; existing rows remain native, with self speech.
 # Coverage: tests/call_transcripts/test_store.py::test_opening_an_old_database_preserves_native_calls
 def _add_capture_columns(connection: sqlite3.Connection) -> None:

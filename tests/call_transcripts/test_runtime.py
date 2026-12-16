@@ -771,6 +771,14 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         assert (live.row_event_id, live.source_kind, live.members) == ("$row", "external", (ANN,))
         assert agent.client.room_send.call_args.kwargs["content"]["body"] == "External call"
 
+        # Only the second (private proof) read needs history visibility.
+        events.append(next(event for event in events if event["type"] == "m.room.history_visibility"))
+        with pytest.raises(CallRefusedError) as ambiguous:
+            await service.heartbeat_external(ROOM, ANN, call.id)
+        assert ambiguous.value.code == "unavailable"
+        events.pop()
+        assert (await service.heartbeat_external(ROOM, ANN, call.id)).id == call.id
+
         # Verify against current Matrix state, not the full state cached while posting the row.
         events.append(
             {

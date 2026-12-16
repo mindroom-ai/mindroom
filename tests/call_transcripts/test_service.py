@@ -561,7 +561,9 @@ async def test_external_presence_expires_from_persisted_heartbeat_across_restart
     world.restart()
     world.clock.advance(2)
 
+    world.room.readable = False
     await _refused("not-found", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+    world.room.readable = True
     replacement = await world.service.join(ROOM, ANN, source_kind="external")
     assert replacement.id != call.id
     assert replacement.members == (ANN,)
@@ -988,6 +990,33 @@ async def test_a_row_says_its_call_ended_before_the_message_is_written(world: Wo
     world.notes.gate.set()
     await world.settled()
     assert [edit.transcript_event_id for edit in world.room.row_edits] == [None, "$transcript-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early_edit", [False, True], ids=["restart-when-due", "early-edit-rejected"])
+async def test_due_external_transcript_is_not_blocked_by_a_rejected_end_edit(world: World, *, early_edit: bool) -> None:
+    """A successor that cannot edit the root can still deliver speech in its thread, on time."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.settled()
+    world.room.failing_edits = True
+    # No poster is available to attempt an early edit in the restart case.
+    world.room.ready = early_edit
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    assert world.room.edit_started.is_set() is early_edit
+    world.room.ready = True
+    world.restart()
+    world.clock.advance(DELAY)
+    await world.tick()
+
+    [message] = world.room.transcripts
+    assert (message.call_id, message.row_event_id) == (call.id, "$row-1")
+    assert world.room.row_edits == []
+    world.clock.advance(61)
+    await world.tick()
+    assert world.room.transcripts == [message]
 
 
 @pytest.mark.asyncio

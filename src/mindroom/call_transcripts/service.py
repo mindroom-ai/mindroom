@@ -447,7 +447,13 @@ class CallTranscriptService:
     async def heartbeat_external(self, room_id: str, user_id: str, call_id: str) -> Call:
         """Renew only this room's live external call while its recorder is still present."""
         call = await asyncio.to_thread(self._store.live_call, room_id)
-        if call is None or call.id != call_id or call.source_kind != "external" or call.owner_user_id != user_id:
+        if (
+            call is None
+            or call.id != call_id
+            or call.source_kind != "external"
+            or call.owner_user_id != user_id
+            or user_id not in await self._present(call, self._clock())
+        ):
             raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
         await self._external.require(call)
         async with self._room_lock(room_id):
@@ -605,11 +611,13 @@ class CallTranscriptService:
         call = await asyncio.to_thread(self._store.live_call, room_id)
         if call is None and agent_room is not None:
             return await agent_room.live(user_id, after=after)
+        viewer_id = None
         if call is not None and call.source_kind == "external":
             viewer_id = None if call.owner_user_id == user_id else user_id
-            if viewer_id is not None and call.private_assistant_user_id is not None:
+            if viewer_id is None:
+                call = await self._external.require(call)
+            elif call.private_assistant_user_id is not None:
                 raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
-            call = await self._external.require(call, viewer_id=viewer_id)
         else:
             await self._require_member(room_id, user_id, access.NOT_IN_ROOM)
         if call is None or call.ended_at is not None:
@@ -620,7 +628,10 @@ class CallTranscriptService:
         if view.paused_by is not None:
             people.add(view.paused_by)
         names = await self._room.display_names(room_id, people)
-        await self._external.require_unrevoked(call)
+        if viewer_id is None:
+            await self._external.require_unrevoked(call)
+        elif (await self._external.require(call, viewer_id=viewer_id)).ended_at is not None:
+            return LiveCall(call=None, lines=(), names={})
         return LiveCall(call=view, lines=lines, names=dict.fromkeys(people) if names is None else names)
 
     async def tick(self) -> float:
@@ -863,33 +874,34 @@ class CallTranscriptService:
             or _past_a_day(call, now)
         ):
             return False
-        return call.row_event_id is None or self._transcript_due(call, now) or _owed_row_edit(call) is not None
+        return call.row_event_id is None or self._transcript_due(call, now) or _owed_row_edit(call, now) is not None
 
     async def _settle_now(self, call_id: str) -> None:
         """Make the call's Matrix writes one at a time, in order.
 
-        Its row, the row's edit for the end, its message once due, then the row's edit for the message. Each is sent
-        under a transaction of its own, so making it again never posts twice. A write that cannot be made holds them
-        all a minute, when a tick starts them again.
+        Post the row first, then the end edit and transcript, followed by the edit linking the transcript.
+        For external calls, do not hold the due transcript for an end edit. Retry with the same transactions.
         """
         call: StoredCall | None = None
+        attempt_at: float | None = None
         try:
             while (call := await asyncio.to_thread(self._store.call, call_id)) is not None:
-                if not self._can_settle(call, self._clock()):
+                attempt_at = self._clock()
+                if not self._can_settle(call, attempt_at):
                     return
-                await self._settle_step(call)
+                await self._settle_step(call, attempt_at)
         except CallRefusedError as refusal:
             assert call is not None
             if refusal.code == "unavailable":
-                await self._postpone(call, reason="external-destination-unavailable")
+                await self._postpone(call, reason="external-destination-unavailable", attempt_at=attempt_at)
             else:
                 self._written_notes.pop(call_id, None)
         except Exception:
             logger.exception("call_transcript_write_failed", call_id=call_id)
             if call is not None:
-                await self._postpone(call, reason="error")
+                await self._postpone(call, reason="error", attempt_at=attempt_at)
 
-    async def _settle_step(self, call: StoredCall) -> None:
+    async def _settle_step(self, call: StoredCall, attempt_at: float) -> None:
         """Make the first Matrix write the call owes, or hold its writes a minute if it cannot be made.
 
         External writes recheck eligibility at send. For native calls, a poster who may not post gives up a due
@@ -912,9 +924,9 @@ class CallTranscriptService:
                 await self._postpone(call, reason="row-not-posted")
             else:
                 await asyncio.to_thread(self._store.set_row_event_id, call.id, event_id)
-        elif (row := _owed_row_edit(call)) is not None:
+        elif (row := _owed_row_edit(call, attempt_at)) is not None:
             if await self._room.edit_row(row, validate_send=self._external.send_check(call)) is None:
-                await self._postpone(call, reason="row-not-edited")
+                await self._postpone(call, reason="row-not-edited", attempt_at=attempt_at)
             else:
                 await asyncio.to_thread(self._store.record_row_edit, call.id, row.edit)
         else:
@@ -1016,9 +1028,19 @@ class CallTranscriptService:
             # The notes say what the call was about; until then the thread is titled by its row: "Call ended".
             self._room.title_thread(message, event_id)
 
-    async def _postpone(self, call: StoredCall, *, reason: str) -> None:
-        """Hold the call's Matrix writes a minute."""
-        await asyncio.to_thread(self._store.postpone, call.id, until=self._clock() + _RETRY_SECONDS)
+    async def _postpone(self, call: StoredCall, *, reason: str, attempt_at: float | None = None) -> None:
+        """Hold a failed write a minute, but do not let an early external end edit delay the transcript."""
+        until = self._clock() + _RETRY_SECONDS
+        if (
+            call.source_kind == "external"
+            and call.row_event_id is not None
+            and call.transcript_done_at is None
+            and call.ended_at is not None
+            and attempt_at is not None
+            and attempt_at < (due := call.ended_at + _TRANSCRIPT_DELAY_SECONDS)
+        ):
+            until = min(until, due)
+        await asyncio.to_thread(self._store.postpone, call.id, until=until)
         logger.warning("call_transcript_postponed", room_id=call.room_id, call_id=call.id, reason=reason)
 
     async def _finish(
@@ -1229,9 +1251,15 @@ def call_minutes(duration_seconds: int) -> int:
     return max(1, round(duration_seconds / 60))
 
 
-def _owed_row_edit(call: StoredCall) -> EndedRow | None:
-    """Return the edit an ended call's posted row still owes: its end, then also its transcript message once posted."""
+def _owed_row_edit(call: StoredCall, now: float) -> EndedRow | None:
+    """Return the next edit, yielding to pending external speech once its settlement window opens."""
     if call.ended_at is None or call.row_event_id is None or call.row_edit == "transcript":
+        return None
+    if (
+        call.source_kind == "external"
+        and call.transcript_done_at is None
+        and now >= (call.ended_at + _TRANSCRIPT_DELAY_SECONDS)
+    ):
         return None
     duration_seconds = round(call.ended_at - call.started_at)
     title = external_call_title(call.app_name) if call.source_kind == "external" else "Call ended"

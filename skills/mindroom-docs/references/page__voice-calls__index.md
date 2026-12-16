@@ -434,10 +434,15 @@ The message carries `io.mindroom.call_transcript` (see [Calling an agent about a
 
 A client that supports external capture can send microphone and remote app audio separately without starting a MatrixRTC call or inviting a bot into the external meeting.
 The recording is transcribed in the selected Matrix room, so choose a private assistant DM unless you want that room's members to see it.
-The recorder and a running MindRoom agent must be joined to the destination and allowed to post there; the owner account need not be present.
+The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
+External capture posts to unencrypted rooms only.
 Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
 Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
-Later assistant replies can read the attributed transcript from the call's thread, even without a notes model.
+Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
+Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
+
+MindRoom processes uploaded audio in memory and does not store direct HTTP audio; uploads carried over Matrix HTTP can leave encrypted audio in the homeserver's media store.
+A large transcript can leave an unencrypted attachment in the homeserver's media store even if the final room post is refused, until the homeserver's operator purges it.
 
 For clients:
 
