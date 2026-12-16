@@ -1114,6 +1114,7 @@ def redact_for_agent(
     """
     turn_rows.record_redaction(transaction, agent_name, room_id=room_id, event_id=event_id)
     for principal_id in _principals_of_agent(transaction, agent_name, room_id=room_id):
+        _settle_redacted_plugin_answers(transaction, principal_id, room_id=room_id, event_id=event_id)
         scrub_redacted_projection(
             transaction,
             principal_id,
@@ -1128,6 +1129,35 @@ def redact_for_agent(
             room_id=room_id,
             event_id=event_id,
         )
+
+
+def _settle_redacted_plugin_answers(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    event_id: str,
+) -> None:
+    """Retire synthetic answers before projection cascades remove the revision binding."""
+    transaction.execute(
+        f"""
+        UPDATE journal_events
+        SET state = ?, source_json = '', semantic_consumer = NULL
+        WHERE principal_id = ? AND room_id = ? AND state = ? AND kind = ?
+          AND EXISTS (
+              SELECT 1 FROM interactive_selections AS selected
+              WHERE selected.principal_id = journal_events.principal_id
+                AND selected.source_event_id = journal_events.event_id
+                AND (selected.revision_event_id = ? OR selected.question_event_id = ?)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM {approval_continuations.HELD_SOURCES}
+              WHERE held_source.principal_id = journal_events.principal_id
+                AND held_source.event_id = journal_events.event_id
+          )
+        """,  # noqa: S608 - the held-source join is fixed SQL
+        (SETTLED_STATE, principal_id, room_id, PENDING_STATE, EventKind.INTERACTIVE_ANSWER.value, event_id, event_id),
+    )
 
 
 def _principals_of_agent(transaction: Transaction, agent_name: str, *, room_id: str) -> tuple[str, ...]:

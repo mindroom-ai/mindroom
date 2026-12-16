@@ -4220,7 +4220,17 @@ class TestInteractiveQuestionClaims:
         assert original.event_id == "$turn"
         assert accepted.kind is EventKind.INTERACTIVE_ANSWER
         assert accepted.source["prompt_source_event_id"] == "$turn"
-        assert await _interactive_selection_rows(journal_store) == []
+        assert set(accepted.source) == {
+            "room_id",
+            "physical_sender",
+            "run_requester_id",
+            "contact_owner_id",
+            "creator_agent",
+            "prompt_source_event_id",
+        }
+        snapshot = await alice.stored_selection(accepted.event_id)
+        assert snapshot is not None
+        assert (snapshot.question_event_id, snapshot.selected_value) == ("$target", "yes")
         await alice.settle(accepted.event_id)
         assert await answer() == "already_answered"
 

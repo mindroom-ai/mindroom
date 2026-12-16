@@ -1252,6 +1252,7 @@ class AgentBot:
                 self._room_for_journal_event(event.room_id),
                 event,
                 self._turn_ingress.reserve_prompt_ingress_order,
+                self.journal_principal().stored_selection,
             ),
             approvals=self._approval_runner,
             inbox=inbox,

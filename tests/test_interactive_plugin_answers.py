@@ -20,7 +20,7 @@ from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.goal_admission import admit_goal
-from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
+from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.orchestration.plugin_actions import bind_plugin_runtime
@@ -38,7 +38,14 @@ from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, streamed_answer
 from tests.runtime_fixture_helpers import _make_room_get_event_response
 from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.test_event_journal_store import admit, interactive_edit, interactive_prompt, projection, reaction_content
+from tests.test_event_journal_store import (
+    admit,
+    interactive_edit,
+    interactive_prompt,
+    projection,
+    reaction_content,
+    sidecar,
+)
 from tests.test_generated_agents import CO_OWNER, OWNER
 
 if TYPE_CHECKING:
@@ -49,8 +56,10 @@ if TYPE_CHECKING:
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.turn_rows import PendingTurn
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.turn_record import TurnRecord
 
 _ROOM = "!room:localhost"
 _REQUESTER = "@user:localhost"
@@ -745,3 +754,243 @@ async def test_question_in_plugin_answer_reply_uses_real_source(
         _ROOM,
     )
     assert (await answer_interactive_question(question, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
+
+
+async def _project_sdk_prompt(
+    bot: AgentBot,
+    *,
+    edited: bool = False,
+    unresolved: bool = False,
+    options: dict[str, str] | None = None,
+) -> dict[str, object]:
+    principal = bot.journal_principal()
+    if edited:
+        await _prompt(bot)
+        content = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
+        if unresolved:
+            content = sidecar(content)
+    else:
+        await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+        await principal.settle("$turn")
+        content = interactive_prompt("Pick a shape", "circle", source_event_id="$turn")
+        if unresolved:
+            content["io.mindroom.long_text"] = {"version": 2, "encoding": "matrix_event_content_json"}
+            content["url"] = "mxc://example.org/body"
+    metadata = cast("dict[str, object]", content[INTERACTIVE_PROMPT_KEY])
+    metadata["creator_agent"] = bot.agent_name
+    if options is not None:
+        metadata["options"] = options
+        metadata["option_labels"] = options
+    await admit(
+        principal,
+        "$revision" if edited else _QUESTION,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        sender=bot.matrix_id.full_id,
+        ts=3000,
+        event_class=EventClass.CONTEXT_ONLY,
+        content=content,
+    )
+    return content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edited", [False, True], ids=["original", "edit"])
+async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited: bool) -> None:
+    """Sidecar hydration is not a prerequisite for replaying the prompt with its original Matrix anchor."""
+    bot = _bot(tmp_path)
+    _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, edited=edited, unresolved=True)
+    store = bot.orchestrator.event_journal_store()
+    visible = await store.backend.read(
+        lambda tx: tx.fetchone("SELECT content_json FROM visible_messages WHERE logical_event_id = ?", (_QUESTION,)),
+    )
+    assert visible is not None
+    assert visible["content_json"] is None
+    result = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert result.status == "answered"
+    assert result.selected_value == "circle"
+    principal = bot.journal_principal()
+    (source,) = await principal.pending()
+    assert source.source["prompt_source_event_id"] == "$turn"
+    selection = await principal.stored_selection(source.event_id)
+    assert selection is not None
+    assert (selection.question_event_id, selection.question_text, selection.selected_value) == (
+        _QUESTION,
+        "Pick a shape",
+        "circle",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unresolved", [False, True], ids=["inline", "sidecar"])
+async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: bool) -> None:
+    """Old projections still register, and anchor to the logical question if the old body is unresolved."""
+    bot = _bot(tmp_path)
+    _serve(bot, _ROOM, _REQUESTER)
+    content = await _project_sdk_prompt(bot, unresolved=unresolved)
+    store = bot.orchestrator.event_journal_store()
+    await store.backend.write(
+        lambda tx: tx.execute(
+            "UPDATE interactive_questions SET question_json = json_remove(question_json, '$.source_event_id')",
+        ),
+    )
+    principal = bot.journal_principal()
+    prompt = interactive_prompt_from_content(content)
+    assert prompt is not None
+    assert await principal.interactive_prompt_is_current(room_id=_ROOM, question_event_id=_QUESTION, expected=prompt)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    (source,) = await principal.pending()
+    assert source.source["prompt_source_event_id"] == (_QUESTION if unresolved else "$turn")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", ["question", "anchor"])
+async def test_old_epoch_prompt_is_not_found(tmp_path: Path, old: str) -> None:
+    """Old projected history is not retryable, whether the stale epoch belongs to the prompt or its source."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, unresolved=True)
+    store = bot.orchestrator.event_journal_store()
+    # Keep the projection as stale history while simulating a membership epoch advance.
+    await store.backend.write(lambda tx: tx.execute("UPDATE room_membership SET membership_epoch = 1"))
+    if old == "anchor":
+        await store.backend.write(lambda tx: tx.execute("UPDATE visible_messages SET membership_epoch = 1"))
+    assert await store.interactive_question_owner(_QUESTION) is not None
+    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+        "not_found",
+    )
+    client.room_send.assert_not_awaited()
+    assert not await bot.journal_principal().pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("option", "key", "value"),
+    [("1", "1", "blue"), (" 1 ", "2", " 1 "), ("  1  ", "1", "blue"), ("  teal  ", "4", "teal")],
+)
+async def test_option_matching_keeps_exact_values_before_trimming(
+    tmp_path: Path,
+    option: str,
+    key: str,
+    value: str,
+) -> None:
+    """A string tries key then value before falling back to its trimmed form."""
+    bot = _bot(tmp_path)
+    _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, options={"1": "blue", "2": " 1 ", "3": "1", "4": "teal"})
+    answer = await answer_interactive_question(_QUESTION, option, acting_user_id=_REQUESTER)
+    assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
+
+
+async def _redact_sdk_prompt(bot: AgentBot, target: str) -> None:
+    await admit(
+        bot.journal_principal(),
+        "$redaction",
+        room_id=_ROOM,
+        sender=_REQUESTER,
+        ts=4000,
+        kind=EventKind.REDACTION,
+        redacts=target,
+    )
+
+
+async def _assert_scrubbed_answer(bot: AgentBot, event_id: str) -> None:
+    principal = bot.journal_principal()
+    assert not await principal.is_pending(event_id)
+    assert await principal.stored_selection(event_id) is None
+    store = bot.orchestrator.event_journal_store()
+    row = await store.backend.read(
+        lambda tx: tx.fetchone("SELECT state, source_json FROM journal_events WHERE event_id = ?", (event_id,)),
+    )
+    assert row is not None
+    assert (row["state"], row["source_json"]) == ("settled", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+async def test_redacted_prompt_cannot_replay_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """Redaction settles the pending answer and discards the selected revision before restart."""
+    path = tmp_path / "answers.sqlite3"
+    store = EventJournalStore.open_sqlite(path)
+    bot = _bot(tmp_path, journal_store=store)
+    _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, edited=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    (source,) = await bot.journal_principal().pending()
+    await _redact_sdk_prompt(bot, target)
+    try:
+        await _assert_scrubbed_answer(bot, source.event_id)
+    finally:
+        await store.close()
+
+    reopened = EventJournalStore.open_sqlite(path)
+    try:
+        restarted = _bot(tmp_path, journal_store=reopened)
+        client = _serve(restarted, _ROOM, _REQUESTER)
+        model = AsyncMock(return_value="should not run")
+        monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+        runner = unwrap_extracted_collaborator(restarted._response_runner)
+        await restarted._journal_dispatcher.drain_once()
+        # Simulate a replay that read the pending source just before redaction committed.
+        await runner.handoff_runtime_source(source)
+        await restarted._coalescing_gate.drain_all()
+        await runner.inbox.wait_for_source_owned_inbox_responses()
+        await _assert_scrubbed_answer(restarted, source.event_id)
+        model.assert_not_awaited()
+        client.room_send.assert_not_awaited()
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+async def test_redaction_racing_turn_record_ends_plugin_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """Even an in-flight selection stops without retry when the revision or logical question is redacted."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, edited=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    principal = bot.journal_principal()
+    (source,) = await principal.pending()
+    selection = await principal.stored_selection(source.event_id)
+    assert selection is not None
+    client.room_send.reset_mock()
+    model = AsyncMock(return_value="should not run")
+    monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+    selections = bot._interactive_selections
+    record_turn = selections.deps.turn_store.record_pending_turn
+
+    async def redact_then_record(record: TurnRecord) -> PendingTurn | None:
+        await _redact_sdk_prompt(bot, target)
+        result = await record_turn(record)
+        assert result is not None
+        assert bool(result.deleted_sources) is (target == _QUESTION)
+        return result
+
+    monkeypatch.setattr(selections.deps.turn_store, "record_pending_turn", redact_then_record)
+    assert not await selections._execute_admitted_interactive_selection(
+        client.rooms[_ROOM],
+        selection=selection,
+        facts=IngressFacts(
+            physical_sender=_REQUESTER,
+            physical_sender_is_human=True,
+            source_kind=MESSAGE_SOURCE_KIND,
+            lane_requester_id=_REQUESTER,
+        ),
+        source_event_id=source.event_id,
+        response_target=selections._interactive_selection_target(_ROOM, selection),
+        visible_event_ids=(),
+        interactive_prompt_source_event_id="$turn",
+    )
+    await _assert_scrubbed_answer(bot, source.event_id)
+    model.assert_not_awaited()
+    client.room_send.assert_not_awaited()

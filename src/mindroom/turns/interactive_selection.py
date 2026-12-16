@@ -17,7 +17,6 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
-from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -44,6 +43,7 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.models import JournalEvent
     from mindroom.ingress_validation import IngressValidator
+    from mindroom.interactive_models import InteractiveSelection
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
@@ -144,17 +144,14 @@ class InteractiveSelections:
         room: nio.MatrixRoom,
         event: JournalEvent,
         reserve_ingress: Callable[[nio.MatrixRoom, str], IngressTicket],
+        read_selection: Callable[[str], Awaitable[InteractiveSelection | None]],
     ) -> None:
         """Place one journaled choice behind earlier work in the requester's lane."""
         source = event.source
-        selection = InteractiveSelection(
-            question_event_id=cast("str", source["question_event_id"]),
-            question_text=cast("str", source["question_text"]),
-            selection_key=cast("str", source["selection_key"]),
-            selected_label=cast("str", source["selected_label"]),
-            selected_value=cast("str", source["selected_value"]),
-            thread_id=event.thread_id,
-        )
+        selection = await read_selection(event.event_id)
+        if selection is None:
+            await self.deps.settle_dispatch_sources((event.event_id,))
+            return
         requester = cast("str", source["run_requester_id"])
         contact_owner = cast("str | None", source["contact_owner_id"])
         facts = IngressFacts(
@@ -388,6 +385,12 @@ class InteractiveSelections:
         pending_turn = await self.deps.turn_store.record_pending_turn(selection_handled_turn)
         if pending_turn is None or pending_turn.deleted_sources:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
+            return False
+        # Editing in place gives the turn no separate revision source; a redaction racing the
+        # record above can retire a plugin answer even if its logical question is still visible.
+        if interactive_prompt_source_event_id is not None and await self.deps.dispatch_source_is_terminal(
+            source_event_id,
+        ):
             return False
         selection_handled_turn = pending_turn.record
         lease_cm = (

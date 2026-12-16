@@ -23941,6 +23941,8 @@ The plugin must authenticate the requester and show these arguments only to them
 
 A trusted plugin can call `await answer_interactive_question(question_event_id, option, acting_user_id=user_id)` from `mindroom.plugin_api`.
 Pass the question's Matrix event ID and a one-based index, option emoji, or exact option value.
+For strings, MindRoom checks the exact key before the exact value, then tries the same order without surrounding whitespace.
+Pass a one-based `int` index if values might collide with numbered keys or contain surrounding whitespace.
 The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
 MindRoom checks that one of the person's Matrix identities is joined to the room and can send a reply or reaction there.
 In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.

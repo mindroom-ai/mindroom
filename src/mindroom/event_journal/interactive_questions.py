@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
@@ -39,6 +39,7 @@ __all__ = [
     "record_projected_prompt",
     "snapshot_source_candidate",
     "source_candidate",
+    "stored_selection",
 ]
 
 
@@ -86,18 +87,18 @@ def _consume_selection_revision(
     return True
 
 
+def _prompt_fields(prompt: InteractivePrompt) -> dict[str, object]:
+    """Keep the prompt facts independently of the visible body, which may live in a sidecar."""
+    return {
+        "option_labels": prompt.option_labels,
+        "options": prompt.options,
+        "question_text": prompt.question_text,
+        "source_event_id": prompt.source_event_id,
+    }
+
+
 def _prompt_json(prompt: InteractivePrompt) -> str:
-    """Serialize only the projected facts needed for button registration and answers."""
-    return json.dumps(
-        {
-            "option_labels": prompt.option_labels,
-            "options": prompt.options,
-            "question_text": prompt.question_text,
-        },
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    return json.dumps(_prompt_fields(prompt), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def _prompt_membership_epoch(
@@ -162,7 +163,14 @@ def prompt_is_current(
         """,
         (principal_id, question_event_id, row["revision_event_id"]),
     )
-    return prompt is not None and prompt["question_json"] == _prompt_json(expected)
+    if prompt is None:
+        return False
+    stored = json.loads(str(prompt["question_json"]))
+    expected_fields = _prompt_fields(expected)
+    # Older projections predate the source anchor on the question itself.
+    if "source_event_id" not in stored:
+        del expected_fields["source_event_id"]
+    return stored == expected_fields
 
 
 def record_projected_prompt(
@@ -264,6 +272,12 @@ def _stored_selection(
         selection=selection,
         revision_event_id=str(row["revision_event_id"]),
     )
+
+
+def stored_selection(transaction: Transaction, principal_id: str, source_event_id: str) -> InteractiveSelection | None:
+    """Read the source's selection only while the projection still retains its revision."""
+    stored = _stored_selection(transaction, principal_id, source_event_id)
+    return None if stored is None else stored.selection
 
 
 def _snapshot_selection(
@@ -656,14 +670,42 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple
 
 def _plugin_selection(row: Row, option: int | str) -> InteractiveSelection:
     options = cast("dict[str, str]", json.loads(str(row["question_json"]))["options"])
-    key = str(option)
-    if isinstance(option, str) and key not in options:
-        # Exact keys (including numbered choices) win; otherwise match an option value.
-        key = next((candidate for candidate, value in options.items() if value == option), key)
-    if (selection := _selection_from_row(row, key)) is not None:
-        return selection
+    for match in (option, option.strip()) if isinstance(option, str) else (str(option),):
+        key = match
+        if isinstance(option, str) and match not in options:
+            key = next((candidate for candidate, value in options.items() if value == match), match)
+        if (selection := _selection_from_row(row, key)) is not None:
+            return selection
     msg = "Option does not match a choice on the current interactive question"
     raise ValueError(msg)
+
+
+def _plugin_prompt_source(
+    transaction: Transaction,
+    principal_id: str,
+    row: Row,
+    visible: Row,
+    *,
+    room_id: str,
+    epoch: int,
+) -> str | None:
+    stored = json.loads(str(row["question_json"]))
+    if "source_event_id" in stored:
+        source = storable_matrix_id(stored["source_event_id"])
+    # LEGACY_COMPAT: before plugin answers, projections stored the anchor only in the visible body.
+    # Old unresolved sidecar rows already passed projection's membership check; use their logical question as anchor.
+    # Coverage: tests/test_interactive_plugin_answers.py::test_answer_of_legacy_projected_prompt.
+    elif visible["content_json"] is None:
+        return str(row["question_event_id"])
+    else:
+        prompt = interactive_prompt_from_content(json.loads(str(visible["content_json"])))
+        source = None if prompt is None else prompt.source_event_id
+    if (
+        source is None
+        or _prompt_membership_epoch(transaction, principal_id, room_id=room_id, source_event_id=source) != epoch
+    ):
+        return None
+    return source
 
 
 def claim_plugin_answer(
@@ -701,7 +743,7 @@ def claim_plugin_answer(
     ):
         msg = "Matrix prompt delivery projection is pending"
         raise DeliveryProjectionPendingError(msg, room_id=room_id)
-    if visible is None or not visible["content_json"]:
+    if visible is None or int(visible["membership_epoch"]) != epoch:
         return "not_found"
     revision = str(visible["revision_event_id"])
     row = transaction.fetchone(
@@ -714,27 +756,28 @@ def claim_plugin_answer(
     )
     if row is None:
         return "not_found"
-    prompt = interactive_prompt_from_content(json.loads(str(visible["content_json"])))
-    if (
-        prompt is None
-        or int(visible["membership_epoch"]) != epoch
-        or _prompt_membership_epoch(transaction, principal_id, room_id=room_id, source_event_id=prompt.source_event_id)
-        != epoch
-    ):
-        msg = "Interactive question belongs to an inactive room membership"
-        raise RuntimeError(msg)
+    prompt_source_event_id = _plugin_prompt_source(
+        transaction,
+        principal_id,
+        row,
+        visible,
+        room_id=room_id,
+        epoch=epoch,
+    )
+    if prompt_source_event_id is None:
+        return "not_found"
     if row["consumed_by_source_event_id"] is not None:
         return "already_answered"
 
     selection = _plugin_selection(row, option)
     source_event_id = f"interactive-answer:{uuid4().hex}"
-    source = asdict(selection) | {
+    source = {
         "room_id": room_id,
         "physical_sender": physical_sender,
         "run_requester_id": run_requester_id,
         "contact_owner_id": contact_owner_id,
         "creator_agent": agent_of_principal(principal_id),
-        "prompt_source_event_id": prompt.source_event_id,
+        "prompt_source_event_id": prompt_source_event_id,
     }
     transaction.execute(
         """
@@ -756,7 +799,7 @@ def claim_plugin_answer(
             PENDING_STATE,
         ),
     )
-    # The replay payload lives on the new journal source, which also backs the consumed-by foreign key.
+    _snapshot_selection(transaction, principal_id, source_event_id, revision, selection)
     if not _consume_selection_revision(
         transaction,
         principal_id,

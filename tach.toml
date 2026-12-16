@@ -748,7 +748,6 @@ depends_on = []
 visibility = [
     "mindroom.event_journal",
     "mindroom.interactive",
-    "mindroom.turns.interactive_selection",
 ]
 
 [[modules]]
@@ -11789,7 +11788,6 @@ depends_on = [
     "mindroom.error_handling",
     "mindroom.reply_presentation",
     "mindroom.hooks.context",
-    "mindroom.interactive_models",
     "mindroom.turns.facts",
 ]
 visibility = ["mindroom.bot"]

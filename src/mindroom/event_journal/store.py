@@ -177,6 +177,10 @@ class PrincipalStore(
         """Atomically transfer the oldest eligible selection to one text source."""
         return await self._write(interactive_questions.claim_text, source_event_id=source_event_id)
 
+    async def stored_selection(self, source_event_id: str) -> InteractiveSelection | None:
+        """Read a selection that still has a projected revision to replay."""
+        return await self._read(interactive_questions.stored_selection, source_event_id)
+
     async def claim_plugin_answer(
         self,
         *,

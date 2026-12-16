@@ -90,7 +90,7 @@ async def answer_interactive_question(
             claimed = await bot.journal_principal().claim_plugin_answer(
                 room_id=room_id,
                 question_event_id=question_event_id,
-                option=option.strip() if isinstance(option, str) else option,
+                option=option,
                 physical_sender=physical_sender,
                 run_requester_id=contact_owner or requester,
                 contact_owner_id=contact_owner if contact_owner != requester else None,
