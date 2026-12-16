@@ -222,7 +222,9 @@ The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventT
 Before upgrading the scheduler, upgrade Chat to a version that reads both schedule event types and shows a legacy schedule and its matching slot as one schedule.
 Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
-On startup and when restoring a room, MindRoom automatically moves pending schedules from dedicated state keys to slots when it can write the slot state. No manual migration is needed.
+MindRoom automatically moves eligible pending schedules to slots when it restores a room, including at startup.
+This requires an owner or eligible successor that can keep using the room and a MindRoom account that can write the slot state.
+No manual migration is needed.
 If a move is refused or cannot be confirmed, an already-running schedule keeps running.
 If it is still pending and has not moved, MindRoom retries the move at the next scheduler startup, not during an in-process owner reload.
 
