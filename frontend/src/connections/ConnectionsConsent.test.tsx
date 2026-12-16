@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { MouseEvent } from "react";
+import { type MouseEvent, useRef } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useConnectionsConsent } from "./ConnectionsConsent";
 import type { OAuthAuthorization } from "./oauthPopup";
@@ -51,9 +51,17 @@ function setup({
     if (systemBrowser) event.preventDefault();
   });
   function Host({ request }: { request: typeof requestConnection }) {
-    const { connect, dialog } = useConnectionsConsent(request, external);
+    const heading = useRef<HTMLHeadingElement>(null);
+    const { connect, dialog } = useConnectionsConsent(
+      request,
+      external,
+      heading,
+    );
     return (
       <>
+        <h1 ref={heading} tabIndex={-1}>
+          Connections
+        </h1>
         <button
           onClick={() => {
             void connect(provider, authorize, caller.signal, undefined, {
@@ -195,7 +203,7 @@ it("hides on Escape and resumes the same sign-in without abandoning the code or 
   await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
 });
 
-it("checks a same-flow receipt once while hidden and only finishes after the authenticated response", async () => {
+async function checkHiddenReceipt(focusedLabel: string) {
   const { accepted, complete } = await launchSignIn();
   let finish!: (value: typeof response) => void;
   complete.mockReturnValueOnce(
@@ -204,6 +212,12 @@ it("checks a same-flow receipt once while hidden and only finishes after the aut
     }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+  const resume = screen.getByRole("button", { name: "Resume sign-in" });
+  await waitFor(() => expect(resume).toHaveFocus());
+  const focused = screen.getByRole("button", { name: focusedLabel });
+  const heading = screen.getByRole("heading", { name: "Connections" });
+  focused.focus();
+  expect(focused).toHaveFocus();
   const [channel] = ReturnChannel.opened;
   expect(channel.name).toBe(
     `mindroom-connections-oauth:${sameOriginAuth.flow_id}`,
@@ -228,13 +242,29 @@ it("checks a same-flow receipt once while hidden and only finishes after the aut
     },
     expect.anything(),
   );
+  expect(
+    screen.queryByRole("button", { name: "Cancel sign-in" }),
+  ).not.toBeInTheDocument();
+  expect(
+    document.activeElement ===
+      (focusedLabel === "Cancel sign-in" ? heading : focused),
+    "focus after automatic receipt submit",
+  ).toBe(true);
   expect(accepted).not.toHaveBeenCalled();
   await act(async () => finish(response));
   expect(accepted).toHaveBeenCalledTimes(1);
+  expect(resume).not.toBeInTheDocument();
   expect(
-    screen.queryByRole("button", { name: "Resume sign-in" }),
-  ).not.toBeInTheDocument();
-});
+    document.activeElement ===
+      (focusedLabel === "Connect service" ? focused : heading),
+    "focus after automatic receipt success",
+  ).toBe(true);
+}
+
+it.each(["Resume sign-in", "Cancel sign-in", "Connect service"])(
+  "checks a same-flow receipt once while hidden with focus on %s",
+  checkHiddenReceipt,
+);
 
 it.each(["Cancel sign-in", "request switch", "initiator leaves"])(
   "stops listening for a receipt on %s",

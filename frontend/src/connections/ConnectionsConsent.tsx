@@ -77,6 +77,7 @@ export function useConnectionsConsent(
   const [draft, setDraft] = useState("");
   const cancelActive = useRef<(() => void) | null>(null);
   const resume = useRef<HTMLButtonElement>(null);
+  const cancelSignIn = useRef<HTMLButtonElement>(null);
   const returnTo = useRef<HTMLElement | null>(null);
   const codeId = useId();
   const instructionsId = `${codeId}-instructions`;
@@ -88,6 +89,12 @@ export function useConnectionsConsent(
     setDraft("");
     return () => cancelActive.current?.();
   }, [request]);
+
+  // A hidden receipt may move focus only from the button it removes.
+  const focusBeforeRemoving = (button: HTMLButtonElement | null) => {
+    if (button && button.ownerDocument.activeElement === button)
+      heading?.current?.focus();
+  };
 
   const close = (event?: Event) => {
     if (event?.type === "abort") returnTo.current = null;
@@ -186,6 +193,7 @@ export function useConnectionsConsent(
             stopListening?.();
             stopListening = undefined;
             setDraft("");
+            focusBeforeRemoving(cancelSignIn.current);
             setPanel({ kind: "submitting" });
             try {
               const result = await request<Completion>(
@@ -225,6 +233,7 @@ export function useConnectionsConsent(
                 result.missing_capabilities.length;
               // Refresh the caller even if a partial result stays visible after its row goes away.
               detach();
+              if (!showDetails) focusBeforeRemoving(resume.current);
               setPanel(showDetails ? { kind: "result", result } : null);
               resolve();
             } catch (cause) {
@@ -316,6 +325,7 @@ export function useConnectionsConsent(
             </Button>
             {!submitting && !terminal && (
               <Button
+                ref={cancelSignIn}
                 type="button"
                 variant="ghost"
                 onClick={(event) => {
