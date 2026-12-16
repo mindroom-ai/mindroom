@@ -294,6 +294,7 @@ class _FakeBot:
         self.agent_name, self.running, self.config, self.send_log = ctx.agent_name, True, ctx.config, send_log
         self.conversation_reader, self.orchestrator = ctx.conversation_reader, None
         self.accepting_work = True
+        self.first_sync_complete = True
         client = make_matrix_client_mock(user_id="@mindroom_coder:example.org")
         client.rooms = {
             _ROOM: SimpleNamespace(users={_OWNER: object(), "@mindroom_coder:example.org": object()}, encrypted=False),
@@ -1151,6 +1152,71 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         assert (outcome.status, outcome.error_code) == (status, error_code)
         client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         client.room_get_state.assert_not_awaited()
+        assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unsynced", "replaced", "quiescing"])
+async def test_tick_defers_until_the_live_source_can_accept_work(tmp_path: Path, change: str) -> None:
+    """The source must be ready both before and after the owner membership lookup."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_readiness", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        live_bots = {"coder": h.bot}
+        read = h.bot.client.room_get_state_event
+
+        async def membership(room_id: str, event_type: str, user_id: str) -> nio.RoomGetStateEventResponse:
+            if change == "replaced":
+                live_bots["coder"] = _FakeBot(h.ctx, send_log=[])
+            else:
+                h.bot.accepting_work = False
+            return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
+
+        h.bot.first_sync_complete = change != "unsynced"
+        read.side_effect = membership
+        with patch.object(h.runner, "bots", return_value=live_bots):
+            outcome = await h.runner(rule, cp, h.ctx.config, time.time())
+        assert (outcome.status, outcome.error_code) == ("deferred", "runtime_unavailable")
+        assert read.await_count == (0 if change == "unsynced" else 1)
+        assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["startup", "reload"])
+async def test_monty_tick_defers_without_creating_a_run_under_launch_fence(tmp_path: Path, fence: str) -> None:
+    """Durable in-process runs cannot slip past the script runtime's startup or reload snapshot."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_fenced", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        manager = h.manager
+        if fence == "startup":
+            await manager.begin_startup_reconciliation()
+            release = manager.end_startup_reconciliation
+        else:
+            lifecycle = ScriptRuntimeLifecycle(
+                runtime_paths=h.ctx.runtime_paths,
+                store=h.script_store,
+                broker=h.broker,
+                manager=manager,
+                resolver=h.resolver,
+                config_provider=lambda: h.ctx.config,
+                worker_lease_provider=lambda _loc: None,
+                api_enabled=False,
+            )
+            await lifecycle._apply_update(
+                h.ctx.config,
+                removed_entities=frozenset(),
+                authorization_changed=True,
+                plugins_changed=False,
+            )
+            release = lifecycle.finish_reload
+        try:
+            outcome = await h.runner(rule, cp, h.ctx.config, time.time())
+            assert (outcome.status, outcome.error_code) == ("deferred", "runtime_unavailable")
+            assert h.script_store.list_runs() == []
+        finally:
+            await release()
+        assert (await h.runner(rule, cp, h.ctx.config, time.time())).status == "ok"
 
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])

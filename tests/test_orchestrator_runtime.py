@@ -12,6 +12,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import replace
@@ -94,6 +95,14 @@ from mindroom.orchestrator import (
     _watch_event_journal,
     main,
 )
+from mindroom.reactive_triggers.dispatch import DispatchResult
+from mindroom.reactive_triggers.models import (
+    ReactiveTriggerRecord,
+    ScriptCheckCheckpoint,
+    ScriptCheckSourceSpec,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.script_check_poller import ScriptCheckTickOutcome
 from mindroom.runtime_state import (
     get_api_server_address,
     get_runtime_state,
@@ -244,6 +253,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.http_receiver import MatrixHttpTarget
     from mindroom.orchestration.entity_fleet import _FleetShutdown
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
+    from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
@@ -7043,6 +7053,113 @@ async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(
             await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)
 
 
+def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestrator, ReactiveTriggerStore, str]:
+    """Build a ready source bot and seed its check one error away from a health notice."""
+    owner, room = "@alice:localhost", "!existing:localhost"
+    agent = {"display_name": "General", "tools": ["triggers", "script"], "access": {"users": [owner]}}
+    config = _runtime_bound_config(Config.model_validate({"agents": {"general": agent}}), tmp_path)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    store = orchestrator.reactive_triggers.store
+    assert store is not None
+    bot = _startable_bot("general")
+    bot.client = make_matrix_client_mock()
+    bot.client.rooms = {room: nio.MatrixRoom(room, bot.client.user_id)}
+    bot.client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
+        {"membership": "join"},
+        "m.room.member",
+        owner,
+        room,
+    )
+    install_bots(orchestrator, {"general": bot})
+    rule = ReactiveTriggerRecord(
+        trigger_id="sc_startup",
+        owner_user_id=owner,
+        source=ScriptCheckSourceSpec(agent="general", room_id=room, source_digest="1" * 64, runtime="monty"),
+        target=TriggerTargetSpec(agent="general", room_id=room, prompt="Handle the check"),
+        created_at=1,
+        updated_at=1,
+    )
+    store.create_trigger(
+        rule,
+        initial_script_check_checkpoint=ScriptCheckCheckpoint(
+            source_utf8="def check(): return None",
+            next_poll_at=0.0,
+            consecutive_errors=1,
+            updated_at=1,
+        ),
+    )
+    return orchestrator, store, rule.trigger_id
+
+
+@pytest.mark.asyncio
+async def test_script_checks_recur_while_startup_room_setup_retries(tmp_path: Path) -> None:
+    """Only polling starts early; the durable firing and health notices wait for normal delivery."""
+    orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
+    service = orchestrator.reactive_triggers
+    runner = AsyncMock(
+        side_effect=[
+            ScriptCheckTickOutcome(status="error", error_code="timeout"),
+            ScriptCheckTickOutcome(status="ok", state={"cursor": 2}, result={"changed": True}),
+        ],
+    )
+    service.set_script_check_runner(runner)
+    clock = SimpleNamespace(time=MagicMock(return_value=time.time() - 3600))
+    room_retry, rooms_ready = asyncio.Event(), asyncio.Event()
+
+    async def retry_room_setup(_bots: list[AgentBot]) -> None:
+        if setup.await_count == 1:
+            msg = "unrelated room unavailable"
+            raise OSError(msg)
+        room_retry.set()
+        await rooms_ready.wait()
+
+    dispatch = AsyncMock(return_value=DispatchResult("delivered", "$firing"))
+    notice_dispatch = AsyncMock(return_value=DispatchResult("delivered", "$notice"))
+    with (
+        _matrix_free_startup(orchestrator) as setup,
+        patch.object(orchestrator, "_sync_runtime_support_services", side_effect=service.sync),
+        patch("mindroom.orchestration.runtime.retry_delay_seconds", return_value=0),
+        patch("mindroom.reactive_triggers.script_check_poller.time", clock),
+        patch.object(service, "_script_check_poll_interval_seconds", 0.01),
+        patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", dispatch),
+        patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger_health_notice", notice_dispatch),
+    ):
+        setup.side_effect = retry_room_setup
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(room_retry.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert orchestrator._runtime_ready_event.is_set()
+            await _await_until(lambda: bool(store.list_due_health_notices()))
+            first = store.get_script_check_checkpoint(trigger_id)
+            assert first is not None
+            assert first.last_run_at == clock.time()
+            assert first.next_poll_at is not None
+            clock.time.return_value = first.next_poll_at
+            await _await_until(lambda: bool(store.list_firings(trigger_id=trigger_id)))
+            second = store.get_script_check_checkpoint(trigger_id)
+            assert second is not None
+            assert (second.last_run_at, second.state) == (first.next_poll_at, {"cursor": 2})
+            (firing,) = store.list_firings(trigger_id=trigger_id)
+            (notice,) = store.list_due_health_notices()
+            assert (firing.status, firing.attempt_count, notice.attempt_count) == ("pending", 0, 0)
+            dispatch.assert_not_awaited()
+            notice_dispatch.assert_not_awaited()
+
+            rooms_ready.set()
+            await _await_until(lambda: not store.list_due_firings() and not store.list_due_health_notices())
+            await service.stop()
+            await service.sync(orchestrator.config)
+            await service._drain_due_firings_once()
+            await service._drain_due_health_notices_once()
+            dispatch.assert_awaited_once()
+            assert [call.kwargs["kind"] for call in notice_dispatch.await_args_list] == ["failed", "recovered"]
+            assert store.list_firings(trigger_id=trigger_id)[0].status == "delivered"
+            assert runner.await_count == 2
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ended_by", ["first_sync", "stop", "timeout"])
 async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh_skipped(
@@ -7352,6 +7469,39 @@ def _startup_waiting_for_first_sync(tmp_path: Path) -> tuple[_MultiAgentOrchestr
     slow = _startable_bot("general", synced=False)
     install_bots(orchestrator, {"general": slow})
     return orchestrator, startup_config, slow
+
+
+@pytest.mark.asyncio
+async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_path: Path) -> None:
+    """A reload that wins the apply lock during first sync must leave script admission to startup."""
+    orchestrator, config, slow = _startup_waiting_for_first_sync(tmp_path)
+    service = orchestrator.reactive_triggers
+    sync_support = orchestrator._sync_runtime_support_services
+    sync = AsyncMock(wraps=service.sync_script_checks)
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator, "_services", (service,)),
+        patch.object(service, "sync_script_checks", sync),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await _await_until(lambda: orchestrator.running)
+            await orchestrator.config_reload.apply_with_response_admission(
+                partial(sync_support, config, previous_config=config),
+                operation_name="test_reload_before_publication",
+                request_is_current=lambda: True,
+            )
+            assert not orchestrator._runtime_ready_event.is_set()
+            sync.assert_not_awaited()
+            assert not service._loop.running
+
+            slow.first_sync_complete = True
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            sync.assert_awaited_once_with(config)
+            assert service._script_check_loop.running
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
 
 
 @pytest.mark.asyncio

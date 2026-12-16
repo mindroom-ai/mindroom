@@ -112,6 +112,20 @@ _STORE_PERSIST_ERRORS = (ReactiveTriggerStoreError, sqlite3.Error)
 _MessageDecision = Literal["allow", "skip", "hold"]
 
 
+def _signal_wake_event(event: asyncio.Event, running_loop: asyncio.AbstractEventLoop | None) -> None:
+    if running_loop is not None and not running_loop.is_closed():
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is running_loop:
+            event.set()
+        else:
+            running_loop.call_soon_threadsafe(event.set)
+        return
+    event.set()
+
+
 def _enqueue_matched_rules(
     store: ReactiveTriggerStore,
     rules: Sequence[ReactiveTriggerRecord],
@@ -245,6 +259,9 @@ class ReactiveTriggerService:
         self._wake_event = asyncio.Event()
         self._running_loop: asyncio.AbstractEventLoop | None = None
         self._loop = SupervisedLoop(self.name, self._run)
+        self._script_check_wake_event = asyncio.Event()
+        self._script_check_running_loop: asyncio.AbstractEventLoop | None = None
+        self._script_check_loop = SupervisedLoop(f"{self.name}_script_checks", self._run_script_checks)
 
         self._restored_rooms: set[str] = set()
         self._restore_locks: dict[str, asyncio.Lock] = {}
@@ -252,7 +269,6 @@ class ReactiveTriggerService:
         self._reconcile_task: asyncio.Task[None] | None = None
         self._github_pr_poll_task: asyncio.Task[None] | None = None
         self._pr_poll_requested = False
-        self._script_check_poll_requested = False
         self._script_checks_stopped = False
         self._process_shutting_down = False
         self._github_pr_poller = (
@@ -274,7 +290,7 @@ class ReactiveTriggerService:
                 runtime_paths=self.runtime_paths,
                 tick_runner=script_check_runner,
                 on_enqueued=lambda: self.notify_work(poll_github_prs=False, poll_script_checks=False),
-                on_slot_freed=lambda: self.notify_work(poll_github_prs=False, poll_script_checks=True),
+                on_slot_freed=self._wake_script_checks,
             )
         )
         self._live_during_restore: dict[str, set[tuple[str, str]]] = {}
@@ -315,9 +331,10 @@ class ReactiveTriggerService:
         if self._process_shutting_down:
             return
         if self._store is not None and config.triggers.is_reactive_active:
-            self.start()
+            self._loop.start()
+            await self.sync_script_checks(config)
             self._schedule_thread_tag_reconcile()
-            self.notify_work()
+            self.notify_work(poll_script_checks=False)
         else:
             await self.stop()
 
@@ -325,19 +342,35 @@ class ReactiveTriggerService:
         """Bind or clear the script_check tick runner callable."""
         if self._script_check_poller is not None:
             self._script_check_poller.set_tick_runner(runner)
-        if runner is not None and not self._process_shutting_down:
-            self._script_checks_stopped = False
-            if self._script_check_poller is not None:
-                self._script_check_poller.resume()
+        if runner is not None and not self._script_checks_stopped:
+            self._wake_script_checks()
 
     def start(self) -> None:
-        """Start the supervised background loop unless it is already running."""
+        """Start delivery and, when enabled, recurring script checks."""
         if self._process_shutting_down or self._store is None:
             return
-        self._script_checks_stopped = False
-        if self._script_check_poller is not None:
-            self._script_check_poller.resume()
         self._loop.start()
+        policy = self.config_provider().triggers
+        if policy.is_reactive_active and policy.script_check_enabled:
+            self.start_script_checks()
+
+    def start_script_checks(self) -> None:  # privata: ignore — paired lifecycle entrypoint with stop_script_checks().
+        """Start or wake script polling without starting reactive delivery."""
+        if self._process_shutting_down or self._script_check_poller is None:
+            return
+        self._script_checks_stopped = False
+        self._script_check_poller.resume()
+        self._script_check_loop.start()
+        self._wake_script_checks()
+
+    async def sync_script_checks(self, config: Config) -> None:
+        """Match script polling to policy independently of reactive delivery."""
+        if self._process_shutting_down:
+            return
+        if self._store is not None and config.triggers.is_reactive_active and config.triggers.script_check_enabled:
+            self.start_script_checks()
+        else:
+            await self.stop_script_checks()
 
     def begin_shutdown(self) -> None:
         """Permanently close tick and diagnostic wake admission for process shutdown."""
@@ -346,13 +379,14 @@ class ReactiveTriggerService:
 
     def _close_script_check_admission(self) -> None:
         self._script_checks_stopped = True
-        self._script_check_poll_requested = False
         if self._script_check_poller is not None:
             self._script_check_poller.close_admission()
+        self._wake_script_checks()
 
     async def stop_script_checks(self, *, drain_cleanup: bool = True) -> None:
         """Stop admitting ticks, join active polls, and drain or cancel runner cleanup."""
         self._close_script_check_admission()
+        await self._script_check_loop.stop()
         if self._script_check_poller is not None:
             await self._script_check_poller.stop(drain_cleanup=drain_cleanup)
 
@@ -379,23 +413,15 @@ class ReactiveTriggerService:
         self._observed_state_events.clear()
 
     def notify_work(self, *, poll_github_prs: bool = True, poll_script_checks: bool = True) -> None:
-        """Wake the delivery loop immediately when new reactive trigger work is enqueued."""
+        """Wake delivery, optionally requesting eager polling of GitHub PRs or script checks."""
         if poll_github_prs:
             self._pr_poll_requested = True
         if poll_script_checks and not self._script_checks_stopped:
-            self._script_check_poll_requested = True
-        running_loop = self._running_loop
-        if running_loop is not None and not running_loop.is_closed():
-            try:
-                current_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                current_loop = None
-            if current_loop is running_loop:
-                self._wake_event.set()
-            else:
-                running_loop.call_soon_threadsafe(self._wake_event.set)
-            return
-        self._wake_event.set()
+            self._wake_script_checks()
+        _signal_wake_event(self._wake_event, self._running_loop)
+
+    def _wake_script_checks(self) -> None:
+        _signal_wake_event(self._script_check_wake_event, self._script_check_running_loop)
 
     async def _emit_event(
         self,
@@ -602,11 +628,26 @@ class ReactiveTriggerService:
         except Exception:
             logger.exception(error_message)
 
+    async def _run_script_checks(self) -> None:
+        self._script_check_running_loop = asyncio.get_running_loop()
+        try:
+            while True:
+                self._script_check_wake_event.clear()
+                if self._script_checks_stopped:
+                    # Admission can close before the supervisor is stopped. Do not return and restart.
+                    await self._script_check_wake_event.wait()
+                    continue
+                await self._schedule_script_check_poll()
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(self._script_check_poll_interval_seconds):
+                        await self._script_check_wake_event.wait()
+        finally:
+            self._script_check_running_loop = None
+
     async def _run(self) -> None:
         """Poll trigger sources, drain due firings and health notices on wakeup, and prune hourly."""
         next_poll_at = 0.0
         next_github_pr_poll_at = 0.0
-        next_script_check_poll_at = 0.0
         next_prune_at = time.monotonic() + _PRUNE_INTERVAL_SECONDS
         async with contextlib.AsyncExitStack() as stack:
             if self._github_pr_poller is not None:
@@ -630,13 +671,6 @@ class ReactiveTriggerService:
                     self._schedule_github_pr_poll()
                     next_github_pr_poll_at = time.monotonic() + self._github_pr_poll_interval_seconds
 
-                if not self._script_checks_stopped and (
-                    self._script_check_poll_requested or now_mono >= next_script_check_poll_at
-                ):
-                    self._script_check_poll_requested = False
-                    await self._schedule_script_check_poll()
-                    next_script_check_poll_at = time.monotonic() + self._script_check_poll_interval_seconds
-
                 await self._run_guarded(self._drain_due_firings_once, "Reactive trigger firing drain failed")
                 await self._run_guarded(
                     self._drain_due_health_notices_once,
@@ -648,14 +682,7 @@ class ReactiveTriggerService:
                     await self._run_guarded(self._prune_old_firings, "Reactive trigger firing prune failed")
                     next_prune_at = now_mono + _PRUNE_INTERVAL_SECONDS
 
-                deadlines = [
-                    self._poll_interval_seconds,
-                    next_poll_at - now_mono,
-                    next_github_pr_poll_at - now_mono,
-                ]
-                if not self._script_checks_stopped:
-                    deadlines.append(next_script_check_poll_at - now_mono)
-                due = min(deadlines)
+                due = min(self._poll_interval_seconds, next_poll_at - now_mono, next_github_pr_poll_at - now_mono)
                 wait_seconds = max(0.0, due)
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(wait_seconds):

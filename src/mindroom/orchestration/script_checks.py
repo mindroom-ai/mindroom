@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord, ScriptCheckCheckpoint, ScriptCheckSourceSpec
@@ -373,9 +373,23 @@ class _ScriptCheckRunner:
         ):
             return _failed_tick(failure.code, failure.message, run_id=run_id, status="unauthorized")
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
-        if manager is None or not (agent_bot and agent_bot.running and agent_bot.client):
+        if manager is None or not (
+            agent_bot is not None
+            and agent_bot.running
+            and agent_bot.accepting_work
+            and agent_bot.first_sync_complete
+            and agent_bot.client is not None
+        ):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
-        if room_err := await self._check_room_access(rule, source_spec, agent_bot, config):
+        room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
+        if not (
+            self.bots().get(source_spec.agent) is agent_bot
+            and agent_bot.running
+            and agent_bot.accepting_work
+            and agent_bot.first_sync_complete
+        ):
+            room_err = ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
+        if room_err is not None:
             return room_err
         rebuilt = self._rebuild_context(rule, parsed, agent_bot, run_id)
         return rebuilt if isinstance(rebuilt, ScriptCheckTickOutcome) else (manager, rebuilt, source_spec)
@@ -390,7 +404,16 @@ class _ScriptCheckRunner:
         if hashlib.sha256(slot.source.encode("utf-8")).hexdigest() != run.source_digest:
             return _failed_tick("script_error", "script_check source digest mismatch.", run_id=run_id)
         try:
-            await run_blocking_until_complete(manager.store.create_run, run)
+            await manager.create_in_process_run(run)
+        except ScriptRuntimeNotReadyError:
+            return ScriptCheckTickOutcome(status="deferred", run_id=run_id, error_code="runtime_unavailable")
+        except ScriptRunManagerError as exc:
+            return _failed_tick("launch_failed", str(exc), run_id=run_id)
+        except asyncio.CancelledError:
+            # The admitted write may have committed before propagating cancellation.
+            self._schedule_cleanup(manager, run_id, reason=OWNER_CANCELLATION)
+            raise
+        try:
             try:
                 output = await run_monty_script_check(run, slot.source, slot.initial_state, self.broker)
             except MontyScriptCheckUnavailableError as exc:
@@ -403,13 +426,16 @@ class _ScriptCheckRunner:
                 slot.state = cast("dict[str, object]", output["state"])
                 slot.state_changed = output["state_changed"] is True
             slot.submitted = True
-            final = await asyncio.to_thread(
-                manager.store.record_process_exit,
-                run_id,
-                exit_code=0 if slot.error is None else 1,
-                error=None,
-                output="",
-                cancellation_reason=PROCESS_EXIT_OBSERVED,
+            # Finish saving the observed exit before cancellation can schedule retirement.
+            final = await run_coroutine_until_complete(
+                asyncio.to_thread(
+                    manager.store.record_process_exit,
+                    run_id,
+                    exit_code=0 if slot.error is None else 1,
+                    error=None,
+                    output="",
+                    cancellation_reason=PROCESS_EXIT_OBSERVED,
+                ),
             )
             return _evaluate_outcome(run_id, slot, final, timed_out=False)
         except TimeoutError:

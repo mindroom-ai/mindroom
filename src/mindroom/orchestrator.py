@@ -917,6 +917,9 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
+            if service is self.reactive_triggers and not self._runtime_ready_event.is_set():
+                # A reload during the initial first-sync wait must not start reactive work before publication.
+                continue
             await service.sync(config)
         await self._tool_job_runtime.sync()
 
@@ -1514,8 +1517,9 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
-                    # Room reconciliation may retry indefinitely; reminders and budgets need not wait for it.
+                    # Room reconciliation may retry indefinitely. Script checks gate on their own source bot.
                     await self._reminders.sync(self.config)
+                    await self.reactive_triggers.sync_script_checks(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(
