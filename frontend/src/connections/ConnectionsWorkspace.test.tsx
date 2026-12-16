@@ -389,6 +389,47 @@ it.each(["disabled", "account_required"] as const)(
   },
 );
 
+it("reloads the saved MCP selection after a rejected write without leaving Agents & tools", async () => {
+  const selectionPath = `${api}/mcp/selection`;
+  let savedAgents: Record<string, string[] | null> = {};
+  const answer = vi.fn<Answer>((path, init) => {
+    if (path !== selectionPath) return baseResponse(path);
+    if (init.method === "POST") return json({ detail: "Unauthorized" }, 401);
+    return json({ enabled: true, agents: savedAgents });
+  });
+  render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
+
+  const workspace = within(screen.getByRole("region", { name: "Connections" }));
+  fireEvent.click(
+    await workspace.findByRole("button", { name: "Expand Reader agent" }),
+  );
+  const choice = await workspace.findByRole("checkbox", {
+    name: "Expose Reader agent through MCP",
+  });
+  fireEvent.click(choice);
+  expect(await workspace.findByRole("alert")).toHaveTextContent(
+    /could not save MCP selection/i,
+  );
+  expect(choice).not.toBeChecked();
+  expect(choice).toBeDisabled();
+
+  savedAgents = { reader: null };
+  fireEvent.click(workspace.getByRole("button", { name: "Reload selection" }));
+  await waitFor(() => {
+    expect(choice).toBeChecked();
+    expect(choice).toBeEnabled();
+  });
+  expect(workspace.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    workspace.getByRole("heading", { name: "Agents & tools" }),
+  ).toBeVisible();
+  expect(
+    answer.mock.calls
+      .filter(([path]) => path === selectionPath)
+      .map(([, init]) => init.method),
+  ).toEqual(["GET", "POST", "GET"]);
+});
+
 it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
   let selected = {};
   let clients = [

@@ -28,7 +28,7 @@ import {
 import { useConnectionsConsent } from "./ConnectionsConsent";
 import { ContactsPanel } from "./ContactsPanel";
 import { EgressCredentialsPanel } from "./EgressCredentialsPanel";
-import { ExternalApps } from "./ExternalApps";
+import { ExternalApps, McpSelectionFeedback } from "./ExternalApps";
 import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { adaptConnectionsRequest, type ConnectionsRequest } from "./request";
 import type { ConnectionsIdentity } from "./types";
@@ -366,6 +366,9 @@ function WorkspaceLayout({
                   {section.description}
                 </p>
               </header>
+              {active === "agents" && mcp.selection?.enabled && mcp.error && (
+                <McpSelectionFeedback mcp={mcp} />
+              )}
               {active === "agents" && (
                 <AgentsPanel
                   agentName={scopedAgentName}
