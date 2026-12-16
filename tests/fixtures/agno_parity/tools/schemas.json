@@ -13359,7 +13359,7 @@
     "functions": [
       {
         "name": "thread_links",
-        "description": "List links from this thread, or link/unlink a counterpart. Lists scan bounded Matrix link markers.",
+        "description": "List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13370,19 +13370,19 @@
                 "link",
                 "unlink"
               ],
-              "description": "List links, add a link, or unlink a pair of threads."
+              "description": "Links are two-way."
             },
             "thread_id": {
               "type": "string",
-              "description": "Counterpart root or reply ID. Required to link or unlink; filters a list if supplied."
+              "description": "Other thread's root or reply ID. Required for link/unlink; optional list filter."
             },
             "room_id": {
               "type": "string",
-              "description": "Counterpart Matrix room ID, alias or name. Defaults to this room."
+              "description": "Room ID, alias or name. Requires thread_id; defaults to this room."
             },
             "result_page": {
               "type": "integer",
-              "description": "Pass next_result_page for more verified results from the same discovery window."
+              "description": "Use next_result_page for unfiltered lists only."
             }
           },
           "required": [

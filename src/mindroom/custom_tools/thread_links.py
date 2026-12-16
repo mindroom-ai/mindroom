@@ -38,13 +38,13 @@ class ThreadLinksTools(Toolkit):
         room_id: str | None = None,
         result_page: int = 0,
     ) -> str:
-        """List links from this thread, or link/unlink a counterpart. Lists scan bounded Matrix link markers.
+        """List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.
 
         Args:
-            action: List links, add a link, or unlink a pair of threads.
-            thread_id: Counterpart root or reply ID. Required to link or unlink; filters a list if supplied.
-            room_id: Counterpart Matrix room ID, alias or name. Defaults to this room.
-            result_page: Pass next_result_page for more verified results from the same discovery window.
+            action: Links are two-way.
+            thread_id: Other thread's root or reply ID. Required for link/unlink; optional list filter.
+            room_id: Room ID, alias or name. Requires thread_id; defaults to this room.
+            result_page: Use next_result_page for unfiltered lists only.
 
         """
         problem = _invalid_selection(action, thread_id, room_id, result_page)
