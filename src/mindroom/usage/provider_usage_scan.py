@@ -173,7 +173,8 @@ def _prepare_codex_scan(
         for source in discover_requester_usage_sources(requester_id=owner, config=config, runtime_paths=paths)
         if not isinstance(source, UsageStorageSource) or source.postgres is not None or source.path.is_file()
     )
-    if cached is not None and admitted == cached.sources:
+    # Keep incomplete snapshots available to a pending request, but give a new read a chance to recover.
+    if cached is not None and not cached.report.incomplete and admitted == cached.sources:
         return admitted, cached.report
     prices = model_prices(config)
     since, until = (now - timedelta(days=7)).timestamp(), now.timestamp()

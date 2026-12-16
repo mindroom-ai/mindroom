@@ -2198,7 +2198,10 @@ async def _run_api_server(  # noqa: PLR0915
         timeout_graceful_shutdown=LISTENER_SHUTDOWN_GRACE_SECONDS,
     )
 
-    target = MatrixHttpTarget(api_main.client_api_app, ensure_app_state(api_main.app).boot_epoch)
+    state = ensure_app_state(api_main.app)
+    codex_usage = state.codex_usage
+    assert codex_usage is not None
+    target = MatrixHttpTarget(api_main.client_api_app, state.boot_epoch)
     holder_watcher: asyncio.Task[None] | None = None
 
     async def on_started(bound_host: str, bound_port: int) -> None:
@@ -2276,11 +2279,15 @@ async def _run_api_server(  # noqa: PLR0915
             _raise_embedded_api_server_exit(api_server, reason="server.serve() raised SystemExit", cause=exc)
     finally:
         try:
-            if holder_watcher is not None:
-                holder_watcher.cancel()
-                await asyncio.gather(holder_watcher, return_exceptions=True)
+            try:
+                if holder_watcher is not None:
+                    holder_watcher.cancel()
+                    await asyncio.gather(holder_watcher, return_exceptions=True)
+            finally:
+                stack.close()
         finally:
-            stack.close()
+            # Both carriers have stopped accepting requests. Join storage work that outlived them before unpinning.
+            await run_coroutine_until_complete(codex_usage.close())
         # The script gateway's address first, so no script call reaches a broker the API no longer exposes.
         await script_runtime.unbind_api()
         unbind_room_members(api_main.app)

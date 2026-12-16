@@ -9,12 +9,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from mindroom.api.app_state import app_state
 from mindroom.api.client_agents import list_client_agents
 from mindroom.api.config_lifecycle import ApiSnapshot, bind_current_request_snapshot, rebind_current_request_snapshot
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.plugin_http import ClientUser, require_client_user
 from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.usage.codex_connections import configured_codex_connections, read_codex_connection_usage
+from mindroom.usage.codex_connections import configured_codex_connections
 from mindroom.usage.codex_spend import group_spend
 
 __all__ = ["router"]
@@ -84,7 +85,10 @@ async def _codex_usage(request: Request, user: _Client) -> dict[str, object]:
     config = snapshot.runtime_config
     if config is None or owner is None:
         return {"as_of": None, "pending": False, "accounts": []}
-    report = await read_codex_connection_usage(config, snapshot.runtime_paths, owner)
+    reader = app_state(request.app).codex_usage
+    if reader is None:
+        raise HTTPException(503, "Codex usage is unavailable")
+    report = await reader.read(config, snapshot.runtime_paths, owner)
     labels = (
         await _discover_labels(request, user, snapshot)
         if any(bucket.label is not None for row in report.accounts for bucket in row.spend.by_agent)

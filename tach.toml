@@ -3363,6 +3363,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.connections_model_accounts"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
@@ -3574,6 +3575,7 @@ visibility = ["mindroom.api.client_api", "mindroom.api.client_codex_usage"]
 [[modules]]
 path = "mindroom.api.client_codex_usage"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.client_agents",
     "mindroom.api.config_lifecycle",
     "mindroom.entity_resolution",
@@ -3611,6 +3613,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.usage.codex_connections",
     "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
@@ -16788,7 +16791,7 @@ depends_on = [
     "mindroom.usage.codex_spend",
     "mindroom.usage.provider_usage_scan",
 ]
-visibility = ["mindroom.api.client_codex_usage", "mindroom.api.connections_model_accounts"]
+visibility = ["mindroom.api.client_codex_usage", "mindroom.api.connections_model_accounts", "mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.usage.codex_quota"

@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.constants import agent_session_namespace
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -84,7 +85,9 @@ async def test_client_codex_usage_coalesces_pending_scan_and_rechecks_alias(  # 
             work = report["accounts"][0]
             assert work["windows"][0]["used_percent"] == 12
             assert work["history"] == []
-        [flight] = codex_connections._IN_FLIGHT[asyncio.get_running_loop()].values()
+        reader = app_state(main.app).codex_usage
+        assert reader is not None
+        [flight] = reader._in_flight[asyncio.get_running_loop()].values()
         release.set()
         await flight
         monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", wait)
@@ -147,7 +150,9 @@ async def test_client_codex_usage_delivers_completion_before_readmitting_sources
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         pending = (await client.get(_CLIENT_PATH, headers=headers)).json()
         assert pending["pending"] is True
-        flights = codex_connections._IN_FLIGHT[asyncio.get_running_loop()]
+        reader = app_state(main.app).codex_usage
+        assert reader is not None
+        flights = reader._in_flight[asyncio.get_running_loop()]
         [flight] = flights.values()
         release.set()
         await asyncio.wait_for(asyncio.shield(flight), timeout=10)

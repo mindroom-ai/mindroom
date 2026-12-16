@@ -36,6 +36,8 @@ Reuse the isolated SQLite scan process and its cancellation handling; PostgreSQL
 Bound concurrent work before expensive discovery and coalesce identical work per runtime, configuration, admitted sources and owner.
 Slow scans must leave the reply loop responsive and quota readable; expose pending separately from failure, and reuse the completed result on retry.
 Chat can take an undelivered, validated source snapshot or completed failure for the same runtime, configuration, owner and aliases without repeating discovery; subsequent reads and Connections recheck source admission.
+Source-incomplete snapshots can finish pending reads but are not reused for fresh reads.
+Shutdown closes both carriers before cancelling scans and draining accepted quota reads, while storage is still pinned.
 Never start a scan for sidebar discovery or a clock tick.
 
 ## Quota observations

@@ -837,26 +837,30 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
     )
     now = time.time()
     root = agent_session_namespace(paths) / "agents"
-    persist_runs(
-        create_agent_state_storage("ok", root / "ok"),
-        ConversationSession(kind="agent", session_id="usage", owner_id="ok"),
-        RunRecord(
-            run_id="reported",
-            status=RunStatus.completed,
-            provider_calls=(
-                ProviderCall(
-                    provider_attempt_id="attempt",
-                    provider="OpenAI Codex",
-                    model_id="gpt-6.2-sol",
-                    started_at=now,
-                    duration_ms=1,
-                    outcome="completed",
-                    tokens=TokenCounts(total_tokens=8),
-                    codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+
+    def retain(agent: str, tokens: int) -> None:
+        persist_runs(
+            create_agent_state_storage(agent, root / agent),
+            ConversationSession(kind="agent", session_id="usage", owner_id=agent),
+            RunRecord(
+                run_id="reported",
+                status=RunStatus.completed,
+                provider_calls=(
+                    ProviderCall(
+                        provider_attempt_id=agent,
+                        provider="OpenAI Codex",
+                        model_id="gpt-6.2-sol",
+                        started_at=now,
+                        duration_ms=1,
+                        outcome="completed",
+                        tokens=TokenCounts(total_tokens=tokens),
+                        codex_usage_scope=user_codex_usage_scope(_ALICE, "work"),
+                    ),
                 ),
             ),
-        ),
-    )
+        )
+
+    retain("ok", 8)
     broken = root / "broken" / "sessions" / "broken.db"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
         endpoint = f"{_PATH}/codex/usage"
@@ -873,6 +877,15 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
         assert {row["connection"]: (row["reported_tokens_7d"], row["incomplete"]) for row in partial.json()} == {
             None: (None, True),
             "work": (8, True),
+        }
+        # Repair the same admitted database, so source rediscovery alone cannot invalidate the result.
+        broken.write_bytes(b"")
+        retain("broken", 13)
+        recovered = await client.get(endpoint, headers=headers["alice"])
+        assert recovered.status_code == 200
+        assert {row["connection"]: (row["reported_tokens_7d"], row["incomplete"]) for row in recovered.json()} == {
+            None: (None, False),
+            "work": (21, False),
         }
         override = await client.post(f"{_PATH}/codex/disconnect?connection=work", headers=headers["alice"])
         assert override.status_code == 400

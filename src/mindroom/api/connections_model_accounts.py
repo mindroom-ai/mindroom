@@ -10,12 +10,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.usage.codex_connections import configured_codex_connections, read_codex_connection_usage
+from mindroom.usage.codex_connections import configured_codex_connections
 from mindroom.usage.limit_store import PassiveWindow  # noqa: TC001 - FastAPI response model
 
 if TYPE_CHECKING:
@@ -131,7 +132,10 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
 @router.get("/codex/usage")
 async def model_account_usage(request: Request, owner: _CurrentOwner) -> list[ModelAccountUsage]:
     """List private consumption for configured slots without probing the provider."""
-    report = await read_codex_connection_usage(owner.config, owner.paths, owner.user_id, portal=True)
+    reader = app_state(request.app).codex_usage
+    if reader is None:
+        raise HTTPException(503, "Codex usage is unavailable", headers=CONNECTIONS_HEADERS)
+    report = await reader.read(owner.config, owner.paths, owner.user_id, portal=True)
     auth_user = await _portal_user(request)
     current = config_lifecycle.require_api_state(request.app).snapshot
     if (
