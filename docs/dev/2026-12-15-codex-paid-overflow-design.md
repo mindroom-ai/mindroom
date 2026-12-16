@@ -27,6 +27,7 @@ Before each later paid alias, the prior alias must end on an explicit HTTP rejec
 A matching status does not qualify if the error contradicts it or leaves the send uncertain, including timeouts, uncertain server or gateway failures, and ambiguity in a broker's nested upstream error.
 Any earlier opened stream, even without output, or ambiguous send in the step bars advancement despite a later qualifying rejection.
 Retries, reconnects, optional-tail reissues and output-limit corrections cannot erase those facts or reuse an earlier rejection; ordinary retry rules are unchanged.
+Once a step sends to a later paid alias, reissuing the step cannot rewind to an earlier paid alias.
 
 Recheck policy and USD caps at every paid send, including after retry waits, with no budget fallback exemption and with headroom in any bound run or session ledger.
 With monthly budgets enabled, a missing monitor cannot rule out persisted caps; capped usage scans must match the live month, pricing and usage scope.
