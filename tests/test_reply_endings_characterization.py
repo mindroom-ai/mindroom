@@ -19,7 +19,6 @@ bug; flip it deliberately when it is fixed.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import re
 import threading
@@ -1277,10 +1276,7 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pins a silent schedule whose model answers the no-report token: no placeholder, no write, a gone reply.
-
-    The requester is online, so the presence check would stream; a silent schedule never does.
-    """
+    """A silent model's no-report token never creates a public message, even while quiet progress streams."""
     turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("NO_REPLY")]})
 
     assert await turn.runner.generate_response(_silent_schedule(_plain_request(_target()))) == Owned()
@@ -1342,7 +1338,7 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
                 calls(tool_call("echo", "call", text="Hidden arguments"), content="Checking the sample.")
                 if in_tool
                 else [_blocks(running)],
-            ]
+            ],
         },
     )
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
@@ -1385,13 +1381,24 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
 
 
 async def test_silent_hook_failure_after_a_substantive_checkpoint_creates_a_public_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A checkpoint is not a public answer and must not suppress the ordinary hook error."""
     release = asyncio.Event()
     turn = await _turn(
-        tmp_path, monkeypatch, streaming=True,
-        scripts={"default": [[Await(_past_edit_interval), TextDelta("Unpublished draft."), _blocks(asyncio.Event(), release)]]},
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={
+            "default": [
+                [
+                    Await(_past_edit_interval),
+                    TextDelta("Unpublished draft."),
+                    _blocks(asyncio.Event(), release),
+                ],
+            ],
+        },
     )
     hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
     monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("before hook failed")))
@@ -2762,7 +2769,8 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
 
 @pytest.mark.usefixtures("echo_tool")
 async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_reference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The approved tool remains inspectable without intermediate writes on the public pause."""
     running = asyncio.Event()
@@ -2776,16 +2784,24 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
     turn = await _turn(
-        tmp_path, monkeypatch, streaming=True,
+        tmp_path,
+        monkeypatch,
+        streaming=True,
         tools=[_ECHO_TOOL],
         scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("Done.")]},
     )
-    async def observe_checkpoint(**kwargs: Any) -> nio.RoomSendResponse | nio.RoomSendError:
-        result = await turn.homeserver.room_send(**kwargs)
-        content = kwargs["content"]
+
+    async def observe_checkpoint(
+        *,
+        room_id: str,
+        message_type: str,
+        content: dict[str, Any],
+        **kwargs: object,
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
+        result = await turn.homeserver.room_send(room_id=room_id, message_type=message_type, content=content, **kwargs)
         relation = content.get("m.relates_to", {})
         if (
-            kwargs["message_type"] == SILENT_SCHEDULE_RUN_EVENT_TYPE
+            message_type == SILENT_SCHEDULE_RUN_EVENT_TYPE
             and relation.get("rel_type") == "m.replace"
             and relation.get("event_id") != "$live0"
             and any(entry["tool_name"] == "echo" for entry in _trace_events(content))
@@ -2802,12 +2818,7 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         live = reply.live_event_id
         assert live not in {None, "$live0", reply.event_id}
         assert not await turn.bot._delivery_gateway.accepts_reply_stop("$live0", _ROOM)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(checkpoint.wait(), timeout=3)
-        assert checkpoint.is_set(), [
-            (event_id, content.get("m.relates_to"), _body(content), _trace_events(content))
-            for event_id, content in turn.homeserver.live_writes.items()
-        ]
+        await asyncio.wait_for(checkpoint.wait(), timeout=10)
         assert turn.homeserver.statuses == ["pending"]
         assert await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
         await asyncio.wait_for(response, timeout=10)
@@ -3123,9 +3134,8 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
 ) -> None:
     """Pins a silent schedule whose approved run a restart stopped, so its turn replays below the waiting message.
 
-    The replay is delivered whole, as the turn's own answer is, whether or not its requester is online: one that
-    reports nothing ends the waiting message without the no-report token, and a finding is shown below what the stopped
-    attempt showed and the restart note.
+    Quiet checkpoints never edit the waiting message. A no-report result ends it without the marker; a finding
+    is shown below what the stopped attempt showed and the restart note.
     """
     running = asyncio.Event()
     turn = await _turn(

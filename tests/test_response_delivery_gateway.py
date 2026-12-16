@@ -458,7 +458,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
     @pytest.mark.parametrize("reclaimed", [False, True], ids=["before-reclaim", "after-reclaim"])
     async def test_silent_acknowledged_target_keeps_its_stop_through_takeover(
-        self, tmp_path: Path, alice: PrincipalStore, reclaimed: bool,
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        reclaimed: bool,
     ) -> None:
         """An acknowledged quiet create has no unresolved row to which a replayed Stop can fall back."""
         gateway = _gateway(tmp_path, alice)
@@ -466,15 +469,21 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
             old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=DeliveredMatrixEvent("$old-live", {})):
-                assert await gateway.send_text(
-                    SendTextRequest(
-                        MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
-                        "Thinking...",
-                        provenance=SYSTEM_OUTPUT,
-                        reply_write=initial_write(old, old.base, placeholder_only=True),
-                    ),
-                ) == "$old-live"
+            with patch(
+                "mindroom.delivery_gateway.send_frozen_outcome",
+                return_value=DeliveredMatrixEvent("$old-live", {}),
+            ):
+                assert (
+                    await gateway.send_text(
+                        SendTextRequest(
+                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
+                            "Thinking...",
+                            provenance=SYSTEM_OUTPUT,
+                            reply_write=initial_write(old, old.base, placeholder_only=True),
+                        ),
+                    )
+                    == "$old-live"
+                )
 
         reaction = {
             "event_id": "$stop",
@@ -505,10 +514,20 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime) as new:
                 assert new.span_id != old.span_id
                 assert not await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
-                assert not await gateway.stop_reply(event.reacts_to, admitted_stop.receipt_order, room_id=_ROOM_ID, may_wait=True)
+                assert not await gateway.stop_reply(
+                    event.reacts_to,
+                    admitted_stop.receipt_order,
+                    room_id=_ROOM_ID,
+                    may_wait=True,
+                )
         else:
             assert await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
-            assert await gateway.stop_reply(event.reacts_to, admitted_stop.receipt_order, room_id=_ROOM_ID, may_wait=True)
+            assert await gateway.stop_reply(
+                event.reacts_to,
+                admitted_stop.receipt_order,
+                room_id=_ROOM_ID,
+                may_wait=True,
+            )
             reply = await alice.replies.load(old.reply_id)
             assert reply is not None
             assert reply.state is rl.ReplyState.CANCELLED
@@ -547,10 +566,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         finding = self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
         with (
             patch(
-                "mindroom.delivery_gateway.send_frozen_outcome", return_value=DeliveredMatrixEvent("$public", {})
+                "mindroom.delivery_gateway.send_frozen_outcome",
+                return_value=DeliveredMatrixEvent("$public", {}),
             ) as send,
             patch(
-                "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages", return_value="$old-live"
+                "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages",
+                return_value="$old-live",
             ),
         ):
             if resumed:

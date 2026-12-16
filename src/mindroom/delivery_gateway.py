@@ -1260,14 +1260,6 @@ class DeliveryGateway:
             # A create acknowledged after the span left owes a redaction, not a stream target.
             await self.settle_reply_debt(write.reply_id)
             return None
-        if (
-            reply is not None
-            and reply.redaction_pending
-            and write.stage is DeliveryStage.INITIAL
-            and not write.provisional
-        ):
-            # A public approval create retires the quiet reference before the approval starts waiting.
-            await self.settle_reply_debt(write.reply_id)
         # Every public row shows on the reply's original public event, including a late-bound edit.
         event_id = delivery.event_id if write.provisional or reply is None or reply.event_id is None else reply.event_id
         assert delivery.enqueue is not None
@@ -1913,7 +1905,12 @@ class DeliveryGateway:
         return None if remaining is None or remaining.owed_write is None else failure
 
     async def send_reply_placeholder(
-        self, handle: SpanHandle, target: MessageTarget, text: str, *, notice: bool,
+        self,
+        handle: SpanHandle,
+        target: MessageTarget,
+        text: str,
+        *,
+        notice: bool,
     ) -> str | None:
         """Create this span's progress target through the ordered initial writer."""
         extra_content: dict[str, Any] = {content_keys.STREAM_STATUS_KEY: content_keys.STREAM_STATUS_PENDING}
@@ -2339,8 +2336,9 @@ class DeliveryGateway:
             if _answer_owed(handle):
                 # Once recorded, only the outbox retries the frozen payload with the same transaction ID.
                 return FinalDeliveryOutcome(ending=Owed())
-            visible = stream is not None and stream.acknowledged_visible_state == "visible_body"
-            preserved_event = edited_event_id if stream is None or visible else None
+            quiet = request.identity.response_envelope.origin.silent
+            visible = stream is not None and not quiet and stream.acknowledged_visible_state == "visible_body"
+            preserved_event = edited_event_id if stream is None or quiet or visible else None
             return FinalDeliveryOutcome(
                 ending=Failed(FailureCause.DELIVERY_FAILED),
                 event_id=preserved_event,
@@ -2382,7 +2380,7 @@ class DeliveryGateway:
                 and (compactions := handle.compactions.content()) is not None
             ):
                 extra_content[content_keys.COMPACTIONS_CONTENT_KEY] = compactions
-        if checkpoint is not None:
+        if checkpoint is not None and not request.identity.response_envelope.origin.silent:
             extra_content[LIVE_CHECKPOINT_KEY] = dict(checkpoint)
         if edited_existing or stream is not None:
             extra_content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_COMPLETED
