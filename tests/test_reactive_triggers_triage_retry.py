@@ -286,21 +286,32 @@ async def test_triage_interruption_leaves_firing_unchanged(
 
 
 @pytest.mark.parametrize(
-    ("access_check", "rejection"),
+    ("access_check", "rejection", "interruption"),
     [
-        pytest.param("check_reactive_source_access", None, id="would-claim"),
-        pytest.param("check_reactive_target_access", DispatchResult("skipped"), id="target-no"),
-        pytest.param("check_reactive_source_access", DispatchResult("retry"), id="source-retry"),
+        pytest.param("check_reactive_source_access", None, "shutdown", id="would-claim"),
+        pytest.param("check_reactive_target_access", DispatchResult("skipped"), "shutdown", id="target-no"),
+        pytest.param("check_reactive_source_access", DispatchResult("retry"), "shutdown", id="source-retry"),
+        pytest.param("check_reactive_source_access", None, "shutdown-error", id="shutdown-error"),
+        pytest.param("check_reactive_source_access", None, "disable", id="reload-disables"),
     ],
 )
-async def test_shutdown_during_post_triage_access_check_cannot_settle(
+async def test_interruption_during_post_triage_access_check_cannot_settle(
     pending: _Pending,
     monkeypatch: pytest.MonkeyPatch,
     access_check: str,
     rejection: DispatchResult | None,
+    interruption: str,
 ) -> None:
-    """Rechecks completing after the shutdown fence can neither claim, skip, nor defer a firing."""
+    """An interrupted access recheck can neither claim, skip, nor defer a firing."""
     service, store, firing = pending
+    raises = interruption == "shutdown-error"
+    if raises:
+        for _ in range(4):
+            assert store.defer_pending_firing(firing.id, "prior_timeout") == "retrying"
+        firing = _due_retry(store, _saved(store, firing))
+        assert (firing.attempt_count, firing.error_message) == (4, "prior_timeout")
+    dispatch = AsyncMock(return_value=DispatchResult("skipped", reason="reactive_triggers_disabled"))
+    monkeypatch.setattr(drainer, "dispatch_reactive_trigger", dispatch)
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer('{"decision": true}')])})
     entered, release = asyncio.Event(), asyncio.Event()
     calls = 0
@@ -312,15 +323,24 @@ async def test_shutdown_during_post_triage_access_check_cannot_settle(
             return None
         entered.set()
         await release.wait()
+        if raises:
+            raise TimeoutError
         return rejection
 
     monkeypatch.setattr(drainer, access_check, check)
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(service._drain_due_firings_once())
+        tasks.create_task(service._process_firing(firing))
         await asyncio.wait_for(entered.wait(), 5)
-        service.begin_shutdown()
+        if interruption == "disable":
+            config = service.config_provider()
+            triggers = config.triggers.model_copy(update={"reactive_enabled": False})
+            disabled = config.model_copy(update={"triggers": triggers})
+            monkeypatch.setattr(service, "config_provider", lambda: disabled)
+        else:
+            service.begin_shutdown()
         release.set()
+    dispatch.assert_not_awaited()
     assert _saved(store, firing) == firing
     rule = store.get_trigger(firing.trigger_id)
     assert rule is not None
-    assert rule.enabled
+    assert (rule.enabled, rule.fire_count) == (True, 0)

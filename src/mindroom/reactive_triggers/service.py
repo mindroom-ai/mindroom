@@ -1543,9 +1543,9 @@ class ReactiveTriggerService:
             )
             # Let the commit and its projection finish together if the drainer is stopped during settlement.
             await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        except Exception as exc:  # Cancellation propagates without settling.
+            if firing.status == "pending" and self._process_shutting_down:
+                return
             logger.exception(
                 "Reactive trigger firing processing failed",
                 firing_id=firing.id,
@@ -1731,6 +1731,12 @@ class ReactiveTriggerService:
             if not outcome.act:
                 failure = outcome.failure
                 if outcome.retryable and failure is not None:
+                    logger.info(
+                        "Reactive trigger triage deferred",
+                        firing_id=firing.id,
+                        trigger_id=firing.trigger_id,
+                        failure=failure,
+                    )
                     await run_coroutine_until_complete(self._record_pending_retry(firing, rule, config, failure))
                 else:
                     await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
@@ -1740,13 +1746,14 @@ class ReactiveTriggerService:
             if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=False):
                 return False, None
 
-        if self._process_shutting_down:
+        live_config = self.config_provider()
+        if self._process_shutting_down or not live_config.triggers.is_reactive_active:
             return False, None
         claim_status = await asyncio.to_thread(
             store.claim_firing,
             firing.id,
             triage_reason=triage_reason,
-            policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
+            policy_max_fires_per_hour=live_config.triggers.max_fires_per_hour,
         )
         return claim_status == "claimed", triage_reason
 
