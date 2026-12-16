@@ -28,7 +28,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
-from mindroom.matrix_identifiers import valid_matrix_server_name
+from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 
 __all__ = [
     "DRAFT_ONLY_WAKE_INSTRUCTION",
@@ -366,7 +366,6 @@ def _escape_unterminated_html_fragments(html_text: str) -> str:
 def _image_not_sent_note(attrs: list[tuple[str, str | None]]) -> str | None:
     """Return the text replacing an ``<img>`` whose first ``src`` no client can load, or None to keep it."""
     src = unescape(next((value or "" for name, value in attrs if name == "src"), "")).strip()  # the src as emitted
-    server, _, media_id = src.removeprefix("mxc://").partition("/")
     web_src = f"https:{src}" if src.startswith("//") else src  # a scheme-relative src loads like https
     try:
         parts = urlsplit(web_src)
@@ -374,8 +373,7 @@ def _image_not_sent_note(attrs: list[tuple[str, str | None]]) -> str | None:
     except ValueError:
         web = False
     authority = re.split(r"[/?#]", web_src.partition("://")[2])[0]  # raw, since urlsplit drops tabs and newlines
-    mxc = src.startswith("mxc://") and valid_matrix_server_name(server) and re.fullmatch(r"[A-Za-z0-9_-]+", media_id)
-    if (web and not any(char.isspace() for char in authority)) or mxc:
+    if (web and not any(char.isspace() for char in authority)) or valid_matrix_mxc_uri(src):
         return None
     alt = next((value for name, value in attrs if name == "alt" and value), "image")
     return escape(f"⚠️ Image not sent: {alt} (no uploaded file)")

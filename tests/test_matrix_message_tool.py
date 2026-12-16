@@ -1890,6 +1890,7 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
                             "url": "mxc://localhost/picture",
                             "filename": "picture.png",
                             ATTACHMENT_IDS_KEY: ["att_picture", " att_picture ", "../not-an-id"],
+                            "m.relates_to": {"m.in_reply_to": {"event_id": "$emote"}},
                         },
                     },
                 },
@@ -1941,8 +1942,58 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
     ]
     assert payload["messages"][-2]["reply_to_event_id"] == "$text"
     image = payload["messages"][-1]
+    assert image["latest_event_id"] == "$caption-edit"
+    assert "reply_to_event_id" not in image
     assert image["filename"] == "picture.png"
     assert image["attachment_ids"] == ["att_picture"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "mxc_uri"),
+    [
+        pytest.param({"msgtype": "m.image", "url": "mxc://localhost/picture"}, "mxc://localhost/picture", id="native"),
+        pytest.param({"msgtype": "m.text", "url": "mxc://localhost/picture"}, None, id="text"),
+        pytest.param({"msgtype": "m.image", "url": "https://example.org/picture"}, None, id="web-url"),
+        pytest.param({"msgtype": "m.image", "url": "mxc://localhost/picture?x"}, None, id="invalid-mxc"),
+        pytest.param(
+            {
+                "msgtype": "m.file",
+                "url": "mxc://localhost/sidecar",
+                "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+            },
+            None,
+            id="text-sidecar",
+        ),
+        pytest.param(
+            {
+                "msgtype": "m.image",
+                "url": "mxc://localhost/picture",
+                "file": {"url": "mxc://localhost/encrypted", "key": {"k": "not-for-models"}},
+            },
+            None,
+            id="encrypted",
+        ),
+    ],
+)
+async def test_matrix_message_read_keeps_only_the_plain_native_media_handle(
+    content: dict[str, object],
+    mxc_uri: str | None,
+) -> None:
+    """Only native, unencrypted Matrix media URLs survive without raw metadata."""
+    ctx = _make_context()
+    media = make_visible_message(
+        event_id="$media",
+        body="Picture",
+        content={**content, "info": {"thumbnail_url": "mxc://localhost/thumbnail"}},
+    )
+    serve_conversation_reader(ctx.conversation_reader, [media])
+
+    with tool_runtime_context(ctx):
+        [row] = json.loads(await MatrixMessageTools().matrix_message(action="read"))["messages"]
+
+    assert row.get("mxc_uri") == mxc_uri
+    assert row.keys().isdisjoint({"attachment_ids", "content", "url", "file", "info"})
 
 
 @pytest.mark.asyncio

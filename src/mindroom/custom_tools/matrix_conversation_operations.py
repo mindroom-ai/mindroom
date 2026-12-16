@@ -41,9 +41,11 @@ from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
 from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace
@@ -68,7 +70,20 @@ _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal ag
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 
 
-def _message_payload(  # noqa: C901 - Keep the compact fields and their visibility checks together.
+def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessage) -> None:
+    """Keep attachment IDs and the usable fields of native Matrix media."""
+    content = message.content
+    if attachment_ids := parse_attachment_ids_from_event_source({"content": content}):
+        payload["attachment_ids"] = attachment_ids
+    if message.event_type != "m.room.message" or not is_matrix_media_msgtype(content.get("msgtype")):
+        return
+    if isinstance(filename := content.get("filename"), str):
+        payload["filename"] = filename
+    if "file" not in content and valid_matrix_mxc_uri(url := content.get("url")) and not sidecar_mxc_url(content):
+        payload["mxc_uri"] = url
+
+
+def _message_payload(
     message: ResolvedVisibleMessage,
     *,
     trusted_sender_ids: frozenset[str],
@@ -77,19 +92,19 @@ def _message_payload(  # noqa: C901 - Keep the compact fields and their visibili
 ) -> dict[str, object]:
     """Project a visible message for the agent, with editability only for local thread rows."""
     payload = message.to_dict()
-    reply_to_event_id = message.reply_to_event_id
-    if reply_to_event_id is not None and not EventInfo.from_event(payload).is_thread_fallback:
+    # Matrix ignores relations in m.new_content; only the original revision can establish a reply here.
+    if (
+        message.latest_event_id == message.event_id
+        and (reply_to_event_id := message.reply_to_event_id) is not None
+        and not EventInfo.from_event(payload).is_thread_fallback
+    ):
         payload["reply_to_event_id"] = reply_to_event_id
-    attachment_ids = parse_attachment_ids_from_event_source(payload)
     del payload["content"]
     content = message.content
     payload["body"] = body_without_tool_markers(message.body, content)
     if has_tool_trace(content):
         payload["has_tool_trace"] = True
-    if attachment_ids:
-        payload["attachment_ids"] = attachment_ids
-    if is_matrix_media_msgtype(content.get("msgtype")) and isinstance(filename := content.get("filename"), str):
-        payload["filename"] = filename
+    _add_media_fields(payload, message)
     if message.sender in trusted_sender_ids:
         if isinstance(original_sender := content.get(ORIGINAL_SENDER_KEY), str) and original_sender:
             payload["original_sender"] = original_sender
