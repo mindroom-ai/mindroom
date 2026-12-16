@@ -23,7 +23,15 @@ from mindroom.judgment.execution import SHARED_CAPACITY
 from mindroom.judgment.llm import _MAX_RESPONSE_BYTES, judge_choice_with_llm, judge_with_llm
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.judgment.typesafe import _PINNED_MODEL, SYSTEM_ONE
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import (
+    AuthenticationFailed,
+    InvalidRequest,
+    ModelSafeguardRefusal,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+    ToolFreeRequestUnsupported,
+)
 from mindroom.llm.usage import MessageMetrics
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -331,7 +339,52 @@ async def test_llm_tool_calls_and_provider_errors_abstain(
         test_runtime_paths(tmp_path),
         owner="llm",
     )
-    assert (result.decision, result.failure) == (None, failure)
+    assert (result.decision, result.failure, result.retryable) == (None, failure, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "during_load", "failure", "retryable"),
+    [
+        (AuthenticationFailed, True, "provider_error", False),
+        (ToolFreeRequestUnsupported, True, "provider_error", False),
+        (ProviderUnavailable, True, "provider_error", True),
+        (ModelSafeguardRefusal, False, "provider_error", False),
+        (InvalidRequest, False, "provider_error", False),
+        (RateLimited, False, "rate_limited", True),
+    ],
+)
+async def test_llm_keeps_provider_retryability_at_load_and_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[ProviderError],
+    *,
+    during_load: bool,
+    failure: str,
+    retryable: bool,
+) -> None:
+    """Keep typed load/stream failures distinct without exposing their provider details."""
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error_type(message="Provider detail", provider="Synthetic")
+
+    if during_load:
+        monkeypatch.setattr("mindroom.providers.registry.build_model_provider", fail)
+    else:
+
+        async def fail_stream() -> None:
+            fail()
+
+        _judge(monkeypatch, Await(fail_stream))
+
+    result = await judge_with_llm(
+        _request(),
+        LLMJudgmentConfig(provider="llm", model="cheap"),
+        Config(),
+        test_runtime_paths(tmp_path),
+        owner="llm",
+    )
+    assert (result.decision, result.failure, result.retryable) == (None, failure, retryable)
 
 
 @pytest.mark.asyncio

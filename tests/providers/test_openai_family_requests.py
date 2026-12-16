@@ -2003,3 +2003,35 @@ def test_invalid_extra_body_cannot_silently_drop_routing_options() -> None:
     """Reject a list instead of sending an unpinned request to a gateway."""
     with pytest.raises(TypeError, match="not a mapping"):
         sdk_call_kwargs({"extra_body": [{"provider": {"only": ["upstream"]}}]}, "chat")
+
+
+@pytest.mark.asyncio
+async def test_disabled_storage_skips_computing_conversation_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stateless Responses streams never record a digest, so they skip hashing the conversation."""
+    monkeypatch.setattr(
+        "mindroom.providers.openai.responses.conversation_digest",
+        lambda _messages: pytest.fail("unstored Responses streams must not compute conversation_digest"),
+    )
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        reply = _response([{**_ANSWER, "id": "msg_1"}]).model_dump(mode="json")
+        return streamed_reply({**reply, "id": "resp_1"})
+
+    config = {
+        "provider": "openai",
+        "id": "gpt-6-astra",
+        "api": "responses",
+        "api_key": "test-key",
+        "extra_kwargs": {"store": False},
+    }
+    adapter = openai_family_adapter(config, tmp_path, respond)
+    assert isinstance(adapter, ResponsesAdapter)
+
+    turn = await _reply(adapter, [Message(role="user", content="Hello")])
+
+    assert turn.provider_data is not None
+    assert turn.provider_data["mindroom_response_stored"] is False
+    assert "mindroom_conversation_sha256" not in turn.provider_data

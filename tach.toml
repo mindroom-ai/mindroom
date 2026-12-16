@@ -11809,6 +11809,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.hooks.ingress",
+    "mindroom.hooks.types",
 ]
 visibility = [
     "mindroom.bot",
