@@ -23,4 +23,5 @@ policy scope, and history visibility for the requester and the whole output
 audience. Withhold inaccessible roots and markers, report partial coverage,
 and mirror an unlink only when its destination can read the original marker.
 An incomplete Sliding Sync roster cannot rule out a room during discovery; live history and audience checks still govern disclosure.
+Room pagination counts only rooms verified for the requester and the output audience, never the bot's raw room inventory.
 There is no link index or additional persisted workflow state.

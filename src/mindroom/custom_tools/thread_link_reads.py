@@ -37,10 +37,13 @@ async def collect_thread_links(
             if not complete:
                 return [], None, None
             if other is None:
-                rooms = await access.discovery_rooms()
+                if not any(record.visible and record.marker.op == "link" for record in local):
+                    return [], None, None
                 offset = room_page * _ROOM_LIMIT
-                batch = [focus.room_id, *rooms[offset : offset + _ROOM_LIMIT]]
-                if len(rooms) > offset + _ROOM_LIMIT:
+                end = offset + _ROOM_LIMIT
+                rooms = await access.discovery_rooms(limit=end + 1)
+                batch = [focus.room_id, *rooms[offset:end]]
+                if len(rooms) > end:
                     next_room = room_page + 1
                 candidates = await _discover(access, focus, local, batch)
             else:
@@ -67,9 +70,6 @@ async def _discover(
     local: set[LinkRecord],
     batch: list[str],
 ) -> list[Endpoint]:
-    if not any(record.visible and record.marker.op == "link" for record in local):
-        return []
-
     async def scan(room_id: str) -> set[LinkRecord]:
         with suppress(*LINK_READ_ERRORS, TimeoutError):
             async with asyncio.timeout(2):

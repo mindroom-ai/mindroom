@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 import nio
@@ -34,6 +35,8 @@ from mindroom.matrix.thread_membership import (
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
+
     from nio.events import BadEventType
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -51,8 +54,8 @@ class LinkAccess:
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
 
-    async def discovery_rooms(self) -> list[str]:
-        """Exclude known mismatches, not members missing from a lazy sync roster."""
+    async def discovery_rooms(self, *, limit: int) -> list[str]:
+        """Return a bounded prefix of rooms verified for the requester and output audience."""
         ctx = self.context
         output = await self.room(ctx.room_id)
         if output is None or output[0].history.visibility == "world_readable":
@@ -62,17 +65,38 @@ class LinkAccess:
         required = [equivalent_requester_ids(member, config, paths) for member in audience]
         excluded = {ctx.room_id, *ctx.client.encrypted_rooms}
         excluded.update(record.room_id for record in read_contacts(paths).contacts if record.room_id is not None)
-        return sorted(
+
+        def includes_audience(joined: AbstractSet[str]) -> bool:
+            return all(not joined.isdisjoint(ids) for ids in required)
+
+        # Use complete cached rosters only to skip rooms, never to authorize a page hint.
+        candidates = sorted(
             room_id
             for room_id, room in ctx.client.rooms.items()
             if room_id not in excluded
             and not room.encrypted
             and is_room_id(room_id)
-            and (
-                not room_membership_is_complete(room)
-                or ((joined := cached_joined_member_ids(room)) and all(not joined.isdisjoint(ids) for ids in required))
-            )
+            and (not room_membership_is_complete(room) or includes_audience(cached_joined_member_ids(room)))
         )
+
+        async def verify(room_id: str) -> str | None:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(2):
+                    source = await self.room(room_id)
+                    if source is not None and includes_audience(source[0].history.joined_members.keys()):
+                        return room_id
+            return None
+
+        authorized: list[str] = []
+        # Verify just enough for the requested page and one lookahead, without unbounded fan-out or wait.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(5):
+                for batch in batched(candidates, 8, strict=False):
+                    verified = await asyncio.gather(*(verify(room_id) for room_id in batch))
+                    authorized.extend(room_id for room_id in verified if room_id is not None)
+                    if len(authorized) >= limit:
+                        break
+        return authorized[:limit]
 
     def cached_encrypted(self, room_id: str) -> bool:
         """Treat either sync encryption signal as a denial, even after a clear snapshot."""

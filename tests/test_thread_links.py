@@ -207,6 +207,32 @@ async def test_room_batches_scan_only_markers_and_targeted_list_can_skip_discove
     assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == expected
 
 
+@pytest.mark.parametrize("with_link", [False, True])
+async def test_inaccessible_lazy_rooms_do_not_affect_discovery_pages(
+    server: ThreadLinksMatrix,
+    with_link: bool,
+) -> None:
+    """Neither page hints nor link results depend on which inaccessible rooms the bot has joined."""
+    work, notes = server.rooms
+    for room_id in (work, notes):
+        server.rooms[room_id].add_member("@reader:example.org", "Reader", None)
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    if with_link:
+        for half in server.fixture["manualHalves"]:
+            await server.ingest(half)
+    expected = await server.tool()
+    assert expected["next_room_page"] is None
+    assert expected["links"] == ([{"room_id": notes, "thread_id": "$notes"}] if with_link else [])
+    # Some rooms exclude the requester; the others still exclude another member of the output audience.
+    for i in range(9):
+        room = server.add_room(f"!hidden-{i}:example.org")
+        room.members_synced = False
+        if i % 2 == 0:
+            room.users.pop(server.context.requester_id)
+    assert await server.tool() == expected
+
+
 @pytest.mark.parametrize("joined", [True, False])
 async def test_cross_room_discovery_checks_live_audience_with_lazy_membership(
     server: ThreadLinksMatrix,
