@@ -17,12 +17,12 @@ Neither this cleanup nor an ordinary retry is a cancellation.
 - Before publication the original is the only task. An unrelated occupant never authorizes a write and must not prevent cancelling the original.
 - After publication the exact trusted pair represents one task, even if cleanup failed, the slot was edited, or the slot is already terminal. Project the pair before filtering by status or thread. Retry cleanup, not publication.
 - Serialize conversion and mutations on the same physical lock. Recheck current state, not just a startup snapshot.
-- An acknowledged write can register the exact slot when its read fails transiently; the runner still checks current state before delivery, and cleanup waits for an observed trusted pair.
-- A lost acknowledgement authorizes neither cleanup nor guessing which task to run. Repeat a transient observation once, never the PUT; if the exact pair still cannot be confirmed, leave both addresses alone for a later restore.
+- Restore one logical runner even if the move failed or could not be observed. A legacy runner resolves its exact paired slot before delivery and settlement; a slot runner needs only its slot. Do not retry an uncertain PUT or retire the source without observing the trusted pair.
 - Never reuse a migrated slot while the old pending source could resurface. A later generation does not inherit the old handle, workflow, or execution identity.
 
 Matrix has no compare-and-swap across keys.
 Upgrade a deployment as a unit, without another scheduler using its accounts, and do not downgrade to a writer unaware of this pairing.
+As with ordinary Matrix writes, a PUT still in flight after a transport failure cannot be fenced against a subsequent edit or cancellation.
 Historical settlements remain subject to normal Matrix retention; neither startup nor retry replays history.
 
 ## Move storage, not side effects
@@ -41,7 +41,7 @@ Only commit router succession to an eligible live agent or team with positive re
 For cron and due one-shots, wait for the original room election's first candidate without starting a fallback; its account may own an unacknowledged delivery.
 Only future one-shots may skip an unavailable candidate. Changes to membership or send power can still change the historical election; the bridge does not search for or move old delivery state.
 An unavailable writer, ambiguous read or unresolved owner must not discard the only copy.
-An active old runner started after a refused publication is not moved; conversion can resume only after it ends or on a cold restore with write permission.
+Do not republish while a legacy-address runner is active; an unconverted fallback can stay there until it ends or a cold restore can write the slot.
 
 ## Removal condition
 

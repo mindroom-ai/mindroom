@@ -369,7 +369,15 @@ async def test_status_write_cut_off_by_its_owners_stop_is_written_again_by_the_r
 
 
 def _pending_record(workflow: ScheduledWorkflow) -> Callable[..., Awaitable[ScheduledTaskRecord]]:
-    async def read(_client: object, _room_id: str, task_id: str, _paths: object) -> ScheduledTaskRecord:
+    async def read(
+        _client: object,
+        _room_id: str,
+        task_id: str,
+        _paths: object,
+        *,
+        resolve_legacy: bool,
+    ) -> ScheduledTaskRecord:
+        assert resolve_legacy
         return ScheduledTaskRecord(task_id, ROOM_ID, "pending", None, workflow)
 
     return read
@@ -486,10 +494,17 @@ async def test_removal_settles_every_task_within_one_bound_however_many_the_agen
         for task_id in task_ids:
             assert runtime._start_runner("general", task_id, workflow)
 
-    async def slow_read(client: object, room_id: str, task_id: str, paths: object) -> ScheduledTaskRecord:
+    async def slow_read(
+        client: object,
+        room_id: str,
+        task_id: str,
+        paths: object,
+        *,
+        resolve_legacy: bool,
+    ) -> ScheduledTaskRecord:
         # Each settlement takes well over a quarter of the bound, so settling one after another would overrun it.
         await asyncio.sleep(0.15)
-        return await read(client, room_id, task_id, paths)
+        return await read(client, room_id, task_id, paths, resolve_legacy=resolve_legacy)
 
     with (
         patch.object(scheduling_runtime, "SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS", 0.4),
@@ -636,6 +651,8 @@ async def test_restore_by_a_bot_that_does_not_own_the_task_starts_no_runner(tmp_
         workflow,
         handoff=False,
         legacy_id=TASK_ID,
+        source_owner=None,
+        router_snapshot=None,
     )
 
 
@@ -903,6 +920,8 @@ async def test_restore_keeps_the_stored_owner_when_the_room_would_now_pick_anoth
         workflow,
         handoff=False,
         legacy_id=TASK_ID,
+        source_owner=None,
+        router_snapshot=None,
     )
 
 

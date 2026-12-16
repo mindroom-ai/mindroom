@@ -159,8 +159,8 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
     with patch.object(steward.client, "room_put_state", AsyncMock(side_effect=cut_publication)):
         await runtime.restore_room(owner, _ROOM)
     assert (await fleet.read()).task_id == (_SLOT if cut == "accepted" else _OLD)
-    assert list(runtime._runners) == {"refused": [_OLD], "not-confirmed": [], "accepted": [_SLOT]}[cut]
-    if cut == "refused":
+    assert list(runtime._runners) == ([_SLOT] if cut == "accepted" else [_OLD])
+    if cut != "accepted":
         # An already active fallback keeps running through a subsequent recovery, rather than being preempted.
         original = runtime._runners[_OLD]
         runnable = asyncio.Event()
@@ -186,13 +186,21 @@ async def test_reconcile_publication_before_starting_either_generation(fleet: _S
 
 @pytest.mark.parametrize(
     "cut",
-    ["acknowledged", "acknowledged-ancient", "lost-ack", "preflight-source", "preflight-slot", "lost-ack-missing"],
+    [
+        "acknowledged",
+        "preflight-source",
+        "preflight-slot",
+        "lost-ack",
+        "dropped",
+        "delayed",
+        "ancient",
+        "ancient-moved",
+    ],
 )
 @pytest.mark.asyncio
 async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom, cut: str) -> None:
-    """A single inline restore registers only the paired slot, or neither if publication is still unknown."""
-    ancient = cut == "acknowledged-ancient"
-    missing = cut == "lost-ack-missing"
+    """A single configured bot can deliver once without waiting for another restore to finish the upgrade."""
+    ancient = cut.startswith("ancient")
     workflow = fleet.seed(
         execute_at=datetime.now(UTC) - timedelta(days=2 if ancient else 0),
         new_thread=True,
@@ -202,23 +210,24 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
     fleet.bots = {"general": owner}
     fleet.room.members[fleet.ids["general"]] = 100
     client = owner.client
-    client.room_send.return_value = nio.RoomSendResponse("$nursery", _ROOM)
     read, write = client.room_get_state_event.side_effect, client.room_put_state.side_effect
     runtime = fleet.boot()
-    published = 0
-    failures = 2 if cut.startswith("acknowledged") else 1
+    sending, finish = asyncio.Event(), asyncio.Event()
+    publication: dict[str, object] = {}
+    failure_at = schedule_address(_OLD if cut in {"preflight-source", "ancient"} else _SLOT)
+    fail_read = cut in {"acknowledged", "preflight-source", "preflight-slot", "lost-ack", "ancient"}
 
     async def put(**kwargs: object) -> nio.Response:
-        nonlocal published
         content = kwargs["content"]
         if (
             kwargs["event_type"] == SCHEDULED_SLOT_EVENT_TYPE
             and isinstance(content, dict)
             and content.get("status") == "pending"
         ):
-            published += 1
-            if cut == "lost-ack-missing":
-                raise TimeoutError
+            assert not publication, "do not retry this publication"
+            publication.update(kwargs)
+            if cut in {"dropped", "delayed"}:
+                return nio.RoomPutStateError("gateway dropped write", "M_UNKNOWN", http_status=503)
             response = await write(**kwargs)
             if cut == "lost-ack":
                 raise TimeoutError
@@ -226,38 +235,72 @@ async def test_one_transient_read_does_not_strand_a_restore(fleet: _ScheduleRoom
         return await write(**kwargs)
 
     async def get(**kwargs: object) -> nio.Response:
-        nonlocal failures
-        address = (kwargs["event_type"], kwargs["state_key"])
-        failure_at = schedule_address(_OLD if cut == "preflight-source" else _SLOT)
-        if address == failure_at and failures and (cut.startswith("preflight-") or published):
-            failures -= 1
+        nonlocal fail_read
+        if (
+            fail_read
+            and (kwargs["event_type"], kwargs["state_key"]) == failure_at
+            and (publication or cut.startswith("preflight-") or ancient)
+        ):
+            fail_read = False
             return nio.RoomGetStateEventError("unavailable", "M_NOT_FOUND", room_id=_ROOM, http_status=503)
         return await read(**kwargs)
+
+    async def send(**_kwargs: object) -> nio.RoomSendResponse:
+        sending.set()
+        if cut == "delayed":
+            await finish.wait()
+        return nio.RoomSendResponse("$nursery", _ROOM)
 
     with (
         patch.object(client, "room_put_state", AsyncMock(side_effect=put)),
         patch.object(client, "room_get_state_event", AsyncMock(side_effect=get)),
-        patch("mindroom.scheduling.runtime._TASK_STATE_POLL_INTERVAL_SECONDS", 0.01),
+        patch.object(client, "room_send", AsyncMock(side_effect=send)) as delivery,
     ):
-        expected = [] if missing or ancient else [_SLOT]
-        assert await runtime.restore_room(owner, _ROOM) == len(expected)
-        assert list(runtime._runners) == expected
-        if expected:
-            await asyncio.wait_for(runtime._runners[_SLOT][1], timeout=2)
-            assert client.room_send.await_args.kwargs["content"][SCHEDULED_TASK_ID_KEY] == _OLD
-        if cut.startswith("acknowledged"):
-            # Neither retirement nor settlement may write without observing a trusted slot.
-            assert fleet.room.task(_OLD)["content"]["status"] == "pending"
-            assert fleet.room.task(_SLOT)["content"]["status"] == ("pending" if ancient else "completed")
+        assert await runtime.restore_room(owner, _ROOM) == (0 if cut == "ancient-moved" else 1)
+        runners = [running for _, running in runtime._runners.values()]
+        if cut == "delayed":
+            await asyncio.wait_for(sending.wait(), timeout=2)
+            await write(**publication)  # A delayed Matrix write becomes visible during the real send.
             assert await runtime.restore_room(owner, _ROOM) == 0
+            assert [running for _, running in runtime._runners.values()] == runners
             assert fleet.room.task(_OLD)["content"] == {}
-    assert not failures
-    assert published == 1
-    assert client.room_send.await_count == len(expected)
-    if missing:
-        assert fleet.room.task(_OLD)["content"]["workflow"] == workflow.model_dump_json()
-    else:
-        assert fleet.room.task(_SLOT)["content"]["status"] == ("failed" if ancient else "completed")
+            finish.set()
+        await asyncio.wait_for(asyncio.gather(*runners), timeout=2)
+        assert delivery.await_count == int(not ancient)
+        digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]
+        assert [call.kwargs["content"][SCHEDULED_TASK_ID_KEY] for call in delivery.await_args_list] == [_OLD] * int(
+            not ancient,
+        )
+        assert [call.kwargs["tx_id"] for call in delivery.await_args_list] == [
+            f"schedule_{_ROOM}_{_OLD}_{digest}",
+        ] * int(not ancient)
+    slot = fleet.room.events.get(schedule_address(_SLOT))
+    settled = fleet.room.task(_OLD) if slot is None else slot
+    assert settled["content"]["status"] == ("failed" if ancient else "completed")
+    assert not runtime._runners
+
+
+@pytest.mark.parametrize("handle", [_OLD, _SLOT], ids=["old-handle", "slot-handle"])
+@pytest.mark.asyncio
+async def test_late_pair_cancellation_stops_legacy_runner(fleet: _ScheduleRoom, handle: str) -> None:
+    """Either address cancels the same runner before an initially unready owner can send."""
+    fleet.seed(execute_at=datetime.now(UTC))
+    owner, steward = fleet.bots["general"], fleet.bots["steward"]
+    owner.first_sync_complete = False
+    runtime = fleet.boot()
+    write = steward.client.room_put_state.side_effect
+    with patch.object(steward.client, "room_put_state", AsyncMock(side_effect=TimeoutError)) as attempt:
+        assert await runtime.restore_room(owner, _ROOM) == 1
+    ((_, runner),) = runtime._runners.values()
+    await write(**attempt.await_args.kwargs)
+    await cancel_scheduled_task(owner.client, _ROOM, handle, fleet.paths, runtime)
+    await asyncio.wait_for(asyncio.gather(runner, return_exceptions=True), timeout=2)
+    assert runner.cancelled()
+    owner.first_sync_complete = True
+    assert await runtime.restore_room(owner, _ROOM) == 0
+    owner.client.room_send.assert_not_awaited()
+    assert fleet.room.task(_OLD)["content"] == {}
+    assert fleet.room.task(_SLOT)["content"]["status"] == "cancelled"
 
 
 @pytest.mark.parametrize("first", ["steward", "general"])

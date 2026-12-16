@@ -1085,7 +1085,7 @@ async def test_scheduled_task_cancellation_persists_through_the_room_steward(
         )
 
     assert result == expected
-    cancel_runner.assert_called_once_with("task1")
+    cancel_runner.assert_called_once_with("!test:server", "task1", None)
     client.room_put_state.assert_not_awaited()
     router.room_put_state.assert_awaited_once()
     assert room_state["task1"]["content"]["status"] == "cancelled"

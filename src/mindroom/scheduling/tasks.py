@@ -8,7 +8,7 @@ import json
 import typing
 import uuid
 from collections import Counter
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -39,7 +39,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import has_redaction_marker
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import parse_mentions_in_text
-from mindroom.matrix.state_failures import StateFailure, is_transient_homeserver_status, state_failure
+from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_content_keys import (
     SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
@@ -754,10 +754,6 @@ def pending_schedule_thread_ids_from_state(
     )
 
 
-class _TransientTaskStateReadError(ScheduledTaskStateReadError):
-    """The transport failed without an authoritative state response."""
-
-
 async def _read_state_content(
     client: nio.AsyncClient,
     room_id: str,
@@ -776,16 +772,12 @@ async def _read_state_content(
         )
     except Exception as exc:
         msg = f"{failure}: {type(exc).__name__}: {exc}"
-        if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, OSError)):
-            raise _TransientTaskStateReadError(msg) from exc
         raise ScheduledTaskStateReadError(msg) from exc
     if isinstance(response, nio.RoomGetStateEventResponse):
         return response.content
     if isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
         return None
     msg = f"{failure}: {response}"
-    if isinstance(response, nio.ErrorResponse) and is_transient_homeserver_status(response.http_status):
-        raise _TransientTaskStateReadError(msg)
     raise ScheduledTaskStateReadError(msg)
 
 
@@ -819,14 +811,6 @@ async def _read_task_event(client: nio.AsyncClient, room_id: str, task_id: str) 
         msg = f"{failure}: homeserver returned a different state address"
         raise ScheduledTaskStateReadError(msg)
     return event
-
-
-async def _observe_upgrade_event(client: nio.AsyncClient, room_id: str, task_id: str) -> dict[str, object] | None:
-    """Repeat only a transient read, once, while restore holds the paired lock."""
-    try:
-        return await _read_task_event(client, room_id, task_id)
-    except _TransientTaskStateReadError:
-        return await _read_task_event(client, room_id, task_id)
 
 
 async def _read_scheduled_task_state(
@@ -961,16 +945,17 @@ async def _put_scheduled_task_state_content(
     raise ScheduledTaskStorageError(msg)
 
 
-async def upgrade_scheduled_task(  # noqa: C901, PLR0911
+async def upgrade_scheduled_task(  # noqa: C901
     client: nio.AsyncClient,
     snapshot: ScheduledTaskRecord,
     paths: RuntimePaths,
     *,
     choose_owner: Callable[[ScheduledTaskRecord], Awaitable[str | None]],
     writer: nio.AsyncClient | None,
+    publish: bool,
     admitted: Callable[[], Awaitable[bool]],
 ) -> tuple[ScheduledTaskRecord, str | None] | None:
-    """Under the paired lock, use the scan's address and expected owner, never its workflow."""
+    """Try the move under the paired lock; a runner can follow the logical task even if the move fails."""
     room_id, legacy_id = snapshot.room_id, snapshot.task_id
     slot_id = migrated_slot_id(room_id, legacy_id)
     managed = persisted_bot_user_ids(paths)
@@ -980,42 +965,40 @@ async def upgrade_scheduled_task(  # noqa: C901, PLR0911
         record = stored.record if stored is not None else None
         return record if record is not None and record.legacy_id == legacy_id else None
 
-    source = _decode_task_event(room_id, await _observe_upgrade_event(client, room_id, legacy_id), managed)
-    event = await _observe_upgrade_event(client, room_id, slot_id)
-    slot = paired(event)
+    source, task = None, snapshot
+    with suppress(ScheduledTaskStateReadError):
+        source = await _read_scheduled_task_state(client, room_id, legacy_id, paths)
+        task = source.record if source is not None else None
+    free, slot = False, None
+    with suppress(ScheduledTaskStateReadError):
+        event = await _read_task_event(client, room_id, slot_id)
+        free, slot = event is None, paired(event)
     elected = None
     if slot is None:
-        if (
-            source is None
-            or (task := source.record) is None
-            or (task.status, task.workflow.room_id, task.owner_id) != ("pending", room_id, snapshot.owner_id)
+        if task is None or (task.status, task.workflow.room_id, task.owner_id) != (
+            "pending",
+            room_id,
+            snapshot.owner_id,
         ):
             return None
         elected = await choose_owner(task)
         if not await admitted():
             return None
-        if event is not None or writer is None or elected is None:
+        if not publish or not free or source is None or writer is None or elected is None:
             return task, elected
-        content = upgraded_schedule_content(source.content, slot_id, legacy_id, elected)
-        refused = False
         try:
-            await _put_scheduled_task_state_content(writer, room_id, slot_id, content)
+            await _put_scheduled_task_state_content(
+                writer,
+                room_id,
+                slot_id,
+                upgraded_schedule_content(source.content, slot_id, legacy_id, elected),
+            )
         except ScheduledTaskStorageError as error:
-            refused = isinstance(error, ScheduledTaskStateRefusedError)
             logger.warning("schedule_upgrade_publish_failed", room_id=room_id, task_id=legacy_id, error=str(error))
-            event = await _observe_upgrade_event(client, room_id, slot_id)
-        else:
-            # Acknowledged bytes can seed the runner, but only observing the trusted pair permits retirement.
-            try:
-                event = await _read_task_event(client, room_id, slot_id)
-            except _TransientTaskStateReadError as error:
-                logger.warning("upgrade_slot_read_failed", room_id=room_id, task_id=legacy_id, error=str(error))
-                kind, key = schedule_address(slot_id)
-                slot = paired({"type": kind, "state_key": key, "sender": writer.user_id, "content": content})
-                return (slot, elected) if slot is not None and await admitted() else None
-        slot = paired(event)
+        with suppress(ScheduledTaskStateReadError):
+            slot = paired(await _read_task_event(client, room_id, slot_id))
         if slot is None:
-            return (task, elected) if refused and event is None else None
+            return (task, elected) if await admitted() else None
     try:
         unchanged = (
             writer is not None
@@ -1023,8 +1006,7 @@ async def upgrade_scheduled_task(  # noqa: C901, PLR0911
             and _stored_task_status(source.content) == "pending"
             and source == await _read_scheduled_task_state(client, room_id, legacy_id, paths)
         )
-    except ScheduledTaskStateReadError as error:
-        logger.warning("schedule_upgrade_retirement_failed", room_id=room_id, task_id=legacy_id, error=str(error))
+    except ScheduledTaskStateReadError:
         unchanged = False
     if not await admitted():
         return None
@@ -1759,7 +1741,7 @@ async def _cancel_stored_task(
         writers=task_runtime,
     )
     if task_runtime is not None:
-        task_runtime.cancel_runner(task_id)
+        task_runtime.cancel_runner(room_id, task_id, record.legacy_id if record is not None else None)
 
 
 async def cancel_scheduled_task(
