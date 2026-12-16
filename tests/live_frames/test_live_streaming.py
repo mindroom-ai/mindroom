@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
+import nio
 import pytest
 
 import mindroom.live_frames.frames as frames_module
@@ -23,7 +24,7 @@ from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
+from mindroom.live_frames.transport import LiveSendOutcome, frame_fits, send_live_frame
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
@@ -81,8 +82,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
     from pathlib import Path
 
-    import nio
-
     from mindroom.event_journal.store import EventJournalStore
 
 _ROOM_ID = "!room:localhost"
@@ -112,9 +111,11 @@ class _Frames:
         frame: dict[str, Any],
         *,
         transaction_id: str,
+        withhold: Callable[[], bool] | None,
     ) -> LiveSendOutcome:
         assert room_id == _ROOM_ID
         assert transaction_id == f"{frame['sid']}.{frame['seq']}"
+        assert withhold is None
         self.sent.append(frame)
         return self.outcomes.pop(0) if self.outcomes else LiveSendOutcome.SENT
 
@@ -192,6 +193,7 @@ async def _run(
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     hold_no_reply: bool = False,
     client: nio.AsyncClient | None = None,
+    withhold_draft: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=edits.edit)):
         return await send_streaming_response(
@@ -208,6 +210,7 @@ async def _run(
             base_presentation=base_presentation,
             placeholder_ready=placeholder_ready,
             hold_no_reply=hold_no_reply,
+            withhold_draft=withhold_draft,
             **records.hooks(),
         )
 
@@ -1183,6 +1186,64 @@ def _encrypted_client() -> nio.AsyncClient:
     client = make_matrix_client_mock(user_id="@mindroom_code:localhost")
     client.rooms[_ROOM_ID].encrypted = True
     return client
+
+
+@pytest.mark.asyncio
+async def test_a_silent_draft_is_withheld_when_a_hook_is_enabled_during_frame_encryption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live hook gate still applies after key sharing waits on an already captured draft."""
+    draft = "A private draft."
+    encrypting = asyncio.Event()
+    hook_enabled = asyncio.Event()
+    frame_processed = asyncio.Event()
+    client = _encrypted_client()
+
+    async def encrypt(_room_id: str, _event_type: str, frame: dict[str, object], **_kwargs: object) -> dict[str, str]:
+        if draft in json.dumps(frame):
+            encrypting.set()
+            await hook_enabled.wait()
+            return {"ciphertext": "draft"}
+        return {"ciphertext": "placeholder"}
+
+    async def send_frame(
+        client: nio.AsyncClient,
+        room_id: str,
+        frame: dict[str, object],
+        *,
+        transaction_id: str,
+        withhold: Callable[[], bool] | None,
+    ) -> LiveSendOutcome:
+        outcome = await send_live_frame(client, room_id, frame, transaction_id=transaction_id, withhold=withhold)
+        if draft in json.dumps(frame):
+            frame_processed.set()
+        return outcome
+
+    async def stream() -> AsyncIterator[TextDelta]:
+        yield TextDelta(draft)
+        await asyncio.wait_for(encrypting.wait(), timeout=5)
+        hook_enabled.set()
+        await asyncio.wait_for(frame_processed.wait(), timeout=5)
+
+    client.room_encrypt = AsyncMock(side_effect=encrypt)
+    client.room_send_ephemeral = AsyncMock(return_value=nio.RoomSendEphemeralResponse(_ROOM_ID))
+    monkeypatch.setattr(streaming_module, "homeserver_relays_live_frames", AsyncMock(return_value=True))
+    monkeypatch.setattr(publisher_module, "send_live_frame", send_frame)
+    completion = await _run(
+        _config(tmp_path),
+        stream(),
+        _records(),
+        _Edits(),
+        placeholder_event_id="$live",
+        client=client,
+        withhold_draft=hook_enabled.is_set,
+    )
+
+    assert all(
+        call.args[2]["encrypted"]["ciphertext"] != "draft" for call in client.room_send_ephemeral.await_args_list
+    )
+    assert completion.span.text == draft
 
 
 def _busy_calls(count: int) -> list[float | ToolStarted | ToolCompleted]:

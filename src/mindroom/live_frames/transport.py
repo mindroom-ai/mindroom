@@ -15,7 +15,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.server_features import homeserver_unstable_features
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 __all__ = [
     "RETRY_BACKOFF_SECONDS",
@@ -66,6 +66,8 @@ class LiveSendOutcome(Enum):
     SENT = "sent"
     # Not sent this time; the next frame is a snapshot.
     RETRY = "retry"
+    # The caller's gate held the draft; no send failed and the publisher can keep running.
+    WITHHELD = "withheld"
     # Too big to send as a frame, or refused by the homeserver or the room; frames stop and durable edits take over.
     STOP = "stop"
 
@@ -140,6 +142,7 @@ async def send_live_frame(
     *,
     transaction_id: str,
     event_type: str = LIVE_EVENT_TYPE,
+    withhold: Callable[[], bool] | None = None,
 ) -> LiveSendOutcome:
     """Send one frame of ``event_type`` to the room, giving up on a send that hangs past the send timeout.
 
@@ -147,7 +150,7 @@ async def send_live_frame(
     """
     try:
         return await asyncio.wait_for(
-            _send(client, room_id, frame, transaction_id=transaction_id, event_type=event_type),
+            _send(client, room_id, frame, transaction_id=transaction_id, event_type=event_type, withhold=withhold),
             timeout=_SEND_TIMEOUT_SECONDS,
         )
     except TimeoutError:
@@ -164,6 +167,7 @@ async def _send(
     *,
     transaction_id: str,
     event_type: str,
+    withhold: Callable[[], bool] | None,
 ) -> LiveSendOutcome:
     """Send one frame, encrypted with the room's current group session when the room is encrypted."""
     room = client.rooms.get(room_id)
@@ -183,6 +187,9 @@ async def _send(
         )
         content = {"v": FRAME_VERSION, "encrypted": encrypted}
         envelope_fits = _encrypted_envelope_fits(encrypted)
+    # Key sharing can yield while a reload enables a hook. Recheck before the frame leaves the process.
+    if withhold is not None and withhold():
+        return LiveSendOutcome.WITHHELD
     # Megolm only grows the serialized plaintext, so check the actual outgoing body in either case.
     if not envelope_fits and _serialized_size(content) > _MAX_FRAME_BYTES:
         logger.info("live_frames_too_large", room_id=room_id)

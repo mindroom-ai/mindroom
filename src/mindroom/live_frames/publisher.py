@@ -58,6 +58,7 @@ class LivePublisher:
     # How many of the oldest tool entries frames show without previews, so snapshots fit the size limit. Only a
     # snapshot raises it, so the deltas between snapshots stay small.
     bare: int = 0
+    withhold: Callable[[], bool] | None = field(default=None, kw_only=True)
     _tool_fit: ToolFitCache = field(default_factory=ToolFitCache, init=False, repr=False)
     _last_sent_source: LiveDocs | None = field(default=None, init=False, repr=False)
     _last_sent_bare: int = field(default=0, init=False, repr=False)
@@ -101,12 +102,14 @@ class LivePublisher:
             self.room_id,
             frame,
             transaction_id=f"{self.publisher_id}.{self.seq}",
+            withhold=self.withhold,
         )
         if outcome is LiveSendOutcome.SENT:
             self.last_sent, self._last_sent_source, self._last_sent_bare = shown, docs, self.bare
             if snapshot_due:
                 self.last_snapshot_at = now
-        elif outcome is LiveSendOutcome.RETRY:
+        elif outcome in (LiveSendOutcome.RETRY, LiveSendOutcome.WITHHELD):
+            # The next frame must be a snapshot: clients may have missed this sequence number.
             self.last_sent = self._last_sent_source = None
         else:
             self.running = False

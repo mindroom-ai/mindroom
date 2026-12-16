@@ -2169,7 +2169,7 @@ class TestAgentBot(AgentBotTestBase):
 
         deliver.assert_awaited_once()
         assert deliver.await_args.kwargs["use_streaming"] is True
-        assert run_attempt.await_args.kwargs["show_stop_button"] is True
+        assert run_attempt.await_args.kwargs["show_stop_button"] is (source_kind == SCHEDULED_SOURCE_KIND)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

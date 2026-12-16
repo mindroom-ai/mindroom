@@ -1945,7 +1945,7 @@ async def _run_live_frames(
     """Publish the reply's live frames and schedule its durable checkpoints while they run."""
     if not await homeserver_relays_live_frames(runtime_matrix_homeserver(streaming.runtime_paths)):
         return
-    streaming.live = LivePublisher(client=client, room_id=streaming.room_id)
+    streaming.live = LivePublisher(client=client, room_id=streaming.room_id, withhold=streaming.withhold_draft)
     last_checkpoint_request = 0.0
 
     def schedule_checkpoint() -> None:

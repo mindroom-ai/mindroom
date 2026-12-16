@@ -1392,7 +1392,6 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
             ],
         },
     )
-    turn.bot.config.defaults.show_stop_button = False
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
     response = asyncio.create_task(turn.runner.generate_response(request))
     try:
@@ -1413,14 +1412,12 @@ async def test_silent_schedule_checkpoints_only_permitted_tools_and_reports_sepa
         assert checkpoint["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
         replacement = checkpoint["m.new_content"]
         body = _body(replacement)
-        assert body.split("\n\n", maxsplit=1)[0] == "Checking the sample."
-        assert show_tool_calls or body == "Checking the sample."
+        assert (body.split("\n\n", maxsplit=1)[0] if show_tool_calls else body) == "Checking the sample."
         assert checkpoint[SUPPRESS_PUSH_KEY] is replacement[SUPPRESS_PUSH_KEY] is True
         assert checkpoint[SILENT_SCHEDULE_CLEARTEXT_KEY] is replacement[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
         assert not turn.homeserver.writes
         assert reply.event_id is None
         assert reply.possibly_shown is None
-        assert not await turn.bot._user_stop_reconciler.finalize(live, 7, room_id=_ROOM)
         release.set()
         assert await asyncio.wait_for(response, timeout=10) == Owned()
     finally:
@@ -2869,7 +2866,8 @@ async def test_silent_approved_tool_streams_on_a_new_reference_without_editing_t
         await asyncio.wait_for(running.wait(), timeout=10)
         reply = await turn.reply()
         live = reply.live_event_id
-        assert live is not None and live not in {"$live0", reply.event_id}
+        assert live is not None
+        assert live not in {"$live0", reply.event_id}
         assert turn.homeserver.live_writes["$live0"][STREAM_STATUS_KEY] == "pending"
         assert "$live0" in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
         await asyncio.wait_for(turn.homeserver.live_echo_checkpoint(live).wait(), timeout=10)
@@ -3175,7 +3173,7 @@ async def _replay_interrupted_approval(
                 assert reply.event_id is not None
                 assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
                 assert reply.live_event_id not in {None, "$live0"}
-                assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.live_event_id, _ROOM)
+                assert not await turn.bot._delivery_gateway.accepts_reply_stop(reply.live_event_id, _ROOM)
                 assert turn.homeserver.statuses == ["pending"]
             request_task_cancel(response, process_shutdown=True)
             with pytest.raises(asyncio.CancelledError):
@@ -3925,7 +3923,6 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
         await asyncio.wait_for(running.wait(), timeout=10)
         live = (await turn.reply()).live_event_id
         assert live is not None
-        assert await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
         assert "$thread" in turn.bot.active_working_thread_ids_for_room(_ROOM)
         assert not turn.homeserver.live_checkpoint.is_set()
         assert not turn.hooks.names

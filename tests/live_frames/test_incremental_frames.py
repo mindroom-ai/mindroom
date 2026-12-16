@@ -189,8 +189,10 @@ class _Harness:
             frame: dict[str, object],
             *,
             transaction_id: str,
+            withhold: Callable[[], bool] | None,
         ) -> LiveSendOutcome:
             del transaction_id
+            assert withhold is None
             self.sent.append(frame)
             return self.outcome
 
