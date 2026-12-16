@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery, PreparedMatrixDelivery
     from mindroom.matrix.client_delivery import MatrixDeliveryFailure
     from tests.runtime_fakes import ReadyRuntime
 
@@ -178,7 +178,7 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
         resolved_edits_event_id: str | None,
         for_recovery: bool,
         on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
-    ) -> bool:
+    ) -> PreparedMatrixDelivery | None:
         if pending.stage is WriteStage.FINAL:
             recorded.set_result(pending.delivery_id)
             await asyncio.Future()

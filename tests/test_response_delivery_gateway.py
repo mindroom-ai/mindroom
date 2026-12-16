@@ -23,7 +23,7 @@ from nio.crypto.attachments import decrypt_attachment
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
-from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, _LargeMessageStrategy
@@ -4857,12 +4857,7 @@ class TestTurnDeliverySerialization:
         outbox = FakeOutbox()
         enqueue_committed = asyncio.Event()
         return_from_enqueue = asyncio.Event()
-        first_cancellation_observed = asyncio.Event()
         sent: list[DeliveryStage] = []
-
-        def process_shutdown_requested() -> bool:
-            first_cancellation_observed.set()
-            return current_task_is_process_shutdown()
 
         async def send(delivery: MatrixDelivery) -> str:
             sent.append(delivery.stage)
@@ -4872,7 +4867,6 @@ class TestTurnDeliverySerialization:
             store=outbox,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            process_shutdown_requested=process_shutdown_requested,
         )
         held_enqueue = _hold_after_enqueue(outbox.enqueue_matrix_delivery, enqueue_committed, return_from_enqueue)
         with patch.object(outbox, "enqueue_matrix_delivery", side_effect=held_enqueue):
@@ -4887,7 +4881,8 @@ class TestTurnDeliverySerialization:
             )
             await enqueue_committed.wait()
             request_task_cancel(final, cancel_source="user_stop")
-            await asyncio.wait_for(first_cancellation_observed.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            # The cancelled waiter resumes before this next loop turn, still held at enqueue.
+            await asyncio.sleep(0)
             request_task_cancel(final, process_shutdown=True)
             return_from_enqueue.set()
 
@@ -4949,7 +4944,6 @@ class TestTurnDeliverySerialization:
             observe_delivered=ignore_delivered_projection,
             sending_device_id="DEVICE1",
             resolve_delivered=resolve,
-            process_shutdown_requested=current_task_is_process_shutdown,
         )
         with patch.object(outbox, "record_matrix_delivery_device", side_effect=record_device_then_wait):
             recovery = asyncio.create_task(delivery.recover())
@@ -4967,6 +4961,56 @@ class TestTurnDeliverySerialization:
         assert sent == []
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
+
+    async def test_process_shutdown_before_shielded_recovery_send_keeps_attempted_debt(
+        self,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """The shielded child must see a shutdown tag before its owner handles cancellation."""
+        outbox = journal_store.principal("agent@alice")
+        key = {"delivery_id": "turn-1", "stage": DeliveryStage.FINAL}
+        tx_id = await outbox.enqueue_matrix_delivery(
+            **key,
+            room_id=_ROOM_ID,
+            thread_id=None,
+            payload={"msgtype": "m.text", "body": "final"},
+        )
+        send = AsyncMock(return_value="$final")
+        delivery = MatrixDeliveryWorker(
+            store=outbox,
+            send=send,
+            observe_delivered=ignore_delivered_projection,
+            sending_device_id="DEVICE1",
+        )
+        membership_epoch = outbox.membership_epoch
+        post_claim_read = asyncio.Event()
+
+        async def wake_shutdown_waiter(room_id: str) -> int:
+            epoch = await membership_epoch(room_id)
+            post_claim_read.set()
+            return epoch  # Queue the shutdown waiter before the shielded send child runs.
+
+        with patch.object(type(outbox), "membership_epoch", side_effect=wake_shutdown_waiter):
+            recovery = asyncio.create_task(delivery.recover())
+            try:
+                async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                    await post_claim_read.wait()
+            finally:
+                request_task_cancel(recovery, process_shutdown=True)
+                with pytest.raises(asyncio.CancelledError):
+                    await recovery
+
+        send.assert_not_awaited()
+        pending = await outbox.load_matrix_delivery(**key)
+        assert pending is not None
+        assert pending.attempted
+        assert pending.acknowledged_event_id is None
+        assert (pending.sending_device_id, pending.transaction_id) == ("DEVICE1", tx_id)
+        assert await delivery.recover() == RecoveryOutcome(recovered=1)
+        send.assert_awaited_once_with(pending)
+        acknowledged = await outbox.load_matrix_delivery(**key)
+        assert acknowledged is not None
+        assert acknowledged.acknowledged_event_id == "$final"
 
     async def test_process_shutdown_after_recovery_send_starts_finishes_acknowledgement(
         self,
@@ -4994,7 +5038,6 @@ class TestTurnDeliverySerialization:
             store=outbox,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            process_shutdown_requested=current_task_is_process_shutdown,
         )
         recovery = asyncio.create_task(delivery.recover())
         await send_started.wait()
@@ -5098,7 +5141,6 @@ class TestTurnDeliverySerialization:
             store=outbox,
             send=send,
             observe_delivered=ignore_delivered_projection,
-            process_shutdown_requested=current_task_is_process_shutdown,
         )
         with patch.object(outbox, "claim_matrix_delivery", side_effect=claim_then_wait):
             final = asyncio.create_task(
@@ -5159,7 +5201,6 @@ class TestTurnDeliverySerialization:
             send=send,
             observe_delivered=ignore_delivered_projection,
             sending_device_id="DEVICE1",
-            process_shutdown_requested=current_task_is_process_shutdown,
             prepare_before_claim=prepare,
         )
         key = {"delivery_id": "turn-1", "stage": DeliveryStage.FINAL}

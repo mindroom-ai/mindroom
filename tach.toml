@@ -919,6 +919,7 @@ path = "mindroom.event_journal.matrix_delivery"
 depends_on = [
     "mindroom.event_journal",
     "mindroom.background_tasks",
+    "mindroom.cancellation",
     "mindroom.logging_config",
     "mindroom.reply_lifecycle",
 ]

@@ -22,7 +22,7 @@ from mindroom import matrix_content_keys as content_keys
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
+from mindroom.cancellation import USER_STOP_CANCEL_MSG
 from mindroom.constants import SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
 from mindroom.event_journal.matrix_delivery import (
@@ -918,7 +918,6 @@ class DeliveryGateway:
             resolve_delivered=self._delivered_under_a_previous_device,
             handoff=handoff,
             completes_turns=True,
-            process_shutdown_requested=current_task_is_process_shutdown,
             delivery_locks=self._delivery_turn_locks,
             reply_row_resolved=self.deps.reply_row_resolved,
             run_reply_effects=self._run_reply_effects,

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cancellation import task_is_process_shutdown
 from mindroom.event_journal.models import UnreadableMatrixDelivery
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -118,16 +119,16 @@ class _FlushOutcome:
 class _DeliveryPass:
     """Track retry policy, failed predecessors and deferred cancellation for one pass."""
 
-    process_shutdown_requested: Callable[[], bool]
     # A live write must not let a user Stop overtake a claim that already started.
     drain_claimed_delivery: bool = False
     for_recovery: bool = False
     unsent: dict[tuple[str, DeliveryStage], StuckDelivery] = field(default_factory=dict)
     error: asyncio.CancelledError | None = None
-    shutdown_seen: bool = False
+    owner: asyncio.Task[Any] | None = field(default_factory=asyncio.current_task, init=False)
 
     def stopping(self) -> bool:
-        return self.shutdown_seen or self.process_shutdown_requested()
+        # A shielded child can run before its owner's cancellation handler.
+        return task_is_process_shutdown(self.owner)
 
     def propagate(self) -> None:
         if self.error is not None:
@@ -136,9 +137,6 @@ class _DeliveryPass:
     async def finish[T](self, operation: Coroutine[Any, Any, T]) -> T:
         completed: tuple[T] | None = None
 
-        def note_cancellation() -> None:
-            self.shutdown_seen |= self.process_shutdown_requested()
-
         async def remember() -> T:
             nonlocal completed
             result = await operation
@@ -146,7 +144,7 @@ class _DeliveryPass:
             return result
 
         try:
-            return await run_coroutine_until_complete(remember(), on_cancelled=note_cancellation)
+            return await run_coroutine_until_complete(remember())
         except asyncio.CancelledError as error:
             if completed is None:
                 raise
@@ -205,7 +203,6 @@ class MatrixDeliveryWorker:
     # ID is; the turn is the thing that needs to know it. Committing them apart
     # leaves a delivered answer whose turn cannot be edited.
     completes_turns: bool = False
-    process_shutdown_requested: Callable[[], bool] = lambda: False
     # Told the reply whose row just stopped being unknown, so claims that
     # waited for that reply's earlier writes run again.
     reply_row_resolved: Callable[[str], None] | None = None
@@ -301,7 +298,7 @@ class MatrixDeliveryWorker:
                 logger.info("matrix_delivery_refused_for_ended_membership", delivery_id=delivery_id, stage=stage.value)
             return transaction_id is not None
 
-        cancellation = _DeliveryPass(self.process_shutdown_requested, drain_claimed_delivery=True)
+        cancellation = _DeliveryPass(drain_claimed_delivery=True)
         async with self._delivery_lock(delivery_id):
             enqueued = await cancellation.finish(record())
             outcome = _FlushOutcome(event_id=None)
@@ -351,7 +348,6 @@ class MatrixDeliveryWorker:
             return enqueued
 
         cancellation = _DeliveryPass(
-            self.process_shutdown_requested,
             drain_claimed_delivery=True,
             for_recovery=failed_deliveries is not None,
             unsent=dict(failed_deliveries) if failed_deliveries is not None else {},
@@ -383,7 +379,7 @@ class MatrixDeliveryWorker:
         async with self._delivery_lock(_reply_lock_key(reply_id)):
             reason = await self._flush_reply_rows(
                 reply_id,
-                _DeliveryPass(self.process_shutdown_requested, for_recovery=True),
+                _DeliveryPass(for_recovery=True),
             )
             return reason is None
 
@@ -470,7 +466,7 @@ class MatrixDeliveryWorker:
         asked directly, and an answer already there is adopted instead of sent
         again.
         """
-        cancellation = _DeliveryPass(self.process_shutdown_requested)
+        cancellation = _DeliveryPass()
         async with self._delivery_lock(delivery_id):
             outcome = await self._flush(delivery_id=delivery_id, stage=stage, cancellation=cancellation)
         return await self._finish_flush(outcome, cancellation)
@@ -835,7 +831,7 @@ class MatrixDeliveryWorker:
         not send is not a pass that finished, and the rows it left behind are
         answers a user is waiting for.
         """
-        cancellation = _DeliveryPass(self.process_shutdown_requested, for_recovery=True)
+        cancellation = _DeliveryPass(for_recovery=True)
         recovered = 0
         busy_attempted_prompt_rooms: set[str] = set()
         unsent = cancellation.unsent
