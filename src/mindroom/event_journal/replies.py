@@ -490,12 +490,14 @@ async def halt_goal(
 
 
 def _interrupted_quiet_target(reply: Reply, span_id: str) -> bool:
-    """Only the unreclaimed span may receive a Stop targeting its retired quiet reference."""
+    """A Stop on the retired quiet reference reaches only unreclaimed work, including a held approval."""
     return (
-        reply.state is rl.ReplyState.ACTIVE
-        and reply.current_span_id is None
+        reply.current_span_id is None
         and reply.last_span_id == span_id
-        and reply.event_id is None
+        and (
+            reply.state is rl.ReplyState.ACTIVE
+            or (reply.state is rl.ReplyState.PAUSED and reply.approval_id is not None)
+        )
     )
 
 

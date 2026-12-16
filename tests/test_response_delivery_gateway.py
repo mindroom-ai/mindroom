@@ -94,10 +94,17 @@ from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
+from tests.approval_continuation_helpers import approval_continuation
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import end_span_as_locked_turn, final_in_resume_span, final_in_span, reply_span
+from tests.reply_span_helpers import (
+    end_span_as_locked_turn,
+    final_in_resume_span,
+    final_in_span,
+    pause_shown_reply,
+    reply_span,
+)
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import delivered_matrix_side_effect
@@ -422,18 +429,54 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             extra_content=None,
         )
 
+    @pytest.mark.parametrize("resumed", [False, True], ids=["first-span", "approval-resume"])
     async def test_a_stop_before_a_silent_live_create_acknowledges_binds_only_that_target(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
+        *,
+        resumed: bool,
     ) -> None:
-        """The unresolved quiet INITIAL participates in normal Stop receipt fencing, not public binding."""
+        """A pending quiet INITIAL can take an exact Stop, with or without an already visible approval."""
+        reply_effects = AsyncMock()
         gateway = _gateway(tmp_path, alice)
-        async with reply_span(alice, room_id=_ROOM_ID, thread_id="$root", source_event_id="$cause") as handle:
+        gateway = replace(gateway, deps=replace(gateway.deps, reply_effects=reply_effects))
+        public = "$waiting" if resumed else None
+        async with (
+            reply_span(
+                alice,
+                room_id=_ROOM_ID,
+                thread_id="$root",
+                source_event_id="$cause",
+                placeholder_event_id=public,
+            ) as first,
+            first.runtime.span_scope() as resume_slot,
+        ):
+            handle = first
+            if public is not None:
+                paused = await pause_shown_reply(
+                    alice,
+                    approval_continuation(
+                        room_id=_ROOM_ID,
+                        thread_id="$root",
+                        response_event_id=public,
+                        sources=first.span.sources,
+                    ),
+                    first.span,
+                )
+                assert paused is not None
+                _claimed, successor = await first.runtime.claim_approval_resume(paused, placeholder="Thinking...")
+                assert successor is not None
+                resume_slot.handle = handle = successor
+                assert handle.span.kind is rl.SpanKind.APPROVAL_RESUME
+                assert await gateway.accepts_reply_stop(public, _ROOM_ID)
+            assert not await gateway.accepts_reply_stop("$live", _ROOM_ID)
             handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause", "thread_id": "$root"}
 
             async def accept_before_ack(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
+                assert not await gateway.accepts_reply_stop("$live", "!other:localhost")
                 assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
+                assert await gateway.stop_reply("$not-this-run", 21, room_id=_ROOM_ID, may_wait=True)
                 assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
                 return DeliveredMatrixEvent("$live", {})
 
@@ -447,13 +490,18 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                         reply_write=initial_write(handle, handle.base, placeholder_only=True),
                     ),
                 )
-            row = await _turn_row(alice, DeliveryStage.INITIAL, f"$cause:live:{handle.span_id}")
+            row = await _turn_row(alice, DeliveryStage.INITIAL, f"{handle.span.delivery_id}:live:{handle.span_id}")
             assert row.event_type == "io.mindroom.scheduled.run"
             reply = await alice.replies.load(handle.reply_id)
             assert reply is not None
             assert reply.unapplied_stop
-            assert reply.event_id is None
+            assert reply.stop_receipt_order == 20
+            assert reply.event_id == public
             assert reply.live_event_id == "$live"
+            assert any(
+                rl.CancelSpan(handle.span_id, by_stop=True) in commit.args[0]
+                for commit in reply_effects.await_args_list
+            )
             assert not await gateway.accepts_reply_stop("$not-this-run", _ROOM_ID)
 
     @pytest.mark.parametrize("reclaimed", [False, True], ids=["before-reclaim", "after-reclaim"])
@@ -533,6 +581,77 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert reply.state is rl.ReplyState.CANCELLED
             assert reply.event_id is None
             assert not await alice.is_pending("$cause")
+
+    @pytest.mark.parametrize("reclaimed", [False, True], ids=["held-pause", "successor-claimed"])
+    async def test_silent_stop_after_takeover_of_an_in_place_approval_wait(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        *,
+        reclaimed: bool,
+    ) -> None:
+        """The retired quiet event can fence the exact unreclaimed wait, not a new resume."""
+        gateway = _gateway(tmp_path, alice)
+        target = MessageTarget.resolve(_ROOM_ID, "$root", "$cause")
+        async with reply_span(
+            alice,
+            room_id=_ROOM_ID,
+            thread_id="$root",
+            source_event_id="$cause",
+            placeholder_event_id="$waiting",
+        ) as handle:
+            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=DeliveredMatrixEvent("$live", {})):
+                assert (
+                    await gateway.send_text(
+                        SendTextRequest(
+                            target,
+                            "Thinking...",
+                            provenance=SYSTEM_OUTPUT,
+                            reply_write=initial_write(handle, handle.base, placeholder_only=True),
+                        ),
+                    )
+                    == "$live"
+                )
+            paused = await pause_shown_reply(
+                alice,
+                approval_continuation(
+                    room_id=_ROOM_ID,
+                    thread_id="$root",
+                    response_event_id="$waiting",
+                    sources=handle.span.sources,
+                ),
+                handle.span,
+                in_place=True,
+            )
+            assert paused is not None
+            assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
+
+        runtime = handle.runtime
+        runtime.generation += "-restarted"
+        await runtime.start()
+        reply = await alice.replies.load(handle.reply_id)
+        assert reply is not None
+        assert reply.state is rl.ReplyState.PAUSED
+        assert reply.live_event_id is None
+        assert reply.event_id == "$waiting"
+        assert "$live" in reply.redaction_pending
+        assert await gateway.accepts_reply_stop("$waiting", _ROOM_ID)
+
+        if reclaimed:
+            async with runtime.span_scope() as slot:
+                _claimed, successor = await runtime.claim_approval_resume(paused, placeholder="Thinking...")
+                assert successor is not None
+                slot.handle = successor
+                assert successor.span_id != handle.span_id
+                assert not await gateway.accepts_reply_stop("$live", _ROOM_ID)
+                assert not await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
+        else:
+            assert await gateway.accepts_reply_stop("$live", _ROOM_ID)
+            assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
+        continuation = await alice.approvals.approval_continuation(paused.approval_id)
+        assert continuation is not None
+        assert continuation.state == ("claimed" if reclaimed else "failing")
 
     @pytest.mark.parametrize("resumed", [False, True], ids=["interrupted", "successor-completed"])
     async def test_silent_live_ack_recovery_fences_stop_and_retires_the_interrupted_reference(
