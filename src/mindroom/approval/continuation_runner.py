@@ -1572,9 +1572,7 @@ class ApprovalContinuationRunner:
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls
-            and request.progress_allowed
-            and (not request.response_envelope.origin.silent or progress is not None),
+            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
         if on_tool_context is not None:

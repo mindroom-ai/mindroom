@@ -2533,19 +2533,6 @@ class ResponseRunner:
     ) -> FinalDeliveryOutcome:
         """Run the turn's stream into its reply: streamed as it grows, or collected and delivered whole."""
         request = turn.request
-        if use_streaming and request.response_envelope.origin.silent:
-            # Hooks can mirror the calls that appear in permitted quiet progress, not an audit-only trace.
-            runtime = turn.runtime
-            turn = replace(
-                turn,
-                runtime=replace(
-                    runtime,
-                    tool_context=replace(
-                        runtime.tool_context,
-                        tool_calls_shown=runtime.show_tool_calls,
-                    ),
-                ),
-            )
         active_event_ids = await self._active_response_event_ids(request.room_id)
         handle = current_span()
         assert handle is not None, "a turn delivers once its reply is claimed"
