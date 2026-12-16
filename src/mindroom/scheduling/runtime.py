@@ -37,8 +37,8 @@ from mindroom.room_steward import room_steward
 from mindroom.runtime_shutdown import SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS
 from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.errors import ScheduledTaskStateReadError, ScheduledTaskStorageError, SchedulingError
-from mindroom.scheduling.legacy_upgrade import is_joined, legacy_owner_is_current, recover_source
-from mindroom.scheduling.ownership import room_from_state
+from mindroom.scheduling.legacy_upgrade import legacy_owner_is_current, recover_source
+from mindroom.scheduling.ownership import is_joined, room_from_state
 from mindroom.scheduling.recurring_schedule import (
     RecurringCheckpointUnavailableError,
     complete_recurring_occurrence,
@@ -46,6 +46,7 @@ from mindroom.scheduling.recurring_schedule import (
 )
 from mindroom.scheduling.tasks import (
     SCHEDULE_CANCELLED_REASON,
+    SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS,
     get_scheduled_task,
     pending_legacy_events,
     persist_scheduled_task_state,
@@ -267,9 +268,17 @@ class ScheduledTaskRuntime:
             owner_id,
         )
         if owner is None:
-            with self.lend_client(room.room_id, client) as writer:
-                writer_id = (writer or client).user_id
-            if room.power_levels.can_user_send_state(writer_id, SCHEDULED_SLOT_EVENT_TYPE):
+            async with self.lend_state_writer(
+                client,
+                room.room_id,
+                SCHEDULED_SLOT_EVENT_TYPE,
+                snapshot=room if task.legacy_id is not None else None,
+            ) as writer:
+                can_write = (writer is not None or task.legacy_id is None) and room.power_levels.can_user_send_state(
+                    (writer or client).user_id,
+                    SCHEDULED_SLOT_EVENT_TYPE,
+                )
+            if can_write:
                 await self._fail_owner_removed_task(bot, room.room_id, task.task_id, owner_id)
             else:
                 logger.warning(
@@ -466,6 +475,77 @@ class ScheduledTaskRuntime:
         if bot is None and own is not None:
             bot = next((candidate for candidate in running if candidate.client is own), None)
         if bot is None or bot.client is None:
+            yield None
+            return
+        with self._tracked(bot):
+            yield bot.client
+
+    @asynccontextmanager
+    async def lend_state_writer(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        event_type: str,
+        *,
+        snapshot: nio.MatrixRoom | None = None,
+        migrated: bool = False,
+    ) -> AsyncIterator[nio.AsyncClient | None]:
+        """Lend one tracked writer; only a fresh room view can authorize an uncached peer."""
+        if snapshot is None:
+            with self.lend_client(room_id, client) as writer:
+                # Preserve the exact prepared-client exception, even when its room is not cached.
+                if not migrated or any(bot.client is client for bot in self._fenced):
+                    yield writer
+                    return
+                if writer is not None and (cached := writer.rooms.get(room_id)) is not None:
+                    powers = cached.power_levels
+                    # nio starts with state_default=0 before it sees power state. That is not proof of power.
+                    if (
+                        event_type in powers.events or powers.defaults.state_default != 0
+                    ) and powers.can_user_send_state(
+                        writer.user_id,
+                        event_type,
+                    ):
+                        yield writer
+                        return
+            try:
+                async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
+                    state = await read_filtered_room_state(
+                        client,
+                        room_id,
+                        ("m.room.create", "m.room.member", "m.room.power_levels"),
+                    )
+            except (TimeoutError, ClientError, nio.LocalProtocolError) as exc:
+                msg = f"Unable to read schedule writer authority in {room_id}: {exc}"
+                raise ScheduledTaskStateReadError(msg) from exc
+            if not isinstance(state, nio.RoomGetStateResponse) or state.room_id != room_id:
+                yield None
+                return
+            snapshot = room_from_state(room_id, client.user_id, state.events)
+        if (
+            snapshot.room_id != room_id
+            or snapshot.own_user_id != client.user_id
+            or not is_joined(snapshot, client.user_id)
+        ):
+            yield None
+            return
+        trusted, powers = persisted_bot_user_ids(self.runtime_paths), snapshot.power_levels
+        bot = min(
+            (
+                peer
+                for peer in self.bots().values()
+                if (other := peer.client) is not None
+                and other.homeserver == client.homeserver
+                and other.user_id == peer.agent_user.user_id
+                and other.user_id in trusted
+                and is_joined(snapshot, other.user_id)
+                and powers.can_user_send_state(other.user_id, event_type)
+                and self._active_recovery_bot(peer, other)
+            ),
+            key=lambda peer: (-powers.get_user_level(peer.agent_user.user_id), peer.agent_user.user_id),
+            default=None,
+        )
+        if bot is None:
             yield None
             return
         with self._tracked(bot):

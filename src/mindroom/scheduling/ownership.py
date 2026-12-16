@@ -9,7 +9,12 @@ import nio
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-__all__ = ["room_from_state"]
+__all__ = ["is_joined", "room_from_state"]
+
+
+def is_joined(room: nio.MatrixRoom, user_id: str) -> bool:
+    """Return whether the authenticated room view shows a join, not an invitation."""
+    return user_id in room.users and user_id not in room.invited_users
 
 
 def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, object]]) -> nio.MatrixRoom:

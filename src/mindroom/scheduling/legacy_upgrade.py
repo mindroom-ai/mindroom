@@ -17,6 +17,7 @@ from mindroom.scheduling.errors import (
     SchedulingError,
 )
 from mindroom.scheduling.executor import scheduled_trigger_message_type
+from mindroom.scheduling.ownership import is_joined
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
     SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS,
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
-__all__ = ["is_joined", "legacy_owner_is_current", "recover_source"]
+__all__ = ["legacy_owner_is_current", "recover_source"]
 
 logger = get_logger(__name__)
 _PUBLICATION_VERIFY_DELAYS = (0, 0.25, 1.0)
@@ -68,16 +69,11 @@ async def recover_source(
         async with schedule_state_address_lock(client, room_id, address):
             with single_attempt_transport():
                 if await _source_is_current(runtime, bot, client, room_id, old_id, source, authors, epoch):
-                    await _write(client, room, address, {}, authors, runtime)
+                    await put_schedule_state(client, room_id, address, {}, runtime, snapshot=room)
     except SchedulingError as error:
         logger.warning("scheduled_task_upgrade_blocked", room_id=room_id, task_id=old_id, error=str(error))
     except Exception:
         logger.exception("scheduled_task_upgrade_failed", room_id=room_id, task_id=old_id)
-
-
-def is_joined(room: nio.MatrixRoom, user_id: str) -> bool:
-    """Whether the bridge can treat this room member as joined, not invited."""
-    return user_id in room.users and user_id not in room.invited_users
 
 
 async def _source_is_current(
@@ -200,7 +196,7 @@ async def _publish_legacy_slot(
             content = migrated_slot_content(task, candidate, slot_id, owner=owner)
             try:
                 with single_attempt_transport(retry_rate_limits=True):
-                    await _write(client, room, destination, content, authors, runtime)
+                    await put_schedule_state(client, room_id, destination, content, runtime, snapshot=room)
             except ScheduledTaskStateRefusedError:
                 raise
             except ScheduledTaskStorageError as error:
@@ -236,28 +232,3 @@ async def _verify_publication(
         if event is not None:
             return event
     return None
-
-
-async def _write(
-    client: nio.AsyncClient,
-    room: nio.MatrixRoom,
-    address: tuple[str, str],
-    content: dict[str, object],
-    authors: frozenset[str],
-    runtime: ScheduledTaskRuntime,
-) -> None:
-    # Recovery can precede the room cache or first sync. Use the authenticated room view, not a readiness wait.
-    with runtime.lend_client(room.room_id) as steward:
-        for writer in (steward, client):
-            if writer is None:
-                continue
-            user_id = writer.user_id
-            if (
-                user_id in authors
-                and is_joined(room, user_id)
-                and room.power_levels.can_user_send_state(user_id, address[0])
-            ):
-                await put_schedule_state(writer, room.room_id, address, content)
-                return
-    msg = "No managed writer with schedule state power"
-    raise SchedulingError(msg)

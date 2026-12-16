@@ -1016,14 +1016,23 @@ async def put_schedule_state(
     address: tuple[str, str],
     content: dict[str, object],
     writers: ScheduledTaskRuntime | None = None,
+    *,
+    snapshot: nio.MatrixRoom | None = None,
 ) -> None:
-    """Write scheduled-task state as the room's steward, whose power there no other running bot exceeds.
-
-    Without a cached steward, the runtime can lend only the exact calling bot's client. Matrix still enforces power.
-    Refusals give the moderator-rights answer; other failures may succeed on retry.
-    """
+    """Use one schedule writer, without trying another account after a refusal."""
     event_type, state_key = address
-    with nullcontext(client) if writers is None else writers.lend_client(room_id, client) as writer:
+    loan = (
+        nullcontext(client)
+        if writers is None
+        else writers.lend_state_writer(
+            client,
+            room_id,
+            event_type,
+            snapshot=snapshot,
+            migrated=event_type == SCHEDULED_SLOT_EVENT_TYPE and "legacy_id" in content,
+        )
+    )
+    async with loan as writer:
         if writer is None:
             logger.warning("scheduled_task_state_refused", room_id=room_id, state_key=state_key, error="no steward")
             raise ScheduledTaskStateRefusedError(moderator_rights_message("save schedules"))

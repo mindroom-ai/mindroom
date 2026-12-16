@@ -24,6 +24,7 @@ from structlog.testing import capture_logs
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.models import (
     DepartureSource,
@@ -33,7 +34,8 @@ from mindroom.event_journal.models import (
 )
 from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
-from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPE
+from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
+from mindroom.scheduling import executor as scheduling_executor
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from tests.journal_membership_helpers import admit_room_membership, room_membership_admission
 from tests.runtime_fixture_helpers import runtime_paths_for
@@ -160,6 +162,7 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
     workflow = make_workflow(due=False).model_copy(update={"room_id": room_id, "message": "@general water the plants"})
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     room._put(*source, {"workflow": workflow.model_dump_json()}, router_id)
+    router.client = room.client(router_id)
     helper.client = client = room.client(helper_id)
     outgoing.client = room.client(outgoing_id)
     client.rooms = {}
@@ -212,34 +215,85 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
 
 
 @pytest.mark.asyncio
-async def test_router_schedule_retries_when_a_dm_responder_joins(tmp_path: Path, bot_factory: _BotFactory) -> None:
-    """The room's direct marker, not stale configured rooms or an unknown read, proves DM retention."""
+@pytest.mark.parametrize("refuse_publication", [False, True], ids=["low-power-heir", "refused-writer"])
+async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR0915 - share the late-join flow
+    tmp_path: Path,
+    bot_factory: _BotFactory,
+    refuse_publication: bool,
+) -> None:
+    """A late heir can fire, and only the chosen authenticated writer can publish and settle."""
     room_id = "!direct:localhost"
-    config = bind_schedule_runtime(Config(agents={"general": AgentConfig(display_name="General")}), tmp_path)
+    config = bind_schedule_runtime(
+        Config(agents={"general": AgentConfig(display_name="General")}, matrix_sync=MatrixSyncConfig(mode="sliding")),
+        tmp_path,
+    )
     router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
     helper = bot_factory("general", config, ())
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
-    room = SharedRoom({router_id: 100, helper_id: 60}, room_id=room_id)
-    router.client, helper.client = room.client(router_id), room.client(helper_id)
+    room = SharedRoom({router_id: 100, helper_id: 60 if refuse_publication else 0}, room_id=room_id)
+    room.events["m.room.power_levels", ""]["content"]["events"] = dict.fromkeys(
+        (SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE),
+        50,
+    )
+    router_client, helper_client = room.client(router_id), room.client(helper_id)
+    router.client, helper.client = router_client, helper_client
+    router_client.rooms.clear()
+    helper._first_sync_done = True
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
-    payload = {"workflow": make_workflow(due=False).model_copy(update={"room_id": room_id}).model_dump_json()}
+    slot = migrated_slot_id(room_id, "old")
+    payload = {"workflow": make_workflow().model_copy(update={"room_id": room_id}).model_dump_json()}
     room._put(*source, payload, router_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "general": helper}
     helper.orchestrator.scheduled_tasks = runtime
+    if refuse_publication:
+        router_client.room_put_state.side_effect = None
+        router_client.room_put_state.return_value = nio.RoomPutStateError("refused", "M_FORBIDDEN")
+    release = asyncio.Event()
+    send = delivered_workflow()
+
+    async def deliver(*_args: object, **_kwargs: object) -> object:
+        await release.wait()
+        return send.return_value
+
+    send.side_effect = deliver
     try:
         with capture_logs() as logs:
             await router._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=router._runtime_view)
         assert any(log["event"] == "scheduled_task_upgrade_blocked" for log in logs)
         assert room.events[source]["content"] == payload
+        router_client.room_put_state.assert_not_awaited()
 
         room._put("m.room.member", helper_id, {"membership": "join", "is_direct": True}, helper_id)
-        await helper._restore_joined_room(room_id)
-        assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
-        assert room.task(migrated_slot_id(room_id, "old"))["content"]["owner"] == helper_id
-        assert room.events[source]["content"] == {}
+        with (
+            patch.object(helper, "has_initial_room_state", new=AsyncMock(return_value=True)),
+            patch.object(scheduling_executor, "execute_scheduled_workflow", new=send),
+        ):
+            await helper._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
+            helper_client.room_put_state.assert_not_awaited()
+            if refuse_publication:
+                router_client.room_put_state.assert_awaited_once()
+                assert schedule_address(slot) not in room.events
+                assert room.events[source]["content"] == payload
+                send.assert_not_awaited()
+                return
+            assert schedule_address(slot) in room.events
+            assert room.task(slot)["content"]["owner"] == helper_id
+            assert room.events[source]["content"] == {}
+            runner = runtime._runners[slot][1]
+            release.set()
+            await asyncio.wait_for(runner, timeout=3)
+            assert not router_client.rooms
+            assert room.task(slot)["sender"] == router_id
+            assert room.task(slot)["content"]["status"] == "completed"
+            await helper._restore_joined_room(room_id)
+            assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
+            assert not runtime._runners
+            send.assert_awaited_once()
+            assert send.await_args.args[0] is helper_client
     finally:
         await runtime.stop()
 

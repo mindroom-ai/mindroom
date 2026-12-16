@@ -19,6 +19,7 @@ from mindroom.entity_resolution import owner_matrix_id
 from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.matrix import client_delivery
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.state import update_matrix_state
 from mindroom.matrix.users import AgentMatrixUser
@@ -624,6 +625,7 @@ async def test_a_sole_uncached_owner_can_settle_an_ancient_migrated_schedule(sol
         ("unreadable slot", "Failed to get scheduled task"),
         ("foreign slot", "upgrade"),
         ("reused slot", "not found"),
+        ("no slot power", "moderator rights"),
         ("refused", "moderator rights"),
     ],
 )
@@ -659,8 +661,11 @@ async def test_legacy_cancellation_leaves_blocked_state_untouched(
             content["legacy_id"] = LEGACY_TASK_ID
         author = "@other:localhost" if blocked == "foreign slot" else client.user_id
         room._put(*schedule_address(slot), {} if blocked == "malformed slot" else content, author)
-    if blocked == "refused":
+    if blocked == "no slot power":
         room.events["m.room.power_levels", ""]["content"]["events"] = {SCHEDULED_SLOT_EVENT_TYPE: 101}
+    elif blocked == "refused":
+        client.room_put_state.side_effect = None
+        client.room_put_state.return_value = nio.RoomPutStateError("refused", "M_FORBIDDEN")
 
     before = dict(room.events)
     with (
@@ -1008,6 +1013,63 @@ async def test_early_owner_restore_can_finish_through_a_stewards_later_join(
     [slot_id] = runtime._runners
     assert runtime._runners[slot_id][0].owner == "general"
     assert room.task(slot_id)["sender"] == steward.agent_user.user_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exclusion", ["untrusted", "invited", "fenced", "unrelated", "other-homeserver"])
+@pytest.mark.parametrize("owner_and_steward", [0], indirect=True)
+async def test_snapshot_does_not_lend_an_ineligible_writer(owner_and_steward: _OwnerAndSteward, exclusion: str) -> None:
+    """Only an authenticated, joined, active local peer may write from a room snapshot."""
+    room, owner, steward, runtime = owner_and_steward
+    writer = steward.client
+    writer.rooms.clear()
+    if exclusion == "untrusted":
+        key = managed_account_key(steward.agent_name)
+        update_matrix_state(runtime.runtime_paths, lambda state: state.accounts.pop(key))
+    elif exclusion == "fenced":
+        await runtime.release({steward.agent_name})
+    elif exclusion == "other-homeserver":
+        writer.homeserver = "https://other.example"
+    else:
+        membership = "invite" if exclusion == "invited" else "leave"
+        room._put("m.room.member", writer.user_id, {"membership": membership}, writer.user_id)
+
+    assert await restore_schedules(runtime, owner, ROOM_ID) == 0
+    writer.room_put_state.assert_not_awaited()
+    owner.client.room_put_state.assert_not_awaited()
+    assert schedule_address(_MIGRATED_SLOT) not in room.events
+    assert room.events[_SOURCE]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_and_steward", [0], indirect=True)
+async def test_unresolved_cancellation_uses_the_migrated_slots_writer(owner_and_steward: _OwnerAndSteward) -> None:
+    """A valid old handle cancels by writing a settled slot, not by erasing its source."""
+    room, owner, steward, runtime = owner_and_steward
+    steward.client.rooms.clear()
+    await cancel_scheduled_task(owner.client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
+    assert room.task(_MIGRATED_SLOT)["content"]["status"] == "cancelled"
+    assert room.task(_MIGRATED_SLOT)["sender"] == steward.client.user_id
+    assert room.events[_SOURCE]["content"]
+    owner.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_and_steward", [0], indirect=True)
+async def test_removed_migrated_owner_can_be_settled_by_uncached_steward(owner_and_steward: _OwnerAndSteward) -> None:
+    """The fresh snapshot also admits settlement when the migrated slot's owner was removed."""
+    room, owner, steward, runtime = owner_and_steward
+    steward.client.rooms.clear()
+    payload = {**room.events[_SOURCE]["content"], "legacy_id": LEGACY_TASK_ID, "status": "pending"}
+    content = slot_content(_MIGRATED_SLOT, payload, owner="@removed:localhost")
+    room._put(*schedule_address(_MIGRATED_SLOT), content, steward.client.user_id)
+    room._put(*_SOURCE, {}, steward.client.user_id)
+    with patch.object(scheduling_executor, "send_scheduled_failure_notice", new_callable=AsyncMock) as notice:
+        assert await restore_schedules(runtime, owner, ROOM_ID) == 0
+    notice.assert_awaited_once()
+    assert room.task(_MIGRATED_SLOT)["content"]["status"] == "failed"
+    assert room.task(_MIGRATED_SLOT)["sender"] == steward.client.user_id
+    owner.client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

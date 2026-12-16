@@ -48,7 +48,11 @@ A due schedule waits for the sending owner's required room state before approval
 Sliding Sync requests a subscription for missing state and waits for the sender's initial room state even in a plaintext room, so the trigger is not classified as initial history by the sender.
 Classic keeps its existing uncached delivery path.
 A selected cron occurrence stays due during the wait unless the pending task changes.
-Room-state writes prefer the cached steward. Without one, only the exact calling client's running bot may write, subject to Matrix permissions.
+Ordinary slot writes prefer the cached steward; without one, only the exact calling client's running bot may write, subject to Matrix permissions.
+Conversion uses the restoring client's authenticated room snapshot, not another bot's cache: both reader and writer must be joined, not invited, in that exact room, and the writer must be a live, unfenced, persisted managed account on the same homeserver with power for the exact state type.
+Rank the eligible writers like stewards and track the one borrowed client for the write; a refused write never switches accounts.
+For a later write to a migrated slot, if the ordinary cached writer cannot write, read the exact room's current membership and power again through the caller instead of retaining the conversion snapshot or waiting for a Sliding subscription.
+This lets a low-power late joiner run a migrated schedule even when the higher-power writer never syncs that room into its cache.
 
 Only slots are runnable. The remaining old event during an interrupted handoff must not become a second editable or executable task. Failure to read or write one candidate must not suppress independent jobs. Report blocked upgrades and retry on room recovery. A bot restoring before its writer is ready must not permanently strand a job that another restoring bot can upgrade. Never wait for first sync inside a callback needed to complete first sync. Legacy conversion stays off the join path; process shutdown cancels and joins the queued batches, including their room reads, settlement work, and legacy source tasks before stopping the approval runtime or the bots.
 

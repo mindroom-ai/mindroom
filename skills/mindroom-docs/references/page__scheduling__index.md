@@ -220,11 +220,13 @@ Before upgrading the scheduler, update Chat to a version that can reconcile old 
 Do not downgrade the scheduler after it starts upgrading rooms.
 MindRoom automatically moves pending schedules to reusable slots when it restores their rooms, including rooms it joins later; existing task IDs still work for edits and cancellations.
 If a room grants write power separately for `com.mindroom.scheduled.task`, keep that permission for the upgrade and grant it for `com.mindroom.scheduled.slot` too.
-If MindRoom logs a blocked schedule upgrade, check the room permissions and restart after correcting them.
+If MindRoom logs a blocked schedule upgrade for a schedule you want to keep, check the room permissions and restart after correcting them.
 A valid schedule that hasn't moved yet appears as pending, but it can't run or be edited until MindRoom verifies its slot.
 It suppresses todo auto-pokes only in the room's main timeline or the existing thread it targets, not when it is set to create a new thread.
 Schedules with invalid workflows are not listed and do not suppress auto-pokes.
 You can cancel a valid schedule before it moves, even without a responder, if MindRoom has write power and no state event exists at the destination.
+If cancellation is refused because MindRoom lacks permission to write the slot, the schedule is not cancelled.
+Fix the slot permission and retry cancellation before restarting or triggering another restore, which could run the still-pending schedule.
 An event with empty content still occupies the destination.
 An authorized cancellation by old ID or a room-wide bulk cancellation can also clear trusted pending state with an unusable workflow, provided its slot is absent and the exact legacy source still matches after approval is withdrawn.
 That clears the old state without creating a slot or a cancelled history entry; cancelling the same ID again returns not found (HTTP 404).
