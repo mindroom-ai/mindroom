@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Literal
 
 __all__ = [
+    "CODEX_DISPLAY_WINDOW_IDS",
+    "CODEX_PASSIVE_FRESHNESS",
+    "CodexObservation",
     "PassiveLimitReading",
     "PassiveWindow",
     "WindowKind",
@@ -21,6 +24,7 @@ __all__ = [
     "finite_float",
     "format_codex_plan",
     "format_utc_iso",
+    "get_codex_observations",
     "get_passive_windows",
     "mark_codex_passive_stale",
     "normalize_codex_scope_key",
@@ -33,6 +37,8 @@ __all__ = [
 ]
 
 WindowKind = Literal["session", "weekly", "monthly"]
+CODEX_DISPLAY_WINDOW_IDS = frozenset({"five_hour", "seven_day", "primary", "secondary"})
+CODEX_PASSIVE_FRESHNESS = timedelta(minutes=15)
 _MAX_SCOPES = 64
 _CLAUDE_MODEL_LABELS = {"oauth_apps": "OAuth apps"}
 _CLAUDE_BUCKETS: dict[str, tuple[str, WindowKind, str, int | None]] = {
@@ -63,6 +69,16 @@ class PassiveWindow:
 
 
 @dataclass(frozen=True, slots=True)
+class CodexObservation:
+    """One normalized measurement, independent of current login freshness."""
+
+    id: str
+    observed_at: str
+    resets_at: str | None
+    used_percent: float
+
+
+@dataclass(frozen=True, slots=True)
 class PassiveLimitReading:
     """Latest passively observed windows for one provider account scope."""
 
@@ -75,6 +91,7 @@ class PassiveLimitReading:
 _LOCK = threading.Lock()
 type _WindowReading = tuple[PassiveWindow, datetime]
 _STORE: OrderedDict[tuple[str, str], tuple[dict[str, _WindowReading], str | None, bool]] = OrderedDict()
+_CODEX_HISTORY: OrderedDict[str, dict[tuple[str, str], tuple[CodexObservation, CodexObservation]]] = OrderedDict()
 
 
 def _utc(now: datetime | None) -> datetime:
@@ -223,6 +240,35 @@ def _store(key: tuple[str, str], readings: dict[str, _WindowReading], plan: str 
         _STORE.popitem(last=False)
 
 
+def _remember_codex(scope: str, window: PassiveWindow, observed_at: datetime) -> None:
+    if "\0" not in scope or window.id not in CODEX_DISPLAY_WINDOW_IDS:  # Only managed logins have a generation.
+        return
+    seen = format_utc_iso(observed_at)
+    key = (window.id, seen[:13])
+    point = CodexObservation(window.id, seen, window.resets_at, window.used_percent)
+    history = _CODEX_HISTORY.setdefault(scope, {})
+    if key not in history:
+        newest = max(seen, max((last.observed_at for _, last in history.values()), default=seen))
+        cutoff = format_utc_iso(datetime.fromisoformat(newest) - timedelta(days=7))[:13]
+        if key[1] < cutoff:
+            return
+        for old in tuple(history):
+            if old[1] < cutoff:
+                history.pop(old)
+    first, last = history.get(key, (point, point))
+    history[key] = (point if seen < first.observed_at else first, point if seen >= last.observed_at else last)
+    _CODEX_HISTORY.move_to_end(scope)
+    if len(_CODEX_HISTORY) > _MAX_SCOPES:
+        _CODEX_HISTORY.popitem(last=False)
+
+
+def get_codex_observations(scope_key: str) -> tuple[CodexObservation, ...]:
+    """Copy the bounded display history under the passive-store lock, without doing I/O."""
+    with _LOCK:
+        history = _CODEX_HISTORY.get(scope_key, {})
+        return tuple(point for pair in history.values() for point in pair)
+
+
 def _record_codex(
     scope_key: str,
     updates: Mapping[str, PassiveWindow | None],
@@ -240,6 +286,7 @@ def _record_codex(
                 readings.pop(slot, None)
             else:
                 readings[slot] = (window, observed_at)
+                _remember_codex(scope_key, window, observed_at)
         if readings:
             _store(key, readings, plan if plan is not None else previous_plan)
         else:
@@ -316,7 +363,12 @@ def record_claude_rate_limit(
         _store(key, readings, None)
 
 
-def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | None:
+def get_passive_windows(
+    provider: str,
+    scope_key: str,
+    *,
+    active_at: datetime | None = None,
+) -> PassiveLimitReading | None:
     """Return the latest passively observed windows for ``(provider, scope_key)``, or None."""
     key = (provider, scope_key)
     with _LOCK:
@@ -325,7 +377,11 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
             return None
         _STORE.move_to_end(key)
         readings, plan, fresh_eligible = state
-        windows, times = zip(*readings.values(), strict=True)
+        active = format_utc_iso(active_at) if active_at is not None else None
+        valid = [pair for pair in readings.values() if active is None or (pair[0].resets_at or "") > active]
+        if not valid:
+            return None
+        windows, times = zip(*valid, strict=True)
         observed_at = min(times) if provider == "codex" else max(times)
         return PassiveLimitReading(sort_windows(windows), observed_at, plan, fresh_eligible)
 
@@ -334,3 +390,4 @@ def _clear() -> None:
     """Remove all passively observed rate-limit readings (intended for tests)."""
     with _LOCK:
         _STORE.clear()
+        _CODEX_HISTORY.clear()

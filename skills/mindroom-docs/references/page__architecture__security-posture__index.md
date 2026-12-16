@@ -92,6 +92,8 @@ The Slack app's credentials (`slack_app`: bot token, signing secret, and app-lev
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
 The Connections portal reads personal Codex sign-ins and their per-connection usage only for the signed-in human; naming a connection neither limits who may select its model nor makes the destinations data boundaries.
+Chat’s client API reports only the authenticated human’s private Codex usage and identifies responders only when that viewer can discover them.
+The login’s normalized quota history stays beside its credentials in primary-only storage and is never used to authorize spending.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
 The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
 With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.

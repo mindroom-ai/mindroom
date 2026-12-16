@@ -22,6 +22,7 @@ from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, shared_codex_home
 from mindroom.usage.limit_store import (
+    CODEX_PASSIVE_FRESHNESS,
     PassiveWindow,
     format_utc_iso,
     get_passive_windows,
@@ -46,10 +47,10 @@ from mindroom.usage.provider_probes import (
     probe_codex,
     probe_openrouter,
 )
-from mindroom.usage.provider_usage_scan import scan_provider_usage
+from mindroom.usage.provider_usage_scan import USAGE_SCAN_TTL_SECONDS, put_bounded, scan_provider_usage, single_flight
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping
+    from collections.abc import Mapping
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -65,9 +66,7 @@ __all__ = [
 ]
 
 _CACHE_TTL_SECONDS = 60.0
-_CODEX_PASSIVE_FRESH_SECONDS = 900.0
 _REFRESH_COOLDOWN_SECONDS = 10.0
-_USAGE_REPORT_TTL_SECONDS = 300.0
 _USAGE_REPORT_WAIT_SECONDS = 2.5
 _MAX_CACHE_ENTRIES = 16
 _MAX_LAST_GOOD_ENTRIES = 64
@@ -170,13 +169,6 @@ _USAGE_REPORT_IN_FLIGHT: _InFlight[_CacheKey, DailyUsageScan] = WeakKeyDictionar
 _CACHE_EPOCH = [0]
 
 
-def _put_bounded[K, V](store: OrderedDict[K, V], key: K, value: V, *, max_entries: int) -> None:
-    store[key] = value
-    store.move_to_end(key)
-    while len(store) > max_entries:
-        store.popitem(last=False)
-
-
 def _monotonic() -> float:
     return time.monotonic()
 
@@ -223,7 +215,7 @@ def _build_account(
     chosen: ProbeResult | None = None
     if probe.succeeded:
         if record_last_good:
-            _put_bounded(_LAST_GOOD, last_good_key, probe, max_entries=_MAX_LAST_GOOD_ENTRIES)
+            put_bounded(_LAST_GOOD, last_good_key, probe, max_entries=_MAX_LAST_GOOD_ENTRIES)
         chosen = probe
     elif probe.unavailable_reason in {"unsupported", "not_signed_in"}:
         if spec.probe_kind == "codex" and not spec.managed_credentials and probe.unavailable_reason == "not_signed_in":
@@ -301,7 +293,7 @@ async def _probe_codex_account(
         and (passive := _passive_as_probe(account, fresh_only=True)) is not None
         and passive.windows
         and passive.observed_at is not None
-        and 0.0 <= (now - passive.observed_at).total_seconds() < _CODEX_PASSIVE_FRESH_SECONDS
+        and timedelta(0) <= now - passive.observed_at < CODEX_PASSIVE_FRESHNESS
         and all(w.resets_at is not None and w.resets_at > current for w in passive.windows)
     ):
         if await asyncio.to_thread(_codex_login_matches, account.target, account.scope_key, manager):
@@ -348,29 +340,6 @@ async def _probe_account(
     return ProbeResult(plan="Pay-as-you-go", account_label="Pay-as-you-go", observed_at=now, succeeded=True)
 
 
-def _on_inflight_done[K, T](inflight: dict[K, asyncio.Task[T]], key: K, task: asyncio.Task[T]) -> None:
-    if inflight.get(key) is task:
-        inflight.pop(key, None)
-    if not task.cancelled():
-        # Retrieve any exception so timed-out callers do not leave an unretrieved background task exception.
-        task.exception()
-
-
-def _single_flight[K, T](
-    registry: _InFlight[K, T],
-    key: K,
-    factory: Callable[[], Coroutine[object, object, T]],
-) -> asyncio.Task[T]:
-    loop = asyncio.get_running_loop()
-    inflight = registry.setdefault(loop, {})
-    task = inflight.get(key)
-    if task is None or task.done():
-        task = loop.create_task(factory())
-        inflight[key] = task
-        task.add_done_callback(lambda done: _on_inflight_done(inflight, key, done))
-    return task
-
-
 def _get_cached_usage(usage_key: _CacheKey) -> DailyUsageScan | None:
     if (cached := _USAGE_REPORT_CACHE.get(usage_key)) is None:
         return None
@@ -392,12 +361,12 @@ def _ensure_usage_refresh(
             logger.warning("provider_usage_7d_scan_failed", error_type=type(exc).__name__)
             raise
         if epoch == _CACHE_EPOCH[0]:
-            _put_bounded(_USAGE_REPORT_CACHE, usage_key, (usage_scan, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
+            put_bounded(_USAGE_REPORT_CACHE, usage_key, (usage_scan, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
             for key in [k for k, (snap, _, _) in _CACHE.items() if k[:2] == usage_key[:2] and snap.partial]:
                 _CACHE.pop(key, None)
         return usage_scan
 
-    return _single_flight(_USAGE_REPORT_IN_FLIGHT, usage_key, _run)
+    return single_flight(_USAGE_REPORT_IN_FLIGHT, usage_key, _run)
 
 
 async def _resolve_daily_usage(
@@ -433,7 +402,7 @@ async def _compute_snapshot(
     runtime_key = (cache_key[0], cache_key[1])
     usage_key: _CacheKey = (*runtime_key, _usage_sources_signature(config))
     cached_usage, cached_monotonic = _USAGE_REPORT_CACHE.get(usage_key, (None, None))
-    usage_ttl = _REFRESH_COOLDOWN_SECONDS if force_refresh else _USAGE_REPORT_TTL_SECONDS
+    usage_ttl = _REFRESH_COOLDOWN_SECONDS if force_refresh else USAGE_SCAN_TTL_SECONDS
     usage_task = (
         _ensure_usage_refresh(config, runtime_paths, usage_key, since, epoch)
         if cached_monotonic is None or (_monotonic() - cached_monotonic) >= usage_ttl
@@ -478,7 +447,7 @@ async def _compute_snapshot(
     )
     if record_cache:
         served_passively = any(result.passive for result in probe_results)
-        _put_bounded(_CACHE, cache_key, (snapshot, _monotonic(), served_passively), max_entries=_MAX_CACHE_ENTRIES)
+        put_bounded(_CACHE, cache_key, (snapshot, _monotonic(), served_passively), max_entries=_MAX_CACHE_ENTRIES)
     return snapshot
 
 
@@ -515,7 +484,7 @@ async def get_provider_usage_snapshot(
         _CACHE.move_to_end(cache_key)
         return cached[0]
     epoch = _CACHE_EPOCH[0]
-    task = _single_flight(
+    task = single_flight(
         _IN_FLIGHT,
         (cache_key, force_refresh),
         lambda: _compute_snapshot(config, runtime_paths, cache_key, force_refresh, now, epoch),

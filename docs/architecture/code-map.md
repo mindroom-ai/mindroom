@@ -231,6 +231,7 @@ Matrix sync callback
 | `api/connections_session.py` | Connections portal sign-in: exchanges a Matrix OpenID token from MindRoom Chat for a portal session cookie |
 | `api/connections_contacts.py` | Contacts page routes under `/api/connections/contacts`: the signed-in owner's contacts with their own side's rules and tools, and accepting, declining, editing, and removing them without an approval card |
 | `api/connections_model_accounts.py` | Model Accounts routes under `/api/connections/model-accounts`: list, connect, cancel, and disconnect the signed-in user's personal Codex account |
+| `api/client_codex_usage.py` | Authenticated client discovery and private Codex usage, with responder names filtered for the viewer |
 | `api/shared_model_accounts.py` | Admin Dashboard routes under `/api/model-accounts`: list, connect, cancel, and disconnect the shared Codex account |
 | `api/connections_native.py` | Connections portal sign-in from the iOS app: the browser gets a pending cookie, and the app confirms it with its own token before the session starts |
 | `api/connections_session_cookie.py` | Signed, process-local portal session cookies with a fixed one-hour lifetime |
@@ -483,6 +484,9 @@ Matrix sync callback
 | `providers/media_files.py` | Reads the attachment files every wire sends; a file that cannot be read raises `InvalidRequest`, so the media fallback replaces that file with its note |
 | `budgets/pricing.py` | Model tariff lookup, request rates, and lower bounds for aggregate usage |
 | `usage/evidence.py`, `usage/settlement.py` | Interpret live and retained billable evidence and apply settled or current prices |
+| `usage/codex_connections.py` | Owner-scoped Codex accounting and quota read shared by Chat and Connections |
+| `usage/codex_spend.py` | Deduplicates owner-proven Codex attempts and groups estimated API-equivalent spend |
+| `usage/codex_quota.py` | Primary-only checkpoint and display history for a personal Codex login |
 | `usage/provider_usage_scan.py` | Read-only SQLite accounting for provider limits outside the reply process; PostgreSQL uses the startup-pinned parent backend |
 | `budgets/spend.py` | Month-to-date per-requester spend derived from retained usage |
 | `budgets/caps.py` | Per-user monthly caps kept as runtime state under the storage root, written atomically and read lock-free |

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -14,17 +13,19 @@ from mindroom.api import config_lifecycle
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.config.models import valid_codex_connection
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
-from mindroom.usage.codex_connections import CodexConnectionUsage, read_codex_connection_usage
+from mindroom.usage.codex_connections import configured_codex_connections, read_codex_connection_usage
+from mindroom.usage.limit_store import PassiveWindow  # noqa: TC001 - FastAPI response model
 
 if TYPE_CHECKING:
+    from mindroom.api.auth_user import SignedMatrixUser
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "ModelAccountEntry",
+    "ModelAccountUsage",
     "ModelAccountsResponse",
     "cancel",
     "connect",
@@ -66,21 +67,28 @@ class _Owner:
     config: Config
 
 
-def _models(config: Config) -> dict[str | None, list[str]]:
-    grouped: dict[str | None, list[str]] = {}
-    for name, model in config.models.items():
-        if is_user_scoped_codex_model(model):
-            grouped.setdefault(model.codex_connection, []).append(model.display_name or name)
-    return grouped
+@dataclass(frozen=True, slots=True)
+class ModelAccountUsage:
+    """The portal's existing, narrow usage projection."""
+
+    connection: str | None
+    reported_tokens_7d: int | None
+    windows: tuple[PassiveWindow, ...]
+    limits_observed_at: str | None
+    incomplete: bool
+
+
+async def _portal_user(request: Request) -> SignedMatrixUser:
+    try:
+        return await require_connections_user(request)
+    except HTTPException as error:
+        headers = {**(error.headers or {}), **CONNECTIONS_HEADERS}
+        raise HTTPException(error.status_code, error.detail, headers=headers) from None
 
 
 async def _owner(request: Request, response: Response) -> _Owner:
     response.headers.update(CONNECTIONS_HEADERS)
-    try:
-        auth_user = await require_connections_user(request)
-    except HTTPException as error:
-        headers = {**(error.headers or {}), **CONNECTIONS_HEADERS}
-        raise HTTPException(error.status_code, error.detail, headers=headers) from None
+    auth_user = await _portal_user(request)
     if request.query_params:
         raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
@@ -99,7 +107,7 @@ _CurrentOwner = Annotated[_Owner, Depends(_owner)]
 @router.get("")
 async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
     """List configured and existing personal slots without borrowing or refreshing OAuth tokens."""
-    models = _models(owner.config)
+    models = configured_codex_connections(owner.config)
     known = await CODEX_LOGINS.known_connections(owner.paths, owner.user_id)
     entries = []
     named = sorted(slot for slot in models.keys() | known if slot is not None)
@@ -121,10 +129,29 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
 
 
 @router.get("/codex/usage")
-async def model_account_usage(owner: _CurrentOwner) -> list[CodexConnectionUsage]:
+async def model_account_usage(request: Request, owner: _CurrentOwner) -> list[ModelAccountUsage]:
     """List private consumption for configured slots without probing the provider."""
-    slots = _models(owner.config)
-    return await asyncio.to_thread(read_codex_connection_usage, owner.config, owner.paths, owner.user_id, slots)
+    report = await read_codex_connection_usage(owner.config, owner.paths, owner.user_id, portal=True)
+    auth_user = await _portal_user(request)
+    current = config_lifecycle.require_api_state(request.app).snapshot
+    if (
+        current.runtime_paths != owner.paths
+        or current.runtime_config is not owner.config
+        or canonical_human_requester_id(auth_user.matrix_user_id, owner.config, owner.paths) != owner.user_id
+    ):
+        raise HTTPException(409, "Codex account configuration changed", headers=CONNECTIONS_HEADERS)
+    if report.pending:
+        raise HTTPException(503, "Codex usage is busy", headers=CONNECTIONS_HEADERS)
+    return [
+        ModelAccountUsage(
+            row.connection,
+            row.spend.total.tokens,
+            row.quota.windows,
+            row.quota.limits_observed_at,
+            report.incomplete,
+        )
+        for row in report.accounts
+    ]
 
 
 def _configured(request: Request, owner: _Owner, connection: str | None) -> bool:
@@ -134,7 +161,7 @@ def _configured(request: Request, owner: _Owner, connection: str | None) -> bool
         snapshot.runtime_paths == owner.paths
         and config is not None
         and canonical_human_requester_id(owner.authenticated_id, config, owner.paths) == owner.user_id
-        and connection in _models(config)
+        and connection in configured_codex_connections(config)
     )
 
 
