@@ -180,6 +180,55 @@ def test_a_stream_that_ends_without_a_result_is_a_worker_failure() -> None:
     assert manager.failures == ["Sandbox proxy stream ended without a result."]
 
 
+def _probe_answers(monkeypatch: pytest.MonkeyPatch, status: int | None) -> list[str]:
+    """Answer the worker's health probe with ``status``, or refuse the connection when it is None."""
+    probed: list[str] = []
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        probed.append(str(request.url))
+        if status is None:
+            msg = "connection refused"
+            raise httpx.ConnectError(msg, request=request)
+        return httpx.Response(status)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    return probed
+
+
+def _dropped_answer(_payload: dict[str, Any]) -> Iterator[str]:
+    yield json.dumps({"keepalive": True})
+    msg = "peer closed connection without sending complete message body (incomplete chunked read)"
+    raise httpx.RemoteProtocolError(msg)
+
+
+def test_a_dropped_answer_from_a_healthy_worker_leaves_it_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopping the worker would end every other command it runs, so a worker that still answers stays."""
+    probed = _probe_answers(monkeypatch, 200)
+    manager = _Manager()
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        _execute(_dropped_answer, manager=manager)
+    assert probed == ["http://worker/healthz"]
+    assert manager.failures == []
+    assert manager.touched == ["agent:test"]
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_a_dropped_answer_from_a_worker_that_fails_its_probe_is_a_worker_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int | None,
+) -> None:
+    """A worker that no longer answers its health probe, or answers it with an error, is stopped."""
+    _probe_answers(monkeypatch, status)
+    manager = _Manager()
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        _execute(_dropped_answer, manager=manager)
+    assert len(manager.failures) == 1
+    assert "peer closed connection" in manager.failures[0]
+
+
 def test_only_a_job_call_runs_past_its_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """A call that holds a reply keeps its limit however many keep-alives arrive; a job call has none."""
     clock = iter(range(100))

@@ -46,7 +46,13 @@ from mindroom.tool_system.tool_function import (
     tool_outcome,
 )
 from mindroom.workers.in_flight import acquire_worker_in_flight
-from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
+from mindroom.workers.models import (
+    SANDBOX_RUNNER_API_ROOT,
+    WorkerHandle,
+    normalize_sandbox_runner_api_root,
+    worker_api_endpoint,
+    worker_api_root,
+)
 from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
     CancelRequest,
@@ -271,7 +277,8 @@ def _record_proxy_exception_for_worker(
 
     A worker that refused a request says why in a typed failure, so only that failure's kind, a timeout, or a
     connection that never got an answer decide; any other HTTP error, such as a missing route or a rejected token,
-    and a broken or malformed answer mean the worker cannot serve this primary.
+    and a malformed answer mean the worker cannot serve this primary. A connection dropped mid-answer counts only
+    when the worker then fails its health probe, since stopping it ends every other command it is running.
     """
     if worker_handle is None:
         return
@@ -283,7 +290,9 @@ def _record_proxy_exception_for_worker(
             failure_kind=exc.failure.failure_kind,
         )
         return
-    if _is_request_level_proxy_transport_error(exc):
+    if _is_request_level_proxy_transport_error(exc) or (
+        isinstance(exc, _DROPPED_ANSWER_ERRORS) and _worker_answers_health(worker_handle)
+    ):
         worker_manager.touch_worker(worker_handle.worker_key)
         return
     worker_manager.record_failure(
@@ -292,6 +301,20 @@ def _record_proxy_exception_for_worker(
         startup_count=worker_handle.startup_count,
         incarnation=worker_handle.incarnation,
     )
+
+
+_DROPPED_ANSWER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
+_HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _worker_answers_health(worker_handle: WorkerHandle) -> bool:
+    """Return whether the worker still answers its health probe after one of its answers broke off."""
+    server_root = worker_api_root(worker_handle).removesuffix(SANDBOX_RUNNER_API_ROOT)
+    try:
+        with httpx.Client(timeout=_HEALTH_PROBE_TIMEOUT_SECONDS) as client:
+            return client.get(f"{server_root}/healthz").status_code == httpx.codes.OK
+    except httpx.HTTPError:
+        return False
 
 
 def _is_request_level_proxy_transport_error(exc: Exception) -> bool:
