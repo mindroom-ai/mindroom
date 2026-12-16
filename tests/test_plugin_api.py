@@ -267,6 +267,7 @@ _EXPORTS = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
@@ -559,6 +560,7 @@ _SIGNATURES = {
         "(function, /, *, name, description, returns, offer_background_after, offer_output_path, read_only, "
         "required_capability, capability_verifier, capability_error_formatter)"
     ),
+    "tool_approval_arguments": "(approval_id, *, acting_user_id)",
     "toolkit_functions": "(toolkit)",
     "write_agent_file": "(raw_path, payload, *, workspace_root, file_access)",
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
@@ -939,7 +941,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "1a84375f621a9d5c5fca29d5ce0cd9980b4e3823e423c9924538494092e27946")
+_PINNED_VERSION = ((1, 72), "ec5b74bbb38e170685444ff844b2dc9a313f81bd987e7941c2d3f9a82f2f505e")
 
 
 def _is_enum(obj: object) -> bool:

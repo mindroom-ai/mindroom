@@ -2038,6 +2038,7 @@ depends_on = [
     "mindroom.approval.manager",
     "mindroom.logging_config",
     "mindroom.matrix.joined_members",
+    "mindroom.matrix.media",
     "mindroom.requester_identity",
     "mindroom.tool_approval_grants",
     "mindroom.tool_system.context_scope",

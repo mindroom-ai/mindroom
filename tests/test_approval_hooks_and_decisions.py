@@ -43,6 +43,7 @@ from mindroom.plugin_api import (
     decide_tool_approval,
     get_tool_runtime_context,
     hook,
+    tool_approval_arguments,
 )
 from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
@@ -377,6 +378,67 @@ async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> N
             await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=True)
 
         assert await _job_decision(journal, card.call) is None
+
+
+async def test_the_requester_reads_a_long_cards_full_arguments(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+) -> None:
+    """A truncated preview still lets the requester read every argument from the card; nobody else may."""
+    journal, manager, heard = approvals
+    posted: dict[str, Any] = {}
+
+    async def keep_card(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        posted.update(content)
+        return content
+
+    manager.transport.prepare_approval_event = keep_card
+    command = "echo " * 400
+    await _card(journal, manager, "long", command=command)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.arguments_truncated is True
+    approval_client.room_get_event = AsyncMock(
+        return_value=nio.RoomGetEventResponse.from_dict(
+            {
+                "event_id": "$card-long",
+                "sender": "@mindroom_code:localhost",
+                "origin_server_ts": 1,
+                "room_id": "!room:test",
+                "type": "io.mindroom.tool_approval",
+                "content": posted,
+            },
+        ),
+    )
+
+    arguments = await tool_approval_arguments("card-long", acting_user_id=_REQUESTER)
+
+    assert arguments["command"] == command
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="Only the person who asked"):
+        await tool_approval_arguments("card-long", acting_user_id="@mallory:test")
+    with pytest.raises(LookupError):
+        await tool_approval_arguments("no-such-approval", acting_user_id=_REQUESTER)
+
+
+async def test_full_arguments_are_read_from_the_cards_encrypted_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card whose arguments were too large for the event carries them in an encrypted file."""
+    from nio.crypto.attachments import encrypt_attachment  # noqa: PLC0415
+
+    ciphertext, keys = encrypt_attachment(b'{"command": "long"}')
+    download = AsyncMock(return_value=ciphertext)
+    monkeypatch.setattr(plugin_decisions, "download_mxc_bytes", download)
+    file_info = {"url": "mxc://test/args", "key": keys["key"], "iv": keys["iv"], "hashes": keys["hashes"]}
+    client = cast("nio.AsyncClient", object())
+
+    content = {"arguments_truncated": True, "full_arguments_file": file_info}
+    assert await plugin_decisions._card_arguments(client, content) == {"command": "long"}
+    assert download.await_args.args[1] == "mxc://test/args"
+    download.return_value = ciphertext[:-1] + b"!"
+    with pytest.raises(RuntimeError, match="could not be read"):
+        await plugin_decisions._card_arguments(client, content)
+    download.return_value = None
+    with pytest.raises(RuntimeError, match="could not be read"):
+        await plugin_decisions._card_arguments(client, content)
 
 
 async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(

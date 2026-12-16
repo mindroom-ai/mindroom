@@ -16,6 +16,7 @@ from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionResult,
     ToolApprovalDecisionStatus,
     decide_tool_approval,
+    tool_approval_arguments,
 )
 from mindroom.automations.registry import automation
 from mindroom.automations.steps import Ask, AutomationContext, Done
@@ -460,6 +461,7 @@ __all__ = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
