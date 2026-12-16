@@ -46,6 +46,7 @@ from mindroom.desktop.client import DesktopRequestError
 from mindroom.desktop.protocol import DesktopResponse
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -79,6 +80,7 @@ from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, structured_result_requested
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -118,6 +120,8 @@ if TYPE_CHECKING:
     import pydantic_monty
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import LoopState
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.hooks.context import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -305,6 +309,87 @@ async def _run_configured(
     )
     _, record = await _run(model, authority, build=build, hooks=LoopHooks(rewrite_tool_calls=resolve_call_tool_calls))
     return build, record
+
+
+@pytest.mark.asyncio
+async def test_monty_pages_inline_output_without_another_read(authority: DetachedRequesterContext) -> None:
+    """Discover by literal then page original Unicode text by returned IDs, not by another read."""
+    value = "lamp[7]:" + "é🪔" * 8_000 + "!"
+    reads = 0
+
+    def read_sample() -> str:
+        nonlocal reads
+        reads += 1
+        return value if reads == 1 else "fresh sample"
+
+    code = """\
+name = 'read_tool_output.read_tool_output'
+found = tool(name, query='LAMP[7]')
+assert found.startswith('[tool_output '), found
+assert found.count('message_id=') == 1, found
+header = found.split('\\n')[0].split()
+ids = dict(item.split('=', 1) for item in header[1:3])
+assert tool(name, query='archived lamp').startswith('No matches')
+offset = 0
+lamps = 0
+while True:
+    page = tool(name, tool_call_id=ids['tool_call_id'], message_id=ids['message_id'], offset=offset, limit=2048)
+    header, text = page.split('\\n', 2)[:2]
+    end, total = header.split(' chars=')[1][:-1].split('/')
+    end = int(end.split('-')[1])
+    assert 0 < len(text) == end - offset <= 2048
+    lamps += text.count('🪔')
+    offset = end
+    if end == int(total):
+        break
+print(offset, lamps)
+"""
+    lookup = "read_tool_output"
+    model = ScriptedModel(
+        [
+            calls(tool_call("read_sample", "sample"), tool_call(lookup, "sibling", query="lamp[7]")),
+            calls(tool_call("code_mode", "compute", code=code)),
+            calls(tool_call("read_sample", "reread")),
+            answer("done"),
+        ],
+    )
+
+    async def read_then_lookup(_state: LoopState, batch: ToolBatch) -> ToolBatch:
+        # The source finishes in the previous wave, but the model has not seen it yet.
+        for call in batch.planned:
+            call.stage = int(call.execution.tool_name == lookup)
+        return batch
+
+    reader = bind_tool_output_reader(None)
+    ctx = replace(
+        context(),
+        session=ConversationSession(session_id="session-1", kind="agent", owner_id="code"),
+        user_id=authority.requester_id,
+        tool_output_reader=reader,
+    )
+    agent = spec(model, _registered(authority), toolkit(read_sample), tool_output_offer().project())
+    _, record = await collect(
+        run_agent(
+            agent,
+            [
+                Message(role="assistant", tool_calls=[tool_call("read_sample", "archived")]),
+                Message(role="tool", content="archived lamp", tool_call_id="archived", tool_name="read_sample"),
+                Message(role="user", content="Summarize the sample."),
+            ],
+            ctx=ctx,
+            hooks=LoopHooks(plan_tool_batch=read_then_lookup),
+            persist=None,
+            request_template=EMPTY_REQUEST,
+        ),
+    )
+    assert record.status is RunStatus.completed
+    source = next(message for message in model.requests[1].messages if message.tool_call_id == "sample")
+    assert source.content == value
+    assert _result(record, 1).startswith("No matches")
+    assert "16009 8000" in _result(record, 2)
+    assert reads == 2
+    assert _result(record, 3) == "fresh sample"
+    assert (await reader("sample", source.id)).status == "not_found"
 
 
 @pytest.mark.asyncio

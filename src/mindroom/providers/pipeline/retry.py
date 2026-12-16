@@ -10,6 +10,7 @@ failed request repeats.
 
 from __future__ import annotations
 
+import asyncio
 import random
 from dataclasses import dataclass
 from functools import partial
@@ -157,14 +158,14 @@ def retrying_stream(
     budget = request.retry_budget if isinstance(request.retry_budget, _RetryBudget) else _RetryBudget()
     transient = partial(_reissue, request=request, budget=budget, model_id=identity.id)
 
-    def reissue(error: ProviderError) -> Retry | None:
+    async def reissue(error: ProviderError) -> Retry | None:
         if error.code in {SAFEGUARD_REFUSAL, DLP_BLOCKED}:
             return None
         error.retry_budget = budget
         retry = transient(error)
         if retry is not None or error.replay_stripped or recover is None:
             return retry
-        if (recovered := recover(request, error)) is None:
+        if (recovered := await asyncio.to_thread(recover, request, error)) is None:
             return None
         logger.warning(
             "Retrying model request without provider-encrypted replay state",

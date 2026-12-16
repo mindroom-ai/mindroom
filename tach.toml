@@ -5717,6 +5717,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.agent_loop",
     "mindroom.session_storage.store",
 
     "mindroom.history.context_gauge",
@@ -11809,6 +11810,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.hooks.ingress",
+    "mindroom.hooks.types",
 ]
 visibility = [
     "mindroom.bot",
@@ -11950,6 +11952,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.goal_mode",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",

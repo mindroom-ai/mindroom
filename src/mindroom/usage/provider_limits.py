@@ -20,8 +20,14 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.model_defaults import CODEX_BASE_URL
 from mindroom.providers.key_checks import model_uses_probe_endpoint
-from mindroom.providers.openai.codex_auth import shared_codex_home
-from mindroom.usage.limit_store import PassiveWindow, format_utc_iso, get_passive_windows
+from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, shared_codex_home
+from mindroom.usage.limit_store import (
+    PassiveWindow,
+    format_utc_iso,
+    get_passive_windows,
+    normalize_codex_scope_key,
+    record_codex_windows,
+)
 from mindroom.usage.provider_accounts import AccountSpec, discover_accounts
 from mindroom.usage.provider_analytics import (
     AgentUsage7d,
@@ -48,6 +54,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.credentials.manager import CredentialsManager
     from mindroom.usage.stats import DailyUsageScan
 
 __all__ = [
@@ -58,6 +65,7 @@ __all__ = [
 ]
 
 _CACHE_TTL_SECONDS = 60.0
+_CODEX_PASSIVE_FRESH_SECONDS = 900.0
 _REFRESH_COOLDOWN_SECONDS = 10.0
 _USAGE_REPORT_TTL_SECONDS = 300.0
 _USAGE_REPORT_WAIT_SECONDS = 2.5
@@ -152,13 +160,13 @@ class ProviderUsageSnapshot:
 
 
 type _CacheKey = tuple[Path, Path, str]
-type _InFlight[T] = WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_CacheKey, asyncio.Task[T]]]
+type _InFlight[K, T] = WeakKeyDictionary[asyncio.AbstractEventLoop, dict[K, asyncio.Task[T]]]
 
-_CACHE: OrderedDict[_CacheKey, tuple[ProviderUsageSnapshot, float]] = OrderedDict()
+_CACHE: OrderedDict[_CacheKey, tuple[ProviderUsageSnapshot, float, bool]] = OrderedDict()
 _LAST_GOOD: OrderedDict[tuple[tuple[Path, Path], str, str], ProbeResult] = OrderedDict()
-_IN_FLIGHT: _InFlight[ProviderUsageSnapshot] = WeakKeyDictionary()
+_IN_FLIGHT: _InFlight[tuple[_CacheKey, bool], ProviderUsageSnapshot] = WeakKeyDictionary()
 _USAGE_REPORT_CACHE: OrderedDict[_CacheKey, tuple[DailyUsageScan, float]] = OrderedDict()
-_USAGE_REPORT_IN_FLIGHT: _InFlight[DailyUsageScan] = WeakKeyDictionary()
+_USAGE_REPORT_IN_FLIGHT: _InFlight[_CacheKey, DailyUsageScan] = WeakKeyDictionary()
 _CACHE_EPOCH = [0]
 
 
@@ -183,12 +191,21 @@ def _clear_cache() -> None:
     _USAGE_REPORT_IN_FLIGHT.clear()
 
 
-def _passive_as_probe(spec: AccountSpec) -> ProbeResult | None:
+def _passive_as_probe(spec: AccountSpec, *, fresh_only: bool = False) -> ProbeResult | None:
     if spec.probe_kind not in {"codex", "claude_code"}:
         return None
-    if (passive := get_passive_windows(spec.probe_kind, spec.scope_key)) is None:
+    if (passive := get_passive_windows(spec.probe_kind, spec.scope_key)) is None or (
+        fresh_only and not passive.fresh_eligible
+    ):
         return None
-    return ProbeResult(windows=passive.windows, observed_at=passive.observed_at, succeeded=True)
+    return ProbeResult(
+        windows=passive.windows,
+        plan=passive.plan,
+        account_label=passive.plan,
+        observed_at=passive.observed_at,
+        succeeded=True,
+        passive=True,
+    )
 
 
 def _build_account(
@@ -204,20 +221,19 @@ def _build_account(
 ) -> ProviderLimitAccount:
     last_good_key = (runtime_key, spec.id, spec.scope_key)
     chosen: ProbeResult | None = None
-    stale = False
     if probe.succeeded:
         if record_last_good:
             _put_bounded(_LAST_GOOD, last_good_key, probe, max_entries=_MAX_LAST_GOOD_ENTRIES)
         chosen = probe
     elif probe.unavailable_reason in {"unsupported", "not_signed_in"}:
-        if spec.probe_kind == "codex" and probe.unavailable_reason == "not_signed_in":
+        if spec.probe_kind == "codex" and not spec.managed_credentials and probe.unavailable_reason == "not_signed_in":
             chosen = _passive_as_probe(spec)
-            stale = chosen is not None
+        if chosen is None and record_last_good:
+            _LAST_GOOD.pop(last_good_key, None)
     else:
         candidates = [c for c in (_LAST_GOOD.get(last_good_key), _passive_as_probe(spec)) if c is not None]
         if candidates:
             chosen = max(candidates, key=lambda item: item.observed_at or datetime.min.replace(tzinfo=UTC))
-            stale = True
     return ProviderLimitAccount(
         id=spec.id,
         provider=spec.provider,
@@ -228,7 +244,7 @@ def _build_account(
         windows=chosen.windows if chosen else (),
         unavailable_reason=None if chosen else (probe.unavailable_reason or "probe_failed"),
         checked_at=format_utc_iso((chosen.observed_at if chosen else None) or now),
-        stale=stale,
+        stale=not probe.succeeded and chosen is not None,
         tokens_7d=tokens_7d,
         cost_usd_7d=cost_usd_7d,
         cost_estimated=cost_usd_7d is not None,
@@ -258,7 +274,60 @@ def _usage_sources_signature(config: Config) -> str:
     return digest.hexdigest()
 
 
-async def _probe_account(account: AccountSpec, now: datetime, config: Config, paths: RuntimePaths) -> ProbeResult:
+def _codex_login_matches(target: str, scope_key: str, manager: CredentialsManager) -> bool:
+    if not codex_login_status(codex_home=target, credentials_manager=manager).signed_in:
+        return False
+    owner = codex_login_owner(codex_home=target, credentials_manager=manager)
+    return normalize_codex_scope_key(target, owner) == scope_key
+
+
+async def _probe_codex_account(
+    account: AccountSpec,
+    now: datetime,
+    paths: RuntimePaths,
+    *,
+    force_refresh: bool,
+) -> ProbeResult:
+    if not account.managed_credentials:
+        return await probe_codex(account.target, now)
+    try:
+        manager = get_runtime_credentials_manager(paths)
+    except (OSError, ValueError):
+        return ProbeResult(unavailable_reason="not_signed_in")
+    current = format_utc_iso(now)
+    if (
+        not force_refresh
+        and account.target is not None
+        and (passive := _passive_as_probe(account, fresh_only=True)) is not None
+        and passive.windows
+        and passive.observed_at is not None
+        and 0.0 <= (now - passive.observed_at).total_seconds() < _CODEX_PASSIVE_FRESH_SECONDS
+        and all(w.resets_at is not None and w.resets_at > current for w in passive.windows)
+    ):
+        if await asyncio.to_thread(_codex_login_matches, account.target, account.scope_key, manager):
+            return passive
+        return ProbeResult(unavailable_reason="not_signed_in")
+    result = await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
+    if result.succeeded:
+        record_codex_windows(
+            account.scope_key,
+            result.codex_windows or {},
+            plan=result.plan,
+            now=result.observed_at or now,
+        )
+    elif result.unavailable_reason == "not_signed_in":
+        record_codex_windows(account.scope_key, {}, now=now)
+    return result
+
+
+async def _probe_account(
+    account: AccountSpec,
+    now: datetime,
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    force_refresh: bool = False,
+) -> ProbeResult:
     # Discovery binds each probe to its configured models; only official OpenRouter endpoints receive that probe kind.
     if account.probe_kind == "unsupported" or (
         config.ai_policy is not None
@@ -271,15 +340,7 @@ async def _probe_account(account: AccountSpec, now: datetime, config: Config, pa
     ):
         return ProbeResult(unavailable_reason="unsupported")
     if account.probe_kind == "codex":
-        try:
-            manager = get_runtime_credentials_manager(paths) if account.managed_credentials else None
-        except (OSError, ValueError):
-            return ProbeResult(unavailable_reason="not_signed_in")
-        return (
-            await probe_codex(account.target, now, credentials_manager=manager, expected_scope=account.scope_key)
-            if manager is not None
-            else await probe_codex(account.target, now)
-        )
+        return await _probe_codex_account(account, now, paths, force_refresh=force_refresh)
     if account.probe_kind == "claude_code":
         return await probe_claude_code(account.target, now)
     if account.probe_kind == "openrouter":
@@ -295,9 +356,9 @@ def _on_inflight_done[K, T](inflight: dict[K, asyncio.Task[T]], key: K, task: as
         task.exception()
 
 
-def _single_flight[T](
-    registry: _InFlight[T],
-    key: _CacheKey,
+def _single_flight[K, T](
+    registry: _InFlight[K, T],
+    key: K,
     factory: Callable[[], Coroutine[object, object, T]],
 ) -> asyncio.Task[T]:
     loop = asyncio.get_running_loop()
@@ -332,7 +393,7 @@ def _ensure_usage_refresh(
             raise
         if epoch == _CACHE_EPOCH[0]:
             _put_bounded(_USAGE_REPORT_CACHE, usage_key, (usage_scan, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
-            for key in [k for k, (snap, _) in _CACHE.items() if k[:2] == usage_key[:2] and snap.partial]:
+            for key in [k for k, (snap, _, _) in _CACHE.items() if k[:2] == usage_key[:2] and snap.partial]:
                 _CACHE.pop(key, None)
         return usage_scan
 
@@ -364,6 +425,7 @@ async def _compute_snapshot(
     now: datetime | None,
     epoch: int,
 ) -> ProviderUsageSnapshot:
+    started_at = _monotonic()
     current_utc = (datetime.now(UTC) if now is None else now).astimezone(UTC)
     # Include one extra UTC day before the 7-day window so sessions started the prior day with runs in range are read.
     since = datetime.combine(current_utc.date() - timedelta(days=7), dt_time(), UTC).timestamp()
@@ -377,12 +439,18 @@ async def _compute_snapshot(
         if cached_monotonic is None or (_monotonic() - cached_monotonic) >= usage_ttl
         else None
     )
-    probe_results = await asyncio.gather(*(_probe_account(spec, current_utc, config, runtime_paths) for spec in specs))
+    probe_results = await asyncio.gather(
+        *(_probe_account(spec, current_utc, config, runtime_paths, force_refresh=force_refresh) for spec in specs),
+    )
     usage_scan = await _resolve_daily_usage(usage_key, usage_task, cached_usage)
     attribution = (
         UsageAttribution() if usage_scan is None else attribute_7d_usage(specs, usage_scan, config, current_utc)
     )
+    existing = _CACHE.get(cache_key)
+    superseded = not force_refresh and existing is not None and not existing[2] and existing[1] >= started_at
     record_cache = epoch == _CACHE_EPOCH[0]
+    if record_cache and superseded:
+        return existing[0]
     accounts = tuple(
         _build_account(
             spec,
@@ -409,7 +477,8 @@ async def _compute_snapshot(
         top_agents_7d=attribution.top_agents_7d,
     )
     if record_cache:
-        _put_bounded(_CACHE, cache_key, (snapshot, _monotonic()), max_entries=_MAX_CACHE_ENTRIES)
+        served_passively = any(result.passive for result in probe_results)
+        _put_bounded(_CACHE, cache_key, (snapshot, _monotonic(), served_passively), max_entries=_MAX_CACHE_ENTRIES)
     return snapshot
 
 
@@ -438,13 +507,17 @@ async def get_provider_usage_snapshot(
     signature = f"{_config_signature(config)}:{_shared_auth_stat(runtime_paths)}"
     cache_key = (runtime_paths.config_path, runtime_paths.storage_root, signature)
     min_age = _REFRESH_COOLDOWN_SECONDS if force_refresh else _CACHE_TTL_SECONDS
-    if (cached := _CACHE.get(cache_key)) is not None and (_monotonic() - cached[1]) < min_age:
+    if (
+        (cached := _CACHE.get(cache_key)) is not None
+        and not (force_refresh and cached[2])
+        and (_monotonic() - cached[1]) < min_age
+    ):
         _CACHE.move_to_end(cache_key)
         return cached[0]
     epoch = _CACHE_EPOCH[0]
     task = _single_flight(
         _IN_FLIGHT,
-        cache_key,
+        (cache_key, force_refresh),
         lambda: _compute_snapshot(config, runtime_paths, cache_key, force_refresh, now, epoch),
     )
     return await asyncio.shield(task)

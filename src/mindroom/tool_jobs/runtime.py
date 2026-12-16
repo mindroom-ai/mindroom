@@ -701,6 +701,7 @@ class _Entry:
     revocation_epoch: object | None = None
     control: JobControl = field(init=False)
     task: asyncio.Task[None] | None = None
+    task_cancelled: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     claim: JobClaim | None = None
     # The claim of the call that started the job and returned its outcome inline, until its reply is saved.
@@ -730,6 +731,12 @@ class _Entry:
     def __post_init__(self) -> None:
         """Give the job's control its ID, which a call running in the job reads (`current_job_id`)."""
         self.control = JobControl(job_id=self.job.job_id)
+
+    def cancel_task(self) -> None:
+        """Cancel execution once, regardless of cancellation from a timeout inside the job."""
+        if not self.task_cancelled and (task := self.task) is not None and not task.done():
+            task.cancel()
+            self.task_cancelled = True
 
     @property
     def progress_revision(self) -> int:
@@ -1533,6 +1540,7 @@ class ToolJobRuntime:
             entry.control.cancel(shutdown=True)
         elif self._grant(entry.job) == "allowed":
             entry.cancel = spec.cancel
+            entry.task_cancelled = False
             entry.task = asyncio.create_task(self._run(entry, spec.operation), name=f"tool-job:{entry.job.job_id}")
 
     def _job_delivered(self, job: BackgroundJob) -> bool:
@@ -1686,6 +1694,7 @@ class ToolJobRuntime:
             await self._request_cancel(entry)
             return
         entry.pre_execution_approval_pending = pre_execution_approval
+        entry.task_cancelled = False
         entry.task = asyncio.create_task(self._run(entry, operation), name=f"tool-job:{entry.job.job_id}")
         if pre_execution_approval:
             # Also wake the waiter if the task is cancelled before its operation can signal.
@@ -2447,11 +2456,8 @@ class ToolJobRuntime:
 
     @staticmethod
     def _cancel_execution(entry: _Entry) -> None:
-        # An explicit cancel may follow shutdown, but must not cancel the task a second time.
-        already_cancelled = entry.control.cancelled
         entry.control.cancel()
-        if not already_cancelled and (task := entry.task) is not None and not task.done() and not task.cancelling():
-            task.cancel()
+        entry.cancel_task()
 
     def _cancel_drain(self, entry: _Entry) -> asyncio.Task[BackgroundJob]:
         if entry.drain is None:
@@ -2716,7 +2722,6 @@ class ToolJobRuntime:
             if entry.cancel_in_flight:
                 # Let the explicit request decide the stop reason; locked quiescence handles failed writes.
                 continue
-            already_cancelled = entry.control.cancelled
             if entry.job.status not in TERMINAL_STATUSES:
                 # A cancellation requested before shutdown remains a cancellation.
                 entry.control.cancel(shutdown=entry.job.status != "cancel_requested")
@@ -2724,8 +2729,7 @@ class ToolJobRuntime:
                 # The cancellation request already cancelled execution; its drain settles it.
                 tasks.append(entry.drain)
             elif entry.task is not None and not entry.task.done():
-                if not already_cancelled and not entry.task.cancelling():
-                    entry.task.cancel()
+                entry.cancel_task()
                 tasks.append(entry.task)
         return tasks
 

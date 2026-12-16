@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.json_utils import object_with_unique_keys
 from mindroom.judgment._provider_calls import current_provider_call_sink
 from mindroom.judgment.answers import ChoiceDecision, JudgmentError, JudgmentResponse, JudgmentResult, TokenUsage
 from mindroom.judgment.execution import run_judgment, run_judgment_thread
+from mindroom.llm.errors import ProviderError, RateLimited
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, answering_identity, complete
 from mindroom.providers import registry as provider_registry
@@ -126,19 +128,31 @@ async def _judge_with_llm[T](
 ) -> JudgmentResult[T]:
     async def evaluate(prepared: JudgmentRequest) -> JudgmentResponse[T]:
         assert prepared.body is not None
-        provider = await run_judgment_thread(
-            lambda: provider_registry.build_model_provider(config, runtime_paths, settings.model, purpose="judgment"),
-        )
         body = prepared.body.decode()
         instruction, parse = prepare(body)
         messages = (
             Message(role="system", content=instruction),
             Message(role="user", content=body),
         )
-        turn = await complete(
-            provider,
-            ModelRequest(messages=messages, tool_choice="none", provider_call_sink=current_provider_call_sink.get()),
+        model_request = ModelRequest(
+            messages=messages,
+            tool_choice="none",
+            provider_call_sink=current_provider_call_sink.get(),
         )
+        build_provider = partial(
+            provider_registry.build_model_provider,
+            config,
+            runtime_paths,
+            settings.model,
+            purpose="judgment",
+        )
+        try:
+            provider = await run_judgment_thread(build_provider)
+            turn = await complete(provider, model_request)
+        except RateLimited as error:
+            raise JudgmentError(failure="rate_limited", retryable=True) from error
+        except ProviderError as error:
+            raise JudgmentError(failure="provider_error", retryable=error.retryable) from error
         if turn.tool_calls or not isinstance(turn.message.content, str):
             raise JudgmentError(failure="invalid_response")
         usage = turn.usage

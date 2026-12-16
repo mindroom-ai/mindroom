@@ -467,6 +467,7 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+_clear_allowance_cache  # Reset the Codex allowance cache between tests.
 _._log_path  # BackgroundProcess property used by shell lifecycle tests (src/mindroom/shell/registry.py).
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)

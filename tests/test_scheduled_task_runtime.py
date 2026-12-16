@@ -20,6 +20,7 @@ from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TA
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.scheduling import runtime as scheduling_runtime
+from mindroom.scheduling.errors import ScheduledTaskStateRefusedError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
 from mindroom.scheduling.slots import schedule_address
 from mindroom.scheduling.tasks import (
@@ -34,6 +35,9 @@ from mindroom.scheduling.tasks import (
 )
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import make_matrix_client_mock
+from tests.scheduling_helpers import (
+    NATIVE_SLOT_ID as _SLOT_ID,
+)
 from tests.scheduling_helpers import (
     persist_schedule_writer,
     scheduled_task_runtime,
@@ -52,7 +56,6 @@ if TYPE_CHECKING:
 
 ROOM_ID = "!room:localhost"
 TASK_ID = "task1"
-_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 
 
 @pytest.fixture(autouse=True)
@@ -536,15 +539,24 @@ async def test_restore_names_a_room_whose_state_it_cannot_read(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_may_write", [True, False])
-@pytest.mark.parametrize("task_id", [TASK_ID, _SLOT_ID])
+@pytest.mark.parametrize(
+    ("task_id", "agent_may_write", "steward_present"),
+    [
+        (TASK_ID, True, False),
+        (TASK_ID, False, False),
+        (_SLOT_ID, True, False),
+        (_SLOT_ID, False, False),
+        (_SLOT_ID, False, True),
+    ],
+)
 async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_down(
     tmp_path: Path,
     agent_may_write: bool,
     task_id: str,
+    steward_present: bool,
 ) -> None:
-    """A restoring bot that may write schedule state fails a task whose owner is no longer configured."""
-    config, runtime_paths, ids = _config_and_ids(tmp_path)
+    """A removed owner's task fails only through a writer with the correct state's permission."""
+    config, runtime_paths, ids = _config_and_ids(tmp_path, "general", "helper")
     retired_id = "@mindroom_retired:localhost"
     persist_schedule_writer(runtime_paths, retired_id, entity_name="retired")
     workflow = _workflow(due=False)
@@ -552,7 +564,10 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
     if task_id == _SLOT_ID:
         content["owner"] = retired_id
     task_type, key = schedule_address(task_id)
-    room = _SharedRoom({ids["general"]: 60})
+    members = {ids["general"]: 60}
+    if steward_present:
+        members[ids["helper"]] = 100
+    room = _SharedRoom(members)
     # The two state types have opposite permissions, so looking up the legacy type for a slot is wrong.
     own_level, other_level = (50, 100) if agent_may_write else (100, 50)
     room._put(
@@ -571,15 +586,22 @@ async def test_restore_fails_a_task_whose_owner_was_removed_while_mindroom_was_d
     client = room.client(ids["general"])
     bot = scheduling_bot(client, agent_name="general")
     runtime = _runtime(runtime_paths, config, {"general": bot})
+    if steward_present:
+        writer = room.client(ids["helper"])
+        runtime.bots = lambda: {"general": bot, "helper": steward}
+        steward = scheduling_bot(writer, agent_name="helper")
+    else:
+        writer = client
 
     with patch("mindroom.scheduling.executor.send_scheduled_failure_notice", new=AsyncMock()) as notice:
         restored = await runtime.restore_room(bot, ROOM_ID)
 
     assert restored == 0
     assert not runtime._runners
-    if agent_may_write:
-        client.room_put_state.assert_awaited_once()
-        assert client.room_put_state.await_args.kwargs["content"]["status"] == "failed"
+    if agent_may_write or steward_present:
+        writer.room_put_state.assert_awaited_once()
+        assert room.task(task_id)["content"]["status"] == "failed"
+        assert room.task(task_id)["sender"] == writer.user_id
         notice.assert_awaited_once()
         assert "❌ Schedule failed because its agent was removed: " in notice.await_args.args[2]
     else:
@@ -1348,3 +1370,48 @@ async def test_process_shutdown_cancels_runners_before_any_bot_stops(tmp_path: P
     assert order == ["fleet stop, runner cancelled: True"]
     assert not orchestrator.scheduled_tasks._runners
     assert not orchestrator.scheduled_tasks._start_runner("router", "late", _workflow(due=False))
+
+
+@pytest.mark.asyncio
+async def test_uncached_native_slot_write_borrows_only_the_running_callers_client(tmp_path: Path) -> None:
+    """An uncached slot write uses only its live caller, and a cached steward always takes precedence."""
+    config, paths, ids = _config_and_ids(tmp_path, "general", "helper")
+    room = _SharedRoom({ids["general"]: 50, ids["helper"]: 100})
+    own, other = (room.client(ids[name]) for name in ("general", "helper"))
+    own.rooms.clear()
+    other.rooms.clear()
+    caller = scheduling_bot(own, agent_name="general")
+    steward = scheduling_bot(other, agent_name="helper")
+    runtime = _runtime(paths, config, {"general": caller, "helper": steward})
+    workflow = _workflow(due=False)
+
+    async def write(client: nio.AsyncClient) -> None:
+        await persist_scheduled_task_state(
+            client,
+            ROOM_ID,
+            _SLOT_ID,
+            workflow,
+            config=config,
+            owner_id=own.user_id,
+            writers=runtime,
+        )
+
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(room.client(own.user_id))  # Same account isn't the exact running client.
+    await write(own)
+    assert room.task(_SLOT_ID)["sender"] == own.user_id
+    other.room_put_state.assert_not_awaited()
+    caller.running = False
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(own)
+    caller.running = True
+
+    other.rooms[ROOM_ID] = nio.MatrixRoom(ROOM_ID, other.user_id)
+    await write(own)
+    assert room.task(_SLOT_ID)["sender"] == other.user_id
+
+    other.room_put_state.side_effect = None
+    other.room_put_state.return_value = nio.RoomPutStateError("forbidden", "M_FORBIDDEN")
+    with pytest.raises(ScheduledTaskStateRefusedError):
+        await write(own)
+    own.room_put_state.assert_awaited_once()  # A refusal never retries as another account.

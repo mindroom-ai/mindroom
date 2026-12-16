@@ -225,7 +225,7 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
+          "description": "Read current, pruned, or compacted tool output. Omit tool_call_id to search by literal query.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -622,7 +622,7 @@
         },
         {
           "name": "read_tool_output",
-          "description": "Read pruned or compacted tool output. Omit tool_call_id to search across outputs by query.",
+          "description": "Read current, pruned, or compacted tool output. Omit tool_call_id to search by literal query.",
           "parameters": {
             "type": "object",
             "properties": {

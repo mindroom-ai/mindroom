@@ -90,7 +90,7 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.tool_system.settings import ToolInitOverrideError
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolReceiptText, ToolValue
 from mindroom.tool_system.tool_hooks import (
     SyncToolCompletionTracker,
     build_tool_hook_middleware,
@@ -8594,7 +8594,7 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
         _recording_client_class(captured_calls=captured_calls, responder=bg_responder),
     )
     async with shell_background_scope() as scope:
-        await asyncio.to_thread(
+        receipt = await asyncio.to_thread(
             call_proxy_sync_for_test,
             runtime_paths=paths,
             tool_name="shell",
@@ -8603,6 +8603,11 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
             kwargs={},
             credentials_manager=None,
         )
+    assert isinstance(receipt, ToolReceiptText)
+    assert receipt == "Still running"
+    named = sandbox_proxy_module._format_named_worker_result(receipt, header="[worker: build]", admitted_sandbox=None)
+    assert isinstance(named, ToolReceiptText)
+    assert named == "[worker: build]\nStill running"
     kill_calls = [(url, body) for url, body in captured_calls if url.endswith("/execute/shell-scope/kill")]
     assert kill_calls == [
         (
@@ -8641,7 +8646,9 @@ async def test_proxy_shell_scope_fires_remote_kill_only_when_backgrounded_or_in_
         await asyncio.to_thread(entered.wait, 5.0)
         await racing_scope.close()
         release.set()
-        await task
+        foreground = await task
+        assert type(foreground) is str
+        assert foreground == "done"
     racing_kills = [body for url, body in in_flight_calls if url.endswith("/execute/shell-scope/kill")]
     assert racing_kills == [{"protocol": WORKER_PROTOCOL_VERSION, "shell_scope_id": racing_scope.scope_id}]
 

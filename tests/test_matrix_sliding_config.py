@@ -31,27 +31,50 @@ if TYPE_CHECKING:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["classic", "sliding"])
 async def test_subscriptions_add_each_joined_room_whose_state_nio_still_awaits(mode: str) -> None:
-    """A joined room outside the list stays subscribed until its state arrives; a sendable or left room adds none."""
+    """A joined room stays subscribed until its baseline arrives, even if it can already send."""
     config = Config.model_validate({"matrix_sync": {"mode": mode, "sliding_timeline_limit": 3}})
     session = create_autospec(DurableSync, instance=True)
-    awaited, sendable, left = "!awaited:example.org", "!sendable:example.org", "!left:example.org"
-    session.client = SimpleNamespace(rooms=dict.fromkeys((awaited, sendable, left)))
+    awaited, rejoined, sendable, left = (f"!{kind}:example.org" for kind in ("awaited", "rejoined", "sendable", "left"))
+    session.client = SimpleNamespace(
+        rooms={
+            room_id: nio.MatrixRoom(room_id, "@bot:example.org", encrypted=room_id in {rejoined, sendable})
+            for room_id in (awaited, rejoined, sendable, left)
+        },
+    )
+    session.config = DurableSyncConfig(sliding=SlidingSyncConfig())
+    session._metadata = {rejoined: {"baseline": False}, sendable: {"baseline": True}}
 
     async def wait_for_room_ready(room_id: str) -> bool:
         if room_id == awaited:
             await asyncio.Event().wait()
-        return room_id == sendable
+        return room_id in {rejoined, sendable}
 
     session.wait_for_room_ready.side_effect = wait_for_room_ready
 
-    await subscribe_sliding_rooms(session, config, ["!configured:example.org", "#alias:example.org"])
+    await subscribe_sliding_rooms(session, config, lambda: ("!configured:example.org", "#alias:example.org"))
 
     if mode == "classic":
         session.update_sliding_subscriptions.assert_not_awaited()
         return
     subscriptions = session.update_sliding_subscriptions.await_args.args[0]
-    assert set(subscriptions) == {"!configured:example.org", awaited}
+    assert set(subscriptions) == {"!configured:example.org", awaited, rejoined}
     assert subscriptions[awaited]["timeline_limit"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+async def test_only_unobserved_intent_adds_sliding_demand(observed: bool) -> None:
+    """A command interrupted before its sequence exists also needs to be observed after restart."""
+    session = create_autospec(DurableSync, instance=True)
+    session.client = SimpleNamespace(rooms={})
+    room_id = "!off-list:example.org"
+    session._read_local_intent.return_value = {"room_id": room_id} | (
+        {"sequence": 1, "observed": True} if observed else {}
+    )
+    config = Config(matrix_sync=MatrixSyncConfig(mode="sliding"))
+    await subscribe_sliding_rooms(session, config, tuple)
+
+    assert set(session.update_sliding_subscriptions.await_args.args[0]) == (set() if observed else {room_id})
 
 
 def test_sliding_config_retains_timeline_limit_and_classic_default() -> None:
@@ -190,15 +213,19 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
         joined = False
         left = False
 
-        async def join_rooms() -> None:
+        async def join_rooms() -> tuple[set[str], set[str]]:
             nonlocal joined
             bot.rooms = ["!outside:example.org", "#unresolved:example.org"]
             joined = True
+            return set(), set()
 
-        async def leave_rooms() -> None:
+        async def leave_rooms(*, joined_at_setup: set[str], handled: set[str]) -> set[str]:
             nonlocal left
             assert joined
+            assert not joined_at_setup
+            assert not handled
             left = True
+            return set()
 
         monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", join_rooms)
         monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", leave_rooms)
@@ -213,7 +240,11 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
                 assert ["m.room.member", "$LAZY"] in request["room_subscriptions"]["!outside:example.org"][
                     "required_state"
                 ]
-                monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
+                monkeypatch.setattr(
+                    bot._room_lifecycle,
+                    "join_configured_rooms",
+                    AsyncMock(return_value=(set(), set())),
+                )
                 bot.rooms = []
                 await bot.ensure_rooms()
                 assert json.loads(session._sliding.request(0)[2])["room_subscriptions"] == {}
@@ -249,8 +280,8 @@ class TestSlidingBot(ThreadingBehaviorTestBase):
             config=DurableSyncConfig(sliding=SlidingSyncConfig(room_subscriptions={"!old:example.org": {}})),
         )
         bot._ingestion_session = session
-        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock())
-        monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock())
+        monkeypatch.setattr(bot._room_lifecycle, "join_configured_rooms", AsyncMock(return_value=(set(), set())))
+        monkeypatch.setattr(bot._room_lifecycle, "leave_unconfigured_rooms", AsyncMock(return_value=set()))
         for method in ("ensure_rooms_exist", "link_root_space", "_ensure_room_invitations"):
             monkeypatch.setattr(orchestrator._rooms, method, AsyncMock())
         monkeypatch.setattr(orchestrator, "refresh_agent_reply_memberships", AsyncMock())

@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from functools import partial
+from functools import cache, partial
+from itertools import tee
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.config.retired_tool_renames import (
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
         def matches_tool(self, tool_name: str) -> bool: ...
         def matches_agent(self, agent_name: str) -> bool: ...
         def fixed_arguments_match(self, fixed_arguments: Mapping[str, Any]) -> str: ...
+
+    _IndexedRule = tuple[int, _ApprovalRule]
+    _ToolRuleCandidates = Callable[[str], Iterator[_IndexedRule]]
 
 
 __all__ = [
@@ -446,9 +450,27 @@ def _approval_filter_covers(earlier: Mapping[str, Any] | None, later: Mapping[st
     )
 
 
+def _tool_rule_candidates(rules: Sequence[_ApprovalRule]) -> _ToolRuleCandidates:
+    """Share ordered tool-name matches within one validation, scanning only as far as needed."""
+
+    @cache
+    def start(name: str) -> Iterator[_IndexedRule]:
+        matches = (
+            (index, rule)
+            for index, rule in enumerate(rules)
+            if rule.mcp_read_only is not True and rule.matches_tool(name)
+        )
+        return tee(matches, 1)[0]
+
+    def candidates(name: str) -> Iterator[_IndexedRule]:
+        # Fork without advancing the cached starting point, so every probe sees the same rule order.
+        return tee(start(name), 1)[0]
+
+    return candidates
+
+
 def _agent_rule_filters(
-    rules: Sequence[_ApprovalRule],
-    name: str,
+    candidates: Iterable[_IndexedRule],
     agent_name: str,
     *,
     moved_actions: Collection[str] | None = None,
@@ -456,8 +478,8 @@ def _agent_rule_filters(
     action_absent: bool = False,
 ) -> dict[int, Mapping[str, Any] | None]:
     filters: dict[int, Mapping[str, Any] | None] = {}
-    for index, rule in enumerate(rules):
-        if rule.mcp_read_only is True or not rule.matches_tool(name) or not rule.matches_agent(agent_name):
+    for index, rule in candidates:
+        if not rule.matches_agent(agent_name):
             continue
         if (
             moved_actions is not None
@@ -501,12 +523,13 @@ def approval_rule_a_file_rename_escapes(
 ) -> str | None:
     """Return the rule that decided a retired file function but not its replacement, as text, or None."""
     probes = _probe_agents(rules, agent_names)
+    candidates = _tool_rule_candidates(rules)
     for old, new in _RETIRED_FILE_FUNCTIONS.items():
         if old in offered_elsewhere:
             continue
         for agent in probes:
-            old_indices = tuple(_agent_rule_filters(rules, old, agent))
-            new_indices = tuple(_agent_rule_filters(rules, new, agent))
+            old_indices = tuple(_agent_rule_filters(candidates(old), agent))
+            new_indices = tuple(_agent_rule_filters(candidates(new), agent))
             if old_indices and new_indices[: len(old_indices)] != old_indices:
                 report_index = next((index for index in old_indices if index not in new_indices), old_indices[0])
                 return f"tool_approval.rules[{report_index}].match {rules[report_index].match!r} decided {old}; {old} is now {new}"
@@ -737,6 +760,7 @@ def _format_retired_approval_error(
 def _retired_approval_pair_failure_for_agent(
     rules: Sequence[_ApprovalRule],
     *,
+    candidates: _ToolRuleCandidates,
     old: str,
     new: str,
     agent: str,
@@ -748,13 +772,17 @@ def _retired_approval_pair_failure_for_agent(
     introduced_action: str | None = None,
 ) -> tuple[_RetiredApprovalFailureKind, int] | None:
     old_filters = _agent_rule_filters(
-        rules,
-        old,
+        candidates(old),
         agent,
         moved_actions=moved_actions,
         action_absent=introduced_action is not None,
     )
-    new_filters = _agent_rule_filters(rules, new, agent, moved_actions=moved_actions, fixed_action=introduced_action)
+    new_filters = _agent_rule_filters(
+        candidates(new),
+        agent,
+        moved_actions=moved_actions,
+        fixed_action=introduced_action,
+    )
     shadowed_new: set[int] = set()
     if introduced_action is not None:
         old_filters, _ = _projected_first_match(old_filters)
@@ -841,6 +869,7 @@ def _retired_approval_pair_failure_for_agent(
 def _retired_approval_pair_error_for_agent(
     rules: Sequence[_ApprovalRule],
     *,
+    candidates: _ToolRuleCandidates,
     old: str,
     new: str,
     agent: str,
@@ -854,6 +883,7 @@ def _retired_approval_pair_error_for_agent(
 ) -> str | None:
     failure = _retired_approval_pair_failure_for_agent(
         rules,
+        candidates=candidates,
         old=old,
         new=new,
         agent=agent,
@@ -881,16 +911,16 @@ def _first_retired_approval_error(
     pairs: Iterable[tuple[str, str]],
     *,
     rules: Sequence[_ApprovalRule],
+    candidates: _ToolRuleCandidates,
+    probes: Sequence[str],
     default: str,
     default_timeout_days: float = 7.0,
     reject_wildcard_scripts: bool = False,
     broad_probe: str | None = None,
-    agent_names: Collection[str] = (),
     split_from_active: bool = False,
     moved_actions_by_pair: Mapping[tuple[str, str], Collection[str]] | None = None,
     split_replacements: Mapping[str, tuple[str, ...]] | None = None,
 ) -> str | None:
-    probes = _probe_agents(rules, agent_names)
     for old, new in pairs:
         all_replacements = split_replacements.get(old) if split_replacements is not None else None
         moved_actions = moved_actions_by_pair.get((old, new)) if moved_actions_by_pair is not None else None
@@ -898,6 +928,7 @@ def _first_retired_approval_error(
             if (
                 error := _retired_approval_pair_error_for_agent(
                     rules,
+                    candidates=candidates,
                     old=old,
                     new=new,
                     agent=agent,
@@ -938,10 +969,11 @@ def retired_builtin_approval_error(
     return _first_retired_approval_error(
         spec.renames.items(),
         rules=rules,
+        candidates=_tool_rule_candidates(rules),
+        probes=_probe_agents(rules, agent_names),
         default=default,
         default_timeout_days=default_timeout_days,
         broad_probe=spec.broad_probe,
-        agent_names=agent_names,
     )
 
 
@@ -1049,19 +1081,21 @@ def _first_split_approval_error(
     split_only_checks: Sequence[tuple[Mapping[str, Mapping[str, frozenset[str]]], bool]],
     *,
     rules: Sequence[_ApprovalRule],
+    candidates: _ToolRuleCandidates,
+    probes: Sequence[str],
     default: str,
     default_timeout_days: float,
-    agent_names: Collection[str],
 ) -> str | None:
     for split_renames, toolkit_strict in split_checks:
         if (
             split_error := _first_retired_approval_error(
                 ((old, new) for old, replacements in split_renames.items() for new in replacements),
                 rules=rules,
+                candidates=candidates,
+                probes=probes,
                 default=default,
                 default_timeout_days=default_timeout_days,
                 reject_wildcard_scripts=toolkit_strict,
-                agent_names=agent_names,
                 split_replacements=split_renames,
             )
         ) is not None:
@@ -1074,10 +1108,11 @@ def _first_split_approval_error(
             split_only_error := _first_retired_approval_error(
                 moved_by_pair,
                 rules=rules,
+                candidates=candidates,
+                probes=probes,
                 default=default,
                 default_timeout_days=default_timeout_days,
                 reject_wildcard_scripts=toolkit_strict,
-                agent_names=agent_names,
                 split_from_active=True,
                 moved_actions_by_pair=moved_by_pair,
             )
@@ -1111,6 +1146,7 @@ def retired_consolidated_approval_error(
     toolkit_checks = _normalize_consolidated_toolkit_checks(toolkit_name, renames, reject_wildcard_scripts)
     targets_by_old, split_checks, split_only_checks = _collect_consolidated_approval_targets(toolkit_checks)
 
+    candidates = _tool_rule_candidates(rules)
     probes = _probe_agents(rules, agent_names)
     unknown_probes = tuple(agent for agent in probes if agent not in known_agent_names)
     for old, targets in targets_by_old.items():
@@ -1129,6 +1165,7 @@ def retired_consolidated_approval_error(
             for agent in target_agents:
                 failure = _retired_approval_pair_failure_for_agent(
                     rules,
+                    candidates=candidates,
                     old=old,
                     new=new,
                     agent=agent,
@@ -1170,9 +1207,10 @@ def retired_consolidated_approval_error(
         split_checks,
         split_only_checks,
         rules=rules,
+        candidates=candidates,
+        probes=probes,
         default=default,
         default_timeout_days=default_timeout_days,
-        agent_names=agent_names,
     )
 
 

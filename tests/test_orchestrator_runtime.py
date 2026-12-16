@@ -6368,6 +6368,51 @@ async def test_tool_job_coordinator_quiescence_joins_worker_cleanup(tmp_path: Pa
         await coordinator.quiesce()
 
 
+@pytest.mark.asyncio
+async def test_tool_job_coordinator_cancellation_survives_expiring_timeout(tmp_path: Path) -> None:
+    """Shutdown cancels the worker even if a timeout is already unwinding."""
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=TestAgentBot._runtime_paths(tmp_path), config=Config())
+    coordinator = orchestrator._tool_job_runtime
+    timeout_cleanup, release_timeout, release_if_swallowed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleaned_up = False
+
+    async def worker() -> None:
+        nonlocal cleaned_up
+        try:
+            async with asyncio.timeout(0):
+                try:
+                    await asyncio.Future()
+                finally:
+                    timeout_cleanup.set()
+                    await release_timeout.wait()
+        except TimeoutError:
+            await release_if_swallowed.wait()
+        finally:
+            await asyncio.sleep(0)  # A second coordinator cancel could interrupt cleanup here.
+            cleaned_up = True
+
+    task = coordinator._task = asyncio.create_task(worker())
+    try:
+        await asyncio.wait_for(timeout_cleanup.wait(), SETTLE_TIMEOUT_SECONDS)
+        assert task.cancelling() == 1
+        coordinator.begin_shutdown()
+        quiesce = asyncio.create_task(coordinator.quiesce())
+        # Let quiesce reach the join before the timeout can clear its own cancellation.
+        asyncio.get_running_loop().call_soon(release_timeout.set)
+        try:
+            done, _ = await asyncio.wait({quiesce}, timeout=SETTLE_TIMEOUT_SECONDS)
+            assert quiesce in done, "Worker did not quiesce after cancellation"
+        finally:
+            release_if_swallowed.set()
+            await quiesce
+
+        assert (task.cancelling(), cleaned_up) == (1, True)
+    finally:
+        release_timeout.set()
+        release_if_swallowed.set()
+        await coordinator.quiesce()
+
+
 @pytest.fixture
 def blocked_docker_worker(
     tmp_path: Path,

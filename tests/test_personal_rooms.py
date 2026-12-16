@@ -1291,7 +1291,7 @@ async def test_optional_backfill_and_cleanup_retention(tmp_path: Path, monkeypat
     assert server.create_count == 2
     target.config.personal_rooms = None
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=list(server.state)))
-    assert await target._room_lifecycle._rooms_to_leave() == []
+    assert (await target._room_lifecycle._room_cleanup_plan(None))[0] == []
 
 
 @pytest.mark.asyncio
@@ -1410,7 +1410,7 @@ async def test_retention_recovers_create_before_local_receipt(tmp_path: Path, mo
     with pytest.raises(OSError, match="interrupted"):
         await router._personal_room_lifecycle._onboard("@alice:localhost", "!lobby:localhost")
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=list(server.state)))
-    assert await target._room_lifecycle._rooms_to_leave() == []
+    assert (await target._room_lifecycle._room_cleanup_plan(None))[0] == []
     # Alias resolution protects cleanup, but a missing room receipt cannot authorize a join.
     target.config.personal_rooms = None
     server.rooms.clear()
@@ -2572,9 +2572,9 @@ async def test_router_retains_explicitly_adopted_membership_after_disable(
     router.config.personal_rooms = None
     router.client = SimpleNamespace(user_id="@mindroom_router:localhost")
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=[room_id]))
-    assert await router._room_lifecycle._rooms_to_leave() == []
+    assert (await router._room_lifecycle._room_cleanup_plan(None))[0] == []
     target.config.personal_rooms = None
-    assert await target._room_lifecycle._rooms_to_leave() == []
+    assert (await target._room_lifecycle._room_cleanup_plan(None))[0] == []
 
 
 @pytest.mark.asyncio

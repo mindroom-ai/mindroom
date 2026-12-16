@@ -284,14 +284,36 @@ async def test_decode_response_rejects_schema_drift(mutate: Callable[[dict[str, 
         _decode(json.dumps(payload).encode())
 
 
-async def test_http_failures_are_not_retried_or_leaked_to_logs(caplog: pytest.LogCaptureFixture) -> None:
-    """A failed paid call must be one attempt and must not log response bodies or keys."""
+@pytest.mark.parametrize(
+    ("failure_source", "failure", "retryable"),
+    [
+        (401, "http_error", False),
+        (408, "http_error", True),
+        (409, "http_error", True),
+        (429, "rate_limited", True),
+        (503, "http_error", True),
+        (529, "rate_limited", True),
+        (httpx.ReadError, "transport_error", True),
+        (httpx.ReadTimeout, "timeout", True),
+    ],
+)
+async def test_http_failures_report_retryability_without_retrying_or_leaking_secrets(
+    caplog: pytest.LogCaptureFixture,
+    failure_source: int | type[httpx.RequestError],
+    failure: str,
+    *,
+    retryable: bool,
+) -> None:
+    """Expose enough to decide whether to retry, but never client-side retry or leak response bodies or keys."""
     calls = 0
 
-    def respond(_request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(429, text="secret-response-body")
+        if not isinstance(failure_source, int):
+            msg = "secret-response-body"
+            raise failure_source(msg, request=request)
+        return httpx.Response(failure_source, text="secret-response-body")
 
     client = JudgmentClient(
         api_key="secret-api-key",
@@ -300,7 +322,7 @@ async def test_http_failures_are_not_retried_or_leaked_to_logs(caplog: pytest.Lo
     )
     result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "rate_limited"
+    assert (result.failure, result.retryable) == (failure, retryable)
     assert calls == 1
     assert "secret-api-key" not in caplog.text
     assert "secret-response-body" not in caplog.text
@@ -318,7 +340,7 @@ async def test_model_drift_has_a_distinct_closed_failure() -> None:
 
     result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "model_drift"
+    assert (result.failure, result.retryable) == ("model_drift", False)
     assert result.decision is None
 
 
@@ -339,7 +361,7 @@ async def test_total_deadline_includes_the_response_wait() -> None:
     async with asyncio.timeout(0.5):
         result = await client.judge(_request(), owner="turn-1", allow_network=True)
 
-    assert result.failure == "timeout"
+    assert (result.failure, result.retryable) == ("timeout", True)
 
 
 class _OneChunkStream(httpx.AsyncByteStream):
@@ -401,8 +423,8 @@ async def test_shared_capacity_rejects_globally_and_per_owner_without_waiting() 
     release.set()
     completed = await asyncio.gather(first, second)
 
-    assert same_owner.failure == "capacity_exhausted"
-    assert rejected_globally.failure == "capacity_exhausted"
+    assert (same_owner.failure, same_owner.retryable) == ("capacity_exhausted", True)
+    assert (rejected_globally.failure, rejected_globally.retryable) == ("capacity_exhausted", True)
     assert all(result.failure is None for result in completed)
 
 
@@ -478,7 +500,7 @@ async def test_synchronous_decode_overrun_cannot_return_success(monkeypatch: pyt
         transport=httpx.MockTransport(lambda _: httpx.Response(200, content=_response_body())),
     )
     result = await client.judge(_request(), owner="test", allow_network=True)
-    assert result.failure == "timeout"
+    assert (result.failure, result.retryable) == ("timeout", True)
     assert result.decision is None
 
 

@@ -73,7 +73,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRunState,
 )
 from mindroom.workflow_runs.replay import node_digest
-from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStore, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
@@ -1349,6 +1349,167 @@ async def test_inline_attend_cancellation_during_listener_drain(tmp_path: Path, 
             await stack.engine.close()
 
 
+class _StoreEntryGate:
+    """Hold one operation just outside the real store while shutdown tries to close it."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.entering = asyncio.Event()
+        self.release = threading.Event()
+
+    def block(self) -> None:
+        self.loop.call_soon_threadsafe(self.entering.set)
+        assert self.release.wait(SETTLE_TIMEOUT_SECONDS)
+
+    async def finish_during_shutdown(
+        self,
+        runtime: WorkflowRuntimeLifecycle,
+        admission: asyncio.Task[WorkflowRun],
+        *,
+        cancel_at: asyncio.Event | None = None,
+    ) -> WorkflowRun:
+        async def shutdown() -> None:
+            if not runtime.engine.closed:
+                await runtime.shutdown()
+            await runtime.close_store()
+
+        stop = None
+        try:
+            await asyncio.wait_for((cancel_at or self.entering).wait(), SETTLE_TIMEOUT_SECONDS)
+            stop = asyncio.create_task(shutdown())
+            await asyncio.wait_for(self.entering.wait(), SETTLE_TIMEOUT_SECONDS)
+            # On the baseline, shutdown completes while the store operation is still gated.
+            await asyncio.wait({stop}, timeout=1)
+            self.release.set()
+            stored = await asyncio.wait_for(admission, SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(stop, SETTLE_TIMEOUT_SECONDS)
+            return stored
+        finally:
+            self.release.set()
+            admission.cancel()
+            await asyncio.gather(admission, return_exceptions=True)
+            if stop is None:
+                await runtime.shutdown()
+            else:
+                await stop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["in-flight", "after-signal", "during-quiescence", "resume-take"])
+async def test_shutdown_drains_workflow_launch_result_before_closing_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Shutdown cannot overtake an external launch result read or a resume taking its run."""
+    with workflow_stack(tmp_path) as stack:
+        run = stack.reserve()
+        runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+        gate, admitted = _StoreEntryGate(), asyncio.Event()
+        get_run, update_run = stack.store.get_run, stack.store.update_run
+
+        async def blocked_launch(*_args: object, **_kwargs: object) -> ScriptRunRecord:
+            admitted.set()
+            return await asyncio.Future()
+
+        def pause_result_read(run_id: str) -> WorkflowRun:
+            if phase != "in-flight" or admitted.is_set():
+                gate.block()
+            return get_run(run_id)
+
+        def pause_take(*args: Any, **kwargs: Any) -> WorkflowRun:  # noqa: ANN401 - forward the resume write
+            gate.block()
+            return update_run(*args, **kwargs)
+
+        if phase == "resume-take":
+            run = set_run(stack.store, run.run_id, state=WorkflowRunState.INTERRUPTED)
+            monkeypatch.setattr(stack.store, "update_run", pause_take)
+            admission = asyncio.create_task(stack.engine.reopen(run.run_id, stack.context, owner="resume"))
+        else:
+            if phase == "during-quiescence":
+                await runtime.shutdown()
+            elif phase == "after-signal":
+                stack.engine.begin_shutdown()
+            monkeypatch.setattr(stack.scripts, "run", blocked_launch)
+            monkeypatch.setattr(stack.store, "get_run", pause_result_read)
+            admission = asyncio.create_task(stack.engine.launch(run.run_id, stack.context))
+
+        cancel_at = admitted if phase == "in-flight" else None
+        stored = await gate.finish_during_shutdown(runtime, admission, cancel_at=cancel_at)
+        if phase == "resume-take":
+            assert (stored.owner, stored.epoch) == ("resume", run.epoch + 1)
+        else:
+            assert stored == run
+        assert (stored.state, stored.attempt, stored.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+        with pytest.raises(WorkflowRunStoreError, match=r"^Workflow run store is closed\.$"):
+            get_run(run.run_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_id", [None, "resume"], ids=["inline", "job"])
+async def test_store_close_drains_resume_from_its_first_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    job_id: str | None,
+) -> None:
+    """An admitted resume with ready access can durably take the run while store closure waits."""
+    with workflow_stack(tmp_path) as stack:
+        run = set_run(stack.store, stack.reserve(owner="original").run_id, state=WorkflowRunState.INTERRUPTED)
+        runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+        await runtime.shutdown()
+        gate = _StoreEntryGate()
+        get_run = stack.store.get_run
+
+        def pause_first_read(run_id: str) -> WorkflowRun:
+            if not gate.release.is_set():
+                gate.block()
+            return get_run(run_id)
+
+        monkeypatch.setattr(stack.store, "get_run", pause_first_read)
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            resume = tasks.create_task(stack.engine.reopen(run.run_id, stack.context, owner="resume", job_id=job_id))
+            try:
+                await gate.entering.wait()
+                tasks.create_task(runtime.close_store())
+                # close_store raises the admission fence on its first step, before waiting for the gated read.
+                await asyncio.sleep(0)
+            finally:
+                gate.release.set()
+
+        reopened = resume.result()
+        assert (reopened.owner, reopened.job_id, reopened.epoch) == ("resume", job_id, run.epoch + 1)
+        assert (reopened.state, reopened.attempt, reopened.script_run_id) == (WorkflowRunState.STARTING, 0, None)
+        with pytest.raises(WorkflowRunStoreError, match=r"^Workflow run store is closed\.$"):
+            get_run(run.run_id)
+        with closing(WorkflowRunStore(stack.store.database_path)) as disk:
+            assert disk.get_run(run.run_id) == reopened
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_drain_resume_waiting_for_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job can wait indefinitely for owner access without holding store admission."""
+    with workflow_stack(tmp_path) as stack:
+        run = set_run(stack.store, stack.reserve(owner="original").run_id, state=WorkflowRunState.INTERRUPTED)
+        runtime = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=_script_runtime(stack))  # type: ignore[arg-type]
+        access_checked = asyncio.Event()
+
+        def pending_access(_run: WorkflowRun) -> engine_module.ResumeAccess:
+            access_checked.set()
+            return "pending"
+
+        monkeypatch.setattr(stack.engine, "owner_access", pending_access)
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            resume = tasks.create_task(stack.engine.reopen(run.run_id, stack.context, owner="resume", job_id="resume"))
+            await access_checked.wait()
+            await runtime.shutdown()
+            await runtime.close_store()
+            assert not resume.done()
+            resume.cancel()
+
+
 @pytest.mark.asyncio
 async def test_engine_stopped_before_a_launch_runs_its_first_step_leaves_the_run_starting(tmp_path: Path) -> None:
     """A stop ends no admitted run: the launch returns, and the run waits for the next primary to start it."""
@@ -1359,11 +1520,40 @@ async def test_engine_stopped_before_a_launch_runs_its_first_step_leaves_the_run
         await asyncio.sleep(0)
 
         await stack.engine.close()
-        await asyncio.wait_for(launch, SETTLE_TIMEOUT_SECONDS)
+        launched = await asyncio.wait_for(launch, SETTLE_TIMEOUT_SECONDS)
 
         stored = stack.store.get_run(run.run_id)
+        assert launched == stored
         assert stack.scripts.launched == []
         assert (stored.state, stored.attempt, stored.error) == (WorkflowRunState.STARTING, 0, None)
+
+
+@pytest.mark.asyncio
+async def test_workflow_launch_propagates_caller_cancellation_during_engine_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's own cancellation still wins if shutdown also cancels its admission."""
+    with workflow_stack(tmp_path) as stack:
+        run = stack.reserve()
+        admitted = asyncio.Event()
+
+        async def blocked_launch(*_args: object, **_kwargs: object) -> ScriptRunRecord:
+            admitted.set()
+            try:
+                return await asyncio.Future()
+            finally:
+                request_task_cancel(launch, cancel_source="user_stop")
+
+        monkeypatch.setattr(stack.scripts, "run", blocked_launch)
+        launch = asyncio.create_task(stack.engine.launch(run.run_id, stack.context))
+        try:
+            await asyncio.wait_for(admitted.wait(), SETTLE_TIMEOUT_SECONDS)
+        finally:
+            await asyncio.wait_for(stack.engine.close(), SETTLE_TIMEOUT_SECONDS)
+            with pytest.raises(asyncio.CancelledError, match="user_stop"):
+                await asyncio.wait_for(launch, SETTLE_TIMEOUT_SECONDS)
+        assert stack.store.get_run(run.run_id) == run
 
 
 @pytest.mark.asyncio

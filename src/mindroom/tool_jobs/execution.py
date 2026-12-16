@@ -73,6 +73,7 @@ from mindroom.tool_system.tool_function import (
     SERVICE_REQUIRES_MANAGED_CALL,
     ToolGate,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
     check_turn_restrictions,
     read_service,
@@ -788,7 +789,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             # Omitted/zero hands off any bound run, even if it finished during admission. A deadline
             # or steering before binding hands off only the job ID; no run is promised yet.
             assert job.handle is not None
-            result = job.handle(binding)
+            result = ToolReceiptText(job.handle(binding))
         else:
             waited = await runtime.wait(
                 job_id,
@@ -808,7 +809,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     # A simultaneous redelivery already owns this failure's claim.
                     result = ToolOutcome(content=binding.result or "Workflow admission failed.", is_error=True)
                 else:
-                    result = waited.handle(job.handle)
+                    result = ToolReceiptText(waited.handle(job.handle))
             else:
                 output = None
                 if turn is not None and (policy := function.output_file_policy) is not None:

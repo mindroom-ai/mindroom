@@ -852,11 +852,9 @@ async def _put_scheduled_task_state_content(
     content: dict[str, typing.Any],
     writers: ScheduledTaskRuntime | None = None,
 ) -> None:
-    """Write scheduled-task state as the room's steward, whose power there no other running bot exceeds.
+    """Write as the cached steward, or as the running caller when the runtime has no cached steward.
 
-    ``client`` writes only where there is no runtime to name a steward.
-    A room without a steward, or whose steward lacks the power, gets the moderator-rights answer; any other failure
-    may succeed on a retry.
+    If no writer can be lent, or Matrix refuses the write, give the moderator-rights answer without trying another bot.
     """
     with nullcontext(client) if writers is None else writers.lend_client(room_id, client) as writer:
         if writer is None:

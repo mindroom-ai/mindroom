@@ -44,7 +44,7 @@ from tests.providers.test_openai_family_wire import (
     _responses_reply,
     _text_events,
 )
-from tests.test_codex_allowance_guard import _DENIED, _EXTRA, _EXTRA_LIMIT, _PAYLOAD, _login
+from tests.test_codex_allowance_guard import _DENIED, _EXTRA, _EXTRA_LIMIT, _PAYLOAD, _SAFE_PAYLOAD, _login
 from tests.test_codex_allowance_guard import traffic as traffic  # noqa: PLC0414 - share the transport fixture
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
 
@@ -161,6 +161,20 @@ async def test_overflow_starts_with_the_selected_subscription(tmp_path: Path, tr
     assert all(check.headers["ChatGPT-Account-Id"] == "acct-work" for check in traffic.checks)
     assert all(check.headers["Authorization"] == token for check in traffic.checks)
     assert all("paid_overflow" not in json.loads(req.content) for req in traffic.sends)
+
+
+@pytest.mark.asyncio
+async def test_next_overflow_eligible_step_rechecks_a_warm_allowance(paths: RuntimePaths, traffic: _Traffic) -> None:
+    provider = _provider(paths)
+    traffic.usage.insert(0, httpx.Response(200, json=_SAFE_PAYLOAD))
+
+    first = await complete(provider, _reply_request())
+    assert first.message.meta.fallback_model is None
+
+    second = await complete(provider, _reply_request())
+    assert second.message.meta.fallback_model == "direct"
+    assert second.message.content == "Answered"
+    assert traffic.order == ["usage", "chatgpt.com", "usage", "api.openai.com"]
 
 
 @pytest.mark.asyncio

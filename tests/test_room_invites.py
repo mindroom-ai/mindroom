@@ -2345,7 +2345,7 @@ async def test_owner_stays_in_a_joined_room_nothing_tracks(monkeypatch: pytest.M
     )
     install_runtime_journal_support(bot)
     bot.client = AsyncMock(rooms={})
-    leave = AsyncMock(return_value=[])
+    leave = AsyncMock(return_value=set())
     monkeypatch.setattr("mindroom.bot_room_lifecycle.leave_non_dm_rooms", leave)
     monkeypatch.setattr(
         "mindroom.bot_room_lifecycle.get_joined_rooms",
@@ -3000,10 +3000,10 @@ async def test_leave_unconfigured_rooms_preserves_persisted_invited_room(
         room_ids: list[str],
         *,
         leave_room_action: Callable[[str], Awaitable[bool]] | None = None,
-    ) -> list[str]:
+    ) -> set[str]:
         left_room_ids.extend(room_ids)
         del leave_room_action
-        return room_ids
+        return set()
 
     monkeypatch.setattr(
         "mindroom.bot_room_lifecycle.get_joined_rooms",
