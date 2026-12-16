@@ -2817,6 +2817,8 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         reply = await turn.reply()
         live = reply.live_event_id
         assert live not in {None, "$live0", reply.event_id}
+        assert turn.homeserver.live_writes["$live0"][STREAM_STATUS_KEY] == "pending"
+        assert "$live0" in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
         assert not await turn.bot._delivery_gateway.accepts_reply_stop("$live0", _ROOM)
         await asyncio.wait_for(checkpoint.wait(), timeout=10)
         assert turn.homeserver.statuses == ["pending"]
