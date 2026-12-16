@@ -328,7 +328,7 @@ def _track_codex_send(request: ModelRequest, history: PaidOverflowHistory) -> Mo
         history.primary_dispatched = True
         await request.on_send(body)
 
-    return replace(request, on_send=on_send)
+    return replace(request, on_send=on_send, force_fresh_allowance=True)
 
 
 async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events

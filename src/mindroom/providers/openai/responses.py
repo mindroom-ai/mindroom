@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.llm.errors import (
     ENCRYPTED_REPLAY_REJECTED,
+    QUOTA_EXHAUSTED,
     AuthenticationFailed,
     InvalidRequest,
     ProviderError,
@@ -79,7 +80,7 @@ from mindroom.providers.wire_options import merge_headers, non_secret_routing_he
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
+from mindroom.usage.limit_store import mark_codex_passive_stale, normalize_codex_scope_key, record_codex_headers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -226,6 +227,26 @@ class ResponsesAdapter:
         if auth is None:
             return None
         return auth.home or ("~/.codex" if self.settings.auth_scope == "shared" else None)
+
+    def _codex_store_key(self, auth: CodexClientAuth | None, allowance_scope: str | None) -> str:
+        return allowance_scope or normalize_codex_scope_key(self._codex_home(auth), auth.owner if auth else None)
+
+    def _record_codex_failure(
+        self,
+        failure: ProviderError,
+        auth: CodexClientAuth | None,
+        allowance_scope: str | None,
+        error: Exception | None = None,
+    ) -> None:
+        limited = isinstance(failure, RateLimited) or failure.code == QUOTA_EXHAUSTED
+        if self.wire.route != "codex" or not (limited or isinstance(failure, AuthenticationFailed)):
+            return
+        with suppress(Exception):
+            store_key = self._codex_store_key(auth, allowance_scope)
+            if limited and isinstance(headers := getattr(getattr(error, "response", None), "headers", None), Mapping):
+                with suppress(Exception):
+                    record_codex_headers(store_key, headers)
+            mark_codex_passive_stale(store_key)
 
     @property
     def native_history_route(self) -> NativeHistoryRoute:
@@ -559,9 +580,7 @@ class ResponsesAdapter:
                 headers = getattr(getattr(sdk_stream, "response", None), "headers", None)
                 if isinstance(headers, Mapping):
                     with suppress(Exception):
-                        owner = auth.owner if auth else None
-                        store_key = allowance_scope or normalize_codex_scope_key(self._codex_home(auth), owner)
-                        record_codex_headers(store_key, headers)
+                        record_codex_headers(self._codex_store_key(auth, allowance_scope), headers)
                     observe_codex_response_headers(allowance_scope, headers, generation=allowance_generation)
             async for frame in raw_stream(sdk_stream):
                 if is_heartbeat_event(frame):
@@ -669,6 +688,7 @@ class ResponsesAdapter:
                     yield event
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
+            self._record_codex_failure(failure, auth, allowance_scope, error)
             if isinstance(failure, AuthenticationFailed) and client is not None and auth is not None:
                 await _handle_codex_rejection(
                     error,
@@ -689,6 +709,7 @@ class ResponsesAdapter:
             raise failure from (None if managed else error)
         except ProviderError as failure:
             # ResponsesStream has already normalized the failure and identified any rejected media.
+            self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
             raise
         else:

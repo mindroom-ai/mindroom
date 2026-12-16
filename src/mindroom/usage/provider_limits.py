@@ -191,10 +191,12 @@ def _clear_cache() -> None:
     _USAGE_REPORT_IN_FLIGHT.clear()
 
 
-def _passive_as_probe(spec: AccountSpec) -> ProbeResult | None:
+def _passive_as_probe(spec: AccountSpec, *, fresh_only: bool = False) -> ProbeResult | None:
     if spec.probe_kind not in {"codex", "claude_code"}:
         return None
-    if (passive := get_passive_windows(spec.probe_kind, spec.scope_key)) is None:
+    if (passive := get_passive_windows(spec.probe_kind, spec.scope_key)) is None or (
+        fresh_only and not passive.fresh_eligible
+    ):
         return None
     return ProbeResult(
         windows=passive.windows,
@@ -296,7 +298,7 @@ async def _probe_codex_account(
     if (
         not force_refresh
         and account.target is not None
-        and (passive := _passive_as_probe(account)) is not None
+        and (passive := _passive_as_probe(account, fresh_only=True)) is not None
         and passive.windows
         and passive.observed_at is not None
         and 0.0 <= (now - passive.observed_at).total_seconds() < _CODEX_PASSIVE_FRESH_SECONDS

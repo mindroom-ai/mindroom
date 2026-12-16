@@ -15,6 +15,7 @@ Unknown or usage-based plans, contradictory signals, and a missing allowance win
 Checking the usage endpoint on every send adds traffic even when a login is far from exhaustion.
 Reuse verified grants for at most 15 minutes, only with matching credentials, unreset windows below 90%, and no additional limits.
 During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before the next check.
+Steps eligible for paid overflow always verify allowance anew before dispatching to Codex.
 Codex response headers arrive after dispatch: they can refine or invalidate an existing grant, but never create one or renew its lifetime.
 Missing window headers alone do not invalidate a grant; inconsistent windows, changed plans, additional or unrecognized active limits, and exhaustion signals do.
 Reset drift is tolerated for matching windows, but headers can only move a verified reset earlier.

@@ -20,6 +20,7 @@ from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, CodexIncludedUsage
 from mindroom.usage.limit_store import (
     finite_float,
     format_codex_plan,
+    mark_codex_passive_stale,
     normalize_codex_scope_key,
     parse_codex_usage_windows,
     record_codex_windows,
@@ -310,6 +311,8 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
             return
         if readings:
             record_codex_windows(scope, readings, plan=format_codex_plan(plan_type), now=observed_at)
+        elif payload == "not_signed_in":
+            mark_codex_passive_stale(scope)
         if not reusable or not windows:
             _SCOPES.pop(scope)
             return

@@ -130,6 +130,7 @@ extra_kwargs:
 ```
 
 The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
 MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
 It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
 An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.

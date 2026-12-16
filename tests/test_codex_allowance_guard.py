@@ -947,6 +947,19 @@ async def test_probe_publishes_allow_and_deny_but_never_uses_display_as_permissi
 
 
 @pytest.mark.asyncio
+async def test_signed_out_allowance_probe_demotes_prior_reading(traffic: _Traffic) -> None:
+    traffic.usage.extend([httpx.Response(200, json=_SAFE_PAYLOAD), httpx.Response(401)])
+    await _verify()
+    reading = limit_store.get_passive_windows("codex", "work")
+    assert reading is not None
+
+    with pytest.raises(ProviderError, match="reconnect"):
+        await _verify(force_fresh=True)
+    assert len(traffic.checks) == 2
+    assert limit_store.get_passive_windows("codex", "work") == replace(reading, fresh_eligible=False)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["primary-denied", "additional-denied", "cancel-one", "cancel-all"])
 async def test_shared_probe_waiter_deadlines_and_cancellation(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()

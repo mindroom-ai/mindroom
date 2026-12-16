@@ -27,9 +27,11 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest
+from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError, RateLimited
+from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, complete
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import RunMetrics, TokenCounts
+from mindroom.providers import registry
 from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
 from mindroom.providers.claude_code.turn import _Step
@@ -60,12 +62,19 @@ from mindroom.usage.stats import (
     UsageDailyBreakdownRow,
     UsageModelBreakdownRow,
 )
+from tests.providers.golden_support import encoded_response
 from tests.providers.openai_family_support import unsigned_jwt
+from tests.providers.test_openai_family_wire import _response, _responses_reply
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs
+from tests.test_codex_allowance_guard import _reply
+from tests.test_codex_allowance_guard import traffic as traffic  # noqa: PLC0414 - share the transport fixture
+from tests.test_codex_user_auth import _REQUEST
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
+
+    from tests.test_codex_allowance_guard import _Traffic
 
 CONTRACT_FIXTURE = Path(__file__).parent / "fixtures" / "provider_usage_contract.json"
 FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
@@ -484,6 +493,27 @@ def test_codex_partial_packet_preserves_omitted_slot(clear_secondary: bool) -> N
     assert reading.windows == expected
     assert reading.observed_at == FIXED_NOW
     assert reading.plan == "ChatGPT Pro"
+
+
+@pytest.mark.parametrize("replace_snapshot", [False, True], ids=["headers", "full-snapshot"])
+def test_codex_demotion_preserves_reading_until_recorded_again(replace_snapshot: bool) -> None:
+    """Marking a reading stale preserves its fallback data; a new observation restores eligibility."""
+    scope = "managed"
+    headers = {"x-codex-primary-used-percent": "20", "x-codex-plan-type": "pro"}
+    limit_store.record_codex_headers(scope, headers, now=FIXED_NOW)
+    fresh = limit_store.get_passive_windows("codex", scope)
+    assert fresh is not None
+    assert fresh.fresh_eligible
+
+    limit_store.mark_codex_passive_stale(scope)
+    assert limit_store.get_passive_windows("codex", scope) == replace(fresh, fresh_eligible=False)
+
+    later = FIXED_NOW + timedelta(minutes=1)
+    if replace_snapshot:
+        limit_store.record_codex_windows(scope, {"primary": fresh.windows[0]}, now=later)
+    else:
+        limit_store.record_codex_headers(scope, headers, now=later)
+    assert limit_store.get_passive_windows("codex", scope) == replace(fresh, observed_at=later)
 
 
 def test_claude_reading_time_advances_to_latest_bucket() -> None:
@@ -2900,6 +2930,65 @@ async def test_dashboard_codex_passive_first_only_for_fresh_managed_windows(
         reading = limit_store.get_passive_windows("codex", spec.scope_key)
         assert reading is not None
         assert reading.windows == ((passive_window,) if mode == "host" else (active_window,))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code", "error_type", "updated_percent"),
+    [
+        (429, "rate_limit_exceeded", RateLimited, None),
+        (429, "usage_limit_reached", ProviderError, 100),
+        (200, "usage_limit_reached", ProviderError, None),
+        (200, "authentication_error", AuthenticationFailed, None),
+    ],
+    ids=["http-rate-limit", "http-quota-with-headers", "stream-quota", "stream-auth"],
+)
+async def test_codex_rejection_forces_active_probe_but_preserves_stale_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    traffic: _Traffic,
+    status: int,
+    code: str,
+    error_type: type[ProviderError],
+    updated_percent: int | None,
+) -> None:
+    """A Codex rejection stops the panel trusting a recent reading without discarding its fallback windows."""
+    config, paths, spec = _panel_setup(tmp_path, monkeypatch)
+    provider = registry.build_model_provider(config, paths)
+    headers = {
+        "x-codex-primary-used-percent": "17",
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-primary-reset-after-seconds": "3600",
+        "x-codex-plan-type": "pro",
+    }
+    traffic.replies.append(_reply(headers))
+    await complete(provider, _REQUEST)
+
+    error = {"message": "Rejected", "code": code}
+    if status == 200:
+        frame = {"type": "response.failed", "sequence_number": 2, "response": _response("failed", error=error)}
+        rejected = encoded_response(_responses_reply(frame))
+    else:
+        updated = None if updated_percent is None else headers | {"x-codex-primary-used-percent": str(updated_percent)}
+        rejected = httpx.Response(status, headers=updated, json={"error": error})
+    traffic.replies.append(rejected)
+    request = replace(_REQUEST, overrides=replace(_REQUEST.overrides, transient_retries="caller"))
+    with pytest.raises(error_type) as failure:
+        await complete(provider, request)
+    if error_type is ProviderError:
+        assert failure.value.code == QUOTA_EXHAUSTED
+
+    traffic.usage.append(httpx.Response(503))
+    snapshot = await get_provider_usage_snapshot(config=config, runtime_paths=paths)
+    assert traffic.order == ["chatgpt.com", "chatgpt.com", "usage"]
+    reading = limit_store.get_passive_windows("codex", spec.scope_key)
+    assert reading is not None
+    assert not reading.fresh_eligible
+    [account] = snapshot.accounts
+    assert account.stale
+    assert account.plan == "ChatGPT Pro"
+    [window] = account.windows
+    assert window.used_percent == (updated_percent if updated_percent is not None else 17)
 
 
 @pytest.mark.asyncio

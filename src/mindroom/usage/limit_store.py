@@ -22,6 +22,7 @@ __all__ = [
     "format_codex_plan",
     "format_utc_iso",
     "get_passive_windows",
+    "mark_codex_passive_stale",
     "normalize_codex_scope_key",
     "parse_codex_usage_windows",
     "parse_reset_timestamp",
@@ -68,11 +69,12 @@ class PassiveLimitReading:
     windows: tuple[PassiveWindow, ...]
     observed_at: datetime
     plan: str | None = None
+    fresh_eligible: bool = True
 
 
 _LOCK = threading.Lock()
 type _WindowReading = tuple[PassiveWindow, datetime]
-_STORE: OrderedDict[tuple[str, str], tuple[dict[str, _WindowReading], str | None]] = OrderedDict()
+_STORE: OrderedDict[tuple[str, str], tuple[dict[str, _WindowReading], str | None, bool]] = OrderedDict()
 
 
 def _utc(now: datetime | None) -> datetime:
@@ -215,7 +217,7 @@ def sort_windows(windows: tuple[PassiveWindow, ...] | list[PassiveWindow]) -> tu
 
 
 def _store(key: tuple[str, str], readings: dict[str, _WindowReading], plan: str | None) -> None:
-    _STORE[key] = (readings, plan)
+    _STORE[key] = (readings, plan, True)
     _STORE.move_to_end(key)
     if len(_STORE) > _MAX_SCOPES:
         _STORE.popitem(last=False)
@@ -231,7 +233,7 @@ def _record_codex(
 ) -> None:
     key = ("codex", scope_key)
     with _LOCK:
-        previous, previous_plan = _STORE.get(key, ({}, None))
+        previous, previous_plan, _ = _STORE.get(key, ({}, None, True))
         readings = {} if replace_all else previous
         for slot, window in updates.items():
             if window is None:
@@ -284,6 +286,14 @@ def record_codex_headers(scope_key: str, headers: Mapping[str, object], *, now: 
         _record_codex(scope_key, updates, observed_at=observed_at, plan=plan, replace_all=False)
 
 
+def mark_codex_passive_stale(scope_key: str) -> None:
+    """Require an active probe before showing this reading as fresh, while preserving the stale fallback."""
+    key = ("codex", scope_key)
+    with _LOCK:
+        if (state := _STORE.get(key)) is not None:
+            _STORE[key] = (state[0], state[1], False)
+
+
 def record_claude_rate_limit(
     scope_key: str,
     *,
@@ -301,7 +311,7 @@ def record_claude_rate_limit(
     window = build_window(wid, kind, label, fraction * 100.0, duration, parse_reset_timestamp(resets_at))
     key = ("claude_code", scope_key)
     with _LOCK:
-        readings, _ = _STORE.get(key, ({}, None))
+        readings, _, _ = _STORE.get(key, ({}, None, True))
         readings[window.id] = (window, _utc(now))
         _store(key, readings, None)
 
@@ -314,9 +324,10 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        windows, times = zip(*state[0].values(), strict=True)
+        readings, plan, fresh_eligible = state
+        windows, times = zip(*readings.values(), strict=True)
         observed_at = min(times) if provider == "codex" else max(times)
-        return PassiveLimitReading(windows=sort_windows(windows), observed_at=observed_at, plan=state[1])
+        return PassiveLimitReading(sort_windows(windows), observed_at, plan, fresh_eligible)
 
 
 def _clear() -> None:
