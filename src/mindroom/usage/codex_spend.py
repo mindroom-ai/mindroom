@@ -17,7 +17,7 @@ from mindroom.usage.settlement import revalue_piece
 from mindroom.usage.stats_storage import UsageStorageDiagnostic, iter_usage_storage_rows
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from mindroom.budgets.pricing import PricedModel
     from mindroom.llm.usage import ProviderCall
@@ -115,6 +115,8 @@ def collect_codex_spend(
     scopes: tuple[str, ...],
     since: float,
     until: float,
+    *,
+    check_cancelled: Callable[[], None] = lambda: None,
 ) -> CodexSpend:
     """Read each admitted store once and value disjoint pieces, never recorded settlements."""
     admitted = frozenset(scopes)
@@ -123,7 +125,12 @@ def collect_codex_spend(
     owners: defaultdict[str, set[str]] = defaultdict(set)
     incomplete = False
     for source in sources:
-        rows = (source,) if isinstance(source, UsageStorageDiagnostic) else iter_usage_storage_rows(source, since=since)
+        check_cancelled()
+        rows = (
+            (source,)
+            if isinstance(source, UsageStorageDiagnostic)
+            else iter_usage_storage_rows(source, since=since, check_cancelled=check_cancelled)
+        )
         for row in rows:
             if isinstance(row, UsageStorageDiagnostic):
                 incomplete |= row.status != "absent"
@@ -131,6 +138,7 @@ def collect_codex_spend(
             incomplete |= not row.runs_available
             entity = _source_entity(row)
             for run in row.runs:
+                check_cancelled()
                 incomplete |= not run.provider_calls_complete
                 for call in run.provider_calls or ():
                     scope = call.codex_usage_scope
@@ -144,7 +152,9 @@ def collect_codex_spend(
                         owners[call.provider_attempt_id].add(scope)
 
     grouped: defaultdict[str, list[tuple[SpendBucket, str, str | None, str | None]]] = defaultdict(list)
+    check_cancelled()
     for attempt in attempt_evidence(calls):
+        check_cancelled()
         call = attempt.call
         assert call.codex_usage_scope is not None
         if len(owners[call.provider_attempt_id]) != 1:

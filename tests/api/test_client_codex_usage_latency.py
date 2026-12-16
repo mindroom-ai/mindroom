@@ -29,6 +29,8 @@ from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pydantic import TypeAdapter
 
     from mindroom.config.main import Config
@@ -135,6 +137,7 @@ async def test_client_codex_usage_delivers_completion_before_readmitting_sources
         requester_id: str,
         config: Config,
         runtime_paths: RuntimePaths,
+        check_cancelled: Callable[[], None],
     ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
         nonlocal discoveries
         discoveries += 1
@@ -144,7 +147,12 @@ async def test_client_codex_usage_delivers_completion_before_readmitting_sources
             raise OSError(msg)
         if not admitted:
             return ()
-        return discover_requester_usage_sources(requester_id=requester_id, config=config, runtime_paths=runtime_paths)
+        return discover_requester_usage_sources(
+            requester_id=requester_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            check_cancelled=check_cancelled,
+        )
 
     monkeypatch.setattr(provider_usage_scan, "discover_requester_usage_sources", slow_discovery)
     monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)

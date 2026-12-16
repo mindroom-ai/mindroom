@@ -9,11 +9,12 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 from pydantic import ConfigDict, TypeAdapter
 
-from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import PricedModel, model_prices
 from mindroom.config.models import ModelPricing  # noqa: TC001 - used by the request adapter
 from mindroom.usage.codex_spend import CodexSpend, collect_codex_spend
@@ -166,13 +167,21 @@ def _prepare_codex_scan(
     owner: str,
     scopes: tuple[str, ...],
     cached: CodexUsageScan | None,
+    check_cancelled: Callable[[], None],
 ) -> tuple[tuple[UsageStorageSource | UsageStorageDiagnostic, ...], _SQLiteScan | CodexSpend]:
+    check_cancelled()
     now = datetime.now(UTC)
     admitted = tuple(
         source
-        for source in discover_requester_usage_sources(requester_id=owner, config=config, runtime_paths=paths)
+        for source in discover_requester_usage_sources(
+            requester_id=owner,
+            config=config,
+            runtime_paths=paths,
+            check_cancelled=check_cancelled,
+        )
         if not isinstance(source, UsageStorageSource) or source.postgres is not None or source.path.is_file()
     )
+    check_cancelled()
     # Keep incomplete snapshots available to a pending request, but give a new read a chance to recover.
     if cached is not None and not cached.report.incomplete and admitted == cached.sources:
         return admitted, cached.report
@@ -180,7 +189,7 @@ def _prepare_codex_scan(
     since, until = (now - timedelta(days=7)).timestamp(), now.timestamp()
     sources = tuple(source for source in admitted if isinstance(source, UsageStorageSource))
     if not sources or any(source.postgres is not None for source in sources):
-        return admitted, collect_codex_spend(admitted, prices, scopes, since, until)
+        return admitted, collect_codex_spend(admitted, prices, scopes, since, until, check_cancelled=check_cancelled)
     return admitted, _sqlite_plan(
         sources,
         prices,
@@ -199,7 +208,17 @@ async def scan_codex_usage(
     cached: CodexUsageScan | None,
 ) -> CodexUsageScan:
     """Resolve owner-admitted stores once, never sending PostgreSQL credentials to the child."""
-    sources, plan = await run_blocking_until_complete(_prepare_codex_scan, config, paths, owner, scopes, cached)
+    stopping = Event()
+
+    def check_cancelled() -> None:
+        if stopping.is_set():
+            raise asyncio.CancelledError
+
+    # Join the active storage operation with its existing timeouts, but stop before starting the next.
+    sources, plan = await run_coroutine_until_complete(
+        asyncio.to_thread(_prepare_codex_scan, config, paths, owner, scopes, cached, check_cancelled),
+        on_cancelled=stopping.set,
+    )
     return CodexUsageScan(sources, await _scan_sqlite(plan, _CODEX_RESULT) if isinstance(plan, _SQLiteScan) else plan)
 
 

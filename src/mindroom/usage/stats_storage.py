@@ -46,7 +46,7 @@ from mindroom.usage.storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.llm.usage import ProviderCall
@@ -227,6 +227,7 @@ def discover_private_usage_sources(
     requester_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    check_cancelled: Callable[[], None] = lambda: None,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Resolve existing private databases for this canonical requester and known aliases only."""
     requester_ids = equivalent_requester_ids(requester_id, config, runtime_paths)
@@ -235,6 +236,7 @@ def discover_private_usage_sources(
         if agent_config.private is None:
             continue
         for user_id in sorted(requester_ids):
+            check_cancelled()
             identity = build_requester_execution_identity(
                 agent_name=agent_name,
                 runtime_paths=runtime_paths,
@@ -261,6 +263,7 @@ def discover_private_usage_sources(
                     sources[diagnostic.path_label] = diagnostic
                 elif source.postgres is not None or source.path.is_file():
                     sources[source.path_label] = source
+    check_cancelled()
     _discard_unowned_postgres_sources(sources, requester_ids)
     return tuple(sources[key] for key in sorted(sources))
 
@@ -305,11 +308,19 @@ def discover_requester_usage_sources(
     requester_id: str,
     config: Config,
     runtime_paths: RuntimePaths,
+    check_cancelled: Callable[[], None] = lambda: None,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     """Find shared, team and system databases plus only this requester's private stores and aliases."""
+    shared = _discover_usage_sources(config, runtime_paths, include_private=False, check_cancelled=check_cancelled)
+    check_cancelled()
     return (
-        *_discover_usage_sources(config, runtime_paths, include_private=False),
-        *discover_private_usage_sources(requester_id=requester_id, config=config, runtime_paths=runtime_paths),
+        *shared,
+        *discover_private_usage_sources(
+            requester_id=requester_id,
+            config=config,
+            runtime_paths=runtime_paths,
+            check_cancelled=check_cancelled,
+        ),
     )
 
 
@@ -318,6 +329,7 @@ def _discover_usage_sources(
     runtime_paths: RuntimePaths,
     *,
     include_private: bool,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[UsageStorageSource | UsageStorageDiagnostic, ...]:
     root = _session_root(runtime_paths)
     settings = session_database_settings(runtime_paths, config)
@@ -328,6 +340,8 @@ def _discover_usage_sources(
             backend = get_postgres_backend(settings, initialize=False)
             if backend is None:
                 return ()
+            if check_cancelled is not None:
+                check_cancelled()
             postgres_sources = _postgres_sources(backend, root, config, include_private=include_private)
             return tuple(sorted(postgres_sources, key=lambda item: item.path_label))
         except (Error, OSError):
@@ -582,6 +596,7 @@ def iter_usage_storage_rows(
     source: UsageStorageSource,
     *,
     since: float | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[UsageSessionRow | UsageStorageDiagnostic]:
     """Read each session's usage snapshots without writes.
 
@@ -591,7 +606,7 @@ def iter_usage_storage_rows(
     All SQLite reads finish in bounded chunked read transactions and close the database before any row is decoded or
     yielded, so writers in ``DELETE`` journal mode can commit between chunks and caller work never holds a read lock.
     """
-    stored = _load_stored_usage(source, since=since)
+    stored = _load_stored_usage(source, since=since, check_cancelled=check_cancelled)
     if isinstance(stored, UsageStorageDiagnostic):
         yield stored
         return
@@ -608,6 +623,8 @@ def iter_usage_storage_rows(
         yield _source_diagnostic(source, "unsupported_schema", "session owner unavailable")
         return
     for row in rows:
+        if check_cancelled is not None:
+            check_cancelled()
         try:
             yield _extract_row(
                 source,
@@ -625,10 +642,11 @@ def _load_stored_usage(
     source: UsageStorageSource,
     *,
     since: float | None,
+    check_cancelled: Callable[[], None] | None,
 ) -> StoredUsageRead | UsageStorageDiagnostic:
     """Finish one source read before returning rows or a content-free diagnostic."""
     if source.postgres is not None:
-        return _load_postgres_usage(source, since=since)
+        return _load_postgres_usage(source, since=since, check_cancelled=check_cancelled)
     if not source.path.is_file():
         return _source_diagnostic(source, "absent", "database absent")
     if _IDENTIFIER.fullmatch(source.names.sessions) is None:
@@ -646,13 +664,14 @@ def _load_postgres_usage(
     source: UsageStorageSource,
     *,
     since: float | None,
+    check_cancelled: Callable[[], None] | None,
 ) -> StoredUsageRead | UsageStorageDiagnostic:
     from psycopg import Error  # noqa: PLC0415 - optional postgres extra
 
     assert source.store_key is not None
     assert source.postgres is not None
     try:
-        read = read_postgres_usage(source.postgres, source.store_key, since=since)
+        read = read_postgres_usage(source.postgres, source.store_key, since=since, check_cancelled=check_cancelled)
     except (Error, OSError):
         return _source_diagnostic(source, "partial", "database unavailable")
     return read if read is not None else _source_diagnostic(source, "absent", "database absent")
