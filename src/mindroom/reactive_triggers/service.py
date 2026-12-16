@@ -347,15 +347,6 @@ class ReactiveTriggerService:
         if runner is not None and not self._script_checks_stopped:
             self._wake_script_checks()
 
-    def start(self) -> None:
-        """Start delivery and, when enabled, recurring script checks."""
-        if self._process_shutting_down or self._store is None:
-            return
-        self._loop.start()
-        policy = self.config_provider().triggers
-        if policy.is_reactive_active and policy.script_check_enabled:
-            self.start_script_checks()
-
     def start_script_checks(self) -> None:  # privata: ignore — paired lifecycle entrypoint with stop_script_checks().
         """Start or wake script polling without starting reactive delivery."""
         if self._process_shutting_down or self._script_check_poller is None:

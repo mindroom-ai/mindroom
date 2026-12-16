@@ -1593,7 +1593,7 @@ async def test_script_health_wake_rechecks_admission_at_matrix_write(tmp_path: P
 
     async def rebind() -> None:
         service.set_script_check_runner(runner)
-        service.start()
+        await service.sync(service.config_provider())
 
     try:
         with patch("mindroom.matrix.client_delivery.resolve_room_encryption_outcome", side_effect=prepare_encryption):
@@ -1603,7 +1603,6 @@ async def test_script_health_wake_rechecks_admission_at_matrix_write(tmp_path: P
                 if mode == "process-shutdown":
                     service.begin_shutdown()
                     await asyncio.gather(
-                        service.sync(service.config_provider()),
                         service.sync_script_checks(service.config_provider()),
                         rebind(),
                     )

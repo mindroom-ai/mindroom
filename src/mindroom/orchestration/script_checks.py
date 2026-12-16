@@ -333,16 +333,21 @@ class _ScriptCheckRunner:
     ) -> ScriptCheckTickOutcome | None:
         room_id = source_spec.room_id
         client = agent_bot.client
-        if client is None or (observed_room := client.rooms.get(room_id)) is None:
-            # The discovery range can omit a retained room; request observation, not admission.
+        sliding = config.matrix_sync.mode == "sliding"
+        # A restored Sliding room is not a current observation, even if nio reports it ready.
+        if (
+            client is None
+            or (observed_room := client.rooms.get(room_id)) is None
+            or (sliding and not await agent_bot.has_initial_room_state(room_id))
+        ):
             if (
                 client is not None
-                and config.matrix_sync.mode == "sliding"
+                and sliding
                 and await agent_bot.is_room_retained(room_id)
                 and room_id in (await agent_bot.current_joined_room_ids() or ())
+                and (room_id not in client.rooms or not await agent_bot.has_initial_room_state(room_id))
                 and self._source_bot_current(agent_bot, config)
                 and agent_bot.client is client
-                and room_id not in client.rooms
             ):
                 await agent_bot.ensure_sliding_room_subscription(room_id)
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
@@ -355,7 +360,12 @@ class _ScriptCheckRunner:
             config=config,
             runtime_paths=self.runtime_paths,
         )
-        if joined is None or agent_bot.client is not client or client.rooms.get(room_id) is not observed_room:
+        if (
+            joined is None
+            or (sliding and not await agent_bot.has_initial_room_state(room_id))
+            or agent_bot.client is not client
+            or client.rooms.get(room_id) is not observed_room
+        ):
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not joined:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="source_room_not_joined")

@@ -40,6 +40,14 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.event_journal.models import (
+    AdmissionFacts,
+    EventClass,
+    EventKind,
+    InboundEvent,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
+)
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -1248,16 +1256,18 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("membership", ["joined", "invited", "unavailable"])
-async def test_off_list_sliding_source_requests_observation(tmp_path: Path, membership: str) -> None:
-    """A saved invite requests Sliding state only for a joined bot; execution waits for observed state and owner access."""
+@pytest.mark.parametrize("membership", ["joined", "invited", "unavailable", "restored_joined", "restored_departed"])
+async def test_sliding_source_requires_current_observation(tmp_path: Path, membership: str) -> None:
+    """Restored and off-list sources must wait for own-join observation even after an unrelated first sync."""
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
         config = h.ctx.config
         config.matrix_sync.mode = "sliding"
         config.agents["coder"] = config.agents["coder"].model_copy(update={"rooms": [], "accept_invites": True})
         client = h.bot.client
-        client.rooms = {}
-        client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM] if membership == "joined" else [])
+        room = nio.MatrixRoom(_ROOM, client.user_id)
+        client.rooms = {_ROOM: room} if membership.startswith("restored_") else {}
+        joined = membership in {"joined", "restored_joined"}
+        client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM] if joined else [])
         if membership == "unavailable":
             client.joined_rooms.side_effect = TimeoutError
         bot = make_test_agent_bot(
@@ -1268,6 +1278,8 @@ async def test_off_list_sliding_source_requests_observation(tmp_path: Path, memb
         bot.running = bot._first_sync_done = True
         session = create_autospec(DurableSync, instance=True)
         session.client = client
+        session.wait_for_room_ready.return_value = True  # Even a restored room is ready according to nio.
+        session._sliding = SimpleNamespace(accepted_generation=1)
         bot._ingestion_session = session
         remember_invited_room(invited_rooms_path(h.ctx.runtime_paths, "coder"), _ROOM)
 
@@ -1278,12 +1290,28 @@ async def test_off_list_sliding_source_requests_observation(tmp_path: Path, memb
             assert (outcome.status, outcome.error_code) == ("deferred", "source_room_state_unreadable")
             assert h.script_store.list_runs() == []
             client.room_get_state_event.assert_not_awaited()
-            if membership == "joined":
+            if joined:
                 session.update_sliding_subscriptions.assert_awaited_once()
                 assert set(session.update_sliding_subscriptions.await_args.args[0]) == {_ROOM}
-                client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, client.user_id)
+                client.rooms[_ROOM] = room
+                own_join = InboundEvent(
+                    event_id="$current_join:example.org",
+                    room_id=_ROOM,
+                    thread_id=None,
+                    kind=EventKind.ROOM_LIFECYCLE,
+                    event_class=EventClass.CONTEXT_ONLY,
+                    sender=client.user_id,
+                    origin_server_ts=1,
+                    source={"state_key": client.user_id, "content": {"membership": "join"}},
+                )
+                await bot._after_ingestion_admission(
+                    IngestionRecordAdmission(IngestionRecordDisposition.ROOM_LIFECYCLE, event=own_join),
+                    AdmissionFacts(receipt_new=True, semantic_event_new=False),
+                    None,
+                )
                 assert (await h.runner(rule, cp, config, time.time())).status == "ok"
                 client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
+                client.joined_rooms.assert_awaited_once()
             else:
                 session.update_sliding_subscriptions.assert_not_awaited()
 
