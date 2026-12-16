@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -18,7 +17,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.message_target import MessageTarget
-from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.identity_helpers import entity_ids
@@ -26,7 +24,9 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client
 from tests.scheduling_helpers import (
     SCHEDULE_WRITER_ID,
     schedule_runtime_paths,
+    scheduled_task_runtime,
     scheduled_task_state_event,
+    scheduling_bot,
     serve_full_room_state,
     serve_room_schedule_state,
     serve_stored_task,
@@ -96,9 +96,11 @@ async def _reply(
     runtime_paths = schedule_runtime_paths(tmp_path)
     config = _config(runtime_paths)
     ids = entity_ids(config, runtime_paths)
-    scheduled_tasks = MagicMock(spec=ScheduledTaskRuntime)
-    # The answering agent is the only bot of its room, and so its steward, unless a test names another.
-    scheduled_tasks.lend_client.side_effect = lambda _room_id, _own: nullcontext(steward or client)
+    bots = [scheduling_bot(client, agent_name="helper")]
+    if steward is not None:
+        steward.rooms[ROOM_ID].power_levels.users[steward.user_id] = 100
+        bots.append(scheduling_bot(steward, agent_name="writer"))
+    scheduled_tasks = scheduled_task_runtime(runtime_paths, *bots, config=config)
     context = make_test_command_handler_context(
         client=client,
         config=config,
