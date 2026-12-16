@@ -4,7 +4,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AgentTools, type AgentToolsProps } from "./AgentTools";
 import { ConnectionIcon } from "./ConnectionIcon";
+import { ConnectionsLink } from "./ConnectionsLink";
 import { ToolName } from "./ToolRow";
+import { useConnectionsHost } from "./connectionsHost";
 import type { AgentConnections, ConnectionService } from "./types";
 
 const includes = (query: string, ...names: string[]) =>
@@ -12,6 +14,18 @@ const includes = (query: string, ...names: string[]) =>
 
 const matchesAgent = (agent: AgentConnections, query: string) =>
   includes(query, agent.agent_name, agent.agent_display_name);
+
+const matchingKeyServices = (agent: AgentConnections, query: string) =>
+  agent.egress_services?.filter(
+    (service) =>
+      matchesAgent(agent, query) ||
+      includes(
+        query,
+        service.name,
+        service.display_name,
+        ...service.rules.map(({ host }) => host),
+      ),
+  ) ?? [];
 
 export function serviceSearchMatches(
   agent: AgentConnections,
@@ -40,14 +54,7 @@ export function agentSearchMatch(
     )?.display_name ??
     agent.tools.find((tool) => includes(query, tool.name, tool.display_name))
       ?.display_name ??
-    agent.egress_services?.find((service) =>
-      includes(
-        query,
-        service.name,
-        service.display_name,
-        ...service.rules.map((rule) => rule.host),
-      ),
-    )?.display_name;
+    matchingKeyServices(agent, query)[0]?.display_name;
   return hint === undefined ? null : { hint };
 }
 
@@ -150,6 +157,7 @@ export function ServiceDirectory({
 }) {
   const [expanded, setExpanded] = useState<string>();
   const id = useId();
+  const { navigation } = useConnectionsHost();
   const providers = new Map<string, Grant[]>();
   for (const agent of agents) {
     for (const service of agent.services) {
@@ -170,9 +178,10 @@ export function ServiceDirectory({
     );
     return grants.length ? [{ provider, service: all[0].service, grants }] : [];
   });
-  const noSignInTools = query
-    ? scoped.flatMap((agent) =>
-        agent.tools
+  // Keep searchable non-provider results agent-scoped, outside the provider grants.
+  const otherMatches = query
+    ? scoped.flatMap((agent) => [
+        ...agent.tools
           .filter(
             (tool) =>
               tool.provider === null &&
@@ -180,9 +189,13 @@ export function ServiceDirectory({
                 includes(query, tool.name, tool.display_name)),
           )
           .map((tool) => ({ agent, tool })),
-      )
+        ...matchingKeyServices(agent, query).map((keyService) => ({
+          agent,
+          keyService,
+        })),
+      ])
     : [];
-  if (!results.length && !noSignInTools.length)
+  if (!results.length && !otherMatches.length)
     return (
       <p className="px-4 py-8 text-center text-sm text-muted-foreground text-pretty">
         {query
@@ -254,26 +267,50 @@ export function ServiceDirectory({
           </article>
         );
       })}
-      {noSignInTools.length > 0 && (
+      {otherMatches.length > 0 && (
         <section aria-labelledby={`${id}-no-sign-in`}>
           <h3
             id={`${id}-no-sign-in`}
             className="px-4 py-2.5 text-xs text-muted-foreground"
           >
-            No sign-in needed
+            {otherMatches.some((match) => "keyService" in match)
+              ? "Tools and Agent Keys"
+              : "No sign-in needed"}
           </h3>
           <ul className="divide-y divide-border/60 border-t border-border/60">
-            {noSignInTools.map(({ agent, tool }) => (
-              <li
-                key={`${agent.agent_name}:${tool.name}`}
-                className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5 text-sm"
-              >
-                <ToolName tool={tool} />
-                <span className="text-xs wrap-anywhere text-muted-foreground">
-                  {agentLabel(agent)}
-                </span>
-              </li>
-            ))}
+            {otherMatches.map((match) => {
+              const label = agentLabel(match.agent);
+              const row =
+                "tool" in match
+                  ? `tool:${match.tool.name}`
+                  : `key:${match.keyService.name}`;
+              return (
+                <li
+                  key={`${match.agent.agent_name}:${row}`}
+                  className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5 text-sm"
+                >
+                  {"tool" in match ? (
+                    <ToolName tool={match.tool} />
+                  ) : navigation?.keysEnabled ? (
+                    <ConnectionsLink
+                      view="keys"
+                      agentName={match.agent.agent_name}
+                      aria-label={`${match.keyService.display_name}: Agent Keys for ${label}`}
+                      className="min-h-11 content-center rounded-md text-start font-medium wrap-anywhere text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <bdi>{match.keyService.display_name}</bdi>
+                    </ConnectionsLink>
+                  ) : (
+                    <bdi className="wrap-anywhere">
+                      {match.keyService.display_name}
+                    </bdi>
+                  )}
+                  <bdi className="text-xs wrap-anywhere text-muted-foreground">
+                    {label}
+                  </bdi>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

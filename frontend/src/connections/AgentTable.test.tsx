@@ -7,6 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { credentialService } from "@/test/egressServiceTestKit";
 import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import { ConnectionsHostContext } from "./connectionsHost";
 import type {
@@ -74,15 +75,18 @@ function renderTable({
   scope = preferenceScope,
   agents = [agent, pilot],
   statuses = { "/scribe/notes": status },
+  keysEnabled = false,
 }: {
   agentName?: string;
   scope?: string;
   agents?: AgentConnections[];
   statuses?: Record<string, ConnectionStatus>;
+  keysEnabled?: boolean;
 } = {}) {
   const paths: string[] = [];
   const starts: string[] = [];
   const mutations: object[] = [];
+  const navigate = vi.fn();
   const connect = vi.fn(
     async (
       _provider: string | null,
@@ -111,6 +115,7 @@ function renderTable({
     starts,
     mutations,
     connect,
+    navigate,
     ...render(
       <ConnectionsHostContext.Provider
         value={{
@@ -164,10 +169,7 @@ function renderTable({
           connect,
           authFlow: "return-code",
           loadAvatar: async () => null,
-          navigation: {
-            keysEnabled: false,
-            navigate: vi.fn(),
-          },
+          navigation: { keysEnabled, navigate },
         }}
       >
         <Table />
@@ -470,6 +472,51 @@ it("shows matching tools without sign-in alongside services in the selected scop
   expect(starts).toEqual([]);
   expect(connect).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+  "keeps Agent Keys matches in By service (navigation enabled: %s)",
+  async (keysEnabled) => {
+    const billing = credentialService({
+      name: "billing_key",
+      display_name: "Billing API",
+      source: "user",
+      rules: [{ host: "billing.example.test", port: null, path_prefix: "/" }],
+    });
+    const { navigate, paths, mutations } = renderTable({
+      keysEnabled,
+      agents: [
+        { ...agent, egress_services: [billing] },
+        { ...pilot, agent_display_name: "Scribe", egress_services: [billing] },
+      ],
+    });
+    await screen.findByRole("searchbox");
+    search("billing.example.test");
+    expect(
+      await screen.findByRole("button", { name: "Expand Scribe (pilot)" }),
+    ).toHaveTextContent("Matches Billing API");
+    fireEvent.click(byService());
+    expect(screen.getAllByText("Billing API")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Personal" }));
+    for (const query of ["billing.example.test", "Billing API", "pilot"]) {
+      search(query);
+      expect(screen.getByText("Billing API").closest("li")).toHaveTextContent(
+        "Scribe (pilot)",
+      );
+    }
+    const action = { name: "Billing API: Agent Keys for Scribe (pilot)" };
+    if (keysEnabled) {
+      fireEvent.click(screen.getByRole("button", action));
+      expect(navigate).toHaveBeenCalledExactlyOnceWith("keys", "pilot");
+    } else {
+      expect(screen.queryByRole("button", action)).not.toBeInTheDocument();
+    }
+    search("");
+    expect(screen.queryByText("Billing API")).not.toBeInTheDocument();
+    expect(mutations).toEqual([]);
+    expect(paths.filter((path) => path.endsWith("/status"))).toEqual([]);
+  },
+);
 
 it("shows a zero connection count without opening the service", async () => {
   const { paths } = renderTable({ agents: [office], statuses: officeStatuses });
