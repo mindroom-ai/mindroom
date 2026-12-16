@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from ctypes import POINTER, c_int32, c_ssize_t, c_uint8, c_uint16, c_uint32, c_ulong, c_void_p
-from typing import Any
+from threading import current_thread, main_thread
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
 
 # Carbon/CoreFoundation C symbols are loaded dynamically via ctypes.
 # ruff: noqa: ANN401
@@ -105,6 +110,7 @@ _libs: dict[str, Any] = {}
 _symbols: dict[str, Any] = {}
 _constants: dict[str, int | None] = {}
 _layout_cache: dict[tuple[bytes, int, bool], dict[str, int]] = {}
+_scoped_keycode: ContextVar[tuple[str, bool, int] | None] = ContextVar("desktop_macos_keycode", default=None)
 
 
 def _load_library(path: str) -> Any:
@@ -185,6 +191,9 @@ def _scan_layout(uc_key_translate: Any, layout_ptr: int, kbd_type: int, *, comma
 
 
 def _current_layout_letters(*, command: bool) -> dict[str, int] | None:
+    # TIS/TSM can require the main thread of a process running an app event loop.
+    if current_thread() is not main_thread():
+        return None
     fns = _syms(
         "TISCopyCurrentKeyboardLayoutInputSource",
         "TISGetInputSourceProperty",
@@ -212,13 +221,12 @@ def _current_layout_letters(*, command: bool) -> dict[str, int] | None:
             return None
         kbd_type = int(get_kbd_type())
         cache_key = (ctypes.string_at(layout_ptr, layout_len), kbd_type, command)
-        cached = _layout_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        mapping = _scan_layout(uc_key_translate, int(layout_ptr), kbd_type, command=command)
-        if len(_layout_cache) >= _MAX_LAYOUT_CACHE:
-            _layout_cache.pop(next(iter(_layout_cache)))
-        _layout_cache[cache_key] = mapping
+        mapping = _layout_cache.get(cache_key)
+        if mapping is None:
+            mapping = _scan_layout(uc_key_translate, int(layout_ptr), kbd_type, command=command)
+            if len(_layout_cache) >= _MAX_LAYOUT_CACHE:
+                _layout_cache.pop(next(iter(_layout_cache)))
+            _layout_cache[cache_key] = mapping
         return mapping
     finally:
         # TISCopyCurrentKeyboardLayoutInputSource follows the Copy rule: always CFRelease.
@@ -233,10 +241,29 @@ def resolve_macos_keycode(key: str, *, command: bool = False) -> int | None:
     if len(key) != 1 or not ("a" <= key <= "z"):
         return None
     if sys.platform == "darwin":
+        scoped = _scoped_keycode.get()
+        if current_thread() is not main_thread() and scoped is not None and scoped[:2] == (key, command):
+            return scoped[2]
         layout = _current_layout_letters(command=command)
         if layout is not None and key in layout:
             return layout[key]
     return _US_QWERTY_LETTER_KEYCODES.get(key)
 
 
-__all__ = ["resolve_macos_keycode"]
+@contextmanager
+def macos_keycode_scope(keys: Sequence[str]) -> Iterator[None]:
+    """Resolve one normalized letter chord before dispatching it to a worker."""
+    if sys.platform != "darwin" or not keys or keys[-1] not in _US_QWERTY_LETTER_KEYCODES:
+        yield
+        return
+    key, command = keys[-1], "command" in keys[:-1]
+    keycode = resolve_macos_keycode(key, command=command)
+    assert keycode is not None  # Every letter has a fixed fallback.
+    token = _scoped_keycode.set((key, command, keycode))
+    try:
+        yield
+    finally:
+        _scoped_keycode.reset(token)
+
+
+__all__ = ["macos_keycode_scope", "resolve_macos_keycode"]

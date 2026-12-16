@@ -8677,6 +8677,7 @@ path = "mindroom.desktop.gui_actions"
 depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
+    "mindroom.desktop.macos_keycodes",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]
@@ -15515,7 +15516,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.desktop.macos_keycodes"
 depends_on = []
-visibility = ["mindroom.desktop.macos_input"]
+visibility = ["mindroom.desktop.gui_actions", "mindroom.desktop.macos_input"]
 
 [[modules]]
 path = "mindroom.desktop.macos_secure_input"

@@ -728,7 +728,7 @@ Matrix sync callback
 | `desktop/displays.py` | Maps verified logical display bounds to capture pixel scale |
 | `desktop/input.py` | Defines the allowed application-local keyboard and scroll inputs |
 | `desktop/macos_input.py` | Sends bounded Quartz pointer and keyboard input in global logical coordinates or background PID targets |
-| `desktop/macos_keycodes.py` | Resolves macOS virtual keycodes against the active keyboard layout via Carbon HIToolbox with US QWERTY fallback |
+| `desktop/macos_keycodes.py` | Resolves macOS letter keycodes via Carbon on the main thread, with a scoped keycode for worker dispatch and US QWERTY fallback |
 | `desktop/macos_secure_input.py` | Detects macOS Secure Event Input and its owning PID so synthetic keyboard actions fail cleanly instead of dropping silently |
 | `desktop/macos_event_source.py` | Configures Quartz `CGEventSource` local-event suppression and inspects live HID modifier and mouse-button conflicts |
 | `desktop/macos_capture.py` | Captures verified windows and displays through ScreenCaptureKit |

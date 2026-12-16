@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.accessibility import EditorValueSample
 
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
+_PASTE_KEYS = ("command", "v")
 _PASTE_VERIFY_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.2)
 
 
@@ -1019,6 +1020,21 @@ class LocalDesktopProvider:
         )
         return replace(target.for_recipient(pid, window_id=window_id), process_id=pid, input_window_id=window_id)
 
+    def _guard_paste_target(
+        self,
+        target: KeyboardTarget,
+        process_id: int | None,
+        keys: tuple[str, ...] = _PASTE_KEYS,
+    ) -> KeyboardTarget:
+        if keys != _PASTE_KEYS:
+            return target
+
+        def guard() -> None:
+            target()
+            self._check_macos_keyboard_safety(background_pid=process_id)
+
+        return replace(target, guard=guard, preflight_guard=target.preflight)
+
     def _paste_callback(
         self,
         *,
@@ -1027,20 +1043,19 @@ class LocalDesktopProvider:
         is_xpc_panel: bool,
     ) -> Callable[[Callable[[], None]], None]:
         process_id = target.process_id
+        target = self._guard_paste_target(target, process_id)
 
         def send_paste(check_clipboard: Callable[[], None]) -> None:
             def before_deliver() -> None:
                 target()
-                if process_id is None:
-                    self._check_macos_keyboard_safety()
                 check_clipboard()
 
             if process_id is None:
-                macos_input.keypress(("command", "v"), before_deliver=before_deliver)
+                macos_input.keypress(_PASTE_KEYS, before_deliver=before_deliver)
             elif not self._accessibility.perform_menu_shortcut(
                 destination.app_id,
                 destination.state_id,
-                ("command", "v"),
+                _PASTE_KEYS,
                 target=replace(target, guard=before_deliver),
                 is_xpc_panel=is_xpc_panel,
             ):
@@ -1048,7 +1063,7 @@ class LocalDesktopProvider:
                 macos_input.keypress_background(
                     process_id,
                     target.input_window_id,
-                    ("command", "v"),
+                    _PASTE_KEYS,
                     before_deliver=before_deliver,
                 )
 
@@ -1192,6 +1207,7 @@ class LocalDesktopProvider:
                 allow_xpc_panel=target.allow_xpc_panel,
             )
             target = _interruptible_keyboard_target(target.for_recipient(target_pid), is_interrupted)
+            target = self._guard_paste_target(target, target_pid, normalized)
             if "command" in normalized and self._accessibility.perform_menu_shortcut(
                 destination.app_id,
                 destination.state_id,
@@ -1203,10 +1219,12 @@ class LocalDesktopProvider:
             self._check_macos_keyboard_safety(background_pid=target_pid)
             macos_input.keypress_background(target_pid, resolved_window_id, normalized, before_deliver=target)
             return
+        target = _interruptible_keyboard_target(target, is_interrupted)
         if sys.platform == "darwin":
             self._check_macos_keyboard_safety(background_pid=None)
+            target = self._guard_paste_target(target, None, normalized)
         input_api = macos_input if sys.platform == "darwin" else self._require_local_input()
-        input_api.keypress(normalized, before_deliver=_interruptible_keyboard_target(target, is_interrupted))
+        input_api.keypress(normalized, before_deliver=target)
 
     def hover(
         self,

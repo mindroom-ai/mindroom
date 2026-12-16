@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import string
 import sys
 from dataclasses import dataclass, field
+from threading import current_thread, main_thread
 from types import SimpleNamespace
 
 import pytest
 
-from mindroom.desktop import macos_keycodes
+from mindroom.desktop import macos_input, macos_keycodes
+from mindroom.desktop.accessibility import InputDestination
+from mindroom.desktop.gui_actions import execute_fallback_control
+from tests.desktop_helpers import APP_ID, FakeProvider, _command
 
 
 @pytest.fixture(autouse=True)
@@ -329,6 +334,47 @@ def test_dvorak_qwerty_command_uses_separate_modifier_layer(monkeypatch: pytest.
     assert macos_keycodes.resolve_macos_keycode("v") == 47
     assert macos_keycodes.resolve_macos_keycode("z", command=True) == 6  # Unmapped: US fallback.
     assert fake.translate_calls == 256
+
+
+@pytest.mark.asyncio
+async def test_async_letter_actions_resolve_before_entering_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send only the requested keycode to the worker; Carbon stays on main and the scope expires."""
+    monkeypatch.setattr(macos_keycodes, "sys", SimpleNamespace(platform="darwin"))
+    fake = _install_fake_carbon_layout(monkeypatch, layout_bytes=b"dispatch-layout-1", keycode_to_chars={16: "a"})
+    fake.command_keycode_to_chars = {28: "k", 0: "v"}
+    symbols = macos_keycodes._syms
+
+    def main_thread_symbols(*names: str) -> tuple[object, ...] | None:
+        assert current_thread() is main_thread(), "Carbon lookup on a worker"
+        return symbols(*names)
+
+    monkeypatch.setattr(macos_keycodes, "_syms", main_thread_symbols)
+    posted = []
+
+    def post_key(_pid: int, keycode: int, **_kwargs: object) -> None:
+        assert current_thread() is not main_thread()
+        posted.append(keycode)
+
+    monkeypatch.setattr(macos_input, "_post_pid_key", post_key)
+    provider = FakeProvider()
+    monkeypatch.setattr(provider, "keypress", lambda *, keys, **_kw: macos_input.keypress_background(42, 7, keys))
+    monkeypatch.setattr(provider, "paste", lambda **_kw: macos_input.keypress_background(42, 7, ("command", "v")))
+    destination = InputDestination(APP_ID, "state-1")
+
+    async def dispatch(action: str, **params: object) -> None:
+        command = _command(action, parameters={"app": APP_ID, "state_id": "state-1", **params})
+        await execute_fallback_control(provider, command, destination=destination)
+
+    await dispatch("keypress", keys=[" Cmd ", " K "])
+    await dispatch("keypress", keys=["ctrl", "a"])
+    await dispatch("keypress", keys=["return"])
+    await dispatch("paste", text="payload", format="html")
+    fake.set_layout(b"dispatch-layout-2", {16: "a"})
+    fake.command_keycode_to_chars = {11: "v"}
+    await dispatch("paste", text="payload", format="text")
+    assert posted == [28, 16, 36, 0, 11]
+    assert len(fake.released) == 4  # Fixed Return doesn't ask Carbon for a layout.
+    assert await asyncio.to_thread(macos_keycodes.resolve_macos_keycode, "v", command=True) == 9
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS-only live Carbon HIToolbox smoke test")

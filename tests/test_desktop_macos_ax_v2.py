@@ -1761,41 +1761,18 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
     assert window_pb.items[0]._data == {"public.utf8-plain-text": b"before-change"}
 
 
-def test_expanded_safe_shortcuts_and_background_keycodes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """New safe shortcuts normalize and map to macOS keycodes while OS-level chords stay strictly blocked."""
-    posted_keycodes: list[tuple[int, int]] = []
-    monkeypatch.setattr(macos_input, "_activate_window", lambda *_a: None)
-    monkeypatch.setattr(
-        macos_input,
-        "_post_pid_key",
-        lambda _pid, keycode, *, flags=0, **_kw: posted_keycodes.append((keycode, flags)),
-    )
-    monkeypatch.setattr(
-        macos_input,
-        "_quartz",
-        lambda: SimpleNamespace(
-            kCGEventFlagMaskCommand=0x00100000,
-            kCGEventFlagMaskAlternate=0x00080000,
-            kCGEventFlagMaskControl=0x00040000,
-            kCGEventFlagMaskShift=0x00020000,
-        ),
-    )
-
-    expected_pairs = [
-        (["space"], ("space",), 49),
-        (["cmd", "s"], ("command", "s"), 1),
-        (["cmd", "l"], ("command", "l"), 37),
-        (["cmd", "k"], ("command", "k"), 40),
-        (["cmd", "enter"], ("command", "enter"), 36),
-        (["shift", "return"], ("shift", "return"), 36),
-        (["cmd", "shift", "f"], ("command", "shift", "f"), 3),
-    ]
-    for raw_keys, expected_norm, expected_keycode in expected_pairs:
-        normalized = normalize_key_chord(raw_keys)
-        assert normalized == expected_norm
-        posted_keycodes.clear()
-        macos_input.keypress_background(42, 7, normalized)
-        assert posted_keycodes[0][0] == expected_keycode
+def test_expanded_safe_shortcuts() -> None:
+    """Normalize the expanded app-local shortcuts but still reject OS-level chords."""
+    for raw, expected in (
+        (["space"], ("space",)),
+        (["cmd", "s"], ("command", "s")),
+        (["cmd", "l"], ("command", "l")),
+        (["cmd", "k"], ("command", "k")),
+        (["cmd", "enter"], ("command", "enter")),
+        (["shift", "return"], ("shift", "return")),
+        (["cmd", "shift", "f"], ("command", "shift", "f")),
+    ):
+        assert normalize_key_chord(raw) == expected
 
     for forbidden in (
         ["cmd", "q"],
@@ -2291,8 +2268,34 @@ def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
     provider.paste(destination=InputDestination(APP_ID, state.state_id), text="**body**", fmt="md", element_index=1)
 
 
+@pytest.mark.parametrize("owner_pid", [42, 7, None])
+def test_cmd_v_checks_secure_input_before_enabled_menu_press(
+    monkeypatch: pytest.MonkeyPatch,
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    owner_pid: int | None,
+) -> None:
+    """Cmd+V must not use an enabled AX menu to bypass Secure Input for its owner."""
+    backend, services, _, _ = inactive_editor  # Also installs a tripwire for raw key injection.
+    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=owner_pid)
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
+    state = backend.get_app_state(APP_ID)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    destination = InputDestination(APP_ID, state.state_id)
+    assert services.attributes["paste"]["enabled"]
+    if owner_pid == 42:
+        with pytest.raises(DesktopGUIError, match=r"Secure Event Input.*PID 42"):
+            provider.keypress(destination=destination, keys=["cmd", "v"], element_index=1)
+        assert services.performed_actions == []
+    else:
+        provider.keypress(destination=destination, keys=["cmd", "v"], element_index=1)
+        assert services.performed_actions == [("paste", "AXPress")]
+
+
 @pytest.mark.usefixtures("paste_clock")
-@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift", "secure-input"])
+@pytest.mark.parametrize(
+    "result",
+    ["inserted", "no-edit", "disabled", "focus-drift", "secure-input", "late-secure-input"],
+)
 def test_inactive_editor_markdown_paste_and_undo(
     monkeypatch: pytest.MonkeyPatch,
     inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
@@ -2304,9 +2307,13 @@ def test_inactive_editor_markdown_paste_and_undo(
     previous = workspace.frontmostApplication()
     saved = pb.items[0]._data.copy()
     services.attributes["paste"]["enabled"] = result != "disabled"
-    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=42 if result == "secure-input" else 7)
-    monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
     initial_count = pb.changeCount()
+
+    def secure_input_state() -> macos_secure_input.SecureInputState:
+        blocked = result == "secure-input" or (result == "late-secure-input" and pb.changeCount() != initial_count)
+        return macos_secure_input.SecureInputState(enabled=True, owner_pid=42 if blocked else 7)
+
+    monkeypatch.setattr(macos_secure_input, "secure_input_state", secure_input_state)
     open_pasteboard = Mock(return_value=pb)
     monkeypatch.setattr(sys.modules["AppKit"].NSPasteboard, "generalPasteboard", open_pasteboard)
 
@@ -2340,6 +2347,7 @@ def test_inactive_editor_markdown_paste_and_undo(
             "focus-drift": (AccessibilityActionOutcomeUnknownError, "exact text-field focus or target changed"),
             "no-edit": (AccessibilityActionOutcomeUnknownError, "Could not verify"),
             "secure-input": (DesktopGUIError, r"Secure Event Input.*PID 42"),
+            "late-secure-input": (DesktopGUIError, r"Secure Event Input.*PID 42"),
         }[result]
         with pytest.raises(error_type, match=message) as raised:
             _paste_into_inactive_editor(backend)
@@ -2348,11 +2356,21 @@ def test_inactive_editor_markdown_paste_and_undo(
         if result == "secure-input":
             open_pasteboard.assert_not_called()
             assert pb.changeCount() == initial_count
+        elif result == "late-secure-input":
+            open_pasteboard.assert_called_once_with()
     else:
         _paste_into_inactive_editor(backend)
         assert editor["value"] == "body\n"
         editor["value"] = "body\na"  # The editor's native typing transaction precedes Undo.
         services.action_hooks[("undo", "AXPress")] = lambda: editor.update(value="body\n")
+        monkeypatch.setattr(
+            macos_secure_input,
+            "secure_input_state",
+            lambda: macos_secure_input.SecureInputState(
+                enabled=True,
+                owner_pid=42,
+            ),
+        )
         state = backend.get_app_state(APP_ID)
         provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
         provider.keypress(destination=InputDestination(APP_ID, state.state_id), keys=["cmd", "z"], element_index=1)
