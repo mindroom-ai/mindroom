@@ -7,7 +7,6 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import (
-    AbstractAsyncContextManager,
     AsyncExitStack,
     ExitStack,
     asynccontextmanager,
@@ -426,6 +425,7 @@ class _MultiAgentOrchestrator:
     _runtime_binders: tuple[RuntimeBinder, ...] = field(init=False, repr=False)
     _approval_transport: ApprovalMatrixTransport = field(init=False, repr=False)
     _startup_maintenance: StartupMaintenanceController = field(init=False, repr=False)
+    _startup_maintenance_replay_pending: bool = field(default=False, init=False, repr=False)
     _rooms: RoomSetup = field(init=False, repr=False)
     _script_runtime: ScriptRuntimeLifecycle = field(init=False, repr=False)
     _workflow_runtime: WorkflowRuntimeLifecycle = field(init=False, repr=False)
@@ -1054,6 +1054,11 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
+        if self._startup_maintenance_replay_pending:
+            async with self._config_update_lock:
+                # The normal startup pass owns both room setup and subsequent delivery in this case.
+                if self._resume_pending_startup_maintenance():
+                    return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
         bots_to_setup = self._running_bots_for_entities(
@@ -1745,12 +1750,32 @@ class _MultiAgentOrchestrator:
                         entities=start_results.permanently_failed_entities,
                     )
 
-    def _paused_startup_maintenance(self) -> AbstractAsyncContextManager[bool]:
-        """Pause startup maintenance across a runtime replacement, then replay it with the bots running after it."""
-        return self._startup_maintenance.paused(
-            config_provider=lambda: self.config if self.running and not self.config_reload.shutting_down else None,
-            running_bots=lambda: self._running_bots_for_entities(self.agent_bots),
-        )
+    @asynccontextmanager
+    async def _paused_startup_maintenance(self) -> AsyncIterator[bool]:
+        """Pause maintenance for a replacement, retaining the replay if no bots survive to run it."""
+        interrupted = False
+        try:
+            async with self._startup_maintenance.paused(
+                config_provider=lambda: self.config if self.running and not self.config_reload.shutting_down else None,
+                running_bots=lambda: self._running_bots_for_entities(self.agent_bots),
+            ) as interrupted:
+                yield interrupted or self._startup_maintenance_replay_pending
+        finally:
+            if interrupted:
+                self._startup_maintenance_replay_pending = self._startup_maintenance.task is None
+            else:
+                self._resume_pending_startup_maintenance()
+
+    def _resume_pending_startup_maintenance(self) -> bool:
+        """Hand a replay skipped for lack of running bots back to startup maintenance."""
+        if not self._startup_maintenance_replay_pending or not self.running or self.config_reload.shutting_down:
+            return False
+        bots = self._running_bots_for_entities(self.agent_bots)
+        if not bots:
+            return False
+        self._startup_maintenance.start(bots, self.config)
+        self._startup_maintenance_replay_pending = False
+        return True
 
     async def _reconcile_post_update_rooms(
         self,
@@ -1799,7 +1824,7 @@ class _MultiAgentOrchestrator:
             )
         await self._script_runtime.apply_update_plan(plan)
         try:
-            async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
+            async with self._paused_startup_maintenance() as startup_maintenance_pending:
                 staged = await self._stage_plugins(plan)
                 async with self._plugin_publication(staged):
                     with self._use_incoming_reload_config(plan.new_config):
@@ -1838,7 +1863,7 @@ class _MultiAgentOrchestrator:
                 changed_entities = set(plan.restart | plan.start | catalog_restarts)
                 await self.fleet.create(changed_entities)
                 start_results = await self.fleet.start(changed_entities)
-                if not will_replay_startup_maintenance and any(
+                if not startup_maintenance_pending and any(
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
                     await self._cleanup_orphaned_bots(plan.new_config)
@@ -1847,7 +1872,7 @@ class _MultiAgentOrchestrator:
                     current_config,
                     plan,
                     changed_entities | plan.live_updated,
-                    defer_reactive_delivery=will_replay_startup_maintenance,
+                    defer_reactive_delivery=startup_maintenance_pending,
                 )
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)

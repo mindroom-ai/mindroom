@@ -7097,12 +7097,45 @@ def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestra
     return orchestrator, store, rule.trigger_id
 
 
+async def _reload_startup_replacing_only_bot(orchestrator: _MultiAgentOrchestrator, allow_retry: asyncio.Event) -> None:
+    """Replace the sole bot, fail its first login, and hold its real fleet retry until released."""
+    original = orchestrator.agent_bots["general"]
+    original.prepare_for_sync_shutdown = AsyncMock()
+    replacement = _startable_bot("general")
+    replacement.running = False
+    replacement.client = original.client
+
+    async def start_replacement() -> None:
+        if replacement.start.await_count == 1:
+            msg = "transient login failure"
+            raise OSError(msg)
+        await allow_retry.wait()
+        replacement.running = True
+
+    replacement.start.side_effect = start_replacement
+    reloaded = orchestrator.config.model_copy(deep=True)
+    reloaded.defaults = reloaded.defaults.model_copy(
+        update={"tool_output_auto_save_threshold_bytes": reloaded.defaults.tool_output_auto_save_threshold_bytes + 1},
+    )
+    with (
+        patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            new=AsyncMock(return_value={"general": original.agent_user}),
+        ),
+        patch("mindroom.orchestrator.create_bot_for_entity", return_value=replacement),
+        patch("mindroom.orchestration.entity_fleet.retry_delay_seconds", return_value=0),
+    ):
+        assert await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+    assert orchestrator.agent_bots["general"] is replacement
+    assert not replacement.running
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_during_retry", [False, True])
+@pytest.mark.parametrize("reload_during_retry", ["none", "policy", "replacement"])
 async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PLR0915 - one startup, reload, and replay
     tmp_path: Path,
-    *,
-    reload_during_retry: bool,
+    reload_during_retry: str,
 ) -> None:
     """Only polling starts early; the durable firing and health notices wait for normal delivery."""
     orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
@@ -7153,7 +7186,7 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
             assert second is not None
             assert (second.last_run_at, second.state) == (first.next_poll_at, {"cursor": 2})
 
-            if reload_during_retry:
+            if reload_during_retry == "policy":
                 reloaded = orchestrator.config.model_copy(deep=True)
                 reloaded.triggers.script_check_timeout_seconds += 1
                 with patch.object(
@@ -7162,10 +7195,18 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
                     return_value=published_config_load(reloaded),
                 ):
                     assert not await asyncio.wait_for(
-                        orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS
+                        orchestrator.config_reload._update_config(),
+                        SETTLE_TIMEOUT_SECONDS,
                     )
                 await _await_until(lambda: setup.await_count == 3)  # Startup room setup replayed, but is still blocked.
                 assert service._script_check_loop.running
+                assert not service._loop.running
+            elif reload_during_retry == "replacement":
+                allow_retry = asyncio.Event()
+                await _reload_startup_replacing_only_bot(orchestrator, allow_retry)
+                assert not service._loop.running
+                allow_retry.set()
+                await _await_until(lambda: setup.await_count == 3)  # The recovered bot's room setup is still blocked.
                 assert not service._loop.running
 
             (firing,) = store.list_firings(trigger_id=trigger_id)
