@@ -739,6 +739,7 @@ ResponseResult(
 - `wake_mentioned=False` keeps the message's mentions, but no agent it mentions is woken by that mention or counts as mentioned earlier in its thread; a mentioned person still keeps agents from answering, as with any mention of a person.
 - `extra_content` can set standard fields of the message content, such as `"msgtype": "m.notice"` for a notice, which agents never answer, or a `formatted_body` of your own in place of the HTML rendered from `text`; without `mentions`, an `m.mentions` in it only adds to the mentions found in `text`.
 - `trigger_dispatch=True` sends the message as `source_kind` `"hook_dispatch"`, which agents may answer without a mention, subject to normal permissions and routing.
+  A direct `bot:ready` dispatch can ask for `NO_REPLY` when there are no findings: a successful, standalone `NO_REPLY` is recorded instead of being posted as a reply.
 - Hook-sent text never runs as a chat command, even when it starts with `!`; agents receive it as conversation.
 - A hook-sent message passes through `message:received` once, skipping the plugin that sent it if the send came from `message:received`.
   Messages sent by hooks in response to hook-sent messages are still posted, but they skip `message:received` and do not trigger agent replies, which prevents feedback loops.
