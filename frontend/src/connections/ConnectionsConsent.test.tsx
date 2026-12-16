@@ -59,6 +59,8 @@ function setup({
             void connect(provider, authorize, caller.signal, undefined, {
               agentName: "Research assistant",
               serviceName: "Calendar",
+              audience:
+                "Only you can use this account, across agents that use this personal connection.",
             }).then(accepted, rejected);
           }}
         >
@@ -186,6 +188,9 @@ it("hides on Escape and resumes the same sign-in without abandoning the code or 
   );
   await user.click(screen.getByRole("button", { name: "Resume sign-in" }));
   expect(code()).toHaveValue("example-receipt");
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "across agents that use this personal connection",
+  );
   submit();
   await waitFor(() => expect(accepted).toHaveBeenCalledTimes(1));
 });
@@ -407,3 +412,28 @@ it.each(["caller", "unmount", "request switch"] as const)(
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   },
 );
+
+it("shows an account precondition failure without offering an unchecked browser retry", async () => {
+  const detail =
+    "Account access changed. Reopen Connections and review who can use this account.";
+  const send = adaptConnectionsRequest(async (_path, _init, read) =>
+    read(new Response(JSON.stringify({ detail }), { status: 412 })),
+  );
+  const authorize = vi.fn(() =>
+    send<OAuthAuthorization>(
+      "/api/connections/agents/research/calendar/connect",
+      new AbortController().signal,
+      "POST",
+    ),
+  );
+  setup({ authorize });
+  start();
+  expect(await screen.findByText(detail)).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Try again" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "Continue in browser" }),
+  ).not.toBeInTheDocument();
+  expect(authorize).toHaveBeenCalledOnce();
+});

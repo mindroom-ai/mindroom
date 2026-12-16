@@ -82,6 +82,7 @@ function renderTable({
 } = {}) {
   const paths: string[] = [];
   const starts: string[] = [];
+  const mutations: object[] = [];
   const connect = vi.fn(
     async (
       _provider: string | null,
@@ -108,11 +109,17 @@ function renderTable({
   return {
     paths,
     starts,
+    mutations,
     connect,
     ...render(
       <ConnectionsHostContext.Provider
         value={{
-          request: async <T,>(path: string) => {
+          request: async <T,>(
+            path: string,
+            _signal: AbortSignal,
+            method?: string,
+            body?: object,
+          ) => {
             paths.push(path);
             if (path === "/api/connections") return { agents } as T;
             if (path.endsWith("/state")) {
@@ -138,6 +145,7 @@ function renderTable({
               return statuses[key] as T;
             }
             if (path.endsWith("/connect")) starts.push(path);
+            if (method === "POST") mutations.push({ path, body });
             return { enabled: false } as T;
           },
           connect,
@@ -528,4 +536,68 @@ it("surfaces only verified issues after changing projection", async () => {
     ),
   ).toBeVisible();
   expect(screen.getAllByText("Needs attention")).toHaveLength(1);
+});
+
+it("reviews the real audience of each service in a group and sends exactly those expectations", async () => {
+  const services = [
+    { ...office.services[0], account_scope: "user" as const },
+    {
+      ...office.services[1],
+      is_shared: true,
+      account_scope: "unscoped" as const,
+    },
+  ];
+  const { mutations, connect } = renderTable({
+    agents: [{ ...office, is_shared: true, services }],
+    statuses: officeStatuses,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Expand Pilot" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Connect all Office services/ }),
+  );
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(/Notes: Only you.*across agents/);
+  expect(dialog).toHaveTextContent(
+    /Files: Anyone using an agent without a scope/,
+  );
+  expect(mutations).toEqual([]);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
+  expect(mutations).toEqual([
+    {
+      path: "/api/connections/agents/pilot/consent-groups/office/connect",
+      body: {
+        expected_providers: ["notes", "files"],
+        expected_account_scopes: { notes: "user", files: "unscoped" },
+      },
+    },
+  ]);
+  expect(connect.mock.calls[0][4]).toMatchObject({
+    agentName: "Pilot",
+    serviceName: "Notes and Files",
+    audience: expect.stringContaining("Files:"),
+  });
+});
+
+it("does not combine a newly scoped status with an old row or grouped action", async () => {
+  const notes = { ...office.services[0], account_scope: "user" as const };
+  const changed = {
+    ...officeStatuses["/pilot/notes"],
+    account_scope: "shared" as const,
+    account_label: "Changed account",
+  };
+  renderTable({
+    agents: [{ ...office, services: [notes, office.services[1]] }],
+    statuses: {
+      ...officeStatuses,
+      "/pilot/notes": changed,
+    },
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Expand Pilot" }));
+  expect(
+    await screen.findByText(/Reopen Connections and review/),
+  ).toBeVisible();
+  expect(screen.queryByText("Changed account")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Connect Notes|Connect all Office/ }),
+  ).not.toBeInTheDocument();
 });

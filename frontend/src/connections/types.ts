@@ -6,6 +6,7 @@ export interface ConnectionConsentGroup {
 
 export interface ConnectionService {
   provider: string;
+  account_scope?: EgressScope;
   is_shared: boolean;
   can_manage: boolean;
   /**
@@ -90,6 +91,7 @@ export type ConnectionIssue = (typeof CONNECTION_ISSUES)[number];
 
 export interface ConnectionStatus {
   provider: string;
+  account_scope?: EgressScope;
   connected: boolean;
   can_connect: boolean;
   reset_required: boolean;
@@ -214,6 +216,8 @@ export interface EgressCredentialService {
   read_only_supported: boolean;
   /** The account is the service's own, not the one the agent's tools use. Sent in the personal listing only. */
   separate_account?: boolean;
+  /** The resolved OAuth account audience, advertised by the personal listing. */
+  account_scope?: EgressScope | null;
   /**
    * One key for every agent the service serves, which only an administrator
    * sets, on the dashboard; the personal listing sends such a row with

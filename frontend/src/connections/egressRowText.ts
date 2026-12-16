@@ -1,4 +1,4 @@
-import { formatList } from "./accountCopy";
+import { disconnectDescription, formatList } from "./accountCopy";
 import { GRAPHQL_CAVEAT, limitedTo, parseGithubLimit } from "./githubLimits";
 import { githubLimitLabels } from "./githubRepositoryRules";
 import type {
@@ -94,6 +94,29 @@ export function sharesAccount(
   );
 }
 
+export function egressDisconnectDescription(
+  service: EgressCredentialService,
+  agent: RowAgent,
+  oauth: EgressOAuthStatus,
+) {
+  const own = service.separate_account ? service.display_name : undefined;
+  const dependents = own
+    ? []
+    : servicesUsingAccount(agent.services, oauth.provider);
+  const removed = disconnectDescription(
+    oauth.display_name,
+    agent.displayName,
+    dependents,
+    service.account_scope,
+    own,
+  );
+  if (own) return removed;
+  const tools = `${oauth.display_name} tools lose it too.`;
+  return oauth.reuse_enabled
+    ? `${removed} ${tools} To keep it for them, choose Stop using ${oauth.display_name} account instead.`
+    : `${removed} ${tools}`;
+}
+
 function keySavedLabel(saved: string | null): string {
   const date = saved ? new Date(saved) : null;
   return date && !Number.isNaN(date.getTime())
@@ -150,13 +173,20 @@ export function removeWarning(service: EgressCredentialService): string {
   return "This deletes your saved key. Your agent loses access to this service until you set a key again.";
 }
 
-/** The names of the services that sign in with this provider's account, for the disconnect question. */
+/** Only services actively using the tools' account lose it on disconnect. */
 export function servicesUsingAccount(
   services: readonly EgressCredentialService[],
   provider: string,
 ): string[] {
   return services
-    .filter((other) => other.oauth?.provider === provider)
+    .filter(
+      (other) =>
+        !other.separate_account &&
+        other.active_source === "oauth" &&
+        other.oauth?.provider === provider &&
+        other.oauth.reuse_enabled &&
+        !refusedReadOnly(other),
+    )
     .map((other) => other.display_name);
 }
 

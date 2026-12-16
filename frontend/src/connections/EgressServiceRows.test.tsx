@@ -1450,6 +1450,140 @@ describe("connected accounts", () => {
     );
   });
 
+  it("names only services actively reusing the same account and fences its disconnect", async () => {
+    const account = { ...connectedGithub, account_scope: "user" as const };
+    const services = [
+      account,
+      { ...account, name: "reports", display_name: "Reports" },
+      {
+        ...account,
+        name: "other",
+        display_name: "Other account",
+        separate_account: true,
+      },
+      {
+        ...account,
+        name: "no_reuse",
+        display_name: "Not reusing",
+        active_source: null,
+        oauth: { ...account.oauth!, reuse_enabled: false },
+      },
+      {
+        ...account,
+        name: "key",
+        display_name: "Explicit key",
+        active_source: "key",
+      },
+    ] satisfies EgressCredentialService[];
+    renderRows(services, {
+      agent: {
+        displayName: "Personal Mind",
+        shared: false,
+        scope: "user_agent",
+        services,
+      },
+    });
+    fireEvent.click(await rowAction("Disconnect for GitHub", row("GitHub")));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      "across agents that use this personal connection",
+    );
+    expect(dialog).toHaveTextContent("Reports");
+    expect(dialog).not.toHaveTextContent(
+      /Other account|Not reusing|Explicit key/,
+    );
+    await pressInDialog("Disconnect");
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/connections/egress/agents/personal/github/disconnect",
+      expect.objectContaining({
+        body: JSON.stringify({
+          expected_account: {
+            provider: "github",
+            scope: "user",
+            separate_account: false,
+            agent_scope: "user_agent",
+          },
+        }),
+      }),
+    );
+  });
+
+  it("does not warn that tools or other services lose a service's own account", async () => {
+    const own = {
+      ...connectedGithub,
+      name: "reports",
+      display_name: "Reports",
+      separate_account: true,
+      account_scope: "user_agent" as const,
+    };
+    const services = [connectedGithub, own];
+    renderRows(services, {
+      agent: {
+        displayName: "Personal Mind",
+        shared: false,
+        scope: "user_agent",
+        services,
+      },
+    });
+    fireEvent.click(await rowAction("Disconnect for Reports", row("Reports")));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Reports");
+    expect(dialog).toHaveTextContent("only on Personal Mind");
+    expect(dialog).not.toHaveTextContent(/tools lose|Stop using/i);
+  });
+
+  it("fences allowing reuse and starting sign-in for a personal account on a shared agent", async () => {
+    fakePopup();
+    const services = [
+      withAccount({ reuse_enabled: false }, { account_scope: "user" }),
+    ];
+    renderRows(services, {
+      agent: {
+        displayName: "Team assistant",
+        shared: true,
+        scope: "shared",
+        services,
+      },
+    });
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(noContent())
+      .mockResolvedValueOnce(json(authorization));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Connect GitHub for Agent Keys for GitHub",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Only you can use this account");
+    expect(dialog).not.toHaveTextContent("Everyone using Team assistant");
+    await pressInDialog("Continue");
+    await waitFor(() =>
+      expect(popup.location.href).toBe(authorization.auth_url),
+    );
+    const expected_account = {
+      provider: "github",
+      scope: "user",
+      separate_account: false,
+      agent_scope: "shared",
+    };
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.map(([path, init]) => [
+          String(path).split("/").pop(),
+          init?.method,
+          JSON.parse(String(init?.body)),
+        ]),
+    ).toEqual([
+      [
+        "oauth-reuse",
+        "PUT",
+        { acknowledge_approval_bypass: true, expected_account },
+      ],
+      ["connect", "POST", { expected_account }],
+    ]);
+  });
+
   it("says Agent Keys cannot use a shared service account and offers no connect action", () => {
     // The responses for Google Drive while GOOGLE_SERVICE_ACCOUNT_FILE is set.
     const drive = (

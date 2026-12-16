@@ -46,9 +46,11 @@ const accountConnectedIn = (
 // agent and provider; a provider's own status route only knows the agent's tools.
 function servicePathsFor(
   target: ServiceTarget,
-  serviceName: string,
+  service: EgressCredentialService,
+  agentScope: RowAgent["scope"],
   send: typeof requestConnection,
 ): ServicePaths {
+  const { name: serviceName, oauth, account_scope: scope } = service;
   if (target.secretPath) {
     const { servicesPath } = target;
     return {
@@ -75,6 +77,17 @@ function servicePathsFor(
     connect: `${base}/connect`,
     disconnect: `${base}/disconnect`,
     reuse: `${base}/oauth-reuse`,
+    accountExpectation:
+      oauth && scope && agentScope
+        ? {
+            expected_account: {
+              provider: oauth.provider,
+              scope,
+              separate_account: service.separate_account === true,
+              agent_scope: agentScope,
+            },
+          }
+        : undefined,
     accountConnected: async (signal) =>
       accountConnectedIn(
         (
@@ -130,7 +143,7 @@ export function EgressServiceRowGroup({
         ) : (
           <EgressServiceItem
             key={service.name}
-            paths={servicePathsFor(target, service.name, request)}
+            paths={servicePathsFor(target, service, agent.scope, request)}
             service={service}
             onChanged={onChanged}
             errorMessages={errorMessages}

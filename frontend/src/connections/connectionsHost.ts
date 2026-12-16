@@ -16,6 +16,7 @@ export type OpenExternalLink = (
 export interface ConnectionConsentLabel {
   agentName: string;
   serviceName: string;
+  audience?: string;
 }
 
 /** Share the standalone popup's contract, with optional display context for Chat. */

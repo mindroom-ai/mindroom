@@ -8,6 +8,26 @@ export function formatList(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
+export const REOPEN_CONNECTIONS =
+  "Account access changed. Reopen Connections and review who can use this account.";
+
+/** Who can use the resolved account, not who manages the selected agent. */
+export function accountAudience(
+  scope: EgressScope | null | undefined,
+  agent: string,
+) {
+  switch (scope) {
+    case "shared":
+      return `Everyone using ${agent} can use this account.`;
+    case "unscoped":
+      return "Anyone using an agent without a scope can use this account where this connection is available.";
+    case "user":
+      return "Only you can use this account, across agents that use this personal connection.";
+    case "user_agent":
+      return `Only you can use this account, and only on ${agent}.`;
+  }
+}
+
 export const SHARED_ACCOUNT_TITLE = "Connect a shared account?";
 
 /** Asked before a Connect on a shared agent: whoever uses the agent acts as the account picked. */
@@ -28,28 +48,20 @@ export function disconnectDescription(
   provider: string,
   agent: string,
   services: readonly string[],
+  scope?: EgressScope | null,
+  ownService?: string,
 ): string {
-  const removed = `This removes the saved ${provider} connection for ${agent}.`;
-  return services.length > 0
-    ? `${removed} These services stop working until an account is connected again: ${formatList(services)}.`
-    : removed;
-}
-
-/**
- * What Disconnect on an Agent Keys row removes: the saved connection, which
- * the provider's tools lose too. While Agent Keys may use the account, Stop
- * using keeps it for the tools instead.
- */
-export function egressDisconnectDescription(
-  provider: string,
-  agent: string,
-  services: readonly string[],
-  reuseEnabled: boolean,
-): string {
-  const keep = reuseEnabled
-    ? ` To keep it for them, choose Stop using ${provider} account instead.`
-    : "";
-  return `${disconnectDescription(provider, agent, services)} ${provider} tools lose it too.${keep}`;
+  const target = ownService ? `${ownService} on ${agent}` : agent;
+  const removed = `This removes the saved ${provider} connection ${scope || ownService ? "selected " : ""}for ${target}.`;
+  const audience = accountAudience(scope, agent);
+  return [
+    removed,
+    audience,
+    services.length > 0 &&
+      `These services stop working until an account is connected again: ${formatList(services)}.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /**
@@ -70,6 +82,7 @@ export function accountReuseDescription({
   unscoped,
   readOnly,
   oneAgent,
+  audience,
 }: {
   provider: string;
   account: string;
@@ -78,9 +91,11 @@ export function accountReuseDescription({
   unscoped: boolean;
   readOnly: boolean;
   oneAgent: boolean;
+  audience?: string;
 }): string {
   const access = readOnly ? "read-only access" : "its full access";
   const actsAs = `Commands this agent runs (shell, python) will act as ${account} with ${access}, without the approval prompts ${provider} tools ask for.`;
+  if (audience) return `${actsAs} ${audience}`;
   if (oneAgent) return actsAs;
   const who = !sharedAgent
     ? `This covers each of your agents whose ${service} service uses this account.`

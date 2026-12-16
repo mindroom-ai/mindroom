@@ -369,6 +369,37 @@ describe("Connect all", () => {
     expect(onConnectionChange).toHaveBeenCalledOnce();
   });
 
+  it("sends advertised scopes without imposing embedded provider equality", async () => {
+    vi.spyOn(window, "open").mockReturnValue(popup() as unknown as Window);
+    fetchMock.mockResolvedValue(
+      json({ detail: "Review who can use this account." }, 412),
+    );
+    const services = googleAgent().services.map((item) => ({
+      ...item,
+      account_scope: "user_agent" as const,
+    }));
+    renderGroup(
+      agentWith(services),
+      statusesFor("google_drive", "google_sheets"),
+    );
+    fireEvent.click(connectAll());
+    expect(
+      await screen.findByText("Review who can use this account."),
+    ).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      GROUP_PATH,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          expected_account_scopes: {
+            google_drive: "user_agent",
+            google_sheets: "user_agent",
+          },
+        }),
+      }),
+    );
+  });
+
   it("reports a cancelled sign-in and reloads statuses", async () => {
     const window_ = popup();
     vi.spyOn(window, "open").mockReturnValue(window_ as unknown as Window);

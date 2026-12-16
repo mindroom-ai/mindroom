@@ -18,6 +18,9 @@ export interface RequestErrorMessages {
   unavailableDetail?: boolean;
 }
 
+/** A stale mutation precondition requires review, not retrying the same action. */
+export class PreconditionFailedError extends Error {}
+
 // Conflicts, failed preconditions, oversized bodies, and invalid bodies explain themselves.
 const USER_FACING_DETAIL_STATUSES = new Set([409, 412, 413, 422]);
 
@@ -190,6 +193,10 @@ async function readResponse<T>(
   if (USER_FACING_DETAIL_STATUSES.has(response.status)) {
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
+    if (response.status === 412)
+      throw new PreconditionFailedError(
+        message ?? "Could not complete the request.",
+      );
     if (message) throw new Error(message);
   }
   if (response.status === 503 && messages.unavailableDetail) {

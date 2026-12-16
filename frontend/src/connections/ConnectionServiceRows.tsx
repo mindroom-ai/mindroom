@@ -4,8 +4,10 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  accountAudience,
   disconnectDescription,
   formatList,
+  REOPEN_CONNECTIONS,
   sharedAccountStatus,
   sharedAgentNote,
 } from "./accountCopy";
@@ -14,7 +16,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { servicesUsingAccount } from "./egressRowText";
 import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
-import { errorText } from "./request";
+import { PreconditionFailedError } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
 import { StatusLabel, ToolName, ToolExposure } from "./ToolRow";
@@ -45,6 +47,18 @@ export function hasExistingConnection(status: ConnectionStatus): boolean {
     status.issue === "temporarily_unavailable" ||
     status.issue === "destination_mismatch" ||
     (status.issue === "reauth_required" && status.has_saved_grant === true)
+  );
+}
+
+/** Older responses may omit the audience; only an advertised disagreement is stale. */
+export function accountScopeChanged(
+  service: ConnectionService,
+  status?: ConnectionStatus | null,
+) {
+  return (
+    service.account_scope !== undefined &&
+    status?.account_scope !== undefined &&
+    service.account_scope !== status.account_scope
   );
 }
 
@@ -99,13 +113,20 @@ export function ConnectionServiceRows({
   } = useConnectionsHost();
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState<"connect" | "disconnect" | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [sharedOpen, setSharedOpen] = useState(false);
   const statusRequest = useRef<AbortController | null>(null);
   const operation = useRef<AbortController | null>(null);
   const basePath = `/api/connections/agents/${encodeURIComponent(agent.agent_name)}/${encodeURIComponent(service.provider)}`;
+
+  const scope = service.account_scope;
+  const body = scope ? { expected_account_scope: scope } : {};
+  const audience = accountAudience(scope, agentLabel);
+  const staleStatus = accountScopeChanged(service, status);
+  const needsReview = scope ? scope !== "user_agent" : service.is_shared;
+  const blocked = staleStatus || error instanceof PreconditionFailedError;
 
   const loadStatus = useCallback(async () => {
     statusRequest.current?.abort();
@@ -126,7 +147,7 @@ export function ConnectionServiceRows({
       if (!controller.signal.aborted) {
         setStatus(null);
         onStatus?.(agent.agent_name, service.provider, null);
-        setError("Could not load connection status. Try again.");
+        setError(new Error("Could not load connection status. Try again."));
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
@@ -161,7 +182,8 @@ export function ConnectionServiceRows({
       await action(controller.signal);
       if (!controller.signal.aborted) onConnectionChange();
     } catch (cause) {
-      if (!controller.signal.aborted) setError(errorText(cause, failure));
+      if (!controller.signal.aborted)
+        setError(cause instanceof Error ? cause : new Error(failure));
     } finally {
       if (!controller.signal.aborted) setBusy(null);
     }
@@ -169,7 +191,7 @@ export function ConnectionServiceRows({
 
   const connect = () => {
     // A second click on Continue, while the first connect is under way, starts nothing.
-    if (busy !== null) return;
+    if (blocked || busy !== null) return;
     void run("connect", "Could not connect. Try again.", (signal) =>
       authorizeConnect(
         service.provider,
@@ -178,29 +200,34 @@ export function ConnectionServiceRows({
             `${basePath}/connect`,
             signal,
             "POST",
-            {},
+            body,
             { unavailableDetail: true },
           ),
         signal,
         // The saved grant cannot confirm a replacement; wait for the popup to report its own result.
         status !== null && hasExistingConnection(status)
           ? undefined
-          : async () =>
-              (
-                await requestConnection<ConnectionStatus>(
-                  `${basePath}/status`,
-                  signal,
-                )
-              ).connected,
-        { agentName: agentLabel, serviceName: service.display_name },
+          : async () => {
+              const latest = await requestConnection<ConnectionStatus>(
+                `${basePath}/status`,
+                signal,
+              );
+              return latest.connected && !accountScopeChanged(service, latest);
+            },
+        {
+          agentName: agentLabel,
+          serviceName: service.display_name,
+          ...(audience ? { audience } : {}),
+        },
       ),
     );
   };
 
   const disconnect = () => {
     setConfirmOpen(false);
+    if (blocked) return;
     void run("disconnect", "Could not disconnect. Try again.", (signal) =>
-      requestConnection(`${basePath}/disconnect`, signal, "POST"),
+      requestConnection(`${basePath}/disconnect`, signal, "POST", body),
     );
   };
 
@@ -217,7 +244,10 @@ export function ConnectionServiceRows({
   ];
   // Everyone who uses a shared agent acts as its connected account, so everyone is told.
   const sharedConnected =
-    service.is_shared && status?.connected === true && !status.reset_required;
+    !scope &&
+    service.is_shared &&
+    status?.connected === true &&
+    !status.reset_required;
   const label =
     status &&
     (embedded && sharedConnected
@@ -276,6 +306,7 @@ export function ConnectionServiceRows({
           Checking connection…
         </span>
       ) : (
+        !staleStatus &&
         status && (
           <>
             {embedded ? (
@@ -303,23 +334,27 @@ export function ConnectionServiceRows({
                   {status.account_label}
                 </p>
               )}
-            {embedded && sharedConnected && (
-              <p className="mt-1 text-xs text-muted-foreground">
-                Shared with everyone using {agentLabel}.
-              </p>
-            )}
+            {!status.service_account &&
+              (audience || (embedded && sharedConnected)) && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {audience ?? `Shared with everyone using ${agentLabel}.`}
+                </p>
+              )}
           </>
         )
       )}
-      {error && (
+      {(staleStatus || error) && (
         <Alert variant="destructive" className="mt-2 p-2">
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription>
+            {staleStatus ? REOPEN_CONNECTIONS : error?.message}
+          </AlertDescription>
         </Alert>
       )}
     </div>
   );
   const actions =
     !loading &&
+    !blocked &&
     (!status ? (
       <Button
         variant="outline"
@@ -337,13 +372,15 @@ export function ConnectionServiceRows({
           </span>
         )}
         <span>
-          {embedded
-            ? `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`
-            : sharedAgentNote(
-                false,
-                agent.managers,
-                Array.isArray(agent.egress_services),
-              )}
+          {scope === "unscoped"
+            ? "Only authorized credential managers can change this installation-wide account."
+            : embedded
+              ? `Only ${formatList(agent.managers) || "administrators"} can change this shared account.`
+              : sharedAgentNote(
+                  false,
+                  agent.managers,
+                  Array.isArray(agent.egress_services),
+                )}
         </span>
       </span>
     ) : (
@@ -381,7 +418,7 @@ export function ConnectionServiceRows({
                   disabled={busy !== null || !status.can_connect}
                   aria-label={actionName(connectLabel)}
                   onClick={() =>
-                    service.is_shared ? setSharedOpen(true) : connect()
+                    needsReview ? setSharedOpen(true) : connect()
                   }
                 >
                   {busy === "connect" ? "Connecting…" : connectLabel}
@@ -414,8 +451,10 @@ export function ConnectionServiceRows({
   const dialogs = (
     <>
       <SharedAccountDialog
-        open={sharedOpen}
+        open={sharedOpen && !blocked}
         agent={agentLabel}
+        audience={audience}
+        shared={service.is_shared}
         provider={service.display_name}
         onCancel={() => setSharedOpen(false)}
         onContinue={() => {
@@ -424,12 +463,13 @@ export function ConnectionServiceRows({
         }}
       />
       <ConfirmDialog
-        open={confirmOpen}
+        open={confirmOpen && !blocked}
         title={`${status?.reset_required ? "Reset" : "Disconnect"} ${service.display_name}?`}
         description={disconnectDescription(
           service.display_name,
           agentLabel,
           dependents,
+          scope,
         )}
         confirmLabel={removeLabel}
         onCancel={() => setConfirmOpen(false)}
@@ -444,7 +484,9 @@ export function ConnectionServiceRows({
         agentLabel={agentLabel}
         byService={byService}
         service={service}
-        serviceAccount={loading ? undefined : status?.service_account}
+        serviceAccount={
+          loading || staleStatus ? undefined : status?.service_account
+        }
         tools={tools}
         mcp={mcp}
         details={details}

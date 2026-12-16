@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { FaGoogle, FaMicrosoft } from "react-icons/fa";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { formatList } from "./accountCopy";
-import { hasExistingConnection } from "./ConnectionServiceRows";
+import { accountAudience, formatList } from "./accountCopy";
+import {
+  accountScopeChanged,
+  hasExistingConnection,
+} from "./ConnectionServiceRows";
 import { useConnectionsHost } from "./connectionsHost";
 import type { OAuthAuthorization } from "./oauthPopup";
-import { errorText } from "./request";
+import { PreconditionFailedError } from "./request";
 import { SharedAccountDialog } from "./SharedAccountDialog";
 import type {
   AgentConnections,
@@ -40,8 +43,15 @@ function connectableGroups(
   statuses: Readonly<Partial<Record<string, ConnectionStatus>>>,
 ): ConnectableGroup[] {
   const groups = new Map<string, ConnectableGroup>();
+  const stale = new Set<string>();
   for (const service of agent.services) {
     const status = statuses[service.provider];
+    if (
+      service.consent_group &&
+      service.can_manage &&
+      accountScopeChanged(service, status)
+    )
+      stale.add(service.consent_group.key);
     if (
       !service.consent_group ||
       !service.can_manage ||
@@ -58,7 +68,9 @@ function connectableGroups(
     entry.candidates.push(service);
     groups.set(service.consent_group.key, entry);
   }
-  return [...groups.values()].filter(({ candidates }) => candidates.length > 1);
+  return [...groups.values()].filter(
+    ({ group, candidates }) => candidates.length > 1 && !stale.has(group.key),
+  );
 }
 
 function ConsentGroupRow({
@@ -78,7 +90,7 @@ function ConsentGroupRow({
     embedded,
   } = useConnectionsHost();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
   const [sharedOpen, setSharedOpen] = useState(false);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
@@ -88,9 +100,23 @@ function ConsentGroupRow({
     candidates.map((service) => service.display_name),
   );
   const label = `Connect all ${group.display_name} services`;
+  const shared = candidates.some((service) => service.is_shared);
+  const firstScope = candidates[0].account_scope;
+  const audience = candidates.every(
+    (service) => service.account_scope === firstScope,
+  )
+    ? accountAudience(firstScope, agentLabel)
+    : candidates
+        .flatMap((service) => {
+          const reach = accountAudience(service.account_scope, agentLabel);
+          return reach ? [`${service.display_name}: ${reach}`] : [];
+        })
+        .join(" ") || undefined;
+  const stale = error instanceof PreconditionFailedError;
 
-  /** One abandoned by leaving the page or by Cancel changes nothing; any other end reloads the statuses. */
+  /** Reload results, except when the advertised audience itself must be reviewed. */
   const connect = async () => {
+    if (stale) return;
     operation.current?.abort();
     const controller = new AbortController();
     const { signal } = controller;
@@ -98,6 +124,11 @@ function ConsentGroupRow({
     setBusy(true);
     setError(null);
     const candidateProviders = candidates.map((service) => service.provider);
+    const expectedScopes = Object.fromEntries(
+      candidates.flatMap(({ provider, account_scope }) =>
+        account_scope ? [[provider, account_scope]] : [],
+      ),
+    );
     try {
       // The server picks the leading service, which the page may not know yet.
       await authorizeConnect(
@@ -107,7 +138,12 @@ function ConsentGroupRow({
             `${agentPath}/consent-groups/${encodeURIComponent(group.key)}/connect`,
             signal,
             "POST",
-            embedded ? { expected_providers: candidateProviders } : {},
+            {
+              ...(embedded ? { expected_providers: candidateProviders } : {}),
+              ...(Object.keys(expectedScopes).length
+                ? { expected_account_scopes: expectedScopes }
+                : {}),
+            },
           ),
         signal,
         // The lead may have been skipped while another member was granted.
@@ -122,17 +158,32 @@ function ConsentGroupRow({
               `${agentPath}/${encodeURIComponent(provider)}/status`,
               signal,
             ).catch(() => null);
-            if (status?.connected) return true;
+            const candidate = candidates.find(
+              (service) => service.provider === provider,
+            );
+            if (
+              status?.connected &&
+              (!candidate || !accountScopeChanged(candidate, status))
+            )
+              return true;
           }
           return false;
         },
-        { agentName: agentLabel, serviceName },
+        {
+          agentName: agentLabel,
+          serviceName,
+          ...(audience ? { audience } : {}),
+        },
       );
       if (!signal.aborted) onConnectionChange();
     } catch (cause) {
       if (!signal.aborted) {
-        setError(errorText(cause, "Could not connect. Try again."));
-        onConnectionChange();
+        setError(
+          cause instanceof Error
+            ? cause
+            : new Error("Could not connect. Try again."),
+        );
+        if (!(cause instanceof PreconditionFailedError)) onConnectionChange();
       }
     } finally {
       if (!signal.aborted) setBusy(false);
@@ -169,9 +220,10 @@ function ConsentGroupRow({
                 : undefined
             }
             aria-label={embedded ? `${label} for ${agentLabel}` : undefined}
-            disabled={busy}
+            disabled={busy || stale}
             onClick={() =>
-              candidates.some((service) => service.is_shared)
+              shared ||
+              candidates.some((service) => service.account_scope === "user")
                 ? setSharedOpen(true)
                 : void connect()
             }
@@ -195,13 +247,15 @@ function ConsentGroupRow({
       </div>
       {error && (
         <Alert variant="destructive" className="mt-2 p-2">
-          <AlertDescription>{error}</AlertDescription>
+          <AlertDescription>{error.message}</AlertDescription>
         </Alert>
       )}
       <SharedAccountDialog
         open={sharedOpen}
         agent={agentLabel}
-        provider={group.display_name}
+        provider={audience ? serviceName : group.display_name}
+        audience={audience}
+        shared={shared}
         onCancel={() => setSharedOpen(false)}
         onContinue={() => {
           setSharedOpen(false);

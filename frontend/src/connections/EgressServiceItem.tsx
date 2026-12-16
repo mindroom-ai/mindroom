@@ -10,10 +10,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import {
-  accountReuseDescription,
-  egressDisconnectDescription,
-} from "./accountCopy";
+import { accountAudience, accountReuseDescription } from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   canEdit,
@@ -27,7 +24,7 @@ import {
   removeWarning,
   type RowAgent,
   type ServiceEditing,
-  servicesUsingAccount,
+  egressDisconnectDescription,
   sharesAccount,
   unsetNote,
 } from "./egressRowText";
@@ -59,6 +56,8 @@ export interface ServicePaths {
   reuse: string;
   /** Whether the service's account is connected now, read again from the listing the row came from. */
   accountConnected: (signal: AbortSignal) => Promise<boolean>;
+  /** Compare-only OAuth precondition from the personal listing, never the dashboard. */
+  accountExpectation?: object;
 }
 
 // What the server needs before Agent Keys may use an account: the user saw that commands skip the tools' approvals.
@@ -189,10 +188,11 @@ export function EgressServiceItem({
   // account's level sends it, and anything else sends no level.
   const readOnlyOffered = service.read_only_supported;
   const [access, setAccess] = useState<EgressAccess>("read");
-  const reuseBody = (level: EgressAccess) =>
-    readOnlyOffered || reuseEnabled
-      ? { ...REUSE_BODY, access: level }
-      : REUSE_BODY;
+  const reuseBody = (level: EgressAccess) => ({
+    ...REUSE_BODY,
+    ...(readOnlyOffered || reuseEnabled ? { access: level } : {}),
+    ...paths.accountExpectation,
+  });
   const askReuse = (level: EgressAccess) => {
     setAccess(level);
     setConfirm("reuse");
@@ -207,8 +207,11 @@ export function EgressServiceItem({
       limit.rules.map((rule) => rule.host),
       agent.services,
     );
-  // Everyone using a shared agent acts as the account connected there.
-  const asksAboutSharedAccount = sharesAccount(agent, oauth);
+  const scope = service.account_scope;
+  const audience = accountAudience(scope, agent.displayName);
+  const asksAboutSharedAccount = scope
+    ? scope === "shared" || scope === "unscoped"
+    : sharesAccount(agent, oauth);
   const limitedText = limitedNote(service);
   const unsetText = unsetNote(service);
   const adminKeyText = adminKeyNote(service);
@@ -305,7 +308,7 @@ export function EgressServiceItem({
           paths.connect,
           signal,
           "POST",
-          {},
+          paths.accountExpectation,
           errorMessages,
         );
       // A popup that closed after connecting is a connection, not a cancel.
@@ -327,6 +330,7 @@ export function EgressServiceItem({
             {
               agentName: agent.displayName,
               serviceName: service.display_name,
+              ...(audience ? { audience } : {}),
             },
             pendingScope,
           );
@@ -605,7 +609,7 @@ export function EgressServiceItem({
                 onClick={() =>
                   !reuseEnabled
                     ? askReuse("read")
-                    : asksAboutSharedAccount
+                    : asksAboutSharedAccount || scope === "user"
                       ? setConfirm("shared")
                       : connect()
                 }
@@ -743,6 +747,8 @@ export function EgressServiceItem({
             open={confirm === "shared"}
             agent={agent.displayName}
             provider={oauth.display_name}
+            audience={audience}
+            shared={asksAboutSharedAccount}
             onCancel={() => setConfirm(null)}
             onContinue={() => {
               setConfirm(null);
@@ -769,6 +775,7 @@ export function EgressServiceItem({
                   `the connected ${oauth.display_name} account`)
                 : `the ${oauth.display_name} account you connect`,
               service: name,
+              audience,
               sharedAgent: asksAboutSharedAccount ? agent.displayName : null,
               unscoped: agent.scope === "unscoped",
               readOnly: readOnlyOffered && access === "read",
@@ -802,19 +809,14 @@ export function EgressServiceItem({
           <ConfirmDialog
             open={confirm === "account"}
             title={`${oauth.connected ? "Disconnect" : "Reset"} ${oauth.display_name}?`}
-            description={egressDisconnectDescription(
-              oauth.display_name,
-              agent.displayName,
-              servicesUsingAccount(agent.services, oauth.provider),
-              reuseEnabled,
-            )}
+            description={egressDisconnectDescription(service, agent, oauth)}
             confirmLabel={oauth.connected ? "Disconnect" : "Reset connection"}
             onCancel={() => setConfirm(null)}
             onConfirm={() =>
               void run(
                 "disconnect",
                 "Could not disconnect. Try again.",
-                write(paths.disconnect, "POST"),
+                write(paths.disconnect, "POST", paths.accountExpectation),
               )
             }
           />

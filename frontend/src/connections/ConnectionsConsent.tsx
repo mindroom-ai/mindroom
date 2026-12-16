@@ -17,7 +17,11 @@ import type {
 } from "./connectionsHost";
 import { listenForConnectionsReceipt } from "./connectionsReceipt";
 import { safeExternalLink } from "./externalLink";
-import { errorText, type requestConnection } from "./request";
+import {
+  errorText,
+  PreconditionFailedError,
+  type requestConnection,
+} from "./request";
 
 interface Completion {
   connected: string[];
@@ -35,7 +39,7 @@ type Panel =
       launch: (sameBrowser: boolean) => void;
       submit: (receipt: string) => void;
     }
-  | { kind: "failed"; message: string; retry: () => void }
+  | { kind: "failed"; message: string; retry?: () => void }
   | { kind: "result"; result: Completion };
 
 const CANCELLED = "Authorization was cancelled.";
@@ -106,12 +110,17 @@ export function useConnectionsConsent(
 
       const retry = () => void start();
       const fail = (cause: unknown, fallback: string) => {
-        if (!controller.signal.aborted)
-          setPanel({
-            kind: "failed",
-            message: errorText(cause, fallback),
-            retry,
-          });
+        if (controller.signal.aborted) return;
+        const stale = cause instanceof PreconditionFailedError;
+        setPanel({
+          kind: "failed",
+          message: errorText(cause, fallback),
+          retry: stale ? undefined : retry,
+        });
+        if (stale) {
+          detach();
+          reject(cause);
+        }
       };
       const start = async () => {
         if (controller.signal.aborted || starting) return;
@@ -235,6 +244,8 @@ export function useConnectionsConsent(
   };
 
   const submitting = panel?.kind === "submitting";
+  const stale = panel?.kind === "failed" && !panel.retry;
+  const terminal = panel?.kind === "result" || stale;
   const canHide = panel?.kind === "ready" && panel.launched;
   const target = label
     ? `${label.serviceName} for ${label.agentName}`
@@ -267,7 +278,11 @@ export function useConnectionsConsent(
               variant="outline"
               onClick={() => setHidden(false)}
             >
-              {panel.kind === "result" ? "Review results" : "Resume sign-in"}
+              {panel.kind === "result"
+                ? "Review results"
+                : stale
+                  ? "Review account access"
+                  : "Resume sign-in"}
             </Button>
             {!submitting && panel.kind !== "result" && (
               <Button type="button" variant="ghost" onClick={close}>
@@ -289,12 +304,17 @@ export function useConnectionsConsent(
           <DialogTitle>
             {panel?.kind === "result"
               ? "Connection results"
-              : "Connect an account"}
+              : stale
+                ? "Review account access"
+                : "Connect an account"}
           </DialogTitle>
           <DialogDescription className="wrap-anywhere">
             {panel?.kind === "result"
               ? "Review what was connected and what still needs access."
-              : `Sign in to connect ${target}. Return here after signing in with your provider.`}
+              : stale
+                ? `Sign-in for ${target} could not continue.`
+                : `Sign in to connect ${target}. Return here after signing in with your provider.`}
+            {panel?.kind === "ready" && label?.audience && ` ${label.audience}`}
           </DialogDescription>
         </DialogHeader>
         {panel?.kind === "result" ? (
@@ -391,11 +411,11 @@ export function useConnectionsConsent(
             <Button
               type="button"
               size="lg"
-              variant={panel?.kind === "result" ? "default" : "outline"}
+              variant={terminal ? "default" : "outline"}
               disabled={submitting}
               onClick={close}
             >
-              {panel?.kind === "result" ? "Done" : "Cancel"}
+              {terminal ? "Done" : "Cancel"}
             </Button>
             {canHide && (
               <Button
@@ -416,7 +436,7 @@ export function useConnectionsConsent(
                 Submit code
               </Button>
             )}
-            {panel?.kind === "failed" && (
+            {panel?.kind === "failed" && panel.retry && (
               <Button type="button" size="lg" onClick={panel.retry}>
                 Try again
               </Button>
