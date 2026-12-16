@@ -1,7 +1,7 @@
 # Paid overflow for a selected Codex subscription
 
-A guarded, named Codex model can opt in with `extra_kwargs.paid_overflow` to the same model on direct OpenAI, then optionally OpenRouter, without changing which subscription was selected.
-Ordinary `.fallbacks` are not a billing authorization: cooldowns, refusal memory and skipping an unavailable route could all bypass the required checks or send to a broker before direct OpenAI rejects the request.
+A guarded, named Codex model can opt in with `extra_kwargs.paid_overflow` to the same model on either paid provider alone (direct OpenAI or OpenRouter), or on both with direct OpenAI first, without changing which subscription was selected.
+Ordinary `.fallbacks` are not a billing authorization: cooldowns, refusal memory and skipping an unavailable route could bypass the required checks or, when both paid routes are configured, send to OpenRouter without a qualifying rejection from direct OpenAI.
 Require exact configured model references, official endpoints at configuration and build time, and no routing overrides or nested chains.
 
 The [included-usage guard](2026-12-14-codex-allowance-guard-design.md) is still the only source of authority.
@@ -12,8 +12,8 @@ Extra-only exhaustion, unverified checks, contradictions, spend-control denials,
 The typed pre-send signal retains the ordinary guard's non-reroutable error code; a prior Codex send in the same model step invalidates it, even across a reconnect, optional-tail reissue, or empty output-limit correction.
 
 Never skip a candidate on policy, budget or context-window failure.
-Direct OpenAI may advance only on a matching HTTP 402/429 quota or rate-limit rejection or HTTP 503 service-unavailable rejection before a stream opens.
-A timeout or an uncertain gateway/server failure, including HTTP 500/502/504, cannot authorize OpenRouter.
+When both paid routes are configured, advance from direct OpenAI to OpenRouter only on a matching HTTP 402/429 quota or rate-limit rejection or HTTP 503 service-unavailable rejection before a stream opens.
+A timeout or an uncertain gateway/server failure on direct OpenAI, including HTTP 500/502/504, cannot authorize that second paid send.
 Record this at the SDK send boundary, not in SSE decoders: once a stream opens, even a statusless error as the first frame does not prove no work or usage.
 One request-owned send history keeps an opened stream or an uncertain send disqualifying across same-route retries, reconnects and corrective reissues, without changing the ordinary retry rules.
 A chat-purpose pipeline alone is not permission to incur API charges: only the reply step supplies send history.
