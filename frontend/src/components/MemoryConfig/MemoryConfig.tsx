@@ -435,7 +435,8 @@ export function MemoryConfig() {
             }}
           />
 
-          {memory.backend === "file" && (
+          {(memory.backend === "file" ||
+            memory.backend === "file+knowledge_graph") && (
             <>
               <FieldGroup
                 label="Search Mode"
@@ -749,7 +750,8 @@ export function MemoryConfig() {
                 {memory.embedder.config.model}
               </span>
             </div>
-            {memory.backend === "file" && (
+            {(memory.backend === "file" ||
+              memory.backend === "file+knowledge_graph") && (
               <>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Auto Flush:</span>

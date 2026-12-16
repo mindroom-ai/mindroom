@@ -27,7 +27,7 @@ from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_k
 from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.memory import _semantic_file_search
 from mindroom.memory._semantic_file_search import search_semantic_file_memories
-from mindroom.memory.file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import RECALL_SEARCH_LIMIT, RECALL_SELECTION, _retrieve_memories
 from mindroom.memory.functions import build_memory_prompt_parts
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from tests.knowledge_test_support import install_knowledge_embedder
@@ -450,7 +450,7 @@ async def test_a0_top3_matches_live_recall_search(tmp_path: Path, monkeypatch: p
 
 @pytest.mark.asyncio
 async def test_shipped_arm_matches_live_per_turn_recall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shipped arm injects what the shipped per-turn recall does: its search, then `_RECALL_SELECTION`."""
+    """The shipped arm injects what the shipped per-turn recall does: its search, then `RECALL_SELECTION`."""
     memory_dir = _ranked_notes(tmp_path, monkeypatch)
     queries = ["beacon", "lantern", "rank010"]
     replayed = await _replay(tmp_path, memory_dir, "shipped", [_turn("2026-01-25", query) for query in queries])
@@ -465,10 +465,10 @@ async def test_shipped_arm_matches_live_per_turn_recall(tmp_path: Path, monkeypa
             config=config,
             runtime_paths=runtime_paths_with_storage_root(runtime_paths, home / "storage"),
             search_config=MemorySearchConfig(mode="semantic", exclude=["memory/archive/**"]),
-            limit=_RECALL_SEARCH_LIMIT,
+            limit=RECALL_SEARCH_LIMIT,
         )
         assert hits
-        assert hits == await _retrieve_memories(query, live, _RECALL_SELECTION), query
+        assert hits == await _retrieve_memories(query, live, RECALL_SELECTION), query
 
 
 @pytest.mark.asyncio

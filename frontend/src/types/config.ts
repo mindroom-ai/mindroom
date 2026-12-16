@@ -2,7 +2,14 @@ import type { PROVIDERS } from "@/lib/providers";
 import { toolNames, type ToolEntry } from "@/lib/toolEntry";
 
 export type ProviderType = keyof typeof PROVIDERS;
-export type MemoryBackend = "mem0" | "file" | "none" | `plugin:${string}`;
+export type MemoryBackend =
+  | "mem0"
+  | "file"
+  | "none"
+  | "knowledge_graph"
+  | "file+knowledge_graph"
+  | "mem0+knowledge_graph"
+  | `plugin:${string}`;
 export type MemorySearchMode = "keyword" | "semantic";
 export type WorkerScope = "shared" | "user" | "user_agent";
 export type PrivateWorkerScope = Exclude<WorkerScope, "shared">;

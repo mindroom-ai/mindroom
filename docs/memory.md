@@ -27,7 +27,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `none`, `plugin:<name>`, or one of the [graph recall selectors](#automatic-graph-recall); for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](plugins.md#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -54,6 +54,28 @@ What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
 Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
+
+## Automatic Graph Recall
+
+Use `knowledge_graph` for graph recall with no writable memory, `file+knowledge_graph` to keep writable Markdown memory, or `mem0+knowledge_graph` to keep writable vector memory.
+An agent override replaces the whole selection; plugins cannot be combined with graph recall.
+The agent must also enable [`knowledge_graph`](knowledge-graph.md#enable-it) and the graph needs a configured model.
+
+```yaml
+knowledge_graph:
+  model: default
+agents:
+  researcher:
+    display_name: Researcher
+    knowledge_graph: true
+    memory_backend: file+knowledge_graph
+```
+
+**Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
+Use a [private agent](configuration/agents.md#private-instances) when requesters' evidence must stay separate.
+On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources, and uses the configured reranker once if present unless `memory.search.rerank` is `false` for the agent.
+Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
+Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
 ## Memory Scopes
 

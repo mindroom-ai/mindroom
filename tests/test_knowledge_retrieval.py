@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.judgment.answers import JudgmentError
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
-from mindroom.memory.file_backend import _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import RECALL_SELECTION, _retrieve_memories
 from mindroom.token_counting import families
 from mindroom.token_counting.families import load_o200k
 
@@ -41,8 +41,8 @@ def _text_of_tokens(tokens: int) -> str:
 
 
 def _select_recall_hits(hits: Sequence[MemoryResult], **changes: float) -> list[MemoryResult]:
-    """Select ``hits`` as the per-turn recall does, through ``retrieve`` with ``_RECALL_SELECTION`` and ``changes``."""
-    return asyncio.run(_retrieve_memories("query", hits, replace(_RECALL_SELECTION, **changes)))
+    """Select ``hits`` as the per-turn recall does, through ``retrieve`` with ``RECALL_SELECTION`` and ``changes``."""
+    return asyncio.run(_retrieve_memories("query", hits, replace(RECALL_SELECTION, **changes)))
 
 
 def test_selection_drops_hits_beyond_gap() -> None:

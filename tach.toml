@@ -952,6 +952,11 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.approval.tool_approval",
+    "mindroom.knowledge.search",
+    "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
+    "mindroom.workspaces",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",
@@ -2086,6 +2091,7 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
+    "mindroom.ai",
     "mindroom.owner_run_options",
     "mindroom._headless_approvals",
     "mindroom.workflow_runs.peer_delivery",
@@ -7053,7 +7059,7 @@ visibility = ["mindroom.reply_turn.enrichment", "mindroom.teams"]
 
 [[modules]]
 path = "mindroom.config.worker_projection"
-depends_on = ["mindroom.config.models"]
+depends_on = ["mindroom.config.memory", "mindroom.config.models"]
 
 # ARCH-B memory enforcement slice: keep public memory config types owned by config.
 [[modules]]
@@ -7374,8 +7380,24 @@ depends_on = ["mindroom.file_locks", "mindroom.llm", "mindroom.yaml_io"]
 visibility = ["mindroom.memory.functions", "mindroom.ai", "mindroom.loop_hooks"]
 
 [[modules]]
+path = "mindroom.memory.recall"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.config.resolution",
+    "mindroom.knowledge.retrieval",
+    "mindroom.knowledge.utils",
+    "mindroom.knowledge_graph.read",
+    "mindroom.logging_config",
+    "mindroom.memory.file_backend",
+    "mindroom.prompt_templates",
+]
+visibility = ["mindroom.memory.functions"]
+
+[[modules]]
 path = "mindroom.memory.functions"
 depends_on = [
+    "mindroom.config.resolution",
+    "mindroom.memory.recall",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
@@ -7466,6 +7488,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.memory.recall",
     "mindroom.memory",
     "mindroom.memory._backend",
     "mindroom.memory.functions",
@@ -7537,6 +7560,7 @@ visibility = [
 path = "mindroom.prompt_templates"
 depends_on = ["mindroom.prompts"]
 visibility = [
+    "mindroom.memory.recall",
     "mindroom.agents",
     "mindroom.config.main",
     "mindroom.memory.prompting",
@@ -12388,7 +12412,7 @@ depends_on = [
     "mindroom.token_counting.families",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.knowledge.search", "mindroom.memory.file_backend"]
+visibility = ["mindroom.memory.recall", "mindroom.knowledge.search", "mindroom.memory.file_backend"]
 
 [[modules]]
 path = "mindroom.knowledge.watch"
@@ -12628,6 +12652,9 @@ expose = [
     "MemoryBackend",
     "MemoryConfig",
     "MemorySearchConfig",
+    "MemorySelection",
+    "memory_writer",
+    "selection_recalls_graph",
     "AgentMemorySearchConfig",
 ]
 from = ["mindroom.config.memory"]
@@ -13381,7 +13408,7 @@ visibility = ["mindroom.custom_tools.code_mode", "mindroom.tool_jobs.execution"]
 [[interfaces]]
 expose = ["implicit_tool_read_allowed"]
 from = ["mindroom.tool_system.tool_hooks"]
-visibility = ["mindroom.workflow_runs.peer_delivery"]
+visibility = ["mindroom.ai", "mindroom.workflow_runs.peer_delivery"]
 
 [[interfaces]]
 expose = ["given_secret_masker"]
@@ -17724,6 +17751,11 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.knowledge_graph.read"
+depends_on = ["mindroom.knowledge_graph.scope", "mindroom.knowledge_graph.store"]
+visibility = ["mindroom.custom_tools.knowledge_graph", "mindroom.memory.recall"]
+
+[[modules]]
 path = "mindroom.knowledge_graph.store"
 depends_on = [
     "mindroom.ai_policy",
@@ -17810,6 +17842,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.custom_tools.knowledge_graph"
 depends_on = [
+    "mindroom.knowledge_graph.read",
     "mindroom.config.knowledge_graph",
     "mindroom.knowledge.read_protocol",
     "mindroom.knowledge.search",

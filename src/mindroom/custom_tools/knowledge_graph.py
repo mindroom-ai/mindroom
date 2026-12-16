@@ -13,6 +13,7 @@ from mindroom.config.knowledge_graph import (
 from mindroom.config.resolution import edits_knowledge_graph
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge_graph.read import render_fact, search_graph_facts
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import knowledge_graph_store
 from mindroom.logging_config import get_logger
@@ -21,12 +22,11 @@ from mindroom.tools.native_helpers import reject_unexpected_args, restrict_actio
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from datetime import datetime
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge_graph.scope import GraphScope
-    from mindroom.knowledge_graph.store import GraphFact, GraphStore
+    from mindroom.knowledge_graph.store import GraphStore
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -56,22 +56,6 @@ _WRITE_REQUIRED: dict[str, tuple[str, ...]] = {
 }
 
 
-def _date(value: datetime | None) -> str:
-    return value.date().isoformat() if value is not None else "unknown"
-
-
-def _render_fact(fact: GraphFact, *, with_id: bool = False) -> str:
-    if fact.invalid_at is not None:
-        validity = f"valid {_date(fact.valid_at)} until {_date(fact.invalid_at)} (superseded)"
-    else:
-        validity = f"valid since {_date(fact.valid_at)}"
-    sources = "; ".join(f"{source.description} ({_date(source.observed_at)})" for source in fact.sources) or "unknown"
-    if (earlier := fact.source_count - len(fact.sources)) > 0:
-        sources = f"{sources}; and {earlier} earlier"
-    fact_id = f"\n  id: {fact.uuid}" if with_id else ""
-    return f"- {fact.fact}{fact_id}\n  {validity}\n  sources: {sources}"
-
-
 @dataclass(frozen=True)
 class _GraphFactIndex:
     """The caller's own graph as an index ``search_knowledge_base`` searches, whose hits are facts."""
@@ -82,15 +66,15 @@ class _GraphFactIndex:
     execution_identity: ToolExecutionIdentity | None
 
     async def asearch(self, query: str, *, limit: int) -> list[SearchHit]:
-        store = knowledge_graph_store()
-        if store is None:
-            msg = "The knowledge graph is not running"
-            raise RuntimeError(msg)
-        scope = graph_scope(self.agent_name, self.config, self.runtime_paths, self.execution_identity)
-        facts = await store.search_facts(scope, query, limit)
-        return [
-            SearchHit(content=_render_fact(fact), meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID}) for fact in facts
-        ]
+        facts = await search_graph_facts(
+            self.agent_name,
+            self.config,
+            self.runtime_paths,
+            self.execution_identity,
+            query,
+            limit,
+        )
+        return [SearchHit(content=render_fact(fact), meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID}) for fact in facts]
 
 
 def with_knowledge_graph(
@@ -139,7 +123,7 @@ class KnowledgeGraphTools(Toolkit):
     async def _search(self, query: str, limit: int) -> str:
         async def search(store: GraphStore, scope: GraphScope) -> str:
             facts = await store.search_facts(scope, query, max(1, min(limit, _MAX_LIMIT)))
-            return "\n".join(_render_fact(fact, with_id=self._edits) for fact in facts) or f"No facts match {query!r}."
+            return "\n".join(render_fact(fact, with_id=self._edits) for fact in facts) or f"No facts match {query!r}."
 
         return await self._in_graph("knowledge_graph:search", search)
 
@@ -148,7 +132,7 @@ class KnowledgeGraphTools(Toolkit):
             entity = await store.entity(scope, name)
             if entity is None:
                 return f"No entity matches {name!r}."
-            facts = "\n".join(_render_fact(fact, with_id=self._edits) for fact in entity.facts) or "No facts yet."
+            facts = "\n".join(render_fact(fact, with_id=self._edits) for fact in entity.facts) or "No facts yet."
             label = "Other entities under this name" if entity.exact else "Other close matches"
             if self._edits:
                 rendered = f"{entity.name} (id {entity.uuid}): {entity.summary}\n{facts}"

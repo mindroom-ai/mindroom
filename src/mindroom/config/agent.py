@@ -29,7 +29,7 @@ from mindroom.config.contacts import ContactsConfig  # noqa: TC001
 from mindroom.config.knowledge import KnowledgeGitConfig  # noqa: TC001
 from mindroom.config.legacy_fields import reject_legacy_agent_fields
 from mindroom.config.listening import ListenConfig  # noqa: TC001
-from mindroom.config.memory import AgentMemorySearchConfig, MemoryBackend  # noqa: TC001
+from mindroom.config.memory import AgentMemorySearchConfig, MemorySelection  # noqa: TC001
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.models import (
     CompactionOverrideConfig,
@@ -410,11 +410,11 @@ class AgentConfig(BaseModel):
         default=None,
         description="IANA timezone for this agent's dates, times, and schedules; inherits the top-level timezone",
     )
-    memory_backend: MemoryBackend | None = Field(
+    memory_backend: MemorySelection | None = Field(
         default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
-            "inherits memory.backend when omitted"
+            "Memory backend override for this agent, including the graph recall selectors; "
+            "replaces memory.backend when set"
         ),
     )
     memory_search: AgentMemorySearchConfig | None = Field(

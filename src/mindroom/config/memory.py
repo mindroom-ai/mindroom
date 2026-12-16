@@ -18,7 +18,16 @@ from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
 from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
-__all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
+__all__ = [
+    "AgentMemorySearchConfig",
+    "MemoryAutoFlushConfig",
+    "MemoryBackend",
+    "MemoryConfig",
+    "MemorySearchConfig",
+    "MemorySelection",
+    "memory_writer",
+    "selection_recalls_graph",
+]
 
 
 def _validate_plugin_selector(selector: str) -> str:
@@ -39,6 +48,24 @@ MemoryBackend = (
         AfterValidator(_validate_plugin_selector),
     ]
 )
+MemorySelection = MemoryBackend | Literal["knowledge_graph", "file+knowledge_graph", "mem0+knowledge_graph"]
+_GRAPH_WRITERS: dict[str, MemoryBackend] = {
+    "knowledge_graph": "none",
+    "file+knowledge_graph": "file",
+    "mem0+knowledge_graph": "mem0",
+}
+
+
+def memory_writer(selection: MemorySelection) -> MemoryBackend:
+    """Project an authored selection to the one memory provider, or none."""
+    return _GRAPH_WRITERS.get(selection, selection)
+
+
+def selection_recalls_graph(selection: MemorySelection) -> bool:
+    """Whether a selection explicitly includes graph evidence."""
+    return selection in _GRAPH_WRITERS
+
+
 _MemorySearchMode = Literal["keyword", "semantic"]
 
 # Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
@@ -329,11 +356,12 @@ class MemoryConfig(BaseModel):
             return {"backend": "none"}
         return drop_retired_fields(data, RETIRED_MEMORY_FIELDS)
 
-    backend: MemoryBackend = Field(
+    backend: MemorySelection = Field(
         default="mem0",
         description=(
             "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
-            "or 'plugin:<name>' (enabled memory plugin)"
+            "'plugin:<name>' (enabled memory plugin), or 'knowledge_graph', 'file+knowledge_graph', and "
+            "'mem0+knowledge_graph' for automatic graph recall on graph-enabled agents"
         ),
     )
     embedder: _MemoryEmbedderConfig = Field(

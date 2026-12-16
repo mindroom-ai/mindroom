@@ -16,6 +16,7 @@ from typing import cast
 
 from pydantic import ValidationError
 
+from mindroom.config.memory import memory_writer
 from mindroom.config.models import ToolConfigEntry
 
 __all__ = ["worker_config_data"]
@@ -70,6 +71,8 @@ def _with_tool_names(projected: dict[str, object], data: Mapping[str, object]) -
 
 def _agent(data: Mapping[str, object]) -> dict[str, object]:
     agent = _with_tool_names(_fields(data, _AGENT_FIELDS), data)
+    if isinstance(backend := agent.get("memory_backend"), str):
+        agent["memory_backend"] = memory_writer(backend)
     raw_private = _mapping(data.get("private"))
     if raw_private is not None:
         private = _fields(raw_private, _PRIVATE_FIELDS)
@@ -106,7 +109,10 @@ def worker_config_data(config_data: Mapping[str, object], *, include_ai_policy: 
         projected["plugins"] = [plugin for entry in raw_plugins if (plugin := _plugin(entry)) is not None]
     memory = _mapping(config_data.get("memory"))
     if memory is not None:
-        projected["memory"] = _fields(memory, _MEMORY_FIELDS)
+        writer = _fields(memory, _MEMORY_FIELDS)
+        if isinstance(backend := writer.get("backend"), str):
+            writer["backend"] = memory_writer(backend)
+        projected["memory"] = writer
     knowledge_bases = _mapping(config_data.get("knowledge_bases"))
     if knowledge_bases is not None:
         projected["knowledge_bases"] = {

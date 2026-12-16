@@ -17,7 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 from mindroom.agent_policy import PolicyInputs, ResolvedAgentPolicy, resolve_agent_policy
 from mindroom.config.authored_overrides import apply_authored_overrides
 from mindroom.config.automations import Automation, ExplorationAutomation
-from mindroom.config.memory import MemoryBackend
+from mindroom.config.memory import MemorySelection, memory_writer, selection_recalls_graph
 from mindroom.config.models import (
     TOOL_PRESETS,
     CompactionConfig,
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
-    from mindroom.config.memory import MemorySearchConfig
+    from mindroom.config.memory import MemoryBackend, MemorySearchConfig
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
 
@@ -58,6 +58,7 @@ __all__ = [
     "memory_backend",
     "memory_plugin_selectors",
     "memory_search",
+    "recalls_knowledge_graph",
     "resolve_agent",
     "resolve_scope",
     "room_activity",
@@ -70,7 +71,7 @@ __all__ = [
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
 _APPROVED_EGRESS_TOOL_NAME = "approved_egress"
-_MEMORY_BACKEND = TypeAdapter(MemoryBackend)
+_MEMORY_SELECTION = TypeAdapter(MemorySelection)
 
 
 def _compaction_enabled(override: CompactionOverrideConfig, *, defaults_enabled: bool) -> bool:
@@ -166,12 +167,28 @@ def _history_settings(config: Config, entity: AgentConfig | TeamConfig | None) -
     )
 
 
-def memory_backend(config: Config, name: str | None) -> MemoryBackend:
-    """Return an agent's effective memory backend; every other scope uses the global one."""
+def _memory_selection(config: Config, name: str | None) -> MemorySelection:
     agent = config.agents.get(name) if name is not None else None
     if agent is not None and agent.memory_backend is not None:
         return agent.memory_backend
     return config.memory.backend
+
+
+def memory_backend(config: Config, name: str | None) -> MemoryBackend:
+    """Return the writer selected by the agent or the global default."""
+    return memory_writer(_memory_selection(config, name))
+
+
+def recalls_knowledge_graph(config: Config, name: str) -> bool:
+    """Return whether this configured agent opted into automatic graph recall."""
+    return (
+        name in config.agents
+        and selection_recalls_graph(_memory_selection(config, name))
+        and uses_knowledge_graph(
+            config,
+            name,
+        )
+    )
 
 
 def memory_plugin_selectors(config: Config) -> dict[str, str]:
@@ -187,7 +204,7 @@ def memory_plugin_selectors(config: Config) -> dict[str, str]:
             if (backend := overrides.get("memory_backend")) is not None:
                 path = f"personal_agents.{name}.users[{user}].memory_backend"
                 try:
-                    selectors[path] = _MEMORY_BACKEND.validate_python(backend, strict=True)
+                    selectors[path] = _MEMORY_SELECTION.validate_python(backend, strict=True)
                 except ValidationError as exc:
                     msg = f"Invalid {path}: {backend!r}"
                     raise ValueError(msg) from exc

@@ -438,11 +438,19 @@
               "type": "string"
             },
             {
+              "enum": [
+                "knowledge_graph",
+                "file+knowledge_graph",
+                "mem0+knowledge_graph"
+              ],
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
+          "description": "Memory backend override for this agent, including the graph recall selectors; replaces memory.backend when set",
           "title": "Memory Backend"
         },
         "memory_search": {
@@ -4689,10 +4697,18 @@
               },
               "pattern": "^plugin:[a-z0-9_-]+$",
               "type": "string"
+            },
+            {
+              "enum": [
+                "knowledge_graph",
+                "file+knowledge_graph",
+                "mem0+knowledge_graph"
+              ],
+              "type": "string"
             }
           ],
           "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), 'plugin:<name>' (enabled memory plugin), or 'knowledge_graph', 'file+knowledge_graph', and 'mem0+knowledge_graph' for automatic graph recall on graph-enabled agents",
           "title": "Backend"
         },
         "embedder": {

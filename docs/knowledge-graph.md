@@ -9,6 +9,8 @@ MindRoom builds it with [Graphiti](https://github.com/getzep/graphiti) in the ba
 To have the agent also explore its data sources on a schedule, add the [`exploration`](scheduling.md#exploration) automation.
 [Memory](memory.md) keeps what is worth remembering as text and a [knowledge base](knowledge.md) searches your documents; the graph links the entities that conversations and tool results reveal, with dated facts, so an agent can answer who owns what, how things connect, and what changed.
 
+To recall graph facts before ordinary turns instead of relying only on explicit lookups, see [Automatic Graph Recall](memory.md#automatic-graph-recall).
+
 ## Enable It
 
 ```yaml

@@ -581,28 +581,31 @@ describe("MemoryConfig", () => {
     expect(input).toHaveDisplayValue("300");
   });
 
-  it("enables auto flush and entrypoint search from their selects", async () => {
-    mockStore({
-      memory: { backend: "file", embedder: mockConfig.memory!.embedder },
-    });
-    render(<MemoryConfig />);
+  it.each(["file", "file+knowledge_graph"] as const)(
+    "enables auto flush and entrypoint search for %s",
+    async (backend) => {
+      mockStore({
+        memory: { backend, embedder: mockConfig.memory!.embedder },
+      });
+      render(<MemoryConfig />);
 
-    fireEvent.click(document.getElementById("auto-flush-enabled")!);
-    fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
-    expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        auto_flush: expect.objectContaining({ enabled: true }),
-      }),
-    );
+      fireEvent.click(document.getElementById("auto-flush-enabled")!);
+      fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
+      expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          auto_flush: expect.objectContaining({ enabled: true }),
+        }),
+      );
 
-    fireEvent.click(document.getElementById("memory-search-entrypoint")!);
-    fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
-    expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        search: expect.objectContaining({ include_entrypoint: true }),
-      }),
-    );
-  });
+      fireEvent.click(document.getElementById("memory-search-entrypoint")!);
+      fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
+      expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          search: expect.objectContaining({ include_entrypoint: true }),
+        }),
+      );
+    },
+  );
 
   it("updates search include patterns without touching other search settings", async () => {
     mockStore({

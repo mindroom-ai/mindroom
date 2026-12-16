@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -59,7 +60,7 @@ from mindroom.config.matrix import (
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
-from mindroom.config.memory import MemoryConfig
+from mindroom.config.memory import MemoryConfig, memory_writer, selection_recalls_graph
 from mindroom.config.models import (
     TOOL_PRESETS,
     BackgroundToolJobsConfig,
@@ -95,6 +96,7 @@ from mindroom.config.resolution import (
     resolve_agent,
     resolve_scope,
     team_memory_backend,
+    team_uses_mem0,
     uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
@@ -721,9 +723,13 @@ class Config(BaseModel):
         if self.memory.embedder.provider != "vertex_ai":
             return self
         agents = [*self.agents.values(), *(template.agent for template in self.personal_agents.values())]
-        backends = {agent.memory_backend or self.memory.backend for agent in agents}
-        # A team whose members mix file and no memory remembers with Mem0 (``caller_memory_backend``).
-        if self.memory.backend == "mem0" or "mem0" in backends or backends >= {"file", "none"}:
+        selections = {agent.memory_backend or self.memory.backend for agent in agents}
+        backends = {memory_writer(selection) for selection in selections}
+        mixed_team = backends >= {"file", "none"}
+        if mixed_team and any(map(selection_recalls_graph, selections)):
+            # A graph-only agent has no writer, but only an actual mixed team would fall back to Mem0.
+            mixed_team = any(team_uses_mem0(self, name) for name in self.teams)
+        if memory_backend(self, None) == "mem0" or "mem0" in backends or mixed_team:
             msg = (
                 "the vertex_ai embedder does not serve the mem0 memory backend; set memory.backend and every "
                 "agent's memory_backend to file, or all of them to none"
@@ -1757,7 +1763,7 @@ class Config(BaseModel):
     def uses_file_memory(self) -> bool:
         """Return whether any configured agent uses file-backed memory."""
         if not self.agents:
-            return self.memory.backend == "file"
+            return memory_backend(self, None) == "file"
         return any(memory_backend(self, agent_name) == "file" for agent_name in self.agents)
 
     def get_all_configured_rooms(self) -> set[str]:
@@ -1965,8 +1971,33 @@ class Config(BaseModel):
             if agent.knowledge_graph_edits and not uses_knowledge_graph(self, agent_name):
                 msg = f"Agent {agent_name!r} knowledge_graph_edits needs knowledge_graph: true"
                 raise ValueError(msg)
+        has_recall = False
+        variants = [
+            (f"agents.{name}", agent.memory_backend, agent.knowledge_graph) for name, agent in self.agents.items()
+        ]
+        for name, template in self.personal_agents.items():
+            prefix = f"personal_agents.{name}"
+            agent = template.agent
+            variants.append((f"{prefix}.agent", agent.memory_backend, agent.knowledge_graph))
+            variants.extend(
+                (
+                    f"{prefix}.users[{user}]",
+                    overrides.get("memory_backend", agent.memory_backend),
+                    overrides.get("knowledge_graph", agent.knowledge_graph),
+                )
+                for user, overrides in template.users.items()
+            )
+        for path, selection, enabled in variants:
+            if selection_recalls_graph(selection if selection is not None else self.memory.backend):
+                has_recall = True
+                # Expanded agents use the validated bool; normalize the raw personal overrides the same way.
+                if not (
+                    self.defaults.knowledge_graph if enabled is None else TypeAdapter(bool).validate_python(enabled)
+                ):
+                    msg = f"{path}.memory_backend needs knowledge_graph: true for automatic graph recall"
+                    raise ValueError(msg)
         settings = self.knowledge_graph
-        if not self.knowledge_graph_agents():
+        if not has_recall and not self.knowledge_graph_agents():
             return self
         if settings.model is None:
             msg = "knowledge_graph.model is required when an agent enables knowledge_graph"

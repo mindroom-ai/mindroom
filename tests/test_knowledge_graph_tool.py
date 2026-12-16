@@ -12,9 +12,10 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths
-from mindroom.custom_tools.knowledge_graph import KnowledgeGraphTools, _render_fact, with_knowledge_graph
+from mindroom.custom_tools.knowledge_graph import KnowledgeGraphTools, with_knowledge_graph
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge_graph.read import render_fact
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import (
     GraphFact,
@@ -176,7 +177,7 @@ async def test_knowledge_search_finds_facts_in_the_callers_graph(tmp_path: Path,
     hits = await knowledge.asearch("who leads Atlas")
 
     assert store.queries == [(graph_scope("mind", config, paths, identity).graph_name, "who leads Atlas", 10)]
-    assert [(hit.content, hit.meta_data) for hit in hits] == [(_render_fact(FACT), {"source": "knowledge_graph"})]
+    assert [(hit.content, hit.meta_data) for hit in hits] == [(render_fact(FACT), {"source": "knowledge_graph"})]
 
 
 @pytest.mark.asyncio
@@ -189,7 +190,7 @@ async def test_knowledge_search_keeps_the_agents_other_sources(tmp_path: Path, s
     hits = await knowledge.asearch("who leads Atlas")
 
     assert [source.description.base_id for source in knowledge.sources] == ["docs", "knowledge_graph"]
-    assert [hit.content for hit in hits] == ["Atlas runbook", _render_fact(FACT)]
+    assert [hit.content for hit in hits] == ["Atlas runbook", render_fact(FACT)]
     assert len(store.queries) == 1
 
 
@@ -205,7 +206,7 @@ async def test_knowledge_search_fails_rather_than_finding_nothing_in_a_stopped_g
 
 def test_a_fact_with_more_sources_than_shown_says_how_many_more() -> None:
     """A fact re-seen many times lists its newest sources and counts the rest, so lookups stay small."""
-    rendered = _render_fact(replace(FACT, source_count=120))
+    rendered = render_fact(replace(FACT, source_count=120))
 
     assert rendered.count("tool_results:") == 1
     assert "and 119 earlier" in rendered
@@ -234,7 +235,7 @@ async def test_graph_entity_shows_other_close_matches(tmp_path: Path) -> None:
 
     assert fuzzy.endswith("\nOther close matches: Dana Whitfield, Dana's workspace")
     # Without ids a duplicate found under the name asked for cannot be looked up, so it is not offered.
-    assert exact == "Alice: Alice leads Atlas.\n" + _render_fact(FACT)
+    assert exact == "Alice: Alice leads Atlas.\n" + render_fact(FACT)
     assert "(id " not in fuzzy + exact
     assert "id: " not in fuzzy + exact
 

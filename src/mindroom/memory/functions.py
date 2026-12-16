@@ -16,6 +16,7 @@ from mindroom.ai_policy import (
     with_ai_policy_scope,
 )
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.resolution import recalls_knowledge_graph
 from mindroom.logging_config import get_logger
 from mindroom.preload_cap import cap_preload_text
 from mindroom.prompt_templates import render_prompt_template
@@ -34,8 +35,9 @@ from .contracts import (
     MemoryPolicyError,
 )
 from .entrypoint_snapshots import stable_entrypoint_preamble
-from .file_backend import append_agent_daily_file_memory
+from .file_backend import RECALL_SEARCH_LIMIT, FileMemoryBackend, append_agent_daily_file_memory
 from .prompting import build_memory_messages, format_memories_as_context
+from .recall import graph_recall_candidates, render_pooled_recall
 from .shared import MemoryNotFoundError, MemorySearchOutcome
 
 if TYPE_CHECKING:
@@ -79,6 +81,7 @@ class MemoryPromptParts:
 
     session_preamble: str = ""
     transient_turn_context: str = ""
+    ephemeral_recall: str = ""
 
 
 @dataclass(frozen=True)
@@ -319,9 +322,12 @@ async def _search(
     limit: int = 3,
     editable: bool = False,
     recall: bool = False,
+    pool: bool = False,
 ) -> MemorySearchOutcome:
     assert ctx.agent_name is not None
     with agent_ai_policy_scope(ctx.config, ctx.agent_name):
+        if pool and isinstance(backend, FileMemoryBackend):
+            return await backend.search(ctx, query, limit=limit, candidates_only=True)
         return await backend.search(ctx, query, limit=limit, editable=editable, recall=recall)
 
 
@@ -500,55 +506,71 @@ async def build_memory_prompt_parts(
     execution_identity: ToolExecutionIdentity | None = None,
     *,
     conversation: ConversationRef | None = None,
+    recall_graph: bool = False,
 ) -> MemoryPromptParts:
-    """Split stable entrypoint context from turn-local searched memories.
+    """Split stable entrypoint context from turn-local recall, including graph evidence when authorized.
 
     A turn in ``conversation`` keeps the entrypoint that conversation last sent while its inlined copy only gains lines,
     anywhere in a file within its preload limit, and its prompt cache may be warm.
     """
     logger.debug("Building enhanced prompt", agent=agent_name)
+    graph, graph_notice = (
+        await graph_recall_candidates(prompt, agent_name, config, runtime_paths, execution_identity)
+        if recall_graph and prompt.strip() and recalls_knowledge_graph(config, agent_name)
+        else ([], "")
+    )
+    search_outcome = MemorySearchOutcome(results=[])
+    label = session_preamble = ""
+    entrypoint = None
+    plugin = False
     async with _memory_call("search", agent_name, config, runtime_paths, execution_identity) as call:
-        if call is None:
-            return MemoryPromptParts()
-        backend, ctx = call
-        search_outcome = await _search(backend, ctx, prompt, recall=True)
-        label = backend.context_label
-        entrypoint = (
-            await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
-            if backend.capabilities.supports_entrypoint_context
-            else None
-        )
-    agent_memories = search_outcome.results
-    if agent_memories:
-        logger.debug("Agent memories added", count=len(agent_memories))
+        if call is not None:
+            backend, ctx = call
+            label = backend.context_label
+            plugin = ctx.backend.startswith("plugin:")
+            search_outcome = await _search(
+                backend,
+                ctx,
+                prompt,
+                limit=RECALL_SEARCH_LIMIT if graph else 3,
+                recall=not graph,
+                pool=bool(graph),
+            )
+            if backend.capabilities.supports_entrypoint_context:
+                entrypoint = await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
+    if entrypoint is not None and call is not None:
+        session_preamble = await _entrypoint_preamble(entrypoint, call[1], conversation)
 
-    session_preamble = await _entrypoint_preamble(entrypoint, ctx, conversation) if entrypoint is not None else ""
-
-    # The automatic per-turn path must not silently drop the degradation
-    # signal: a broken embedder would otherwise look like an agent with no
-    # relevant memories, the original ISSUE-237 failure shape.
-    degradation_notice = ""
-    if search_outcome.degraded_reason is not None and ctx.backend.startswith("plugin:"):
-        degradation_notice = search_outcome.degraded_reason
-    elif search_outcome.degraded_reason is not None:
+    degradation_notice = search_outcome.degraded_reason or ""
+    if search_outcome.degraded_reason is not None and not plugin:
         degradation_notice = (
-            f"Semantic memory search is unavailable this turn ({search_outcome.degraded_reason}); "
+            f"Semantic memory search is unavailable this turn ({degradation_notice}); "
             "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
         )
-
+    if graph:
+        evidence = await render_pooled_recall(
+            prompt,
+            graph,
+            search_outcome.results,
+            label,
+            config=config,
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+        )
+        return MemoryPromptParts(session_preamble, degradation_notice, evidence)
     memory_context = (
         format_memories_as_context(
-            agent_memories,
+            search_outcome.results,
             label,
             prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
         )
-        if agent_memories
+        if search_outcome.results
         else ""
     )
-    transient_turn_context = "\n\n".join(part for part in (degradation_notice, memory_context) if part)
     return MemoryPromptParts(
         session_preamble=session_preamble,
-        transient_turn_context=transient_turn_context,
+        transient_turn_context="\n\n".join(part for part in (degradation_notice, memory_context) if part),
+        ephemeral_recall=graph_notice,
     )
 
 

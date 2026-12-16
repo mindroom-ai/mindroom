@@ -23,7 +23,7 @@ from mindroom.config.knowledge import KnowledgeRerankerConfig, ProbabilityRerank
 from mindroom.judgment import rerank as judgment_rerank
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.rerank import _create_reranker
-from mindroom.memory.file_backend import _RECALL_RERANK_DEADLINE_SECONDS, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import RECALL_DEADLINE_SECONDS, RECALL_SELECTION, _retrieve_memories
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.token_counting.families import load_o200k
 
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from .turns import Turn
 
 #: Live recall falls back to the hybrid selection when its reranker takes longer than this.
-DEADLINE_S = _RECALL_RERANK_DEADLINE_SECONDS
+DEADLINE_S = RECALL_DEADLINE_SECONDS
 #: Latency mode stops waiting for one call after this, records it as a timeout and moves on.
 CALL_CAP_S = 30.0
 _logger = logging.getLogger(__name__)
@@ -285,7 +285,7 @@ async def select_reranked(
     return await _retrieve_memories(
         query,
         candidates,
-        replace(_RECALL_SELECTION, min_rerank_score=threshold),
+        replace(RECALL_SELECTION, min_rerank_score=threshold),
         reranker=None if scores is None else _Scored(scores),
     )
 

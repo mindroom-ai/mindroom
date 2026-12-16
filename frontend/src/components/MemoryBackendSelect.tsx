@@ -56,7 +56,15 @@ export function MemoryBackendSelect({
   function select(next: string) {
     setDraft(next === "plugin" ? "" : undefined);
     if (next === "inherit" && inheritFrom !== undefined) onChange(undefined);
-    if (next === "mem0" || next === "file" || next === "none") onChange(next);
+    if (
+      next === "mem0" ||
+      next === "file" ||
+      next === "none" ||
+      next === "knowledge_graph" ||
+      next === "file+knowledge_graph" ||
+      next === "mem0+knowledge_graph"
+    )
+      onChange(next);
   }
 
   return (
@@ -68,7 +76,7 @@ export function MemoryBackendSelect({
         helperText={
           inheritFrom
             ? `Inherit global backend (${inheritFrom}) or override for this agent.`
-            : "Choose vector memory, markdown files, a plugin, or disabled memory."
+            : "Graph recall options require agents with Knowledge Graph enabled."
         }
       >
         <Select
@@ -92,6 +100,15 @@ export function MemoryBackendSelect({
             </SelectItem>
             <SelectItem value="file">
               {inheritFrom ? "File (markdown memory)" : "File (markdown)"}
+            </SelectItem>
+            <SelectItem value="knowledge_graph">
+              Knowledge Graph only
+            </SelectItem>
+            <SelectItem value="file+knowledge_graph">
+              File + Knowledge Graph
+            </SelectItem>
+            <SelectItem value="mem0+knowledge_graph">
+              Mem0 + Knowledge Graph
             </SelectItem>
             <SelectItem value="none">Disabled (stateless)</SelectItem>
             <SelectItem value="plugin">Plugin</SelectItem>
