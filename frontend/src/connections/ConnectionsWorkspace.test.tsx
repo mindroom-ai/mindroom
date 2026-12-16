@@ -827,14 +827,14 @@ it.each(
 );
 
 async function reviewGroup() {
-  fireEvent.click(
-    await screen.findByRole("button", {
-      name: "Check Example docs sign-in options for Reader agent",
-    }),
-  );
+  const opener = await screen.findByRole("button", {
+    name: "Check Example docs sign-in options for Reader agent",
+  });
+  fireEvent.click(opener);
   const review = await screen.findByRole("dialog");
   expect(review).toHaveTextContent("Notes and Files for Reader agent");
   fireEvent.click(within(review).getByRole("button", { name: "Continue" }));
+  return opener;
 }
 
 function mockReturnChannel() {
@@ -1041,97 +1041,138 @@ it("ends a rejected grouped sign-in and leaves individual Connect actions availa
   ]);
 });
 
-it("completes the original grouped consent after resizing the default Agents pane", async () => {
-  resizeWorkspace(1100);
-  let granted = false;
-  let groupRequest: string | undefined;
-  const props = workspaceProps((path, init) => {
-    if (path === api) return json({ agents: [groupedAgent] });
-    if (path.endsWith("/state")) return groupedState(granted);
-    if (path.endsWith("/status")) {
-      const provider = path.includes("/notes/") ? "notes" : "files";
-      return json({
-        provider,
-        connected: granted && provider === "notes",
-        can_connect: true,
-        reset_required: false,
-        account_label: null,
-        service_account: false,
-      });
+it.each(["before", "after"] as const)(
+  "completes the original grouped consent after resizing (refresh %s Done)",
+  async (refreshWhen) => {
+    const user = userEvent.setup();
+    resizeWorkspace(1100);
+    let releaseRefresh!: () => void;
+    const refreshed = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let granted = false;
+    let groupRequest: string | undefined;
+    const props = workspaceProps(async (path, init) => {
+      if (granted && refreshWhen === "after" && /\/(state|status)$/.test(path))
+        await refreshed;
+      if (path === api) return json({ agents: [groupedAgent] });
+      if (path.endsWith("/state")) return groupedState(granted);
+      if (path.endsWith("/status")) {
+        const provider = path.includes("/notes/") ? "notes" : "files";
+        return json({
+          provider,
+          connected: granted && provider === "notes",
+          can_connect: true,
+          reset_required: false,
+          account_label: null,
+          service_account: false,
+        });
+      }
+      if (path.endsWith("/prepare")) return groupReview();
+      if (path.endsWith("/consent-groups/docs/connect")) {
+        groupRequest = init.body;
+        return json({
+          provider: "notes",
+          auth_url: "https://auth.example.test/consent",
+          completion_origin: "https://gateway.example.test",
+          flow_id: "sample-flow",
+          completion_secret: "sample-proof",
+        });
+      }
+      if (path === `${api}/oauth/complete`) {
+        expect(JSON.parse(init.body!)).toEqual({
+          provider: "notes",
+          flow_id: "sample-flow",
+          completion_secret: "sample-proof",
+          receipt: "sample-return",
+        });
+        granted = true;
+        return json({
+          connected: ["notes"],
+          skipped: [{ provider: "files", reason: "Access not granted" }],
+          missing_capabilities: [],
+        });
+      }
+      return baseResponse(path);
+    });
+    render(
+      <ConnectionsWorkspace
+        {...props}
+        onExternalLink={(event) => event.preventDefault()}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Expand Reader agent" }),
+    );
+    const opener = await reviewGroup();
+    const dialog = within(await screen.findByRole("dialog"));
+    const input = await dialog.findByRole("textbox", { name: "Return code" });
+    expect(JSON.parse(groupRequest!)).toEqual({
+      expected_providers: ["notes", "files"],
+      expected_account_scopes: { notes: "user_agent", files: "user_agent" },
+    });
+    const browser = dialog.getByRole("link", { name: "Continue in browser" });
+    expect(browser).toHaveAttribute(
+      "href",
+      "https://auth.example.test/consent",
+    );
+    fireEvent.click(browser);
+    fireEvent.change(input, { target: { value: "sample-return" } });
+    input.focus();
+    resizeWorkspace(500);
+    expect(input).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
+    fireEvent.click(dialog.getByRole("button", { name: "Hide for now" }));
+    expect(screen.getAllByRole("button", { name: /^Cancel/ })).toEqual([
+      screen.getByRole("button", { name: "Cancel sign-in" }),
+    ]);
+    resizeWorkspace(1100);
+    fireEvent.click(screen.getByRole("button", { name: "Resume sign-in" }));
+    const resumed = within(await screen.findByRole("dialog"));
+    expect(resumed.getByRole("textbox", { name: "Return code" })).toHaveValue(
+      "sample-return",
+    );
+    fireEvent.click(resumed.getByRole("button", { name: "Submit code" }));
+    const result = await screen.findByRole("dialog", {
+      name: "Connection results",
+    });
+    expect(within(result).getByText("files: Access not granted")).toBeVisible();
+    if (refreshWhen === "before")
+      await waitFor(() => expect(opener).not.toBeInTheDocument());
+    else expect(opener).toBeInTheDocument();
+    expect(result).toBeVisible();
+    within(result).getByRole("button", { name: "Done" }).focus();
+    await user.keyboard("{Enter}");
+    expect(result).not.toBeInTheDocument();
+    const heading = screen.getByRole("heading", { name: "Agents & tools" });
+    let focusedBeforeRefresh = true;
+    if (refreshWhen === "after") {
+      await waitFor(() =>
+        expect(document.activeElement).not.toBe(document.body),
+      );
+      focusedBeforeRefresh = document.activeElement === heading;
+      await act(async () => releaseRefresh());
+      await waitFor(() => expect(opener).not.toBeInTheDocument());
     }
-    if (path.endsWith("/prepare")) return groupReview();
-    if (path.endsWith("/consent-groups/docs/connect")) {
-      groupRequest = init.body;
-      return json({
-        provider: "notes",
-        auth_url: "https://auth.example.test/consent",
-        completion_origin: "https://gateway.example.test",
-        flow_id: "sample-flow",
-        completion_secret: "sample-proof",
-      });
-    }
-    if (path === `${api}/oauth/complete`) {
-      expect(JSON.parse(init.body!)).toEqual({
-        provider: "notes",
-        flow_id: "sample-flow",
-        completion_secret: "sample-proof",
-        receipt: "sample-return",
-      });
-      granted = true;
-      return json({
-        connected: ["notes"],
-        skipped: [{ provider: "files", reason: "Access not granted" }],
-        missing_capabilities: [],
-      });
-    }
-    return baseResponse(path);
-  });
-  render(
-    <ConnectionsWorkspace
-      {...props}
-      onExternalLink={(event) => event.preventDefault()}
-    />,
-  );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Expand Reader agent" }),
-  );
-  await reviewGroup();
-  const dialog = within(await screen.findByRole("dialog"));
-  const input = await dialog.findByRole("textbox", { name: "Return code" });
-  expect(JSON.parse(groupRequest!)).toEqual({
-    expected_providers: ["notes", "files"],
-    expected_account_scopes: { notes: "user_agent", files: "user_agent" },
-  });
-  const browser = dialog.getByRole("link", { name: "Continue in browser" });
-  expect(browser).toHaveAttribute("href", "https://auth.example.test/consent");
-  fireEvent.click(browser);
-  fireEvent.change(input, { target: { value: "sample-return" } });
-  input.focus();
-  resizeWorkspace(500);
-  expect(input).toHaveFocus();
-  expect(screen.getByRole("textbox", { name: "Return code" })).toBe(input);
-  fireEvent.click(dialog.getByRole("button", { name: "Hide for now" }));
-  expect(screen.getAllByRole("button", { name: /^Cancel/ })).toEqual([
-    screen.getByRole("button", { name: "Cancel sign-in" }),
-  ]);
-  resizeWorkspace(1100);
-  fireEvent.click(screen.getByRole("button", { name: "Resume sign-in" }));
-  const resumed = within(await screen.findByRole("dialog"));
-  expect(resumed.getByRole("textbox", { name: "Return code" })).toHaveValue(
-    "sample-return",
-  );
-  fireEvent.click(resumed.getByRole("button", { name: "Submit code" }));
-  expect(await resumed.findByText("files: Access not granted")).toBeVisible();
-  fireEvent.click(resumed.getByRole("button", { name: "Done" }));
-  expect(
-    await screen.findByRole("button", {
-      name: "Disconnect Notes for Reader agent",
-    }),
-  ).toBeVisible();
-  expect(
-    screen.getByRole("button", { name: "Connect Files for Reader agent" }),
-  ).toBeVisible();
-});
+    await waitFor(
+      () =>
+        expect(
+          document.activeElement === heading,
+          "focus returns to the workspace heading after Done",
+        ).toBe(true),
+      { onTimeout: (error) => error },
+    );
+    expect(focusedBeforeRefresh).toBe(true);
+    expect(
+      await screen.findByRole("button", {
+        name: "Disconnect Notes for Reader agent",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Connect Files for Reader agent" }),
+    ).toBeVisible();
+  },
+);
 
 it.each(["waiting", "submitting"] as const)(
   "collapses an Agent Keys row while its sign-in is %s",

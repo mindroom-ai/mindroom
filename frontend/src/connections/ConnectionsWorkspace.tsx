@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
+import type { ReactNode, RefObject } from "react";
 import {
   ArrowLeft,
   Bot,
@@ -125,7 +126,12 @@ function WorkspaceScope({
       request(path, { method: "GET", signal }, readAvatar),
     [request],
   );
-  const { connect, dialog } = useConnectionsConsent(send, onExternalLink);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const { connect, dialog } = useConnectionsConsent(
+    send,
+    onExternalLink,
+    heading,
+  );
   return (
     <ConnectionsHostContext
       value={{
@@ -137,7 +143,7 @@ function WorkspaceScope({
         navigation: { keysEnabled: identity.egress_enabled, navigate },
       }}
     >
-      <WorkspaceLayout {...layoutProps} dialog={dialog} />
+      <WorkspaceLayout {...layoutProps} dialog={dialog} heading={heading} />
     </ConnectionsHostContext>
   );
 }
@@ -154,12 +160,15 @@ export function WorkspaceLayout({
   preferenceScope,
   dialog,
   notice,
+  heading: sectionHeading,
 }: Omit<WorkspaceScopeProps, "request" | "onExternalLink" | "onBack"> & {
   onBack?: () => void;
   dialog?: ReactNode;
   notice?: ReactNode;
+  heading?: RefObject<HTMLHeadingElement | null>;
 }) {
-  const heading = useRef<HTMLHeadingElement>(null);
+  const localHeading = useRef<HTMLHeadingElement>(null);
+  const heading = sectionHeading ?? localHeading;
   const pickerNavigated = useRef(false);
   const pane = useRef<HTMLElement>(null);
   const active = view === "overview" ? "agents" : view;
@@ -182,7 +191,7 @@ export function WorkspaceLayout({
       return;
     if (pane.current) pane.current.scrollTop = 0;
     heading.current?.focus({ preventScroll: true });
-  }, [active, scopedAgentName]);
+  }, [active, heading, scopedAgentName]);
 
   const allowed: Record<Section, boolean> = {
     agents: true,

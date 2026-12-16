@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import type { RefObject } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -49,18 +50,26 @@ const COMPLETE_FAILED =
 const isTextList = (values: unknown) =>
   Array.isArray(values) && values.every((value) => typeof value === "string");
 
-// Return lost consent focus to Resume or the original row, never over another control.
-// Return-code rows stay focusable, but not actionable, while their async work settles.
-function restoreFocus(owner?: HTMLButtonElement | null, from?: HTMLElement) {
-  if (!owner?.isConnected || owner.disabled) return;
-  const { activeElement, body } = owner.ownerDocument;
-  if (activeElement === body || activeElement === from) owner.focus();
+// Hide returns to Resume. Exits return to the opener until submission, then to
+// the section heading because refresh can remove the row. Keep other focus intact.
+function restoreFocus(
+  owner: HTMLElement | null | undefined,
+  heading: HTMLElement | null | undefined,
+  from?: HTMLElement,
+) {
+  const doc = (owner ?? heading)?.ownerDocument;
+  const unclaimed = () =>
+    doc && (doc.activeElement === doc.body || doc.activeElement === from);
+  if (!unclaimed()) return;
+  if (owner?.isConnected) owner.focus();
+  if (heading !== owner && unclaimed()) heading?.focus();
 }
 
 /** A deliberate browser handoff for Chat; standalone keeps the existing popup. */
 export function useConnectionsConsent(
   request: typeof requestConnection,
   onExternalLink?: OpenExternalLink,
+  heading?: RefObject<HTMLHeadingElement | null>,
 ) {
   const [panel, setPanel] = useState<Panel | null>(null);
   const [details, setDetails] = useState<ConnectionConsentDetails>();
@@ -68,17 +77,20 @@ export function useConnectionsConsent(
   const [draft, setDraft] = useState("");
   const cancelActive = useRef<(() => void) | null>(null);
   const resume = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
   const codeId = useId();
   const instructionsId = `${codeId}-instructions`;
 
   useLayoutEffect(() => {
     // Hosts key the workspace by scope; also discard drafts if its request changes in place.
+    returnTo.current = null;
     setPanel(null);
     setDraft("");
     return () => cancelActive.current?.();
   }, [request]);
 
-  const close = () => {
+  const close = (event?: Event) => {
+    if (event?.type === "abort") returnTo.current = null;
     cancelActive.current?.();
     setDraft("");
     setPanel(null);
@@ -98,6 +110,7 @@ export function useConnectionsConsent(
       throw new Error(
         "Resume or cancel the sign-in already in progress first.",
       );
+    returnTo.current = consentDetails?.focusOwner ?? heading?.current ?? null;
     setDetails(consentDetails);
     setHidden(false);
     return new Promise<void>((resolve, reject) => {
@@ -167,6 +180,7 @@ export function useConnectionsConsent(
           const submit = async (receipt: string) => {
             if (!receipt || submitted || controller.signal.aborted) return;
             submitted = true;
+            returnTo.current = heading?.current ?? null;
             // Leaving the action can abandon sign-in, not an exchange already submitted.
             pendingScope?.removeEventListener("abort", close);
             stopListening?.();
@@ -305,7 +319,11 @@ export function useConnectionsConsent(
                 type="button"
                 variant="ghost"
                 onClick={(event) => {
-                  restoreFocus(details?.focusOwner, event.currentTarget);
+                  restoreFocus(
+                    returnTo.current,
+                    heading?.current,
+                    event.currentTarget,
+                  );
                   close();
                 }}
               >
@@ -318,10 +336,10 @@ export function useConnectionsConsent(
       <DialogContent
         className="max-h-[90dvh] w-[calc(100%_-_1.5rem)] overflow-y-auto"
         onCloseAutoFocus={(event) => {
-          const owner = resume.current ?? details?.focusOwner;
-          if (!owner) return;
+          const owner = resume.current ?? returnTo.current;
+          if (!owner && !heading) return;
           event.preventDefault();
-          restoreFocus(owner);
+          if (owner) restoreFocus(owner, heading?.current);
         }}
       >
         <DialogHeader>
@@ -439,7 +457,7 @@ export function useConnectionsConsent(
               size="lg"
               variant={terminal ? "default" : "outline"}
               disabled={submitting}
-              onClick={close}
+              onClick={() => close()}
             >
               {terminal ? "Done" : "Cancel"}
             </Button>
