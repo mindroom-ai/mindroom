@@ -71,11 +71,10 @@ async def subscribe_sliding_rooms(
     config: Config,
     current_rooms: Callable[[], Iterable[str] | None],
 ) -> None:
-    """Subscribe a Sliding source to these rooms and to each joined room whose state nio still waits for.
+    """Subscribe a Sliding source to these rooms and each room whose state nio still waits for.
 
-    Sliding Sync reports a room only through its room list or a subscription, so a joined room outside the list,
-    such as one a join just reset or one whose join a restart left unobserved, needs a subscription until its state
-    arrives. A Classic source syncs every room.
+    Sliding Sync reports a room only through its room list or a subscription. A joined room awaiting its baseline
+    or the room of an unobserved local membership command can be outside that list. Classic syncs every room.
     """
     if config.matrix_sync.mode != "sliding":
         return
@@ -86,6 +85,11 @@ async def subscribe_sliding_rooms(
     room_ids = current_rooms()
     if room_ids is None:
         return
+    # Pinned nio keeps this accessor warm from store open through writes. Include even pre-sequence
+    # intents: the runner resumes them before polling, and later commands wait for their observation.
+    intent = session._read_local_intent()
+    if isinstance(intent, dict) and not intent.get("observed"):
+        awaited.append(intent["room_id"])
     await session.update_sliding_subscriptions(
         _sliding_sync_room_subscriptions((*room_ids, *awaited), config.matrix_sync.sliding_timeline_limit),
     )

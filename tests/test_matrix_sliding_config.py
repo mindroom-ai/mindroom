@@ -61,6 +61,22 @@ async def test_subscriptions_add_each_joined_room_whose_state_nio_still_awaits(m
     assert subscriptions[awaited]["timeline_limit"] == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+async def test_only_unobserved_intent_adds_sliding_demand(observed: bool) -> None:
+    """A command interrupted before its sequence exists also needs to be observed after restart."""
+    session = create_autospec(DurableSync, instance=True)
+    session.client = SimpleNamespace(rooms={})
+    room_id = "!off-list:example.org"
+    session._read_local_intent.return_value = {"room_id": room_id} | (
+        {"sequence": 1, "observed": True} if observed else {}
+    )
+    config = Config(matrix_sync=MatrixSyncConfig(mode="sliding"))
+    await subscribe_sliding_rooms(session, config, tuple)
+
+    assert set(session.update_sliding_subscriptions.await_args.args[0]) == (set() if observed else {room_id})
+
+
 def test_sliding_config_retains_timeline_limit_and_classic_default() -> None:
     """Existing Sliding YAML remains valid while Classic remains the default."""
     configured = Config.model_validate({"matrix_sync": {"mode": "sliding", "sliding_timeline_limit": 23}})
