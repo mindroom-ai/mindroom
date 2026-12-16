@@ -677,6 +677,7 @@ class _MultiAgentOrchestrator:
             mark_runtime_support_ready=lambda: self._approval_recovery.mark_startup_runtime_support_ready(),
             cleanup_orphaned_bots=self._cleanup_orphaned_bots,
             wait_for_first_syncs=self._wait_for_bots_first_sync,
+            sync_script_checks=lambda config: self.reactive_triggers.sync_script_checks(config),
         )
 
     @property
@@ -922,9 +923,9 @@ class _MultiAgentOrchestrator:
                     # A reload during the initial first-sync wait must not start reactive work before publication.
                     continue
                 if self._startup_maintenance.replay_pending and config.triggers.is_reactive_active:
-                    # Startup maintenance will replay room setup before starting delivery. An inactive policy
-                    # can still use full sync below: it only stops work, including any already-running delivery.
-                    await self.reactive_triggers.sync_script_checks(config)
+                    # Replay starts polling after the first-sync wait, and delivery after room setup.
+                    if not config.triggers.script_check_enabled:
+                        await self.reactive_triggers.stop_script_checks()
                     continue
             await service.sync(config)
         await self._tool_job_runtime.sync()
@@ -1531,9 +1532,7 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
-                    # Room reconciliation may retry indefinitely. Script checks gate on their own source bot.
                     await self._reminders.sync(self.config)
-                    await self.reactive_triggers.sync_script_checks(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
                 self._startup_maintenance.start(

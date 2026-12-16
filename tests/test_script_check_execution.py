@@ -19,13 +19,14 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 from urllib.error import URLError
 
 import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from nio.durable import DurableSync
 from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
@@ -1237,6 +1238,47 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
         if expected == "deferred":
             assert outcome.error_code == "source_room_retention_unconfirmed"
             assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("membership", ["joined", "invited", "unavailable"])
+async def test_off_list_sliding_source_requests_observation(tmp_path: Path, membership: str) -> None:
+    """A saved invite requests Sliding state only for a joined bot; execution waits for observed state and owner access."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        config = h.ctx.config
+        config.matrix_sync.mode = "sliding"
+        config.agents["coder"] = config.agents["coder"].model_copy(update={"rooms": [], "accept_invites": True})
+        client = h.bot.client
+        client.rooms = {}
+        client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM] if membership == "joined" else [])
+        if membership == "unavailable":
+            client.joined_rooms.side_effect = TimeoutError
+        bot = make_test_agent_bot(
+            AgentMatrixUser(agent_name="coder", user_id=client.user_id, display_name="Coder", password=None),
+            config=config,
+        )
+        bot.client = client
+        bot.running = bot._first_sync_done = True
+        session = create_autospec(DurableSync, instance=True)
+        session.client = client
+        bot._ingestion_session = session
+        remember_invited_room(invited_rooms_path(h.ctx.runtime_paths, "coder"), _ROOM)
+
+        rule = _create_live_rule(h, "sc_sliding", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        with patch.object(h.runner, "bots", return_value={"coder": bot}):
+            outcome = await h.runner(rule, cp, config, time.time())
+            assert (outcome.status, outcome.error_code) == ("deferred", "source_room_state_unreadable")
+            assert h.script_store.list_runs() == []
+            client.room_get_state_event.assert_not_awaited()
+            if membership == "joined":
+                session.update_sliding_subscriptions.assert_awaited_once()
+                assert set(session.update_sliding_subscriptions.await_args.args[0]) == {_ROOM}
+                client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, client.user_id)
+                assert (await h.runner(rule, cp, config, time.time())).status == "ok"
+                client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
+            else:
+                session.update_sliding_subscriptions.assert_not_awaited()
 
 
 @pytest.mark.asyncio

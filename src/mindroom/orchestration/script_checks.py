@@ -8,7 +8,11 @@ import hashlib
 import time
 import uuid
 from dataclasses import dataclass, field
+from sqlite3 import OperationalError
 from typing import TYPE_CHECKING, Any, cast
+
+import nio
+from aiohttp import ClientError
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -317,6 +321,9 @@ class _ScriptCheckRunner:
             return ScriptCheckTickOutcome(status="unauthorized", error_code="identity_mismatch")
         return with_derived_turn_restrictions(context, UNATTENDED_TURN_RESTRICTIONS)
 
+    def _source_bot_current(self, bot: AgentBot, config: Config) -> bool:
+        return self.bots().get(bot.agent_name) is bot and bot.config is config and _source_bot_ready(bot)
+
     async def _check_room_access(
         self,
         rule: ReactiveTriggerRecord,
@@ -327,6 +334,17 @@ class _ScriptCheckRunner:
         room_id = source_spec.room_id
         client = agent_bot.client
         if client is None or (observed_room := client.rooms.get(room_id)) is None:
+            if client is not None and config.matrix_sync.mode == "sliding":
+                # The discovery range can omit a retained room; request observation, not admission.
+                with contextlib.suppress(TimeoutError, ClientError, nio.LocalProtocolError, OperationalError):
+                    if (
+                        await agent_bot.is_room_retained(room_id)
+                        and room_id in (await agent_bot.current_joined_room_ids() or ())
+                        and self._source_bot_current(agent_bot, config)
+                        and agent_bot.client is client
+                        and room_id not in client.rooms
+                    ):
+                        await agent_bot.ensure_sliding_room_subscription(room_id)
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not await agent_bot.is_room_retained(room_id):
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_retention_unconfirmed")
@@ -381,11 +399,7 @@ class _ScriptCheckRunner:
         if manager is None or agent_bot is None or agent_bot.client is None or not _source_bot_ready(agent_bot):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
-        if not (
-            self.bots().get(source_spec.agent) is agent_bot
-            and agent_bot.config is config
-            and _source_bot_ready(agent_bot)
-        ):
+        if not self._source_bot_current(agent_bot, config):
             room_err = ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         if room_err is not None:
             return room_err

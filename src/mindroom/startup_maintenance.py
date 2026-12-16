@@ -43,6 +43,7 @@ class StartupMaintenanceController:
     mark_runtime_support_ready: _MarkRuntimeSupportReady
     cleanup_orphaned_bots: _CleanupOrphanedBots | None = None
     wait_for_first_syncs: _WaitForFirstSyncs | None = None
+    sync_script_checks: _SyncRuntimeSupport | None = None
     task: asyncio.Task[None] | None = field(default=None, init=False)
     replay_pending: bool = field(default=False, init=False)
 
@@ -109,6 +110,13 @@ class StartupMaintenanceController:
                 "startup_maintenance.wait_for_first_syncs",
                 lambda: wait(bots, first_sync_deadline),
                 failure_message="Startup wait for initial syncs failed",
+            )
+        if self.sync_script_checks is not None:
+            sync_checks = self.sync_script_checks
+            await self._run_phase(
+                "startup_maintenance.script_checks",
+                lambda: sync_checks(config),
+                failure_message="Startup script check polling failed to start",
             )
         if self.cleanup_orphaned_bots is not None:
             cleanup = self.cleanup_orphaned_bots

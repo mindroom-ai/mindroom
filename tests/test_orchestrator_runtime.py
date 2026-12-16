@@ -7286,6 +7286,54 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
 
 
 @pytest.mark.asyncio
+async def test_cold_start_and_reload_leave_script_checks_due_until_first_sync(tmp_path: Path) -> None:
+    """Publication and a reload can finish before the first sync without spending a due tick on deferral."""
+    orchestrator, store, trigger_id = _startup_with_due_script_check(tmp_path)
+    service = orchestrator.reactive_triggers
+    bot = orchestrator.agent_bots["general"]
+    bot.first_sync_complete = False
+
+    def checkpoint() -> ScriptCheckCheckpoint:
+        cp = store.get_script_check_checkpoint(trigger_id)
+        assert cp is not None
+        return cp
+
+    async def tick(*_args: object) -> ScriptCheckTickOutcome:
+        if not bot.first_sync_complete:
+            return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
+        return ScriptCheckTickOutcome(status="ok", state={"cursor": 1})
+
+    async def hold_rooms(_bots: list[AgentBot]) -> None:
+        await asyncio.Event().wait()
+
+    service.set_script_check_runner(tick)
+    sync_support = orchestrator._sync_runtime_support_services
+    with (
+        _matrix_free_startup(orchestrator) as setup,
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch.object(orchestrator.agent_reply_memberships, "needs_refresh", return_value=False),
+    ):
+        setup.side_effect = hold_rooms
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            reloaded = orchestrator.config.model_copy(deep=True)
+            reloaded.triggers.script_check_timeout_seconds += 1
+            with patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)):
+                assert not await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: not service._script_check_loop.running or checkpoint().next_poll_at != 0.0)
+            assert checkpoint().next_poll_at == 0.0
+            setup.assert_not_awaited()
+
+            bot.first_sync_complete = True
+            await _await_until(lambda: setup.await_count == 1 and checkpoint().state == {"cursor": 1})
+            assert not service._loop.running
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ended_by", ["first_sync", "stop", "timeout"])
 async def test_startup_maintenance_waits_for_first_syncs_when_membership_refresh_skipped(
     tmp_path: Path,
@@ -7623,6 +7671,7 @@ async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_
 
             slow.first_sync_complete = True
             await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: service._script_check_loop.running)
             sync.assert_awaited_once_with(config)
             assert service._script_check_loop.running
             assert orchestrator._reminders._loop.running
