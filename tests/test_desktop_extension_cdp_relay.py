@@ -2133,6 +2133,38 @@ async def test_popup_recovers_missing_receiver_without_replaying_actions() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["session-restart", "popup-reload"])
+async def test_extension_keeps_tab_moved_while_worker_unreachable(*, recover: bool) -> None:
+    """Keep a tab dragged out of the MindRoom group even if the worker misses onUpdated."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + f"const recover = {json.dumps(recover)};\n"
+        + r"""
+(async () => {
+  const stores = { sessionStore: new Map(), localStore: new Map() };
+  const first = await createEnv(stores);
+  const { tabId: moved } = await first.api.handleRpc("tabs.create");
+  const { tabId: peer } = await first.api.handleRpc("tabs.create");
+  const groupId = first.tabs.get(moved).groupId;
+  assert(groupId >= 0 && first.tabs.get(peer).groupId === groupId);
+  await first.chrome.tabs.ungroup(moved); // The unreachable worker misses tabs.onUpdated.
+  if (recover) {
+    const popup = await openPopup(first.chrome, async () => missingReceiver());
+    await flushMessages();
+    await popup.click("recover-btn");
+    assert.equal(first.calls.reload, 1);
+  }
+  const second = await createEnv({ ...stores, sharedTabs: first.tabs, sharedGroups: first.groups });
+  assert((await second.popupMsg({ action: "closeAgentTabs" })).ok);
+  assert(second.tabs.has(moved), "Close agent tabs must spare the tab moved out of the MindRoom group");
+  assert(!second.tabs.has(peer));
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
 @pytest.mark.parametrize("worker_missing", [False, True], ids=["staged-update", "popup-recovery"])
 async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(

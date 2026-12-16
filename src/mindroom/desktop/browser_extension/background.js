@@ -155,23 +155,30 @@ function ensureOwnershipLoaded() {
       }
       if (!saved || typeof saved !== "object") return;
       const liveTabs = await chrome.tabs.query({});
-      const liveIds = new Set(
-        (Array.isArray(liveTabs) ? liveTabs : []).map((tab) => tab?.id).filter((id) => typeof id === "number"),
+      const liveGroupIds = new Map(
+        (Array.isArray(liveTabs) ? liveTabs : []).filter((tab) => typeof tab?.id === "number").map((tab) => [tab.id, tab.groupId]),
       );
       let pruned = false;
       for (const id of Array.isArray(saved.userKeptTabs) ? saved.userKeptTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
         else if (!agentCreatedTabs.has(id)) userKeptTabs.add(id);
       }
       const popupIds = new Set(Array.isArray(saved.agentPopupTabs) ? saved.agentPopupTabs : []);
       for (const id of Array.isArray(saved.agentCreatedTabs) ? saved.agentCreatedTabs : []) {
-        if (typeof id !== "number" || !liveIds.has(id)) pruned = true;
+        if (typeof id !== "number" || !liveGroupIds.has(id)) pruned = true;
         else if (!userKeptTabs.has(id)) agentCreatedTabs.set(id, { popup: popupIds.has(id) });
       }
       for (const entry of Array.isArray(saved.agentTabGroupIds) ? saved.agentTabGroupIds : []) {
         const [id, gid] = Array.isArray(entry) ? entry : [];
-        if (typeof id !== "number" || typeof gid !== "number" || !liveIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
-        else if (!agentTabGroupIds.has(id)) agentTabGroupIds.set(id, gid);
+        const liveGroupId = liveGroupIds.get(id);
+        if (typeof id !== "number" || typeof gid !== "number" || !liveGroupIds.has(id) || !isAgentOwnedTab(id)) pruned = true;
+        else if (!agentTabGroupIds.has(id)) {
+          // The worker may have missed tabs.onUpdated when the tab left its group.
+          if (gid !== TAB_GROUP_ID_NONE && typeof liveGroupId === "number" && liveGroupId !== gid) {
+            promoteAgentTab(id, { persist: false });
+            pruned = true;
+          } else agentTabGroupIds.set(id, gid);
+        }
       }
       if (pruned || handoff) await persistTabOwnership();
     } catch { /* best-effort */ }
@@ -278,11 +285,11 @@ function groupAgentTab(tabId, windowId) {
   return next;
 }
 
-function promoteAgentTab(tabId) {
+function promoteAgentTab(tabId, { persist = true } = {}) {
   if (!agentCreatedTabs.delete(tabId)) return false;
   agentTabGroupIds.delete(tabId);
   userKeptTabs.add(tabId);
-  persistTabOwnership();
+  if (persist) persistTabOwnership();
   return true;
 }
 
