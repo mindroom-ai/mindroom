@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 __all__ = [
     "INTERACTIVE_PROMPT_KEY",
@@ -14,6 +14,8 @@ __all__ = [
     "InteractiveSelection",
     "interactive_prompt_content",
     "interactive_prompt_from_content",
+    "reaction_key_appearance",
+    "valid_recommended_key",
 ]
 
 INTERACTIVE_PROMPT_KEY = "io.mindroom.interactive"
@@ -28,6 +30,23 @@ class InteractivePrompt:
     options: dict[str, str]
     option_labels: dict[str, str]
     source_event_id: str
+    recommended_key: str | None = None
+
+
+def reaction_key_appearance(key: str) -> str:
+    """Ignore presentation selectors when comparing visually identical reaction keys."""
+    return key.replace("\ufe0f", "").replace("\ufe0e", "").strip()
+
+
+def valid_recommended_key(value: object, option_keys: Iterable[str]) -> str | None:
+    """Accept only an exact, unambiguous reaction key, never a numbered reply alias."""
+    if not isinstance(value, str):
+        return None
+    appearance = reaction_key_appearance(value)
+    if not appearance or (appearance.isascii() and appearance.isdigit()):
+        return None
+    matches = [key for key in option_keys if reaction_key_appearance(key) == appearance]
+    return value if matches == [value] else None
 
 
 def interactive_prompt_content(prompt: InteractivePrompt) -> dict[str, object]:
@@ -39,6 +58,8 @@ def interactive_prompt_content(prompt: InteractivePrompt) -> dict[str, object]:
         "question_text": prompt.question_text,
         "source_event_id": prompt.source_event_id,
     }
+    if prompt.recommended_key is not None:
+        payload["recommended_key"] = prompt.recommended_key
     return {INTERACTIVE_PROMPT_KEY: payload}
 
 
@@ -80,6 +101,7 @@ def interactive_prompt_from_content(content: Mapping[str, object]) -> Interactiv
         options=options,
         option_labels=option_labels,
         source_event_id=source_event_id,
+        recommended_key=valid_recommended_key(payload.get("recommended_key"), options),
     )
 
 

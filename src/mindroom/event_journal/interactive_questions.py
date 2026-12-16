@@ -81,7 +81,7 @@ def _consume_selection_revision(
 
 
 def _prompt_json(prompt: InteractivePrompt) -> str:
-    """Serialize one projected prompt payload deterministically."""
+    """Serialize only the projected facts needed for button registration and answers."""
     return json.dumps(
         {
             "option_labels": prompt.option_labels,

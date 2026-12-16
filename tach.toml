@@ -747,7 +747,6 @@ depends_on = []
 visibility = [
     "mindroom.event_journal",
     "mindroom.interactive",
-    "mindroom.post_response_effects",
 ]
 
 [[modules]]
@@ -11418,7 +11417,6 @@ depends_on = []
 path = "mindroom.post_response_effects"
 depends_on = [
     "mindroom.final_delivery",
-    "mindroom.interactive_models",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",
     "mindroom.thread_summary.automatic",
