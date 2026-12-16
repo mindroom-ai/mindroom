@@ -25,7 +25,7 @@ from mindroom.desktop import input as desktop_input
 from mindroom.desktop.os_safety import DesktopGUIError, DesktopInputOutcomeUnknownError, UserInterruptedError
 from mindroom.desktop.windows_input import WindowsInput
 from mindroom.desktop.x11_input import X11Input
-from tests.process_helpers import ensure_high_fd_headroom
+from tests.process_helpers import ensure_high_fd_headroom, with_sigterm_wait
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -327,20 +327,17 @@ def test_xvfb_readiness_failure_reports_exit_and_stderr(tmp_path: Path) -> None:
 @pytest.mark.parametrize("ignore_sigterm", [False, True], ids=["graceful", "sigkill-fallback"])
 def test_xvfb_teardown_tries_sigterm_first(tmp_path: Path, ignore_sigterm: bool) -> None:
     """Only a server that keeps running after SIGTERM needs SIGKILL."""
-    script = f"""
-import signal, sys
+    script = with_sigterm_wait(f"""
+import sys
 
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-# Block before reporting readiness so sigwait can consume a SIGTERM that
-# arrives immediately afterward, instead of losing the wakeup in signal.pause().
-signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
+block_sigterm()
 print(123, flush=True)
 while True:
-    signal.sigwait({{signal.SIGTERM}})
+    wait_for_sigterm()
     print('received SIGTERM', file=sys.stderr, flush=True)
     if not {ignore_sigterm!r}:
         sys.exit(0)
-"""
+""")
     stderr_path = tmp_path / "xvfb.stderr"
     with _run_xvfb([sys.executable, "-c", script], stderr_path, stop_timeout=2.0) as (server, display):
         assert display == ":123"
