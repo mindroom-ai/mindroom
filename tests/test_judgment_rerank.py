@@ -244,9 +244,10 @@ async def test_blank_query_raises_even_with_no_candidate_left_to_send() -> None:
 
 @pytest.mark.asyncio
 async def test_backend_failure_raises() -> None:
-    """A failed batch raises, so retrieval falls back to the hybrid selection."""
-    with pytest.raises(JudgmentError):
+    """A failed batch raises with its retryability, so retrieval falls back to the hybrid selection."""
+    with pytest.raises(JudgmentError) as error:
         await _reranker(None, []).ascore("query", ["a", "b"])
+    assert (error.value.failure, error.value.retryable) == ("http_error", True)
 
 
 @pytest.mark.asyncio
