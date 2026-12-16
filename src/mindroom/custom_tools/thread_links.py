@@ -1,0 +1,109 @@
+"""Read, create, and remove visible links from the current Matrix thread."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, Literal
+
+from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id
+from mindroom.custom_tools.thread_link_access import LINK_READ_ERRORS, LinkAccess
+from mindroom.custom_tools.thread_link_markers import ThreadLinkError, mutate_pair
+from mindroom.custom_tools.thread_link_reads import collect_thread_links
+from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.tool_system.authoring import Toolkit
+
+if TYPE_CHECKING:
+    from mindroom.matrix.thread_links import Endpoint
+
+__all__ = ["ThreadLinksTools"]
+
+
+def _payload(status: str, **fields: object) -> str:
+    return custom_tool_payload("thread_links", status, False, **fields)
+
+
+class ThreadLinksTools(Toolkit):
+    """Operate on Matrix links without exposing unrelated threads or conversation text."""
+
+    offer_background_after = False
+    offer_output_path = False
+
+    def __init__(self) -> None:
+        super().__init__(name="thread_links", tools=[self.thread_links])
+
+    async def thread_links(
+        self,
+        action: Literal["list", "link", "unlink"],
+        thread_id: str | None = None,
+        room_id: str | None = None,
+        result_page: int = 0,
+    ) -> str:
+        """List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.
+
+        Args:
+            action: Links are two-way.
+            thread_id: Other thread's root or reply ID. Required for link/unlink; optional list filter.
+            room_id: Room ID, alias or name. Requires thread_id; defaults to this room.
+            result_page: Use next_result_page for unfiltered lists only.
+
+        """
+        problem = _invalid_selection(action, thread_id, room_id, result_page)
+        if problem is not None:
+            return _payload("error", message=problem)
+        if isinstance(ctx := tool_context_or_error(_payload, "Thread links"), str):
+            return ctx
+        try:
+            access = LinkAccess(ctx)
+            focus, other = await _select_endpoints(access, thread_id, room_id)
+            if action == "list":
+                links, next_result = await collect_thread_links(access, focus, other, result_page=result_page)
+                return _payload(
+                    "ok",
+                    action=action,
+                    coverage="partial",
+                    links=links,
+                    next_result_page=next_result,
+                )
+            assert other is not None
+            async with asyncio.timeout(30):
+                changed = await mutate_pair(access, action, focus, other, ctx.turn_restrictions)
+            return _payload("ok", action=action, changed=changed)
+        except ThreadLinkError as exc:
+            return _payload("error", action=action, message=str(exc))
+        except (*LINK_READ_ERRORS, TimeoutError):
+            return _payload("error", action=action, message="Could not verify thread link access or delivery.")
+
+
+def _invalid_selection(
+    action: str,
+    thread_id: str | None,
+    room_id: str | None,
+    result_page: int,
+) -> str | None:
+    if action not in ("list", "link", "unlink") or (thread_id is None and (action != "list" or room_id is not None)):
+        return "Choose list, link, or unlink. Supply thread_id to select a counterpart."
+    if result_page < 0 or (result_page and (action != "list" or thread_id is not None)):
+        return "Page numbers must be nonnegative and are only for an unfiltered list."
+    return None
+
+
+async def _select_endpoints(
+    access: LinkAccess,
+    thread_id: str | None,
+    room_id: str | None,
+) -> tuple[Endpoint, Endpoint | None]:
+    ctx = access.context
+    unavailable = "No accessible current thread or distinct counterpart."
+    async with asyncio.timeout(10):
+        if ctx.resolved_thread_id is None:
+            raise ThreadLinkError(unavailable)
+        current = await access.endpoint(ctx.room_id, ctx.resolved_thread_id)
+        if current is None or current.thread_id != ctx.resolved_thread_id:
+            raise ThreadLinkError(unavailable)
+        if thread_id is None:
+            return current, None
+        target_room, _ = await resolve_requested_room_id(ctx, room_id)
+        other = await access.endpoint(target_room, thread_id) if target_room is not None else None
+        if other is None or current == other:
+            raise ThreadLinkError(unavailable)
+        return current, other

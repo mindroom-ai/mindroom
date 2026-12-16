@@ -25,6 +25,7 @@ from mindroom.custom_tools.gmail import GmailTools
 from mindroom.custom_tools.google_calendar import GoogleCalendarTools
 from mindroom.custom_tools.google_docs import GoogleDocsTools
 from mindroom.custom_tools.google_drive import GoogleDriveTools
+from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOperationResult, MatrixMessageOperations
 from mindroom.custom_tools.poll_snapshot import LoadedPoll
 from mindroom.custom_tools.poll_write import PollPower
 from mindroom.custom_tools.reminders import RemindersTools
@@ -251,7 +252,11 @@ async def test_native_tool_categories_and_refused_write_in_audit(
     )
     native_write = toolkit_function(github, "github_write_issues", registered="github")
     messages = matrix_message.MatrixMessageTools()
-    monkeypatch.setattr(messages, "_dispatch_action", AsyncMock(return_value='{"status":"ok","tool":"matrix_message"}'))
+    monkeypatch.setattr(
+        MatrixMessageOperations,
+        "dispatch_action",
+        AsyncMock(return_value=MatrixMessageOperationResult(status="ok", fields={})),
+    )
     monkeypatch.setattr(matrix_message, "room_access_allowed", AsyncMock(return_value=True))
     mixed = toolkit_function(messages, "matrix_message", registered="matrix_message")
     monkeypatch.setattr(matrix_api, "room_access_allowed", AsyncMock(return_value=False))

@@ -108,6 +108,9 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
+After a fresh successful send from one thread to another, MindRoom tries to [link the two threads](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) when both rooms are verified as unencrypted and the requester and both audiences can read the linked roots.
+This applies to new threads and attachment sends.
+Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.
 [Interactive prompts](https://docs.mindroom.chat/interactive/) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
@@ -158,6 +161,8 @@ Do not retry a definite validation error, such as an instruction to reply normal
 Errors that end in `retry with the same idempotency_key.`, such as the 60-second `Idempotent Matrix send timed out; retry with the same idempotency_key.`, are safe to retry.
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.
+
+Replaying a send with the same key does not create or repair thread links, even if it confirms that the message arrived.
 
 Keys cannot be used with `read`, `edit`, `react`, or attachments.
 They need persistent MindRoom storage and the same Matrix device across retries, so keep the storage across restarts.

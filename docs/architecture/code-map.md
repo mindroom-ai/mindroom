@@ -614,6 +614,7 @@ Matrix sync callback
 | `matrix/projected_thread_membership.py` | Thread-root proofs for tools and outbound mutations, read from the conversation projection like turns |
 | `matrix/thread_forks.py` | Forked threads: the parent chain's messages up to each fork point in front of a fork's reads, fork-root detection, and the parent threads a fork's attachments may come from |
 | `matrix_identifiers.py` | Matrix ID syntax validation and naming independent of the Matrix runtime |
+| `matrix/thread_links.py` | Matrix thread-link marker encoding and validation |
 | `matrix/identity.py` | Matrix ID parsing and persisted account identity helpers |
 | `matrix/mentions.py` | Matrix mention formatting |
 | `matrix/joined_members.py` | A room's joined members, read again while the durable client refuses a read that a membership change raced |
@@ -820,6 +821,11 @@ Matrix sync callback
 | `custom_tools/stop_reply.py` | Agent tool that stops another agent's reply with a 🛑 reaction relaying the caller's requester |
 | `custom_tools/shared_directories.py` | Agent tool that creates shared directories, invites agents at once on behalf of a user who may use them or as pending invitations otherwise, and accepts or declines invitations through the invited agent |
 | `shared_directories/` | The primary-only membership ledger and storage of shared directories, the paths agents see, and the share roots `filesystem` accepts |
+| `custom_tools/thread_links.py` | Agent tool for listing, adding, and removing thread links |
+| `custom_tools/thread_link_access.py` | Requester and audience authorization for link evidence |
+| `custom_tools/thread_link_delivery.py` | Best-effort links after fresh Matrix message sends |
+| `custom_tools/thread_link_markers.py` | Link marker verification, pairing, and writes |
+| `custom_tools/thread_link_reads.py` | Bounded discovery and pagination of visible thread links |
 | `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |

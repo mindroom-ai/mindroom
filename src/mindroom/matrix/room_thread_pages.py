@@ -40,6 +40,7 @@ __all__ = [
     "is_standalone_thread_root",
     "is_thread_root_event",
     "message_tail_ts",
+    "raw_room_event",
     "raw_room_messages_page",
     "read_room_thread_mode",
     "refresh_buffered_standalone_roots",
@@ -204,7 +205,7 @@ async def raw_room_messages_page(
     return await _send_thread_page(client, _RawRoomMessagesResponse, method, path, room_id)
 
 
-async def _raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
+async def raw_room_event(client: nio.AsyncClient, room_id: str, event_id: str) -> nio.Event | BadEventType | None:
     """Fetch an event with current redactions, edits, and reply metadata; skip missing or ignored events."""
     method, path = nio.Api.room_get_event(client.access_token, room_id, event_id)
     try:
@@ -226,7 +227,7 @@ async def refresh_buffered_standalone_roots(
 
     async def read(event_id: str) -> ThreadRootEvent | None:
         async with reads:
-            event = await _raw_room_event(client, room_id, event_id)
+            event = await raw_room_event(client, room_id, event_id)
         if not is_thread_root_event(event) or event.event_id != event_id:
             return None
         if (

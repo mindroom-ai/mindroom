@@ -13353,6 +13353,48 @@
     "guidance": "Persistent shells in your workspace that people in the room can watch (and type in where config allows). Use for stateful or visible work (dev servers, REPLs, interactive tools, long builds). terminal_write: `open` starts one, `run` runs one command line, `send` types keys (e.g. <ctrl-c>, exit<enter>). terminal_read: `read` shows recent output, `list` lists all.",
     "functions": []
   },
+  "thread_links": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "thread_links",
+        "description": "List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "link",
+                "unlink"
+              ],
+              "description": "Links are two-way."
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "Other thread's root or reply ID. Required for link/unlink; optional list filter."
+            },
+            "room_id": {
+              "type": "string",
+              "description": "Room ID, alias or name. Requires thread_id; defaults to this room."
+            },
+            "result_page": {
+              "type": "integer",
+              "description": "Use next_result_page for unfiltered lists only."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "thread_model": {
     "instructions": null,
     "guidance": null,
