@@ -2107,19 +2107,12 @@ class TestAgentBot(AgentBotTestBase):
         assert store_args[6] == "@alice:localhost"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("source_kind", "expects_streaming"),
-        [
-            (SILENT_SCHEDULE_SOURCE_KIND, True),
-            (SCHEDULED_SOURCE_KIND, True),
-        ],
-    )
+    @pytest.mark.parametrize("source_kind", [SILENT_SCHEDULE_SOURCE_KIND, SCHEDULED_SOURCE_KIND])
     async def test_generate_response_can_stream_silent_and_visible_schedules(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         source_kind: str,
-        expects_streaming: bool,
     ) -> None:
         """An enabled room can stream scheduled turns regardless of their presentation."""
 
@@ -2135,6 +2128,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        unique_room_send_responses(bot.client, prefix="$response")
         deliver = delivered_turn(
             FinalDeliveryOutcome(
                 ending=Completed(),
@@ -2150,10 +2144,6 @@ class TestAgentBot(AgentBotTestBase):
             patch.object(ResponseRunner, "_deliver_turn", new=deliver),
             patch.object(LockedTurns, "_run_cancellable_response", new=run_attempt),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$thinking"),
-            ) as send_text,
             patch_response_runner_module(should_use_streaming=AsyncMock(return_value=True)),
         ):
             await bot._response_runner.generate_response(
@@ -2177,9 +2167,8 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         deliver.assert_awaited_once()
-        assert deliver.await_args.kwargs["use_streaming"] is expects_streaming
-        assert send_text.await_count == int(expects_streaming)
-        assert run_attempt.await_args.kwargs["show_stop_button"] is expects_streaming
+        assert deliver.await_args.kwargs["use_streaming"] is True
+        assert run_attempt.await_args.kwargs["show_stop_button"] is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2267,7 +2256,7 @@ class TestAgentBot(AgentBotTestBase):
             **schedule,
         }
         assert "Check for updates" not in json.dumps(content)
-        assert any(redact.args[1] == "$response0" for redact in bot.client.room_redact.await_args_list)
+        assert any(redact.args[1] == "$response1" for redact in bot.client.room_redact.await_args_list)
         assert reply.live_event_id is None
         if reported:
             [finding] = [write for write in updates if write["message_type"] == "m.room.message"]
@@ -2275,7 +2264,7 @@ class TestAgentBot(AgentBotTestBase):
             assert finding["content"]["m.relates_to"]["rel_type"] == "m.thread"
             assert "m.new_content" not in finding["content"]
             assert "io.mindroom.suppress_push" not in finding["content"]
-            assert reply.event_id not in {None, "$response0"}
+            assert reply.event_id not in {None, "$response1"}
         else:
             assert reply.event_id is None
             assert all(write["message_type"] == "io.mindroom.scheduled.run" for write in updates)

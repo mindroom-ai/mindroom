@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
 from mindroom.message_target import ResponseLifecycleKey
@@ -505,6 +506,10 @@ def _record_stop(
     says whether it waits.
     """
     found = reply_messages.for_event(transaction, principal_id, event_id)
+    if found is None and (live := reply_messages.for_live_event(transaction, principal_id, event_id)) is not None:
+        found = reply_messages.lock(transaction, principal_id, live.reply_id)
+        if found is None or found.live_event_id != event_id or not found.running:
+            return False
     if found is None:
         if not may_wait or not reply_messages.has_unresolved_create(transaction, principal_id, room_id):
             return False
@@ -766,6 +771,7 @@ class ReplyRowRequest:
     # The stage the caller rendered for; a span's INITIAL or FINAL is written
     # once, and a retry of either resolves to the row already recorded.
     stage: rl.WriteStage | None = None
+    provisional: bool = False
     # The bot instance of the span's own task, when it writes the row.
     author_generation: str | None = None
 
@@ -807,6 +813,7 @@ def _write_facts(delivery: MatrixDelivery) -> rl.WriteFacts:
         sequence=delivery.reply_sequence,
         creates_event=delivery.edits_event_id is None,
         placeholder_only=delivery.reply_row is not None and delivery.reply_row.placeholder_only,
+        provisional_span_id=delivery.span_id if delivery.event_type == SILENT_SCHEDULE_RUN_EVENT_TYPE else None,
     )
 
 
@@ -842,7 +849,7 @@ def acknowledge_row(
     # A Stop reaction in another room never reaches this reply, whatever event it names.
     receipt_order = (
         reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
-        if bound.event_id == event_id
+        if event_id in {bound.event_id, bound.live_event_id}
         else None
     )
     reply_messages.drop_unbindable_stops(transaction, principal_id, bound.room_id)
@@ -953,6 +960,7 @@ def _record_stop_button(
     event_id: str,
     *,
     now_ns: int,
+    target_event_id: str | None = None,
 ) -> AppliedTransition | None:
     """Record the Stop button sent for a reply, in the membership the reply was written in."""
     reply = reply_messages.lock(transaction, principal_id, reply_id)
@@ -967,7 +975,8 @@ def _record_stop_button(
     return apply(
         transaction,
         principal_id,
-        rl.record_stop_button(reply, event_id=event_id, membership_current=membership_current, now_ns=now_ns),
+        rl.record_stop_button(reply, event_id=event_id, membership_current=membership_current,
+            target_event_id=target_event_id, now_ns=now_ns),
     )
 
 
@@ -976,6 +985,9 @@ def _accepts_stop(transaction: Transaction, principal_id: str, event_id: str, ro
     found = reply_messages.for_event(transaction, principal_id, event_id)
     if found is not None:
         return found.room_id == room_id and not found.terminal
+    live = reply_messages.for_live_event(transaction, principal_id, event_id)
+    if live is not None:
+        return live.room_id == room_id and live.running
     return reply_messages.has_unresolved_create(transaction, principal_id, room_id)
 
 
@@ -1088,7 +1100,7 @@ class ReplyStore(PrincipalRows):
         """Apply one reply-only rule to the locked reply, in a transaction of its own."""
         return await self._write(_update, reply_id, decide)
 
-    async def record_stop_button(self, reply_id: str, event_id: str, *, now_ns: int) -> AppliedTransition | None:
+    async def record_stop_button(self, reply_id: str, event_id: str, *, now_ns: int, target_event_id: str | None = None) -> AppliedTransition | None:
         """Record the Stop button sent for a reply, in the membership the reply was written in."""
         return await self._write(_record_stop_button, reply_id, event_id, now_ns=now_ns)
 

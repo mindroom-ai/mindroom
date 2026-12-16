@@ -889,7 +889,12 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
+        if request.response_envelope.origin.silent and request.progress_allowed:
+            source_id = request.response_envelope.source_event_id
+            handle.silent_schedule = request.silent_schedule or {"task_id": source_id, "trigger_event_id": source_id}
+            if handle.reply.event_id is None and handle.span.kind is rl.SpanKind.REPLAY:
+                # Work from a retired quiet reference was never part of a public answer.
+                handle.base = replace(handle.base, segments=(), ai_run=None)
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope
@@ -1634,13 +1639,14 @@ class ResponseRunner:
         execution_identity: ToolExecutionIdentity,
         placeholder_message: str | None,
     ) -> str | None:
-        """Create the eager placeholder; visible automations keep it so they can be stopped during compaction."""
+        """Create the eager placeholder; automated checks can be stopped during compaction."""
         target = request.response_envelope.target
         if (
             placeholder_message is None
             or existing_event_id(request) is not None
             or (
                 request.silent_schedule is None
+                and not request.response_envelope.origin.silent
                 and await self._has_queued_forced_compaction(target.session_id, history_scope, execution_identity)
             )
         ):
@@ -1883,7 +1889,7 @@ class ResponseRunner:
         request: ResponseRequest,
     ) -> AsyncIterator[Callable[[ParticipationGate | None], None]]:
         """Bind one turn-level active-run lease that activates idempotently once visible progress starts."""
-        if self.active_runs is None or request.quiet:
+        if self.active_runs is None or not request.progress_allowed:
             yield _noop_activate_run
             return
         async with (
@@ -2107,7 +2113,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             placeholder_message=(
                 None
-                if request.quiet or request.participation is not None
+                if not request.progress_allowed or request.participation is not None
                 else AGENT_PLACEHOLDER
                 if team is None
                 else TEAM_PLACEHOLDER
@@ -2289,9 +2295,9 @@ class ResponseRunner:
             show_tool_calls=show_tool_calls,
             tool_context=replace(
                 tool_context,
-                tool_calls_shown=show_tool_calls and not request.quiet,
+                tool_calls_shown=show_tool_calls and request.progress_allowed,
                 _memory_exposures=[],
-                _matrix_reply_available=not request.quiet,
+                _matrix_reply_available=request.progress_allowed,
             ),
         )
         self._set_span_reply_model(runtime.active_model_name)
@@ -2394,7 +2400,7 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        if turn.collect_only or request.quiet:
+        if turn.collect_only or not request.progress_allowed:
             use_streaming = False
         elif request.silent_schedule is None and _has_stopped_work():
             use_streaming = True
@@ -2414,15 +2420,17 @@ class ResponseRunner:
             use_streaming = streaming_decision
         if (
             use_streaming
-            and request.silent_schedule is not None
             and (handle := current_span()) is not None
+            and (request.silent_schedule is not None or handle.silent_schedule is not None)
             and handle.reply.placeholder_only
             and handle.reply.event_id is None
+            and handle.reply.live_event_id is None
+            and request.participation is None
         ):
             # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
             if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
                 handle.note_reply(reply)
-            use_streaming = handle.reply.event_id is not None
+            use_streaming = (handle.reply.live_event_id or handle.reply.event_id) is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",
@@ -2617,6 +2625,7 @@ class ResponseRunner:
                     run_metadata_content=run_metadata_content,
                     final_extra_content=final_extra_content,
                     recorder=recorder,
+                    tool_trace=tool_trace,
                     progress=progress,
                 )
             else:
@@ -2675,6 +2684,7 @@ class ResponseRunner:
         run_metadata_content: dict[str, Any],
         final_extra_content: Callable[[], dict[str, Any] | None],
         recorder: TurnRecorder,
+        tool_trace: list[ToolTraceEntry],
         progress: TurnProgress,
     ) -> FinalDeliveryOutcome:
         """Stream the turn into its reply and finalize what the stream left."""
@@ -2736,6 +2746,9 @@ class ResponseRunner:
                         stream_completion=completion,
                         identity=response_identity,
                         extra_content=final_extra_content(),
+                        hidden_tool_trace=(
+                            tuple(tool_trace) if request.response_envelope.origin.silent and not runtime.show_tool_calls else ()
+                        ),
                         empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                         run_succeeded=recorder.outcome == "completed",
                         existing_event_id=shown_event_id,
@@ -2883,11 +2896,10 @@ class ResponseRunner:
             model_prompt=resolved_model_prompt,
             active_model_name=active_model_name,
             show_tool_calls=show_tool_calls,
-            # A quiet turn shows none of its calls, and a contact turn's or a silent schedule's answer may never be shown,
-            # so its tool hooks read its calls as hidden.
+            # Silent automation and ordinary replies share the same tool visibility policy.
             tool_context=replace(
                 tool_context,
-                tool_calls_shown=show_tool_calls and not request.quiet,
+                tool_calls_shown=show_tool_calls and request.progress_allowed,
                 _memory_exposures=[],
                 # Contacts and silent schedules can send through tools without a final reply.
                 _matrix_reply_available=request.contact is None and not request.quiet,

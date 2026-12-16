@@ -240,13 +240,18 @@ class ResponseRequest:
 
     @property
     def quiet(self) -> bool:
-        """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
+        """Return whether ordinary notices and typing would interrupt this turn."""
         return self.response_envelope.origin.silent or self.contact is not None
+
+    @property
+    def progress_allowed(self) -> bool:
+        """Contact rooms never disclose reply progress; silent wakes only change its presentation."""
+        return self.contact is None
 
     @property
     def progress_requester_id(self) -> str | None:
         """Use human presence for ordinary replies, not for unattended automation."""
-        return None if self.silent_schedule is not None else self.user_id
+        return None if self.silent_schedule is not None or self.response_envelope.origin.silent else self.user_id
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:
@@ -282,18 +287,18 @@ async def response_typing_indicator(
     contact_receipt: Callable[[], Awaitable[None]] | None = None,
     active_runs: ActiveRunPublisher | None = None,
 ) -> AsyncIterator[None]:
-    """Expose typing only for a response whose progress may be visible, which a quiet one's never is.
+    """Publish the active lease independently of room-wide typing or a contact receipt.
 
     A contact turn, quiet as it is, sends ``contact_receipt`` instead, once its participation lets it become visible,
     unless it runs from a silent wake, whose hidden trigger nobody waits on.
     """
-    if request.response_envelope.origin.silent or (request.quiet and contact_receipt is None):
+    if request.contact is not None and (contact_receipt is None or request.response_envelope.origin.silent):
         yield
         return
 
     lease_cm = (
         active_runs.track(request.room_id, request.thread_id, active=False)
-        if active_runs is not None and not request.quiet
+        if active_runs is not None and request.progress_allowed
         else nullcontext()
     )
     async with lease_cm as lease:
@@ -310,7 +315,7 @@ async def response_typing_indicator(
                     client,
                     request.room_id,
                     log_context=_response_typing_log_context(request, response_run_id=response_run_id),
-                ),
+                ) if not request.quiet else nullcontext(),
             ):
                 yield
 

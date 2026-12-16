@@ -894,6 +894,7 @@ class ReplyWrite:
     # ``None`` for a row that creates its reply.
     decide: Callable[[rl.Reply, rl.Span], rl.Transition] | None
     placeholder_only: bool = False
+    provisional: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
     silent_schedule: Mapping[str, str] | None = None
@@ -1007,7 +1008,9 @@ def pause_write(
     )
 
 
-def initial_write(handle: SpanHandle, shown: Presentation, *, placeholder_only: bool) -> ReplyWrite:
+def initial_write(
+    handle: SpanHandle, shown: Presentation, *, placeholder_only: bool, provisional: bool = False,
+) -> ReplyWrite:
     """Return the reply's first visible create as the span's ``INITIAL`` row."""
     encoded = encode_presentation(shown)
     revision = handle.reply.revision
@@ -1017,6 +1020,7 @@ def initial_write(handle: SpanHandle, shown: Presentation, *, placeholder_only: 
         stage=rl.WriteStage.INITIAL,
         shown=shown,
         placeholder_only=placeholder_only,
+        provisional=provisional or (placeholder_only and handle.silent_schedule is not None),
         decide=lambda reply, span: rl.enqueue_initial(
             reply,
             span,

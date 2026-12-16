@@ -31,6 +31,7 @@ from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -431,6 +432,7 @@ class _StreamingResponse:
     # Teams yield whole snapshots rather than deltas that continue the body.
     replaces_text: bool = field(default=False, kw_only=True)
     hold_no_reply: bool = False
+    quiet_progress: Mapping[str, Any] | None = None
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
@@ -595,8 +597,8 @@ class _StreamingResponse:
         # Team snapshots already hold prefixes in each member's and the leader's text.
         return project_answer(
             span,
-            hold_no_reply="prefix"
-            if self.hold_no_reply and not self.replaces_text and self._failed_reply is None
+            hold_no_reply=("marker" if self.quiet_progress is not None else "prefix")
+            if (self.hold_no_reply or self.quiet_progress is not None) and not self.replaces_text and self._failed_reply is None
             else None,
         )
 
@@ -1062,7 +1064,7 @@ class _StreamingResponse:
         itself: nothing is committed, so the next edit is still owed, and the throttle clock advances so an outage is
         retried at the update cadence rather than on every streamed token.
         """
-        if is_initial_send:
+        if is_initial_send and self.quiet_progress is None:
             msg = "Failed to send initial streaming message"
             raise RuntimeError(msg)
         logger.warning(
@@ -1201,6 +1203,8 @@ class _StreamingResponse:
             extra_content[RESOLVED_IN_TURN_KEY] = True
         if self.event_id is not None and not self.live_active and (reasoning := self._reasoning_content()) is not None:
             extra_content[REASONING_CONTENT_KEY] = reasoning
+        if self.quiet_progress is not None:
+            extra_content.update(self.quiet_progress)
         return extra_content
 
     def _reasoning_content(self) -> dict[str, Any] | None:
@@ -1403,6 +1407,7 @@ class _StreamingResponse:
             display_text,
             provenance=self.provenance,
             transient_failure_recoverable=True,
+            **({"message_type": SILENT_SCHEDULE_RUN_EVENT_TYPE} if self.quiet_progress is not None else {}),
         )
         if delivered is not None and self.compactions is not None and not progress.placeholder_only:
             await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
@@ -2032,6 +2037,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     hold_no_reply: bool = False,
+    quiet_progress: Mapping[str, Any] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
     """Stream chunks to a Matrix room and return the drained presentation for terminal delivery.
@@ -2049,6 +2055,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         show_tool_calls=show_tool_calls,
         replaces_text=replaces_text,
         hold_no_reply=hold_no_reply,
+        quiet_progress=quiet_progress,
         provenance=provenance,
         extra_content=extra_content,
         update_interval=sc.update_interval,

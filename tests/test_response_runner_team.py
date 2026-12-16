@@ -1433,6 +1433,7 @@ class TestAgentBot(AgentBotTestBase):
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
 
         async def team_response_with_started_receipt_check(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
             for agent_name in ("calculator", "general"):
@@ -1444,15 +1445,7 @@ class TestAgentBot(AgentBotTestBase):
                 assert receipt["status"] == "started"
             yield "Finding"
 
-        with (
-            patch_response_runner_module(
-                team_response_stream=team_response_with_started_receipt_check,
-            ),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
-            ),
-        ):
+        with patch_response_runner_module(team_response_stream=team_response_with_started_receipt_check):
             await bot._response_runner.generate_team_response_helper(
                 ResponseRequest(
                     sources=ResponseSources(

@@ -575,7 +575,7 @@ class LockedTurns:
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
                 user_id=request.progress_requester_id,
-                show_stop_button=not request.quiet,
+                show_stop_button=request.progress_allowed,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -823,8 +823,6 @@ class LockedTurns:
         memory_exposures: list[MemoryExposure] | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
-        if (handle := current_span()) is not None:
-            handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         return ResponseLifecycle(
             ResponseLifecycleDeps(
                 response_hooks=self.deps.delivery_gateway.deps.response_hooks,
@@ -881,7 +879,7 @@ class LockedTurns:
             or handle.stop_button_in_flight
             or handle.reply.stop_button_event_id is not None
             or not handle.reply.running
-            or request.quiet
+            or not request.progress_allowed
             or not self.deps.runtime.config.defaults.show_stop_button
         ):
             return

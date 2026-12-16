@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -1076,7 +1077,7 @@ def unresolved_reply_rows(
     *,
     before_sequence: int | None = None,
 ) -> tuple[tuple[str, DeliveryStage], ...]:
-    """Return a reply's rows whose Matrix outcome is unknown, in write order.
+    """Return a reply's unresolved public writes in order; provisional references cannot become edit targets.
 
     Every durable write of one reply takes the next value of its write
     sequence, so sending in this order is sending in the order the reply's
@@ -1086,11 +1087,11 @@ def unresolved_reply_rows(
     rows = transaction.fetchall(
         f"""
         SELECT delivery_id, stage FROM matrix_delivery_outbox
-        WHERE principal_id = ? AND reply_id = ?
+        WHERE principal_id = ? AND reply_id = ? AND event_type <> ?
           AND acknowledged_event_id IS NULL AND retired = 0 AND permanent_failure_reason IS NULL{bound}
         ORDER BY reply_sequence
         """,  # noqa: S608 - a fixed clause, not input
-        (principal_id, reply_id, *(() if before_sequence is None else (before_sequence,))),
+        (principal_id, reply_id, SILENT_SCHEDULE_RUN_EVENT_TYPE, *(() if before_sequence is None else (before_sequence,))),
     )
     return tuple((str(row["delivery_id"]), DeliveryStage(str(row["stage"]))) for row in rows)
 

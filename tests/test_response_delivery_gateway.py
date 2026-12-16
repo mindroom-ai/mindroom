@@ -447,7 +447,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                         reply_write=initial_write(handle, handle.base, placeholder_only=True),
                     ),
                 )
-            row = await _turn_row(alice, DeliveryStage.INITIAL)
+            row = await _turn_row(alice, DeliveryStage.INITIAL, f"$cause:live:{handle.span_id}")
             assert row.event_type == "io.mindroom.scheduled.run"
             reply = await alice.replies.load(handle.reply_id)
             assert reply is not None and reply.unapplied_stop

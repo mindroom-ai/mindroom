@@ -273,6 +273,7 @@ class Reply:
     created_at_ns: int
     updated_at_ns: int
     event_id: str | None = None
+    live_event_id: str | None = None
     current_span_id: str | None = None
     possibly_shown: str | None = None
     confirmed_seq: int | None = None
@@ -401,7 +402,7 @@ def _end(span: Span, outcome: SpanOutcome) -> Span:
 def _clear_current(reply: Reply, span_id: str) -> Reply:
     if reply.current_span_id != span_id:
         return reply
-    cleared = replace(reply, current_span_id=None)
+    cleared = retire_live_reference(replace(reply, current_span_id=None))
     # A reply that waited in place keeps its Stop button only while its span runs (I8).
     return cleared if cleared.state is ReplyState.ACTIVE else _leaves_active(cleared, cleared.state)
 
@@ -442,12 +443,25 @@ def _with_redactions(reply: Reply, *event_ids: str | None) -> Reply:
     return replace(reply, redaction_pending=tuple(pending))
 
 
+def retire_live_reference(reply: Reply) -> Reply:
+    """Forget the provisional target and queue it and its Stop button for redaction."""
+    if reply.live_event_id is None:
+        return reply
+    return replace(
+        _with_redactions(reply, reply.live_event_id, reply.stop_button_event_id),
+        live_event_id=None,
+        stop_button_event_id=None,
+    )
+
+
 def _leaves_active(reply: Reply, new_state: ReplyState) -> Reply:
     """Queue the Stop button's redaction when the reply stops being active (I8).
 
     A span that waits in place for approval keeps running, so its reply keeps
     the button through the wait (``pause(in_place)`` keeps it).
     """
+    if new_state is not ReplyState.ACTIVE:
+        reply = retire_live_reference(reply)
     if new_state is not ReplyState.ACTIVE and reply.stop_button_event_id:
         return replace(_with_redactions(reply, reply.stop_button_event_id), stop_button_event_id=None)
     return reply
@@ -866,6 +880,7 @@ class WriteFacts:
     creates_event: bool
     # The row shows only the placeholder.
     placeholder_only: bool
+    provisional_span_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -887,7 +902,7 @@ def confirm_progress(reply: Reply, confirmation: ProgressConfirmation | None) ->
         confirmed_seq=max(reply.confirmed_seq or 0, reply.reply_sequence),
         placeholder_only=confirmation.placeholder_only,
     )
-    if updated.event_id is None:
+    if updated.event_id is None and confirmation.event_id != updated.live_event_id:
         updated = replace(updated, event_id=confirmation.event_id)
     return updated
 
@@ -939,6 +954,8 @@ def enqueue_initial(
         return stale
     if reply.event_id is not None:
         return _unmodeled(reply, span, reason="second_initial_row", now_ns=now_ns)
+    if reply.unapplied_stop:
+        return _unchanged(Outcome.STOPPED, reply)
     recompute = _check_revision(reply, prepared_revision)
     if recompute is not None:
         return recompute
@@ -956,8 +973,21 @@ def write_acknowledged(
     now_ns: int,
 ) -> Transition:
     """Apply Matrix's acknowledgement of one durable row."""
-    updated = reply
-    if write.creates_event:
+    if write.provisional_span_id is not None:
+        if not membership_current:
+            return _unchanged(Outcome.STALE, reply)
+        if (
+            write.provisional_span_id != reply.current_span_id
+            or not reply.running
+            or reply.event_id is not None
+            or reply.live_event_id not in {None, event_id}
+        ):
+            return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))
+        reply_with_target = replace(reply, live_event_id=event_id)
+        updated = reply_with_target
+    else:
+        updated = reply
+    if write.creates_event and write.provisional_span_id is None:
         if reply.event_id is not None and reply.event_id != event_id:
             # Two creates of one reply: the first binding stands and the stray event goes.
             stray = _touch(_with_redactions(reply, event_id), now_ns)
@@ -965,7 +995,7 @@ def write_acknowledged(
         if reply.event_id is None:
             redact_late_create = reply.state is ReplyState.GONE and membership_current
             if not redact_late_create or not write.placeholder_only:
-                updated = replace(updated, event_id=event_id)
+                updated = replace(retire_live_reference(updated), event_id=event_id)
             if redact_late_create:
                 # A late event must be removed, without binding a retired placeholder as an answer.
                 updated = _with_redactions(updated, event_id)
@@ -980,6 +1010,8 @@ def write_acknowledged(
 
 def write_failed(reply: Reply, span: Span, write: WriteFacts, *, now_ns: int) -> Transition:
     """Apply a permanent refusal of one of the span's rows."""
+    if write.provisional_span_id is not None:
+        return _unchanged(Outcome.APPLIED, reply)
     if write.stage is WriteStage.FINAL:
         return _terminal_write_failed(reply, span, now_ns=now_ns)
     if (
@@ -1835,14 +1867,16 @@ def redactions_done(reply: Reply, event_ids: tuple[str, ...], *, now_ns: int) ->
     return Transition(outcome=Outcome.APPLIED, reply=_touch(reply, now_ns, redaction_pending=remaining))
 
 
-def record_stop_button(reply: Reply, *, event_id: str, membership_current: bool, now_ns: int) -> Transition:
+def record_stop_button(
+    reply: Reply, *, event_id: str, target_event_id: str | None = None, membership_current: bool, now_ns: int,
+) -> Transition:
     """Record the Stop button reaction sent for a running reply, or queue it for removal (I8).
 
     A reply shows one button: one it already recorded is queued for removal.
     A button the room was left before it landed stays, as everything owed to
     that room is dropped.
     """
-    if not reply.running:
+    if not reply.running or (target_event_id is not None and target_event_id not in {reply.event_id, reply.live_event_id}):
         if not membership_current:
             return _unchanged(Outcome.DUPLICATE, reply)
         return Transition(outcome=Outcome.APPLIED, reply=_touch(_with_redactions(reply, event_id), now_ns))

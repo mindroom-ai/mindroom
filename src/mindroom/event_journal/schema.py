@@ -552,8 +552,9 @@ _TABLES = (
         room_id TEXT NOT NULL,
         thread_id TEXT,
         membership_epoch BIGINT NOT NULL,
-        -- Bound by the first acknowledged create, in any state.
+        -- Public event and short-lived quiet progress reference are different creates.
         event_id TEXT,
+        live_event_id TEXT,
         state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'completed', 'cancelled', 'failed', 'gone')),
         current_span_id TEXT,
         last_span_id TEXT NOT NULL,
@@ -580,6 +581,7 @@ _TABLES = (
         UNIQUE (principal_id, event_id)
     )
     """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS reply_live_event ON reply_messages(principal_id, live_event_id)",
     """
     CREATE TABLE IF NOT EXISTS reply_spans (
         -- One claim on a reply by one executor, with a write-once outcome.
