@@ -2249,19 +2249,28 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
 
     error = {"status": "error", "error": "unwritable"}
     grep = "grep: schema fields mindroom_tool_output and saved_to_file"
-    misses = ("saved", "error", "serialized-save", "serialized-error")
+    report = json.dumps({"jobs": [saved]})
+    attachment = {**saved, "status": "ok", "attachment_id": "att_fixture", "attachment": {"size_bytes": 42}}
+    child_error = {**error, "runtime": {"status": "completed"}, "subagent_receipt": "Subagent ID: child-1"}
+    serialized = {
+        "serialized-save": saved,
+        "serialized-error": {"mindroom_tool_output": child_error},
+        "cli-saved": {"status": "completed", "outcome": saved},
+        "attachment": attachment,
+        "cli-serialized": {"status": "completed", "outcome": json.dumps(attachment)},
+    }
+    misses = ("saved", "error", *serialized)
+    outputs = {
+        "rewrite": ToolOutcome(content="Saved report.txt", saved_output=saved),
+        "grep": grep,
+        "report": report,
+        "saved": saved,
+        "error": {"mindroom_tool_output": error},
+        **{kind: json.dumps(receipt) for kind, receipt in serialized.items()},
+    }
 
     async def export_report(kind: str) -> object:
-        if kind == "error":
-            return {"mindroom_tool_output": error}
-        if kind == "grep":
-            return grep
-        if kind == "serialized-save":
-            return json.dumps(saved)
-        if kind == "serialized-error":
-            child = {**error, "runtime": {"status": "completed"}, "subagent_receipt": "Subagent ID: child-1"}
-            return json.dumps({"mindroom_tool_output": child})
-        return ToolOutcome(content="Saved report.txt", saved_output=saved) if kind == "rewrite" else saved
+        return outputs[kind]
 
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
     async def rewrite(ctx: ToolResultTransformContext) -> str | None:
@@ -2271,10 +2280,11 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
     tool = job_tool(export_report)
     model = ScriptedModel(
         [
-            calls(*(tool_call("export_report", kind, kind=kind) for kind in ("rewrite", "grep", *misses))),
+            calls(*(tool_call("export_report", kind, kind=kind) for kind in outputs)),
             calls(
                 tool_call("read_tool_output", "find", query="Report written"),
-                tool_call("read_tool_output", "path", query="report.txt"),
+                tool_call("read_tool_output", "path", query="Saved report.txt"),
+                tool_call("read_tool_output", "find-report", query='"jobs"'),
                 tool_call("read_tool_output", "find-grep", query="schema fields"),
                 *(tool_call("read_tool_output", f"page-{kind}", tool_call_id=kind) for kind in ("grep", *misses)),
             ),
@@ -2301,6 +2311,7 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
         results = {entry.tool_call_id: str(entry.result) for entry in record.tools}
         assert results["find"].splitlines()[-1] == "Report written"
         assert results["path"].startswith("No matches")
+        assert results["find-report"].splitlines()[-1] == report
         exposed = {kind for kind in misses if not results[f"page-{kind}"].startswith("No retained tool output")}
         exposed.update(key for key in ("find-grep", "page-grep") if results[key].splitlines()[-1] == grep)
         assert exposed == {"find-grep", "page-grep"}

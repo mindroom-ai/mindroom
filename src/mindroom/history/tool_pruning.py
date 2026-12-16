@@ -133,11 +133,9 @@ def is_live_inline_tool_output(message: Message) -> bool:
     text = _prunable_text(message, min_bytes=0)
     if text is None:
         return False
-    receipt = _parse_output(text, allow_literal=_SAVED_OUTPUT_KEY in text)
-    if isinstance(receipt, dict) and receipt.keys() == {_SAVED_OUTPUT_KEY}:
-        match receipt[_SAVED_OUTPUT_KEY]:
-            case {"status": "saved_to_file", "path": str()} | {"status": "error", "error": str()}:
-                return False
+    match _output_envelope(_parse_output(text, allow_literal=True), parse_outcome=True):
+        case {"status": "saved_to_file", "path": str()} | {"status": "error", "error": str()}:
+            return False
     return True
 
 
@@ -156,14 +154,19 @@ def _parse_output(text: str, *, allow_literal: bool = False) -> object:
             return None
 
 
-def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
-    receipt = _parse_output(text)
+def _output_envelope(receipt: object, *, parse_outcome: bool = False) -> object:
     if not isinstance(receipt, dict):
         return None
+    if _SAVED_OUTPUT_KEY in receipt:
+        return receipt[_SAVED_OUTPUT_KEY]
     outcome = receipt.get("outcome")
-    if _SAVED_OUTPUT_KEY not in receipt and isinstance(outcome, dict):
-        receipt = outcome
-    envelope = receipt.get(_SAVED_OUTPUT_KEY)
+    if parse_outcome and isinstance(outcome, str):
+        outcome = _parse_output(outcome, allow_literal=True)
+    return outcome.get(_SAVED_OUTPUT_KEY) if isinstance(outcome, dict) else None
+
+
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+    envelope = _output_envelope(_parse_output(text))
     if isinstance(envelope, dict) and envelope.get("status") == "saved_to_file":
         path, size = envelope.get("path"), envelope.get("bytes")
         if isinstance(path, str) and path.strip() and type(size) is int and size >= 0:
