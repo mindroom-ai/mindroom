@@ -243,7 +243,7 @@ class MatrixMessageTools(Toolkit):
         self._operations = matrix_conversation_operations.MatrixMessageOperations(
             tool_output_workspace_root=tool_output_workspace_root,
             file_access=file_access,
-            link_send_origins=True,
+            link_thread_sends=True,
         )
         super().__init__(name="matrix_message", tools=[self.matrix_message])
 

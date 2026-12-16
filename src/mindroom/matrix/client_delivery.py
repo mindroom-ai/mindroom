@@ -45,7 +45,6 @@ from mindroom.matrix.state_failures import (
     response_http_status,
     state_failure,
 )
-from mindroom.matrix.thread_links import origin_content
 from mindroom.matrix_content_keys import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.timing import emit_timing_event
@@ -56,7 +55,6 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.matrix.thread_links import LocalOrigin
 
 logger = get_logger(__name__)
 
@@ -478,9 +476,8 @@ async def send_frozen_outcome(
     wire_event_type: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     transient_failure_recoverable: bool = False,
-    first_origin: LocalOrigin | str | None = None,
 ) -> MatrixSendOutcome:
-    """Deliver frozen content; only a clear first attempt may carry its already-sized origin."""
+    """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
     room_encrypted = await resolve_room_encryption_outcome(
         client,
         room_id,
@@ -495,12 +492,11 @@ async def send_frozen_outcome(
             MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
             "Room encryption changed the event type of the reserved transaction",
         )
-    content = frozen if room_encrypted or first_origin is None else frozen | origin_content(first_origin)
     cache_bypass = client.rooms.get(room_id) is None and not room_encrypted
     return await _deliver_prepared_message(
         client,
         room_id,
-        _PreparedMatrixMessage(content, cache_bypass),
+        _PreparedMatrixMessage(frozen, cache_bypass),
         room_encrypted=room_encrypted,
         message_type=message_type,
         operation=operation,

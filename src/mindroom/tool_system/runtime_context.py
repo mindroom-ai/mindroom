@@ -32,7 +32,6 @@ from mindroom.tool_system.worker_routing import (
     build_tool_execution_identity,
     detached_execution_identity,
 )
-from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
@@ -57,7 +56,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-    from mindroom.matrix.thread_links import Endpoint
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -193,7 +191,6 @@ class ToolRuntimeContext:
     persona: SubagentPersona | None = None
     membership: PrincipalStore | None = None
     membership_turn_id: str | None = None
-    _routed_source_event_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     source_kind: str | None = None
     silent: bool = field(default=False, kw_only=True)
     config_provider: Callable[[], Config] | None = None
@@ -223,12 +220,6 @@ class ToolRuntimeContext:
     # Threads resolved during this turn; underscore-prefixed so it stays out of the plugin API constructor signature
     # while remaining an init field so ``replace(...)`` views (e.g. ``tool_runtime_model_context``) share the same set.
     _resolved_thread_ids: set[str] = field(default_factory=set, kw_only=True, repr=False, compare=False)
-    _recent_thread_link: list[tuple[Endpoint, Endpoint]] = field(
-        default_factory=list,
-        kw_only=True,
-        repr=False,
-        compare=False,
-    )
 
     @property
     def current_config(self) -> Config:
@@ -285,19 +276,6 @@ class ToolRuntimeContext:
     def resolved_thread_ids(self) -> set[str]:
         """Threads resolved during this turn, shared across ``replace(...)`` copies."""
         return self._resolved_thread_ids
-
-    def remember_thread_link(self, first: Endpoint, second: Endpoint) -> None:
-        """Prioritize the last link this turn wrote; it still needs live verification."""
-        self._recent_thread_link[:] = [(first, second)]
-
-    def recent_thread_counterpart(self, focus: Endpoint) -> Endpoint | None:
-        """Return a discovery hint, not an authorization or a stored link record."""
-        for first, second in self._recent_thread_link:
-            if focus == first:
-                return second
-            if focus == second:
-                return first
-        return None
 
     def require_agent_reply_memberships(self) -> AgentReplyMembershipIndex:
         """Return the injected index or reject membership-aware extension work."""
@@ -378,11 +356,6 @@ class ToolRuntimeContext:
     def reply_to_event_id(self) -> str | None:
         """Return the reply event ID from the canonical target."""
         return self.target.reply_to_event_id
-
-    @property
-    def visible_turn_source_event_id(self) -> str | None:
-        """The triggering event, substituting the trusted human source for a hidden steward route."""
-        return self._routed_source_event_id or self.membership_turn_id
 
     @property
     def session_id(self) -> str:
@@ -624,11 +597,6 @@ class ToolRuntimeSupport:
             orchestrator=self.runtime.orchestrator,
             membership=self.membership,
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
-            _routed_source_event_id=(
-                source_envelope.target.reply_to_event_id
-                if source_envelope is not None and source_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
-                else None
-            ),
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
             silent=source_envelope is not None and source_envelope.origin.silent,
             automation_origin=(

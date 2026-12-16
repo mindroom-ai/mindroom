@@ -387,16 +387,14 @@ def test_tool_runtime_context_field_classification() -> None:
         ),
         "routing": "transport_agent_name persona _delegated_child fork_parent_scopes",  # identity/child routing
         "inherited": "turn_restrictions",  # only exact approval keeps the PR exception
-        # The routed source is reconstructed from the trusted envelope's intent and reply target.
         "provenance": (
-            "correlation_id message_received_depth membership_turn_id _routed_source_event_id source_kind silent "
-            "hook_source turn_id parent_turn_id automation_origin"
+            "correlation_id message_received_depth membership_turn_id source_kind silent hook_source "
+            "turn_id parent_turn_id automation_origin"
         ),  # source journal and run/approval records
-        # The recent link only guides discovery in live context views; it is not rehydrated or trusted as evidence.
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
             "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids "
-            "_memory_exposures _memory_exposure_turn_id _recent_thread_link"
+            "_memory_exposures _memory_exposure_turn_id"
         ),
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}

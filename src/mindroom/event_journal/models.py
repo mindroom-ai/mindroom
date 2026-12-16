@@ -446,7 +446,6 @@ class RoomPage:
     one; ``stopped_at`` is that message's position, which a caller that gives
     up on the refetch passes back to skip it. A message owing a refetch is in
     ``refresh_pending`` and not in ``messages``, as in a ``ConversationPage``.
-    A newest-first sample has no cursors and may contain ready messages on either side of a pending one.
     """
 
     messages: tuple[VisibleMessage, ...]

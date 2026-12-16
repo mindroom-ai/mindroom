@@ -163,7 +163,6 @@ Matrix sync callback
 | `response_payload_preparation.py` | Execution-side, under-lock assembly of one response's payload from immutable ingress inputs |
 | `delivery_gateway.py` | Visible Matrix delivery for already-generated responses (send, edit, finalize) |
 | `custom_tools/matrix_message_idempotency.py` | Bounded durable keyed Matrix sends: preparation, receipts, retention, replay, and current authorization checks |
-| `custom_tools/matrix_message_origin.py` | Thread origin on the actual `matrix_message` delivery, with a best-effort opaque cross-room marker |
 | `custom_tools/subagent_parent.py`, `delegation/parent_updates.py` | Child-only notifications and explicit artifact handoffs to the immediate caller |
 | `personal_room_lifecycle.py` | Personal-room command and membership policy, personal-agent provisioning from a template, target-service routing, reconciliation, and separate rejoin/cleanup retention projections |
 | `personal_agents.py` | Onboarding one user's personal agent: name choice, Matrix account registration, then the roster entry |
@@ -807,9 +806,6 @@ Matrix sync callback
 | `custom_tools/chat_ui.py` | Runtime-bound MindRoom Chat UI action requests with canonical Matrix conversation and sender identity |
 | `custom_tools/react.py` | Reaction-only agent tool: reacts in the current room under `matrix_message`'s per-room rate limit |
 | `custom_tools/room_read_history.py` | Requester history-visibility window shared by the agent's Matrix read tools |
-| `custom_tools/thread_links.py`, `custom_tools/thread_link_access.py`, `custom_tools/thread_link_reads.py` | Manual thread-link writes and bounded evidence discovery, restricted to the requester’s access and the output audience |
-| `custom_tools/thread_link_markers.py` | Local marker transport, manual pair matching, and cancellation checks |
-| `matrix/thread_links.py` | Thread-link wire encoding and validation, including supported Matrix and MindRoom Chat permalinks |
 | `custom_tools/matrix_user.py` | The `matrix_user` toolkit: a personal agent reads Matrix as its owner, and writes as them, on a client created per call |
 | `custom_tools/matrix_user_authority.py` | Whom a `matrix_user` call acts as: the owner of the personal agent making it, decided by the call's identity and room alone |
 | `custom_tools/matrix_user_reads.py` | What `matrix_user_read` reads as the owner: rooms, messages, search, people, files, and read markers |

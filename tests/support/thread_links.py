@@ -51,14 +51,15 @@ class ThreadLinksMatrix:
         self.events: dict[tuple[str, str], dict[str, Any]] = {}
         self.transactions: dict[str, str] = {}
         self.fail_room: str | None = None
+        self.fail_type: str | None = None
         self.lost_type: str | None = None
         self.hidden_history_events: set[str] = set()
-        self.echo_sends = True
         self.attempts: list[tuple[str, str, dict[str, Any]]] = []
         self.context = context
         self.state_overrides: dict[str, nio.RoomGetStateResponse] = {}
         client = context.client
         client.rooms = {}
+        client.encrypted_rooms = set()
         self.rooms = client.rooms
         client.user_id = "@actual_general:localhost"
         target = MessageTarget.resolve("!work:example.org", "$planning", "$suggestion")
@@ -139,6 +140,7 @@ class ThreadLinksMatrix:
             )
         assert url.path.endswith("/messages")
         filter_types = json.loads(parse_qs(url.query)["filter"][0])["types"]
+        assert filter_types == ["io.mindroom.thread.link"]
         return response_class.from_dict(
             {
                 "chunk": [
@@ -156,7 +158,9 @@ class ThreadLinksMatrix:
     async def send_event(self, *, room_id: str, message_type: str, content: dict[str, Any], **kwargs: Any) -> object:  # noqa: ANN401
         """Acknowledge a send or simulate a failure, with Matrix transaction deduplication."""
         self.attempts.append((room_id, message_type, content))
-        if room_id == self.fail_room and message_type == "io.mindroom.thread.link":
+        if (room_id == self.fail_room and message_type == "io.mindroom.thread.link") or (
+            self.fail_type is not None and content.get("msgtype") == self.fail_type
+        ):
             return nio.RoomSendError("Forbidden", "M_FORBIDDEN")
         tx = kwargs.get("tx_id") or f"unkeyed-{len(self.attempts)}"
         if tx not in self.transactions:
@@ -169,7 +173,6 @@ class ThreadLinksMatrix:
                     "content": content,
                     "type": message_type,
                 },
-                echo=self.echo_sends,
             )
         if self.lost_type == message_type:
             self.lost_type = None
@@ -177,14 +180,8 @@ class ThreadLinksMatrix:
             raise TimeoutError(msg)
         return nio.RoomSendResponse(self.transactions[tx], room_id)
 
-    async def ingest(
-        self,
-        event: dict[str, Any],
-        *,
-        provenance: nio.TimelineEventProvenance = nio.TimelineEventProvenance.LIVE,
-        echo: bool = True,
-    ) -> None:
-        """Install at the server and optionally feed the application journal."""
+    async def ingest(self, event: dict[str, Any]) -> None:
+        """Install at the server and feed the application journal."""
         event = {"origin_server_ts": 100 + len(self.events), **event}
         room_id = event["room_id"]
         if event["type"] == "m.room.redaction":
@@ -192,13 +189,11 @@ class ThreadLinksMatrix:
             original["content"] = {}
             original["unsigned"] = {"redacted_because": event}
         self.events[room_id, event["event_id"]] = event
-        if echo and (
-            views := ingestion_timeline_views(
-                room_id=room_id,
-                source=event,
-                self_sender=self.context.client.user_id,
-                provenance=provenance,
-            )
+        if views := ingestion_timeline_views(
+            room_id=room_id,
+            source=event,
+            self_sender=self.context.client.user_id,
+            provenance=nio.TimelineEventProvenance.LIVE,
         ):
             await self.store.admit(*views)
 
@@ -207,11 +202,9 @@ class ThreadLinksMatrix:
         room: str,
         event_id: str,
         body: str = "sample",
-        *,
-        echo: bool = True,
         **extra: object,
     ) -> None:
-        """Insert a human message with optional v1 metadata or Matrix relations."""
+        """Insert a human message with optional Matrix relations."""
         await self.ingest(
             {
                 "room_id": room,
@@ -220,7 +213,6 @@ class ThreadLinksMatrix:
                 "sender": "@casey:example.org",
                 "content": {"msgtype": "m.text", "body": body, **extra},
             },
-            echo=echo,
         )
 
     async def tool(

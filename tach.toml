@@ -5005,6 +5005,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
 ]
 visibility = [
+    "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.custom_tools.polls",
     "mindroom.custom_tools.matrix_api",
@@ -5017,7 +5018,6 @@ visibility = [
     "mindroom.custom_tools.thread_summary",
     "mindroom.custom_tools.thread_tags",
     "mindroom.matrix_rtc.call_origin",
-    "mindroom.custom_tools.thread_link_access",
 ]
 
 [[modules]]
@@ -5199,7 +5199,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_conversation_operations"
 depends_on = [
-    "mindroom.custom_tools.matrix_message_origin",
+    "mindroom.custom_tools.thread_link_delivery",
     "mindroom.custom_tools.room_read_history",
     "mindroom.constants",
     "mindroom.matrix_content_keys",
@@ -7850,7 +7850,6 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.matrix.state_failures",
-    "mindroom.matrix.thread_links",
     "mindroom.matrix.large_messages",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
@@ -7945,7 +7944,6 @@ visibility = [
     "mindroom.plugin_http",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_markers",
-    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -8032,7 +8030,6 @@ visibility = [
     "mindroom.email_invites.policy",
     "mindroom.custom_tools.email_invite",
     "mindroom.automations.runner",
-    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -8775,7 +8772,6 @@ visibility = [
     "mindroom.thread_workflow",
     "mindroom.turns.ingress",
     "mindroom.custom_tools.thread_link_access",
-    "mindroom.custom_tools.thread_link_reads",
 ]
 
 [[modules]]
@@ -8794,7 +8790,6 @@ visibility = [
     "mindroom.custom_tools.matrix_user_reads",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.message_content",
-    "mindroom.matrix.thread_links",
     "mindroom.thread_utils",
 ]
 
@@ -8811,7 +8806,6 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.matrix.media",
     "mindroom.logging_config",
-    "mindroom.matrix.thread_links",
 ]
 
 [[modules]]
@@ -10204,7 +10198,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.hooks.execution",
     "mindroom.judgment.observation",
-    "mindroom.turn_origin",
     "mindroom.turn_restrictions",
     "mindroom.hooks.context",
     "mindroom.hooks.types",
@@ -11661,7 +11654,8 @@ depends_on = ["mindroom.entity_resolution", "mindroom.matrix.joined_members", "m
 [[modules]]
 path = "mindroom.matrix.thread_links"
 depends_on = [
-    "mindroom.matrix.visible_body",
+    "mindroom.constants",
+    "mindroom.matrix_content_keys",
     "mindroom.matrix_identifiers",
 ]
 
@@ -15636,16 +15630,6 @@ path = "mindroom.desktop.native_protocol"
 depends_on = []
 
 [[modules]]
-path = "mindroom.custom_tools.matrix_message_origin"
-depends_on = [
-    "mindroom.custom_tools.thread_link_markers",
-    "mindroom.custom_tools.thread_link_access",
-    "mindroom.logging_config",
-    "mindroom.matrix.thread_links",
-    "mindroom.turn_restrictions",
-]
-
-[[modules]]
 path = "mindroom.custom_tools.matrix_message_idempotency"
 depends_on = [
     "mindroom.custom_tools.attachment_helpers",
@@ -15655,7 +15639,6 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.file_locks",
     "mindroom.matrix.provenance",
-    "mindroom.matrix.thread_links",
     "mindroom.requester_identity",
     "mindroom.turn_restrictions",
 ]
@@ -20709,34 +20692,38 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.custom_tools.thread_link_delivery"
+depends_on = [
+    "mindroom.custom_tools.thread_link_access",
+    "mindroom.custom_tools.thread_link_markers",
+    "mindroom.logging_config",
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.thread_links",
+    "mindroom.turn_restrictions",
+]
+
+[[modules]]
 path = "mindroom.custom_tools.thread_link_reads"
 depends_on = [
     "mindroom.custom_tools.thread_link_access",
-    "mindroom.matrix.client_room_admin",
-    "mindroom.matrix.event_types",
-    "mindroom.matrix.thread_forks",
-    "mindroom.matrix.thread_links",
     "mindroom.custom_tools.thread_link_markers",
-    "mindroom.matrix.client_visible_messages",
-    "mindroom.matrix.event_info",
-    "mindroom.matrix.history_visibility",
 ]
 
 [[modules]]
 path = "mindroom.custom_tools.thread_link_markers"
 depends_on = [
-    "mindroom.matrix.client_delivery",
-    "mindroom.matrix.provenance",
-    "mindroom.matrix_content_keys",
     "mindroom.custom_tools.thread_link_access",
+    "mindroom.matrix.client_delivery",
     "mindroom.matrix.history_visibility",
+    "mindroom.matrix.provenance",
     "mindroom.matrix.thread_links",
+    "mindroom.matrix_content_keys",
     "mindroom.matrix_identifiers",
 ]
 visibility = [
-    "mindroom.custom_tools.matrix_message_origin",
-    "mindroom.custom_tools.thread_links",
+    "mindroom.custom_tools.thread_link_delivery",
     "mindroom.custom_tools.thread_link_reads",
+    "mindroom.custom_tools.thread_links",
 ]
 
 [[modules]]
@@ -20744,10 +20731,9 @@ path = "mindroom.custom_tools.thread_links"
 depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.thread_link_access",
-    "mindroom.custom_tools.thread_link_reads",
     "mindroom.custom_tools.thread_link_markers",
+    "mindroom.custom_tools.thread_link_reads",
     "mindroom.custom_tools.tool_payloads",
-    "mindroom.matrix.thread_links",
     "mindroom.tool_system.authoring",
 ]
 
@@ -20755,6 +20741,7 @@ depends_on = [
 path = "mindroom.custom_tools.tool_payloads"
 depends_on = ["mindroom.tool_system.context_scope"]
 visibility = [
+    "mindroom.custom_tools.thread_links",
     "mindroom.custom_tools.polls",
     "mindroom.custom_tools.reminders",
     "mindroom.agents",
@@ -20784,7 +20771,6 @@ visibility = [
     "mindroom.custom_tools.thread_tags",
     "mindroom.custom_tools.triggers",
     "mindroom.custom_tools.usage_stats",
-    "mindroom.custom_tools.thread_links",
 ]
 
 [[modules]]
@@ -20955,7 +20941,6 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.events",
     "mindroom.logging_config",
-    "mindroom.matrix.thread_links",
 ]
 
 [[modules]]

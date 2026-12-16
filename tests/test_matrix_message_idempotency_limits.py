@@ -13,10 +13,8 @@ import pytest
 
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.custom_tools.thread_link_access import LinkAccess
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import async_exclusive_file_lock, file_lock_is_held
-from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.test_matrix_message_idempotency import context as context  # noqa: PLC0414
 from tests.test_matrix_message_idempotency import transport as transport  # noqa: PLC0414
@@ -257,49 +255,6 @@ async def test_lock_wait_uses_the_claim_deadline(
     assert result["status"] == "error"
     assert result["message"] == "Idempotent Matrix send timed out; retry with the same idempotency_key."
     assert len(transport.events) == 1
-
-
-async def test_stalled_origin_leaves_time_for_slow_keyed_send(
-    context: ToolRuntimeContext,
-    transport: MatrixTransport,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Time out origin verification, then still allow ordinary delivery and its durable receipt."""
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    offset = 0.0
-    monkeypatch.setattr(loop, "time", lambda: real_time() + offset)
-
-    async def stalled_anchor(*_args: object, **_kwargs: object) -> None:
-        nonlocal offset
-        offset += 3.1  # Past the origin timeout.
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        pytest.fail("Origin verification did not time out")
-
-    async def slow_upload(**_kwargs: object) -> tuple[nio.UploadResponse, None]:
-        nonlocal offset
-        offset += 58  # Fits the 60-second claim budget only without the origin lookup.
-        await asyncio.sleep(0)
-        return nio.UploadResponse("mxc://localhost/slow-sidecar"), None
-
-    monkeypatch.setattr(LinkAccess, "anchor", stalled_anchor)
-    monkeypatch.setattr(context.client, "upload", slow_upload)
-    with tool_runtime_context(context):
-        result = json.loads(
-            await MatrixMessageTools().matrix_message(
-                action="send",
-                message="Large message. " * 6000,
-                new_thread=True,
-                idempotency_key="slow-with-origin",
-            ),
-        )
-    assert result["status"] == "ok", result
-    [event] = transport.events.values()
-    assert event["content"]["info"]["url"] == "mxc://localhost/slow-sidecar"
-    assert ORIGIN_KEY not in event["content"]
-    [receipt] = json.loads(_state_path(context).read_bytes())["sends"].values()
-    assert receipt["event_id"] == result["event_id"]
 
 
 async def test_deadline_settles_durable_write_before_unlocking(

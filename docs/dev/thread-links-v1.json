@@ -1,15 +1,4 @@
 {
-  "sameRoomOrigin": {
-    "type": "m.room.message",
-    "room_id": "!work:example.org",
-    "event_id": "$started",
-    "sender": "@casey:example.org",
-    "content": {
-      "msgtype": "m.text",
-      "body": "Try the smaller example",
-      "io.mindroom.origin": {"v": 1, "thread_id": "$planning", "event_id": "$suggestion"}
-    }
-  },
   "manualHalves": [
     {
       "type": "io.mindroom.thread.link",
@@ -46,31 +35,6 @@
       "op": "unlink",
       "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "m.relates_to": {"rel_type": "m.reference", "event_id": "$notes"}
-    }
-  },
-  "crossRoomOrigin": {
-    "type": "m.room.message",
-    "room_id": "!notes:example.org",
-    "event_id": "$crossSent",
-    "sender": "@casey:example.org",
-    "content": {
-      "msgtype": "m.text",
-      "body": "The example is ready",
-      "m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"},
-      "io.mindroom.origin": {"v": 1, "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}
-    }
-  },
-  "crossRoomMarker": {
-    "type": "io.mindroom.thread.link",
-    "room_id": "!work:example.org",
-    "event_id": "$originMarker",
-    "sender": "@casey:example.org",
-    "content": {
-      "v": 1,
-      "op": "origin",
-      "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-      "event_id": "$suggestion",
-      "m.relates_to": {"rel_type": "m.reference", "event_id": "$planning"}
     }
   }
 }

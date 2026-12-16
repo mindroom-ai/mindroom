@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -20,16 +20,14 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, prepare_message_content, send_frozen_outcome
 from mindroom.matrix.provenance import FrozenContent
-from mindroom.matrix.thread_links import ORIGIN_KEY, parse_origin
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.turn_restrictions import TurnRestrictions, parse_turn_restrictions, turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.matrix.provenance import TurnOutput
-    from mindroom.matrix.thread_links import LocalOrigin
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["MatrixMessageIdempotencyError", "MatrixMessageSendClaim", "claim_matrix_message_send"]
@@ -162,13 +160,13 @@ def _read(path: Path, scope: tuple[str, str, str]) -> _State:
 
 @dataclass
 class MatrixMessageSendClaim:
-    """One locked send identity with an immutable ordinary message and target."""
+    """One locked send identity; the first prepared target and payload are immutable."""
 
     context: ToolRuntimeContext
     path: Path
     state: _State
     key: str
-    _root_timeout: asyncio.Timeout
+    _root_timeout: asyncio.Timeout | None = None
 
     @property
     def title_timeout_seconds(self) -> float:
@@ -180,21 +178,6 @@ class MatrixMessageSendClaim:
         """Return the first prepared send, if one exists."""
         return self.state.sends.get(self.key)
 
-    @contextmanager
-    def pause_deadline(self) -> Iterator[None]:
-        """Exclude separately bounded work without renewing the ordinary send budget."""
-        timeout = self._root_timeout
-        loop = asyncio.get_running_loop()
-        deadline = timeout.when()
-        if deadline is None or (remaining := deadline - loop.time()) <= 0:
-            yield
-            return
-        timeout.reschedule(None)
-        try:
-            yield
-        finally:
-            timeout.reschedule(loop.time() + remaining)
-
     async def prepare(
         self,
         content: dict[str, Any],
@@ -205,16 +188,14 @@ class MatrixMessageSendClaim:
         thread_id: str | None,
         starts_thread: bool,
         title: str | None = None,
-    ) -> LocalOrigin | str | None:
-        """Persist the prepared message and return only its sized, first-attempt origin."""
+    ) -> None:
+        """Persist exactly the payload Matrix will receive before attempting delivery."""
         context = self.context
         assert context.client.device_id is not None
         prepared = await prepare_message_content(context.client, self.state.scope[2], content, provenance=provenance)
         if not isinstance(prepared, dict):
             msg = "Matrix message could not be prepared; retry with the same idempotency_key."
             raise MatrixMessageIdempotencyError(msg)
-        origin = parse_origin(prepared)
-        prepared.pop(ORIGIN_KEY, None)
         self.state.sends[self.key] = _Intent(
             payload=prepared,
             transaction_id=f"matrix-message-{uuid4().hex}",
@@ -234,9 +215,8 @@ class MatrixMessageSendClaim:
         if reserved_size > _MAX_STORE_BYTES:
             raise MatrixMessageIdempotencyError(_CAPACITY_ERROR)
         await run_blocking_until_complete(_write, self.path, self.state)
-        return origin
 
-    async def deliver(self, *, first_origin: LocalOrigin | str | None = None) -> tuple[str, str | None]:
+    async def deliver(self) -> tuple[str, str | None]:
         """Return success only after Matrix acknowledgement and durable receipt storage."""
         intent = self.intent
         assert intent is not None
@@ -253,7 +233,6 @@ class MatrixMessageSendClaim:
                 self.state.scope[2],
                 FrozenContent(intent.payload),
                 transaction_id=intent.transaction_id,
-                first_origin=first_origin,
             )
             if not isinstance(outcome, DeliveredMatrixEvent):
                 msg = "Matrix delivery is unconfirmed; retry with the same idempotency_key."
@@ -278,7 +257,8 @@ class MatrixMessageSendClaim:
         # A prior replace may have succeeded before its directory fsync failed.
         # Re-publish even an existing receipt before reporting durable success.
         await run_blocking_until_complete(_write, self.path, self.state)
-        self._root_timeout.reschedule(None)
+        if self._root_timeout is not None:
+            self._root_timeout.reschedule(None)
         return intent.event_id, intent.event_id if intent.starts_thread else intent.thread_id
 
     async def record_title(self, title_event_id: str) -> None:
@@ -306,7 +286,7 @@ async def _claim_matrix_message_send(
     room_id: str,
     idempotency_key: str,
     *,
-    root_timeout: asyncio.Timeout,
+    root_timeout: asyncio.Timeout | None = None,
 ) -> AsyncIterator[MatrixMessageSendClaim]:
     """Serialize one requester/agent/room store across tasks and processes."""
     root = context.runtime_paths.control_state_root

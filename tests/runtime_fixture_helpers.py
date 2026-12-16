@@ -155,7 +155,6 @@ def make_matrix_client_mock(*, user_id: str = "@mindroom_test:example.com") -> A
     client.device_id = "TESTDEVICE"
     client.olm = None
     client.rooms = _AutoRoomCache(user_id)
-    client.encrypted_rooms = set()
     client.invited_rooms = {}
     client.next_batch = "s_test_token"
     client.loaded_sync_token = ""

@@ -12,7 +12,7 @@ This page also covers automatic thread summaries.
 - [`matrix_message`](matrix-message.md#matrix-messages) - Send, read, edit, and react in Matrix conversations.
 - [`matrix_room`] - Inspect room metadata, available agents, members, thread roots, and room state.
 - [`matrix_voice_message`] - Generate speech from text and send it as a Matrix voice note.
-- [`thread_links`](#thread_links) - List connected threads and jump points, or add and remove manual links.
+- [`thread_links`](#thread_links) - List linked threads, or link and unlink threads.
 - [`thread_tags`] - Add, remove, and list shared tags on Matrix threads.
 - [`thread_resolution`] - Resolve or reopen threads in the current room.
 - [`thread_snooze`] - Snooze a thread until a set time; it returns with a message.
@@ -132,24 +132,15 @@ matrix_voice_message(
 Enable `thread_links` on an agent to work with links from its current thread.
 The tool uses normal [tool approvals](../tool-approval.md) and supports action-scoped grants.
 
-- `thread_links(action="list", thread_id=None, room_id=None, room_page=0, result_page=0)` groups evidence by counterpart.
-  Each entry in `links` contains `room_id`, `thread_id`, and an `evidence` list.
-  Each evidence item has a `kind` (`manual`, `started`, `sent`, `fork`, or `reference`), a `direction` from the current thread (`both`, `out`, or `in`), and the exact `here_event_id` and `there_event_id` jump points.
-  Use `next_result_page` only within the current room batch; when you pass `next_room_page` as `room_page` to start a new batch, reset `result_page` to `0` or omit it.
-  Supply a counterpart to check it directly.
-- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way manual link.
-  It does not add a reply or copy history.
-- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes known manual links from either end.
-  Starts, sends, forks and references stay visible when their evidence remains.
+- `thread_links(action="list", thread_id=None, room_id=None, room_page=0, result_page=0)` returns linked pairs as counterpart `room_id` and `thread_id` values.
+  Supply a counterpart to check it directly, or use `next_room_page` and `next_result_page` to continue an unfiltered list. Reset `result_page` when advancing to a new room batch.
+- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way link without adding a reply or copying history.
+- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes links to the counterpart from either end, including links created by [`matrix_message`](matrix-message.md).
 
-Select a counterpart by its root or reply event ID.
-`room_id` selects the counterpart's room and defaults to the current room; it also accepts an alias or a joined room's name.
-Passing `room_id` requires `thread_id`; `room_id` alone is rejected, not used as a list filter.
-Lists report `coverage: "partial"`: the runtime checks bounded recent Matrix records and messages it has already indexed, not all history.
-Listing, linking, and unlinking all require both rooms to be verified as unencrypted.
-Use MindRoom Chat for encrypted links on a device that can decrypt their evidence.
-The requester must be joined to both rooms and able to read both threads and the evidence.
-Cross-room results are omitted when they cannot safely be shown to the current room's audience; contact rooms are excluded.
+Select a counterpart by its root or reply event ID. `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
+Lists report `coverage: "partial"` because they scan bounded Matrix link markers, not all history.
+Agent operations require both rooms to be verified as unencrypted, and the requester and output audience must be able to read the linked roots and their markers.
+Contact rooms are excluded. Pasted URLs and forks do not create links.
 
 ## [`thread_tags`]
 

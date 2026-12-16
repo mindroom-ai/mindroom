@@ -25,7 +25,6 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.media import decrypt_media_bytes, download_mxc_bytes
 from mindroom.matrix.provenance import PROVENANCE_CONTENT_KEYS
 from mindroom.matrix.sidecar_content import sidecar_content_to_resolve, sidecar_mxc_url
-from mindroom.matrix.thread_links import ORIGIN_KEY
 from mindroom.matrix.visible_body import has_trusted_stream_body_metadata, visible_body_from_content
 from mindroom.matrix_content_keys import MEMBER_NOTIFICATION_CONTENT_KEY, ROUTE_REVISION_KEY, is_member_notification
 from mindroom.matrix_identifiers import has_agent_username
@@ -97,20 +96,30 @@ def is_v2_sidecar_text_preview(event_source: dict[str, Any]) -> bool:
     return sidecar_mxc_url(content) is not None
 
 
-def _with_event_fields(
+def _with_event_relation(
     resolved_content: dict[str, Any],
     event_content: dict[str, Any],
 ) -> dict[str, Any]:
-    """Keep relation and origin metadata from the event envelope, never the downloaded file.
+    """Return hydrated content that still sits where the event sits.
 
-    The sidecar supplies body content, not the event's position in the relation graph or what it links to.
+    A sidecar carries the text that did not fit in the event, and nothing else.
+    ``m.relates_to`` is the whole of an event's position in the relation graph --
+    thread, edit, reply, reaction and reference are all read out of it -- and
+    that position is a property of the event the server stored, not of a file
+    the event points at. Letting a downloaded payload restate it would hand
+    whoever uploaded the file the choice of which conversation the message
+    joins, and would leave the journal, which records the event's relation, at
+    odds with the turn, which reads the payload's.
+
+    So the event's relation is restored over whatever the payload named,
+    including when the event has none. On the honest path the two already agree,
+    because a large message uploads its own outer content. Which edit a waiting
+    message took is its journal row's word in the same way, never its file's.
     """
-    for key in ("m.relates_to", ROUTE_REVISION_KEY, ORIGIN_KEY):
+    for key in ("m.relates_to", ROUTE_REVISION_KEY):
         resolved_content.pop(key, None)
         if event_content.get(key) is not None:
             resolved_content[key] = event_content[key]
-    if isinstance(replacement := resolved_content.get("m.new_content"), dict):
-        replacement.pop(ORIGIN_KEY, None)
     # An opening pick, including its absence, belongs to the preview too.
     resolved_content.pop(THREAD_MODEL_CONTENT_KEY, None)
     if THREAD_MODEL_CONTENT_KEY in event_content:
@@ -153,7 +162,7 @@ async def _resolve_event_content(
     preview_content = _normalized_content_dict(event_source.get("content", {}))
     resolved_content = await _resolve_canonical_content(preview_content, client)
     if resolved_content is not preview_content:
-        resolved_content = _with_event_markers(_with_event_fields(resolved_content, preview_content), preview_content)
+        resolved_content = _with_event_markers(_with_event_relation(resolved_content, preview_content), preview_content)
     if has_agent_username(event_source.get("sender")):
         resolved_content = tool_markers_in_text(resolved_content)
     return resolved_content, resolved_content is not preview_content

@@ -24,7 +24,7 @@ from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_membership import cached_joined_member_ids
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event, raw_room_messages_page
 from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
-from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
+from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
     ThreadMembershipAccess,
     ThreadResolution,
@@ -34,15 +34,13 @@ from mindroom.matrix.thread_membership import (
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from nio.events import BadEventType
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["LINK_READ_ERRORS", "LinkAccess"]
 
-LINK_READ_ERRORS = (ClientError, nio.LocalProtocolError, nio.RemoteProtocolError, OSError, ValueError)
+LINK_READ_ERRORS = (ClientError, nio.LocalProtocolError, nio.RemoteProtocolError, OSError, ValueError, RuntimeError)
 
 
 @dataclass(slots=True)
@@ -74,11 +72,15 @@ class LinkAccess:
             and all(not joined.isdisjoint(ids) for ids in required)
         )
 
-    async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
-        """Require a proven clear room, tool read scope, and current requester membership."""
+    def cached_encrypted(self, room_id: str) -> bool:
+        """Treat either sync encryption signal as a denial, even after a clear snapshot."""
         client = self.context.client
         cached = client.rooms.get(room_id)
-        if room_id in client.encrypted_rooms or (cached is not None and cached.encrypted):
+        return room_id in client.encrypted_rooms or (cached is not None and cached.encrypted)
+
+    async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
+        """Require a proven clear room, tool read scope, and current requester membership."""
+        if self.cached_encrypted(room_id):
             return None
         if room_id not in self._rooms:
             self._rooms[room_id] = await self._read_room(room_id)
@@ -111,24 +113,20 @@ class LinkAccess:
             return None
         return room_timeline_event_source(event, room_id)
 
-    async def recent_sources(
-        self,
-        room_id: str,
-        *,
-        event_types: Sequence[str],
-        limit: int,
-    ) -> list[tuple[str, dict[str, Any]]]:
-        """Read one bounded page of original cleartext timeline sources."""
+    async def recent_markers(self, room_id: str) -> list[dict[str, Any]]:
+        """Read one bounded page of original cleartext markers for discovery."""
+        if await self.room(room_id) is None:
+            return []
         try:
-            page = await raw_room_messages_page(self.context.client, room_id, start=None, event_types=event_types)
+            page = await raw_room_messages_page(
+                self.context.client,
+                room_id,
+                start=None,
+                event_types=(LINK_EVENT_TYPE,),
+            )
         except RoomThreadsPageError:
             return []
-        return [
-            (event_id, source)
-            for event in page.chunk[:limit]
-            if (source := self.event_source(room_id, event)) is not None
-            and isinstance(event_id := source.get("event_id"), str)
-        ]
+        return [source for event in page.chunk[:100] if (source := self.event_source(room_id, event)) is not None]
 
     async def visible(self, room_id: str, timestamp: object, *, output_room_id: str | None = None) -> bool:
         """Check requester and output audience history for clear evidence."""
@@ -186,68 +184,33 @@ class LinkAccess:
             return source
         return None
 
-    async def anchor(
-        self,
-        endpoint: Endpoint,
-        event_id: str,
-        *,
-        output_room_id: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Prove the live root and, for a reply, its membership and visibility too."""
+    async def root(self, endpoint: Endpoint, *, output_room_id: str | None = None) -> dict[str, Any] | None:
+        """Prove the original root and its visibility in the output room."""
+        source = await self.event(endpoint.room_id, endpoint.thread_id)
         if (
-            event_id != endpoint.thread_id
-            and await self.anchor(endpoint, endpoint.thread_id, output_room_id=output_room_id) is None
-        ):
-            return None
-        source = await self.event(endpoint.room_id, event_id)
-        if source is None:
-            return None
-        info = EventInfo.from_event(source)
-        if event_id == endpoint.thread_id:
-            valid = info.can_be_thread_root
-        else:
-            valid = (
-                not info.is_edit
-                and await self._thread_for(endpoint.room_id, event_id, info, output_room_id) == endpoint.thread_id
-            )
-        if valid and await self.visible(
-            endpoint.room_id,
-            source.get("origin_server_ts"),
-            output_room_id=output_room_id,
+            source is not None
+            and EventInfo.from_event(source).can_be_thread_root
+            and await self.visible(endpoint.room_id, source.get("origin_server_ts"), output_room_id=output_room_id)
         ):
             return source
         return None
 
-    async def endpoint(self, room_id: str, event_id: str) -> tuple[Endpoint, str] | None:
-        """Resolve an accessible message permalink or tool target to its original anchor and root."""
+    async def endpoint(self, room_id: str, event_id: str) -> Endpoint | None:
+        """Resolve a readable root or reply to a readable thread root."""
         source = await self.event(room_id, event_id)
-        if source is None:
+        if source is None or not await self.visible(room_id, source.get("origin_server_ts")):
             return None
         info = EventInfo.from_event(source)
-        if info.is_edit:
-            if not is_event_id(original := info.original_event_id) or not await self.visible(
-                room_id,
-                source.get("origin_server_ts"),
-            ):
-                return None
-            event_id = original
-            sender = source.get("sender")
-            if (source := await self.event(room_id, event_id)) is None or source.get("sender") != sender:
-                return None
-            info = EventInfo.from_event(source)
-        if not await self.visible(room_id, source.get("origin_server_ts")) or info.is_edit:
+        if info.is_edit or (root := await self._thread_for(room_id, event_id, info)) is None:
             return None
-        root = await self._thread_for(room_id, event_id, info, None)
-        if root is not None and await self.anchor(endpoint := Endpoint(room_id, root), root):
-            return endpoint, event_id
-        return None
+        endpoint = Endpoint(room_id, root)
+        return endpoint if await self.root(endpoint) is not None else None
 
     async def _thread_for(
         self,
         room_id: str,
         event_id: str,
         info: EventInfo,
-        output_room_id: str | None,
     ) -> str | None:
         if info.can_be_thread_root:
             return event_id
@@ -257,17 +220,13 @@ class LinkAccess:
         async def fetch(ancestor_room: str, ancestor_id: str) -> EventInfo | None:
             source = await self.event(ancestor_room, ancestor_id)
             timestamp = (source or {}).get("origin_server_ts")
-            return (
-                EventInfo.from_event(source)
-                if await self.visible(ancestor_room, timestamp, output_room_id=output_room_id)
-                else None
-            )
+            return EventInfo.from_event(source) if await self.visible(ancestor_room, timestamp) else None
 
         async def no_lookup(_room: str, _event: str) -> None:
             return None  # A journal shortcut may cross inaccessible ancestors.
 
         async def prove(root_room: str, root_id: str) -> ThreadResolution:
-            if await self._has_visible_thread_child(root_room, root_id, output_room_id):
+            if await self._has_visible_thread_child(root_room, root_id):
                 return ThreadResolution(ThreadResolutionState.THREADED, root_id)
             return ThreadResolution(ThreadResolutionState.INDETERMINATE)
 
@@ -278,7 +237,7 @@ class LinkAccess:
         )
         return resolution.thread_id
 
-    async def _has_visible_thread_child(self, room_id: str, root_id: str, output_room_id: str | None) -> bool:
+    async def _has_visible_thread_child(self, room_id: str, root_id: str) -> bool:
         """Prove a native child without depending on the local index or triggering hydration."""
         limit = 8
         with suppress(*LINK_READ_ERRORS, TimeoutError):
@@ -304,7 +263,7 @@ class LinkAccess:
                         and is_event_id(child_id := source.get("event_id"))
                         and child_id != root_id
                         and EventInfo.from_event(source).thread_id == root_id
-                        and await self.visible(room_id, source.get("origin_server_ts"), output_room_id=output_room_id)
+                        and await self.visible(room_id, source.get("origin_server_ts"))
                     ):
                         return True
         return False

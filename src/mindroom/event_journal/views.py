@@ -291,9 +291,8 @@ class ConversationReadView(_HydrationMarkerView):
         limit: int,
         until_ts: int | None = None,
         exclude_event_types: tuple[str, ...] = (),
-        newest_first: bool = False,
     ) -> RoomPage:
-        """Return one bounded page of a whole room after a cursor or a recent page in reverse order."""
+        """Return one bounded page of a whole room after a cursor, oldest first, stamped no later than ``until_ts``."""
         return await self._read(
             reads.read_room_after,
             room_id=room_id,
@@ -301,7 +300,6 @@ class ConversationReadView(_HydrationMarkerView):
             limit=limit,
             until_ts=until_ts,
             exclude_event_types=exclude_event_types,
-            newest_first=newest_first,
         )
 
     async def latest_room_cursor(

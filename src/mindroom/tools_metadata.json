@@ -989,7 +989,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "List thread links and their jump points, or link and unlink threads.",
+      "description": "List linked threads, or link and unlink a pair of threads.",
       "display_name": "Thread Links",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links",
       "executes_code": false,
@@ -998,7 +998,7 @@
         "thread_links"
       ],
       "helper_text": null,
-      "icon": "Link",
+      "icon": "Share2",
       "icon_color": "text-emerald-500",
       "name": "thread_links",
       "requires_conversation": false,

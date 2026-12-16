@@ -13359,7 +13359,7 @@
     "functions": [
       {
         "name": "thread_links",
-        "description": "List links from this thread, or link/unlink a counterpart. Lists cover indexed and recent evidence, not all history.",
+        "description": "List links from this thread, or link/unlink a counterpart. Lists scan bounded Matrix link markers.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13370,7 +13370,7 @@
                 "link",
                 "unlink"
               ],
-              "description": "List evidence, add a manual link, or remove only manual links."
+              "description": "List links, add a link, or unlink a pair of threads."
             },
             "thread_id": {
               "type": "string",

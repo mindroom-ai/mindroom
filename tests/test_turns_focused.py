@@ -22,7 +22,6 @@ from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
-from urllib.parse import unquote, urlsplit
 
 import httpx
 import nio
@@ -66,7 +65,6 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, up
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps, MessageContext
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.custom_tools.matrix_message_origin import prepare_origin
 from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -194,7 +192,6 @@ from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
-from tests.matrix_state_helpers import room_state_from_room
 from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot
@@ -7710,8 +7707,10 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     )
     event = _text_event("1", event_id="$selection:localhost", thread_id=selection.thread_id)
 
-    room = _joined_room(config, "general", requester=_SENDER)
-    outcome = await harness.ingress.handle_text_event(room, event)
+    outcome = await harness.ingress.handle_text_event(
+        _room_with_members(config, "general"),
+        event,
+    )
     # The queue and the runner-owned task own the answer, so a retry of its source is not refused as claimed.
     assert harness.turn_store.has_live_turn_claim(event.event_id) is False
     await harness.gate.drain_all()
@@ -7721,50 +7720,6 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     assert len(harness.runner.requests) == 1
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
-
-    # Tool sends from this text selection must anchor to the digit, not to the question they answer.
-    request = harness.runner.requests[0]
-    assert request.response_envelope.target.reply_to_event_id == selection.question_event_id
-    root = _text_event("Root", event_id="$thread-root:localhost")
-    question = _text_event("Question", event_id=selection.question_event_id, thread_id=selection.thread_id)
-    content = await _origin_from_turn(harness, room, request, root, question, event)
-    assert content["io.mindroom.origin"] == {"v": 1, "thread_id": root.event_id, "event_id": event.event_id}
-
-
-async def _origin_from_turn(
-    harness: _Harness,
-    room: nio.MatrixRoom,
-    request: ResponseRequest,
-    *originals: nio.Event,
-) -> dict[str, object]:
-    envelope = request.response_envelope
-    context = harness.turn_store.deps.tool_runtime.build_context(
-        envelope.target,
-        user_id=request.user_id,
-        source_envelope=envelope,
-    )
-    assert context is not None
-    sources = {event.event_id: event.source for event in originals}
-
-    def get_event(
-        response_class: type,
-        _method: str,
-        path: str,
-        *,
-        response_data: tuple[str],
-    ) -> RawRoomEventResponse | nio.RoomGetEventError:
-        assert response_class is RawRoomEventResponse
-        source = sources.get(unquote(urlsplit(path).path.rsplit("/", 1)[-1]))
-        if source is None:
-            return nio.RoomGetEventError("Missing", "M_NOT_FOUND")
-        return RawRoomEventResponse.from_dict(source, *response_data)
-
-    with (
-        patch.object(context.client, "room_get_state", AsyncMock(return_value=room_state_from_room(room))),
-        patch.object(context.client, "_send", AsyncMock(side_effect=get_event)),
-    ):
-        content, _ = await prepare_origin(context, room.room_id, None, starts_thread=True)
-    return content
 
 
 @pytest.mark.asyncio
@@ -9715,11 +9670,10 @@ async def test_a_routed_responder_answers_the_persons_own_event_for_that_person(
     config = _two_agent_config(tmp_path)
     config.defaults.thread_summary_first_threshold = 1
     harness = _build_harness(config, tmp_path)
-    room = _joined_room(config, "general", "research", ROUTER_AGENT_NAME, requester=_SENDER)
+    room = _room_with_members(config, "general", "research", ROUTER_AGENT_NAME)
 
-    route = _route_message(config, steward=steward, thread_id=thread_id)
     with patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as early_title:
-        await harness.deliver(room, route)
+        await harness.deliver(room, _route_message(config, steward=steward, thread_id=thread_id))
 
     # The steward titles nothing, so the responder titles a new thread from the message the person wrote.
     if thread_id != _THREAD_ROOT:
@@ -9736,13 +9690,6 @@ async def test_a_routed_responder_answers_the_persons_own_event_for_that_person(
     # The route is hidden, so the answer replies to the message the person wrote.
     assert envelope.target.reply_to_event_id == "$question:localhost"
     assert envelope.target.resolved_thread_id == (thread_id or "$question:localhost")
-
-    if thread_id == _THREAD_ROOT:
-        assert envelope.source_event_id == route.event_id
-        root = _text_event("Root", event_id=_THREAD_ROOT)
-        question = _text_event("Question", event_id="$question:localhost", thread_id=_THREAD_ROOT)
-        content = await _origin_from_turn(harness, room, request, root, question)
-        assert content["io.mindroom.origin"] == {"v": 1, "thread_id": root.event_id, "event_id": question.event_id}
 
 
 @pytest.mark.asyncio
