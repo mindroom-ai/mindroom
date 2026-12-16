@@ -13,6 +13,7 @@ from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID, Knowledge
 from mindroom.config.main import Config
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
+from mindroom.history.conversation_text import own_thread_message
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge_graph.episodes import (
@@ -130,6 +131,25 @@ def test_conversation_run_renders_speakers_and_a_separate_tool_episode() -> None
     assert tool_results.source_description.startswith(f"tool_results: room {ROOM} thread {THREAD}; calls: get_issue ")
     assert conversation.reference_time == datetime.fromtimestamp(1_760_000_000, UTC)
     assert [item.progress for item in rendered] == [(1, RUN_DONE)] * 2
+
+
+def test_ordinary_replies_are_evidence_only_in_their_original_turn() -> None:
+    """A stored reply is evidence; Matrix context copies add none, even without a visible original run."""
+    original = _run("original")
+    follow_up = _run("follow-up", prompt="The launch team is ready.", answer="I'll notify them.")
+    follow_up.messages[:0] = [
+        own_thread_message(render_msg_tag(sender="@mindroom_mind:example.test", body=body, sent_by_you=True))
+        for body in ("Atlas ships Friday.", "A post without a stored turn.")
+    ]
+
+    [conversation] = _render([original, follow_up], "conversation")
+
+    assert conversation.episode.body.splitlines() == [
+        "alice: When does Atlas ship?",
+        "Mind: Atlas ships Friday.",
+        "alice: The launch team is ready.",
+        "Mind: I'll notify them.",
+    ]
 
 
 def test_no_tools_draft_runs_are_not_graph_evidence() -> None:

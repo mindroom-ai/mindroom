@@ -50,7 +50,7 @@ async def test_thread_fallback_cannot_reingest_a_graph_informed_reply_behind_the
     monkeypatch: pytest.MonkeyPatch,
     graph_search: AsyncMock,
 ) -> None:
-    """Fallback replays an own reply to the model, but the graph cannot cite it as a fresh source."""
+    """Both events of a split reply remain context even after the agent opts out of automatic recall."""
     config = Config.model_validate(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -75,41 +75,46 @@ async def test_thread_fallback_cannot_reingest_a_graph_informed_reply_behind_the
         reply_to_event_id="$root",
     )
     calculation = calls(tool_call("calculate", "sum", action="add", a=2, b=3))
-    model = ScriptedModel([answer(_FACT), calculation, answer("Five.")])
+    continuation = "The crew is already taking measurements."
+    model = ScriptedModel([answer(f"{_FACT}\n\n{continuation}"), calculation, answer("Five.")])
     install_model_providers(monkeypatch, {"default": model})
     first = await ai_response(replace(ctx, prompt=_PROMPT + " notes" * 10_000), paths, config)
     assert first.completed is not None, first.text
     assert first.completed.run_id is not None
     storage = create_session_storage("mind", config, paths, None)
+    # Delivery links only the first Matrix event for a split reply.
     link_response_event(storage, session_id, first.completed.run_id, "$reply")
-    graph_search.assert_awaited_once()
     graph = _FakeStore()
     worker = _worker(config, paths, graph)
     assert await _pass(worker, config, now=now + 5)
     first_episodes = len(graph.episodes)
-    assert all(_FACT not in episode.body for _, episode, _ in graph.episodes)
+    assert all(_FACT not in episode.body and continuation not in episode.body for _, episode, _ in graph.episodes)
 
     # The second turn uses Matrix fallback (not the stored run) and doesn't recall the graph itself.
     now += 10
-    graph_search.return_value = []
     prompt = "A new dome arrived today. What is 2 plus 3?"
     seen = [
-        make_visible_message(sender="@bot:localhost", body="The crew sent a schedule.", event_id="$other-reply"),
         make_visible_message(sender="@bot:localhost", body=_FACT, event_id="$reply"),
+        make_visible_message(sender="@bot:localhost", body=continuation, event_id="$continuation"),
     ]
     later = replace(ctx, prompt=prompt, reply_to_event_id="$next", thread_history=seen)
-    smaller_window = config.authored_model_dump()
-    smaller_window["models"]["default"]["context_window"] = 8_000
-    second = await ai_response(later, paths, Config.model_validate(smaller_window))
+    updated = config.authored_model_dump()
+    updated["models"]["default"]["context_window"] = 8_000
+    updated["memory"]["backend"] = "none"  # Keep the legacy graph tools and ingestion, not automatic recall.
+    legacy = Config.model_validate(updated)
+    second = await ai_response(later, paths, legacy)
     assert second.completed is not None, second.text
-    assert any(m.meta.own_thread_message and _FACT in m.get_content_string() for m in model.requests[1].messages)
-    assert await _pass(worker, config, now=now + 5)
+    graph_search.assert_awaited_once()
+    fallback = "\n".join(m.get_content_string() for m in model.requests[1].messages if m.meta.own_thread_message)
+    assert _FACT in fallback
+    assert continuation in fallback
+    assert await _pass(_worker(legacy, paths, graph), legacy, now=now + 5)
     later_bodies = "\n".join(episode.body for _, episode, _ in graph.episodes[first_episodes:])
     assert _FACT not in later_bodies
+    assert continuation not in later_bodies
     assert "A new dome arrived today" in later_bodies
     assert '"result": 5.0' in later_bodies
     assert "Mind: Five." in later_bodies
-    assert "Mind: The crew sent a schedule." in later_bodies
 
 
 @pytest.mark.parametrize(

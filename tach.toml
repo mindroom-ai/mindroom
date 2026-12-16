@@ -7242,7 +7242,6 @@ visibility = [
 path = "mindroom.prompt_message_tags"
 depends_on = []
 visibility = [
-    "mindroom.knowledge_graph.episodes",
     "mindroom.execution_preparation",
     "mindroom.history.interrupted_replay",
     "mindroom.history.conversation_text",
@@ -17791,7 +17790,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge_graph.episodes"
 depends_on = [
-    "mindroom.prompt_message_tags",
     "mindroom.automations.steps",
     "mindroom.config.knowledge_graph",
     "mindroom.run_metadata_keys",

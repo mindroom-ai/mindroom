@@ -26,6 +26,7 @@ Graph search gets the same short latency budget and supplies current facts with 
 File entrypoint framing and caching remain separate from retrieval, and a graph outage must not erase the writer's recall or its degradation signal.
 Automatic graph evidence is turn-local model input. A paused run saves the selected pool only for its own continuation, which keeps it in place after rechecking graph access and scope.
 Finished runs do not store the raw evidence or replay it into later turns. They mark the replies that saw it so ingestion can keep human statements and tool observations without treating the model's prose as new evidence.
+Ingestion takes replies only from their original stored turns; copies of the agent's own posts in later thread context are not observations, regardless of the current recall setting or which original turns are available.
 Do not add a graph database lifecycle, indexing path, or enterprise access layer.
 
 ## Verification
