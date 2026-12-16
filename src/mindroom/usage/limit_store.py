@@ -7,7 +7,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -240,12 +240,20 @@ def _store(key: tuple[str, str], readings: dict[str, _WindowReading], plan: str 
         _STORE.popitem(last=False)
 
 
-def _remember_codex(scope: str, window: PassiveWindow, observed_at: datetime) -> None:
+def _private_codex_window_id(slot: str, display_id: str) -> str:
+    # Keep the usual IDs, but never assign a slot the other slot's usual ID.
+    # This keeps current windows and history aligned when either window changes or expires.
+    usual = "five_hour" if slot == "primary" else "seven_day"
+    return display_id if display_id == usual else slot
+
+
+def _remember_codex(scope: str, slot: str, window: PassiveWindow, observed_at: datetime) -> None:
     if "\0" not in scope or window.id not in CODEX_DISPLAY_WINDOW_IDS:  # Only managed logins have a generation.
         return
     seen = format_utc_iso(observed_at)
-    key = (window.id, seen[:13])
-    point = CodexObservation(window.id, seen, window.resets_at, window.used_percent)
+    window_id = _private_codex_window_id(slot, window.id)
+    key = (window_id, seen[:13])
+    point = CodexObservation(window_id, seen, window.resets_at, window.used_percent)
     history = _CODEX_HISTORY.setdefault(scope, {})
     if key not in history:
         newest = max(seen, max((last.observed_at for _, last in history.values()), default=seen))
@@ -286,7 +294,7 @@ def _record_codex(
                 readings.pop(slot, None)
             else:
                 readings[slot] = (window, observed_at)
-                _remember_codex(scope_key, window, observed_at)
+                _remember_codex(scope_key, slot, window, observed_at)
         if readings:
             _store(key, readings, plan if plan is not None else previous_plan)
         else:
@@ -368,8 +376,9 @@ def get_passive_windows(
     scope_key: str,
     *,
     active_at: datetime | None = None,
+    private_codex_ids: bool = False,
 ) -> PassiveLimitReading | None:
-    """Return the latest passively observed windows for ``(provider, scope_key)``, or None."""
+    """Read passive windows; the private Codex report uses the same slot-specific IDs as history."""
     key = (provider, scope_key)
     with _LOCK:
         state = _STORE.get(key)
@@ -378,7 +387,13 @@ def get_passive_windows(
         _STORE.move_to_end(key)
         readings, plan, fresh_eligible = state
         active = format_utc_iso(active_at) if active_at is not None else None
-        valid = [pair for pair in readings.values() if active is None or (pair[0].resets_at or "") > active]
+        valid = [
+            (replace(window, id=_private_codex_window_id(slot, window.id)), observed)
+            if private_codex_ids and provider == "codex"
+            else (window, observed)
+            for slot, (window, observed) in readings.items()
+            if active is None or (window.resets_at or "") > active
+        ]
         if not valid:
             return None
         windows, times = zip(*valid, strict=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from typing import Annotated
 
@@ -50,12 +51,24 @@ async def _discover_labels(request: Request, user: ClientUser, snapshot: ApiSnap
     config = snapshot.runtime_config
     assert config is not None
     names = prepared_entity_names_by_user_id(config, snapshot.runtime_paths)
-    return {
-        f"{agent.kind}:{name}": (config.agents[name] if agent.kind == "agent" else config.teams[name]).display_name
+    labels = {
+        f"{agent.kind}:{name}": entity.display_name.strip() or name
         for agent in discovery.agents
         if (name := names.get(agent.user_id)) is not None
-        and name in (config.agents if agent.kind == "agent" else config.teams)
+        and (entity := (config.agents if agent.kind == "agent" else config.teams).get(name)) is not None
     }
+    counts = Counter(labels.values())
+    used = set(labels.values())
+    for key, display in labels.items():
+        if counts[display] > 1:
+            name = key.split(":", 1)[1]
+            label, serial = f"{display} ({name})", 2
+            while label in used:
+                label = f"{display} ({name}, {serial})"
+                serial += 1
+            labels[key] = label
+            used.add(label)
+    return labels
 
 
 @router.get("")
@@ -73,6 +86,7 @@ async def _codex_usage(request: Request, user: _Client) -> dict[str, object]:
     current = rebind_current_request_snapshot(request)
     if (
         current.runtime_config is not config
+        or current.runtime_paths is not snapshot.runtime_paths
         or viewer != user
         or canonical_human_requester_id(viewer.user_id, config, current.runtime_paths) != owner
     ):

@@ -130,7 +130,7 @@ def _read_quota(paths: RuntimePaths, home: Path, now: datetime, *, checkpoint: b
     if not codex_login_status(codex_home=home, credentials_manager=manager).signed_in:
         return CodexQuota()
     scope = normalize_codex_scope_key(home, generation)
-    reading = get_passive_windows("codex", scope, active_at=now)
+    reading = get_passive_windows("codex", scope, active_at=now, private_codex_ids=checkpoint)
     windows = reading.windows if reading is not None else ()
     history = (
         _display_history(_checkpoint(paths.storage_root, home, scope, generation, now), windows) if checkpoint else ()

@@ -12,6 +12,7 @@ from weakref import WeakKeyDictionary
 
 from mindroom.logging_config import get_logger
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_usage_scope
+from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.usage.codex_quota import CodexQuota, read_codex_quota
 from mindroom.usage.codex_spend import CodexSlotSpend
 from mindroom.usage.provider_usage_scan import (
@@ -32,12 +33,23 @@ logger = get_logger(__name__)
 _WAIT_SECONDS = 2.5
 _MAX_SCANS = 2
 
-type _ScanKey = tuple[int, int, str]
-_IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ScanKey, asyncio.Task[CodexUsageScan | None]]] = (
+type _ScanKey = tuple[int, int, str, frozenset[str]]
+
+
+@dataclass(slots=True)
+class _CompletedScan:
+    # Retain identities with the result so a reclaimed Python object ID cannot hit it.
+    config: Config
+    paths: RuntimePaths
+    scan: CodexUsageScan
+    expires_at: float
+    undelivered: bool
+
+
+_IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ScanKey, asyncio.Task[_CompletedScan | None]]] = (
     WeakKeyDictionary()
 )
-# Retain identities with the result so a reclaimed Python object ID cannot hit it.
-_CACHE: OrderedDict[_ScanKey, tuple[Config, RuntimePaths, float, CodexUsageScan]] = OrderedDict()
+_CACHE: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,30 +89,50 @@ async def _resolve_scan(
     wait: bool,
 ) -> tuple[CodexUsageScan | None, bool]:
     loop = asyncio.get_running_loop()
-    key = (id(config), id(paths), owner)
+    key = (id(config), id(paths), owner, frozenset(equivalent_requester_ids(owner, config, paths)))
     flights = _IN_FLIGHT.setdefault(loop, {})
+    flight = flights.get(key)
+    entry = _CACHE.get(key)
+    if entry is not None and monotonic() >= entry.expires_at:
+        entry = None
+    if not wait and entry is not None and entry.undelivered and (flight is None or flight.done()):
+        # Deliver the last validated snapshot to Chat once without rediscovery.
+        # Subsequent reads and portal reads recheck admission before reusing spend.
+        entry.undelivered = False
+        return entry.scan, False
     if key not in flights and len(flights) >= _MAX_SCANS:
         return None, True
 
-    async def run() -> CodexUsageScan | None:
-        entry = _CACHE.get(key)
-        cached = entry[3] if entry is not None and monotonic() < entry[2] else None
+    async def run() -> _CompletedScan | None:
+        cached = entry.scan if entry is not None else None
         try:
-            result = await scan_codex_usage(config, paths, owner, scopes, cached)
+            scan = await scan_codex_usage(config, paths, owner, scopes, cached)
         except Exception as error:
+            _CACHE.pop(key, None)
             logger.warning("codex_private_usage_scan_failed", error_type=type(error).__name__)
             return None
-        if cached is None or result.report is not cached.report:
-            put_bounded(_CACHE, key, (config, paths, monotonic() + USAGE_SCAN_TTL_SECONDS, result), max_entries=16)
+        expires = (
+            entry.expires_at
+            if entry is not None and scan.report is entry.scan.report
+            else monotonic() + USAGE_SCAN_TTL_SECONDS
+        )
+        result = _CompletedScan(config, paths, scan, expires, undelivered=not wait)
+        put_bounded(_CACHE, key, result, max_entries=16)
         return result
 
     task = single_flight(_IN_FLIGHT, key, run)
     if wait:
-        return await asyncio.shield(task), False
-    done, _ = await asyncio.wait((task,), timeout=_WAIT_SECONDS)
-    if done or task.done():
-        return task.result(), False
-    return None, True
+        result = await asyncio.shield(task)
+    else:
+        await asyncio.wait((task,), timeout=_WAIT_SECONDS)
+        if not task.done():
+            return None, True
+        result = task.result()
+    if result is None:
+        return None, False
+    if not wait:
+        result.undelivered = False
+    return result.scan, False
 
 
 async def read_codex_connection_usage(

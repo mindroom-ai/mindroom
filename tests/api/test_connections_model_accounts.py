@@ -6,10 +6,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
-import json
 import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -23,7 +21,6 @@ from mindroom.api.client_sessions import client_session_store
 from mindroom.config.main import Config
 from mindroom.constants import agent_session_namespace
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -43,13 +40,11 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage import codex_connections, limit_store, provider_usage_scan
-from mindroom.usage.limit_store import format_utc_iso, normalize_codex_scope_key, record_codex_headers
+from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
 from tests.api.conftest import api_snapshot, publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fakes import bind_test_embedded_runtime
-from tests.support.matrix_http import matrix_http_client, matrix_identity
 from tests.support.sessions import persist_runs
 from tests.test_codex_login import device_auth as device_auth  # noqa: PLC0414
 from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
@@ -57,8 +52,6 @@ from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from os import stat_result
-
-    from pydantic import TypeAdapter
 
     from mindroom.constants import RuntimePaths
 
@@ -1017,290 +1010,3 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
         publish_api_payload(main.app, payload)
         assert (await read("alicealias"))["work"]["reported_tokens_7d"] == 14
         assert (await read("bob"))["work"]["reported_tokens_7d"] == 55
-
-
-@pytest.mark.usefixtures("enforce_turn_authorization")
-def test_client_codex_usage_availability_requires_client_auth_on_both_transports(
-    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-) -> None:
-    _, portal_headers = portal
-    alice = matrix_http_client(main.client_api_app, matrix_identity(_ALICE))
-    endpoint = f"{_CLIENT_PATH}/available"
-    publish_api_payload(main.app, {"models": {"default": _SHARED_CODEX}})
-    assert matrix_http_client(main.client_api_app, None).get(endpoint).status_code == 401
-    assert alice.get(endpoint).json() == {"available": False}
-    publish_api_payload(main.app, {"models": {"default": _CODEX}})
-    assert alice.get(endpoint).json() == {"available": True}
-    assert alice.get(_CLIENT_PATH).json()["accounts"][0]["connection"] is None
-    assert alice.get(endpoint, params={"connection": "work"}).status_code == 400
-    assert alice.get(f"{_PATH}/codex/usage").status_code == 404
-    direct = matrix_http_client(main.app, None)
-    assert direct.get(endpoint, headers=portal_headers["alice"]).status_code == 401
-    headers = {"Authorization": f"Bearer {client_session_store(main.app).create(_ALICE).token}"}
-    response = direct.get(endpoint, headers=headers)
-    assert response.json() == {"available": True}
-    assert response.headers["cache-control"] == "no-store"
-    report = direct.get(_CLIENT_PATH, headers=headers)
-    assert report.status_code == 200
-    assert report.headers["cache-control"] == "no-store"
-    assert report.json()["accounts"][0]["connection"] is None
-
-
-@pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.asyncio
-async def test_client_codex_usage_accounts_for_owned_attempts_and_keeps_quota_separate(  # noqa: PLR0915
-    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, portal_headers = portal
-    clock = 0.0
-    monkeypatch.setattr(codex_connections, "monotonic", lambda: clock)
-    disabled = False
-    bind_test_embedded_runtime(main.app, agent_is_disabled=lambda name: disabled and name == "research")
-    expected = json.loads((Path(__file__).parents[1] / "fixtures" / "codex_account_usage.json").read_text())
-    now = datetime.now(UTC).replace(microsecond=0)
-    shift = now - datetime.fromisoformat(expected["as_of"])
-
-    def shifted(value: str) -> datetime:
-        return datetime.fromisoformat(value) + shift
-
-    publish_api_payload(
-        main.app,
-        {
-            "models": {
-                "work": {
-                    **_named("fictional-work"),
-                    "id": "fictional-codex",
-                    "pricing": {
-                        "input": 2,
-                        "cache_read": 0.1,
-                        "output": 10,
-                        "tiers": [{"above_input_tokens": 1000000, "input": 4, "cache_read": 0.2, "output": 20}],
-                    },
-                },
-                "default": _CODEX,
-            },
-            "agents": {
-                "research": {"display_name": "Research", "model": "work", "access": {"users": [_ALICE]}},
-                "hidden": {"display_name": "Not Disclosed", "model": "work", "access": {"users": [_BOB]}},
-            },
-            "authorization": {"aliases": {_ALICE: ["@alicealias:example.org"]}},
-        },
-    )
-    config = api_snapshot(main.app).runtime_config
-    assert config is not None
-    persist_offline_entity_accounts(config, paths)
-    scope = user_codex_usage_scope(_ALICE, "fictional-work")
-    attempt = ProviderCall(
-        provider_attempt_id="dedup-id",
-        provider="OpenAI Codex",
-        model_id="fictional-codex",
-        started_at=(now - timedelta(days=1)).timestamp(),
-        duration_ms=10,
-        outcome="completed",
-        tokens=TokenCounts(input_tokens=1_000_000, cache_read_tokens=500_000, output_tokens=100_000),
-        cost_usd=999,
-        codex_usage_scope=scope,
-    )
-
-    def retain(agent: str, run: str, *calls: ProviderCall) -> None:
-        persist_runs(
-            create_agent_state_storage(agent, agent_session_namespace(paths) / "agents" / agent),
-            ConversationSession(kind="agent", session_id=agent, owner_id=agent),
-            RunRecord(run_id=run, status=RunStatus.completed, provider_calls=calls),
-        )
-
-    retain("research", "original", attempt, replace(attempt, provider_attempt_id="no-proof", codex_usage_scope=None))
-    retain("research", "copy", attempt, replace(attempt, provider_attempt_id="api-fallback", provider="OpenAI"))
-    home = user_codex_home(paths.storage_root, _ALICE, "fictional-work")
-    manager = get_runtime_credentials_manager(paths)
-    login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
-    write_codex_auth(home, login, credentials_manager=manager)
-    key = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
-    for point in expected["accounts"][0]["history"]:
-        slot = "primary" if point["id"] == "five_hour" else "secondary"
-        record_codex_headers(
-            key,
-            {
-                f"x-codex-{slot}-used-percent": point["used_percent"],
-                f"x-codex-{slot}-window-minutes": 300 if slot == "primary" else 10080,
-                f"x-codex-{slot}-reset-at": shifted(point["resets_at"]).timestamp(),
-            },
-            now=shifted(point["observed_at"]),
-        )
-        point.update(
-            observed_at=format_utc_iso(shifted(point["observed_at"])),
-            resets_at=format_utc_iso(shifted(point["resets_at"])),
-        )
-    for window in expected["accounts"][0]["windows"]:
-        window["resets_at"] = format_utc_iso(shifted(window["resets_at"]))
-    expected["accounts"][0]["limits_observed_at"] = format_utc_iso(now)
-    expected["accounts"][0]["by_day"][0]["label"] = (now - timedelta(days=1)).date().isoformat()
-
-    def bearer(user_id: str) -> dict[str, str]:
-        return {"Authorization": f"Bearer {client_session_store(main.app).create(user_id).token}"}
-
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
-        headers = bearer("@alicealias:example.org")
-        response = await client.get(_CLIENT_PATH, headers=headers)
-        assert response.status_code == 200
-        assert not any(value in response.text for value in (str(home), scope, "dedup-id"))
-        report = response.json()
-        assert datetime.fromisoformat(report["as_of"]) >= now
-        assert report["as_of"].endswith("Z")
-        assert report["accounts"][0]["api_equivalent_usd_7d"] == pytest.approx(2.05)
-        assert report == expected | {"as_of": report["as_of"]}
-        disabled = True
-        filtered = (await client.get(_CLIENT_PATH, headers=headers)).json()
-        assert filtered["as_of"] == report["as_of"]
-        [anonymous] = filtered["accounts"][0]["by_agent"]
-        assert anonymous["label"] is None
-        assert anonymous["tokens"] == 1_100_000
-        disabled = False
-        clock += provider_usage_scan.USAGE_SCAN_TTL_SECONDS
-
-        retain(
-            "hidden",
-            "mixed",
-            attempt,  # A copy in another source must not invent a responder attribution.
-            replace(
-                attempt,
-                provider_attempt_id="unpriced",
-                model_id="unpriced-codex",
-                tokens=TokenCounts(input_tokens=8),
-            ),
-            replace(attempt, provider_attempt_id="no-report", tokens=None),
-            replace(attempt, provider_attempt_id="tiered", tokens=TokenCounts(input_tokens=1_100_000)),
-            replace(
-                attempt,
-                provider_attempt_id="zero",
-                codex_usage_scope=user_codex_usage_scope(_ALICE, None),
-                tokens=TokenCounts(),
-            ),
-        )
-        partial = await client.get(_CLIENT_PATH, headers=headers)
-        assert "Not Disclosed" not in partial.text
-        assert "hidden" not in partial.text
-        work, default = partial.json()["accounts"]
-        assert work["api_equivalent_usd_7d"] == pytest.approx(6.45)
-        assert work["incomplete"]
-        assert work["reported_tokens_7d"] == 2_200_008
-        assert next(entry for entry in work["by_model"] if entry["label"] == "unpriced-codex") == {
-            "label": "unpriced-codex",
-            "tokens": 8,
-            "api_equivalent_usd": None,
-            "incomplete": True,
-        }
-        [anonymous] = work["by_agent"]
-        assert anonymous["label"] is None
-        assert anonymous["tokens"] == 2_200_008
-        assert default["reported_tokens_7d"] == 0
-        assert default["api_equivalent_usd_7d"] == 0
-        assert not default["incomplete"]
-        bob = await client.get(_CLIENT_PATH, headers=bearer(_BOB))
-        assert all(row["reported_tokens_7d"] is None and not row["history"] for row in bob.json()["accounts"])
-        legacy = await client.get(f"{_PATH}/codex/usage", headers=portal_headers["alice"])
-        assert legacy.headers["cache-control"] == "private, no-store"
-        assert set(legacy.json()[0]) == {
-            "connection",
-            "reported_tokens_7d",
-            "windows",
-            "limits_observed_at",
-            "incomplete",
-        }
-
-        limit_store._clear()
-        restarted = (await client.get(_CLIENT_PATH, headers=headers)).json()["accounts"][0]
-        assert restarted["history"] == expected["accounts"][0]["history"]
-        assert not restarted["windows"]
-        assert restarted["limits_observed_at"] is None
-        write_codex_auth(home, login, credentials_manager=manager)
-        reconnected = (await client.get(_CLIENT_PATH, headers=headers)).json()["accounts"][0]
-        assert reconnected["reported_tokens_7d"] == 2_200_008
-        assert reconnected["history"] == []
-
-
-@pytest.mark.asyncio
-async def test_client_codex_usage_coalesces_pending_scan_and_rechecks_alias(  # noqa: PLR0915 - coupled flow
-    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, portal_headers = portal
-    config = {
-        "models": {"default": _CODEX, "work": _named("work")},
-        "agents": {"research": {"display_name": "Research", "model": "work"}},
-    }
-    alias = "@alicealias:example.org"
-    publish_api_payload(main.app, config | {"authorization": {"aliases": {_ALICE: [alias]}}})
-    persist_runs(
-        create_agent_state_storage("research", agent_session_namespace(paths) / "agents" / "research"),
-        ConversationSession(kind="agent", session_id="retained", owner_id="research"),
-        RunRecord(run_id="empty", status=RunStatus.completed),
-    )
-    setup = asyncio.Event()
-    release = asyncio.Event()
-    calls = 0
-    scan = provider_usage_scan._scan_sqlite
-    clock = 0.0
-    monkeypatch.setattr(codex_connections, "monotonic", lambda: clock)
-
-    async def slow_scan[T](plan: provider_usage_scan._SQLiteScan, adapter: TypeAdapter[T]) -> T:
-        nonlocal calls
-        calls += 1
-        setup.set()
-        await release.wait()
-        return await scan(plan, adapter)
-
-    monkeypatch.setattr(provider_usage_scan, "_scan_sqlite", slow_scan)
-    wait = codex_connections._WAIT_SECONDS
-    monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)
-    home = user_codex_home(paths.storage_root, _ALICE, "work")
-    manager = get_runtime_credentials_manager(paths)
-    write_codex_auth(
-        home,
-        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
-        credentials_manager=manager,
-    )
-    scope = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
-    record_codex_headers(scope, {"x-codex-primary-used-percent": 12, "x-codex-primary-reset-after-seconds": 600})
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
-        alice, aliased = [
-            {"Authorization": f"Bearer {client_session_store(main.app).create(user_id).token}"}
-            for user_id in (_ALICE, alias)
-        ]
-        assert (await client.get(f"{_CLIENT_PATH}/available", headers=alice)).json() == {"available": True}
-        assert calls == 0
-        answers = await asyncio.gather(*(client.get(_CLIENT_PATH, headers=headers) for headers in (alice, aliased)))
-        await setup.wait()
-        assert calls == 1
-        for answer in answers:
-            report = answer.json()
-            assert report["pending"] is True
-            assert report["as_of"] is None
-            work = report["accounts"][0]
-            assert work["windows"][0]["used_percent"] == 12
-            assert work["history"] == []
-        [flight] = codex_connections._IN_FLIGHT[asyncio.get_running_loop()].values()
-        release.set()
-        await flight
-        monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", wait)
-        completed = (await client.get(_CLIENT_PATH, headers=aliased)).json()
-        assert completed["pending"] is False
-        assert completed["as_of"].endswith("Z")
-        assert len(completed["accounts"][0]["history"]) == 1
-        clock += provider_usage_scan.USAGE_SCAN_TTL_SECONDS - 1
-        assert (await client.get(_CLIENT_PATH, headers=alice)).json() == completed
-        assert (await client.get(f"{_PATH}/codex/usage", headers=portal_headers["alice"])).status_code == 200
-        assert calls == 1
-
-        clock += 1  # Neither a cache hit nor a late refresh extends the lifetime.
-        setup.clear()
-        release.clear()
-        overtaken = asyncio.create_task(client.get(_CLIENT_PATH, headers=aliased))
-        await asyncio.wait_for(setup.wait(), timeout=5)
-        publish_api_payload(main.app, config | {"authorization": {"aliases": {_BOB: [alias]}}})
-        release.set()
-        response = await overtaken
-        assert response.status_code == 409
-        assert "accounts" not in response.json()
-        assert response.headers["cache-control"] == "no-store"

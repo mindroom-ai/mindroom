@@ -34,6 +34,7 @@ Use one scan for all slots, not one per account, panel or breakdown.
 Reuse the isolated SQLite scan process and its cancellation handling; PostgreSQL and credential-bearing discovery stay in the parent.
 Bound concurrent work before expensive discovery and coalesce identical work per runtime, configuration, admitted sources and owner.
 Slow scans must leave the reply loop responsive and quota readable; expose pending separately from failure, and reuse the completed result on retry.
+Chat can take an undelivered, validated source snapshot for the same runtime, configuration, owner and aliases without repeating discovery; subsequent reads and Connections recheck source admission.
 Never start a scan for sidebar discovery or a clock tick.
 
 ## Quota observations
@@ -59,6 +60,7 @@ Show a conditional pace projection only for fresh, increasing, comparable readin
 Each account carries `connection` (null for default), `reported_tokens_7d`, `api_equivalent_usd_7d`, `incomplete`, `by_day`, `by_model`, `by_agent`, `windows`, `limits_observed_at`, `stale` and `history`.
 Breakdown entries carry `label` (null for the anonymous bucket), nullable `tokens`, nullable `api_equivalent_usd` and `incomplete`.
 Windows keep the existing normalized display shape; history points carry `id`, `observed_at`, `resets_at` and `used_percent`.
+In the private client report, `five_hour` belongs to primary and `seven_day` to secondary; other durations use the slot's `primary` or `secondary` ID for both current windows and history.
 Use UTC ISO timestamps, finite numbers and explicit nulls for absent values.
 A shared fictional JSON example pins the contract in both repositories.
 

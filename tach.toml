@@ -16783,6 +16783,7 @@ path = "mindroom.usage.codex_connections"
 depends_on = [
     "mindroom.logging_config",
     "mindroom.providers.openai",
+    "mindroom.requester_identity",
     "mindroom.usage.codex_quota",
     "mindroom.usage.codex_spend",
     "mindroom.usage.provider_usage_scan",
