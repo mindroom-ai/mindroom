@@ -2292,7 +2292,7 @@ def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
 
 
 @pytest.mark.usefixtures("paste_clock")
-@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
+@pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift", "secure-input"])
 def test_inactive_editor_markdown_paste_and_undo(
     monkeypatch: pytest.MonkeyPatch,
     inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
@@ -2304,8 +2304,11 @@ def test_inactive_editor_markdown_paste_and_undo(
     previous = workspace.frontmostApplication()
     saved = pb.items[0]._data.copy()
     services.attributes["paste"]["enabled"] = result != "disabled"
-    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=7)
+    secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=42 if result == "secure-input" else 7)
     monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
+    initial_count = pb.changeCount()
+    open_pasteboard = Mock(return_value=pb)
+    monkeypatch.setattr(sys.modules["AppKit"].NSPasteboard, "generalPasteboard", open_pasteboard)
 
     def press_paste() -> None:
         assert workspace.frontmostApplication() is previous
@@ -2336,11 +2339,15 @@ def test_inactive_editor_markdown_paste_and_undo(
             ),
             "focus-drift": (AccessibilityActionOutcomeUnknownError, "exact text-field focus or target changed"),
             "no-edit": (AccessibilityActionOutcomeUnknownError, "Could not verify"),
+            "secure-input": (DesktopGUIError, r"Secure Event Input.*PID 42"),
         }[result]
         with pytest.raises(error_type, match=message) as raised:
             _paste_into_inactive_editor(backend)
         assert type(raised.value) is error_type
         assert services.performed_actions == ([("paste", "AXPress")] if result == "no-edit" else [])
+        if result == "secure-input":
+            open_pasteboard.assert_not_called()
+            assert pb.changeCount() == initial_count
     else:
         _paste_into_inactive_editor(backend)
         assert editor["value"] == "body\n"
