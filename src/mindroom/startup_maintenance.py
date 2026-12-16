@@ -44,6 +44,7 @@ class StartupMaintenanceController:
     cleanup_orphaned_bots: _CleanupOrphanedBots | None = None
     wait_for_first_syncs: _WaitForFirstSyncs | None = None
     task: asyncio.Task[None] | None = field(default=None, init=False)
+    replay_pending: bool = field(default=False, init=False)
 
     def start(
         self,
@@ -53,19 +54,29 @@ class StartupMaintenanceController:
         first_sync_deadline: float | None = None,
     ) -> None:
         """Schedule detached startup maintenance for one startup generation."""
+        self.replay_pending = False
         self.task = create_logged_task(
             self._run(bots, config, first_sync_deadline=first_sync_deadline),
             name="startup_maintenance",
             failure_message="Startup maintenance task failed",
         )
 
-    async def cancel(self) -> bool:
-        """Cancel detached startup maintenance and report whether unfinished work was interrupted."""
-        task = self.task
-        self.task = None
-        should_replay = task is not None and not task.done()
+    async def cancel(self, *, replay: bool = False) -> None:
+        """Cancel detached maintenance, retaining unfinished work only for a replacement."""
+        task, self.task = self.task, None
+        self.replay_pending = replay and (self.replay_pending or (task is not None and not task.done()))
         await cancel_logged_task(task)
-        return should_replay
+
+    def resume_pending(self, config: Config | None, running_bots: _RunningBots) -> bool:
+        """Resume interrupted maintenance when bots are available; a missing config discards it."""
+        if not self.replay_pending:
+            return False
+        if config is None:
+            self.replay_pending = False
+        elif bots := running_bots():
+            self.start(bots, config)
+            return True
+        return False
 
     @asynccontextmanager
     async def paused(
@@ -76,20 +87,14 @@ class StartupMaintenanceController:
     ) -> AsyncIterator[bool]:
         """Cancel maintenance across a runtime replacement, then replay it with the bots running after it.
 
-        Maintenance holds the bots it started with, so a replacement that
-        interrupted it replays it with the replacements, even when the
-        replacement itself failed. Yields whether unfinished maintenance was
-        interrupted and will replay on exit.
+        Yields whether unfinished maintenance needs replay. If no bots are running
+        on exit, replay stays pending until a bot recovers or shutdown cancels it.
         """
-        interrupted = await self.cancel()
+        await self.cancel(replay=True)
         try:
-            yield interrupted
+            yield self.replay_pending
         finally:
-            config = config_provider()
-            if interrupted and config is not None and self.task is None:
-                bots = running_bots()
-                if bots:
-                    self.start(bots, config)
+            self.resume_pending(config_provider(), running_bots)
 
     async def _run(
         self,

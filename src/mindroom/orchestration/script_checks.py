@@ -91,6 +91,10 @@ def _is_clean_exit(final: ScriptRunRecord | None) -> bool:
     )
 
 
+def _source_bot_ready(bot: AgentBot) -> bool:
+    return bot.running and bot.accepting_work and bot.first_sync_complete
+
+
 def _consume_detached_launch_exception(task: asyncio.Task[ScriptRunRecord]) -> None:
     if not task.cancelled() and (exc := task.exception()) is not None:
         run_id = task.get_name().removeprefix("script_check_launch_")
@@ -373,21 +377,13 @@ class _ScriptCheckRunner:
         ):
             return _failed_tick(failure.code, failure.message, run_id=run_id, status="unauthorized")
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
-        if manager is None or not (
-            agent_bot is not None
-            and agent_bot.running
-            and agent_bot.accepting_work
-            and agent_bot.first_sync_complete
-            and agent_bot.client is not None
-        ):
+        if manager is None or agent_bot is None or agent_bot.client is None or not _source_bot_ready(agent_bot):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
         if not (
             self.bots().get(source_spec.agent) is agent_bot
             and agent_bot.config is config
-            and agent_bot.running
-            and agent_bot.accepting_work
-            and agent_bot.first_sync_complete
+            and _source_bot_ready(agent_bot)
         ):
             room_err = ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         if room_err is not None:

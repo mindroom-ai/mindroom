@@ -331,8 +331,10 @@ class ReactiveTriggerService:
         if self._process_shutting_down:
             return
         if self._store is not None and config.triggers.is_reactive_active:
-            self._loop.start()
             await self.sync_script_checks(config)
+            if self._process_shutting_down:
+                return
+            self._loop.start()
             self._schedule_thread_tag_reconcile()
             self.notify_work(poll_script_checks=False)
         else:

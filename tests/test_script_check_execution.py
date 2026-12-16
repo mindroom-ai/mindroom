@@ -418,6 +418,19 @@ async def _live_harness(
         supervisor.shutdown()
 
 
+def _live_script_lifecycle(h: SimpleNamespace) -> ScriptRuntimeLifecycle:
+    return ScriptRuntimeLifecycle(
+        runtime_paths=h.ctx.runtime_paths,
+        store=h.script_store,
+        broker=h.broker,
+        manager=h.manager,
+        resolver=h.resolver,
+        config_provider=lambda: h.bot.config,
+        worker_lease_provider=lambda _loc: None,
+        api_enabled=False,
+    )
+
+
 def _create_live_rule(
     h: SimpleNamespace,
     tid: str,
@@ -1187,16 +1200,7 @@ async def test_script_check_defers_when_reload_revokes_access_during_membership_
     """A same-bot reload cannot leave an already-authorized tick free to launch after the fence reopens."""
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
         rule = _create_live_rule(h, "sc_reload_access", "def check():\n    return {'changed': True}\n", runtime="monty")
-        lifecycle = ScriptRuntimeLifecycle(
-            runtime_paths=h.ctx.runtime_paths,
-            store=h.script_store,
-            broker=h.broker,
-            manager=h.manager,
-            resolver=h.resolver,
-            config_provider=lambda: h.bot.config,
-            worker_lease_provider=lambda _loc: None,
-            api_enabled=False,
-        )
+        lifecycle = _live_script_lifecycle(h)
         poller = ScriptCheckPoller(
             store=h.trig_store,
             config_provider=lambda: h.bot.config,
@@ -1248,16 +1252,7 @@ async def test_monty_tick_defers_without_creating_a_run_under_launch_fence(tmp_p
             await manager.begin_startup_reconciliation()
             release = manager.end_startup_reconciliation
         else:
-            lifecycle = ScriptRuntimeLifecycle(
-                runtime_paths=h.ctx.runtime_paths,
-                store=h.script_store,
-                broker=h.broker,
-                manager=manager,
-                resolver=h.resolver,
-                config_provider=lambda: h.ctx.config,
-                worker_lease_provider=lambda _loc: None,
-                api_enabled=False,
-            )
+            lifecycle = _live_script_lifecycle(h)
             await lifecycle._apply_update(
                 h.ctx.config,
                 removed_entities=frozenset(),
@@ -1616,16 +1611,7 @@ async def test_process_shutdown_hands_active_script_check_to_script_runtime(
     monkeypatch.setattr(ScriptToolBroker, "cancel_run", blocked_cancel)
     async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
         _create_live_rule(h, "sc_shutdown", _SRC)
-        lifecycle = ScriptRuntimeLifecycle(
-            runtime_paths=h.ctx.runtime_paths,
-            store=h.script_store,
-            broker=h.broker,
-            manager=h.manager,
-            resolver=h.resolver,
-            config_provider=lambda: h.ctx.config,
-            worker_lease_provider=lambda _loc: None,
-            api_enabled=False,
-        )
+        lifecycle = _live_script_lifecycle(h)
         try:
             await h.service._schedule_script_check_poll()
             await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)

@@ -1292,6 +1292,10 @@ async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeyp
     loop = asyncio.get_running_loop()
     scan = store.list_due_script_check_triggers
     wait_for_wake = service._script_check_wake_event.wait
+    poller = service._script_check_poller
+    assert poller is not None
+    admit_due = poller.admit_due
+    admissions: list[asyncio.Task[bool]] = []
 
     def paused_scan(**kwargs: Any) -> list[tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]]:  # noqa: ANN401
         due = scan(**kwargs)
@@ -1304,8 +1308,14 @@ async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeyp
             parked.set()
         return await wait_for_wake()
 
+    async def record_admissions() -> list[asyncio.Task[bool]]:
+        admitted = await admit_due()
+        admissions.extend(admitted)
+        return admitted
+
     monkeypatch.setattr(store, "list_due_script_check_triggers", paused_scan)
     monkeypatch.setattr(service._script_check_wake_event, "wait", watch_for_park)
+    monkeypatch.setattr(poller, "admit_due", record_admissions)
     try:
         service.start_script_checks()
         await asyncio.wait_for(scan_started.wait(), timeout=3.0)
@@ -1313,12 +1323,51 @@ async def test_script_check_shutdown_fences_pending_scan(tmp_path: Path, monkeyp
         release_scan.set()
         await asyncio.wait_for(parked.wait(), timeout=3.0)
         assert service._script_check_loop.running
-        runner.assert_not_awaited()
+        assert not admissions
         await service.stop_script_checks()
         assert not service._script_check_loop.running
         assert service._script_check_running_loop is None
     finally:
         release_scan.set()
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_sync_disabling_script_checks_does_not_restart_delivery_during_shutdown(tmp_path: Path) -> None:
+    """Shutdown can begin while the policy update is draining script-check cleanup."""
+    paths = _paths(tmp_path, allow_local=True)
+    config = _cfg(paths, allow_local=True, policy={"script_check_enabled": False})
+    cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event()
+
+    async def stop_runner(*, drain_cleanup: bool) -> None:
+        assert drain_cleanup
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    runner = AsyncMock(stop=stop_runner)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=dict,
+        memberships=AgentReplyMembershipIndex(),
+        store=ReactiveTriggerStore(paths),
+        script_check_runner=runner,
+    )
+
+    async def begin_shutdown_during_cleanup() -> None:
+        await cleanup_started.wait()
+        service.begin_shutdown()
+        release_cleanup.set()
+
+    try:
+        async with asyncio.timeout(3.0), asyncio.TaskGroup() as tasks:
+            tasks.create_task(begin_shutdown_during_cleanup())
+            await service.sync(config)
+            assert service._reconcile_task is None
+            assert not service._wake_event.is_set()
+            assert not service._loop.running
+    finally:
+        release_cleanup.set()
         await service.stop()
 
 

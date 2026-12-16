@@ -51,6 +51,7 @@ from mindroom.bot import AgentBot
 from mindroom.budgets.monitor import budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.matrix import EventJournalConfig
@@ -7061,7 +7062,16 @@ def _startup_with_due_script_check(tmp_path: Path) -> tuple[_MultiAgentOrchestra
     """Build a ready source bot and seed its check one error away from a health notice."""
     owner, room = "@alice:localhost", "!existing:localhost"
     agent = {"display_name": "General", "tools": ["triggers", "script"], "access": {"users": [owner]}}
-    config = _runtime_bound_config(Config.model_validate({"agents": {"general": agent}}), tmp_path)
+    config = _runtime_bound_config(
+        Config.model_validate(
+            {
+                "agents": {"general": agent},
+                "budgets": {"fallback_model": "default"},
+                "models": {"default": {"provider": "openai", "id": "test-model"}},
+            },
+        ),
+        tmp_path,
+    )
     orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
     store = orchestrator.reactive_triggers.store
     assert store is not None
@@ -7104,6 +7114,8 @@ async def _reload_startup_replacing_only_bot(orchestrator: _MultiAgentOrchestrat
     replacement = _startable_bot("general")
     replacement.running = False
     replacement.client = original.client
+    replacement.refresh_presence = AsyncMock()
+    replacement.refresh_server_state = AsyncMock()
 
     async def start_replacement() -> None:
         if replacement.start.await_count == 1:
@@ -7163,7 +7175,6 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
     with (
         _matrix_free_startup(orchestrator) as setup,
         patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
-        patch.object(orchestrator, "_services", (service,)),
         patch("mindroom.orchestration.runtime.retry_delay_seconds", return_value=0),
         patch("mindroom.reactive_triggers.script_check_poller.time", clock),
         patch.object(service, "_script_check_poll_interval_seconds", 0.01),
@@ -7175,6 +7186,8 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
         try:
             await asyncio.wait_for(room_retry.wait(), SETTLE_TIMEOUT_SECONDS)
             assert orchestrator._runtime_ready_event.is_set()
+            assert orchestrator._reminders._loop.running
+            assert orchestrator._budgets._loop.running
             await _await_until(lambda: bool(store.list_due_health_notices()))
             first = store.get_script_check_checkpoint(trigger_id)
             assert first is not None
@@ -7186,7 +7199,12 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
             assert second is not None
             assert (second.last_run_at, second.state) == (first.next_poll_at, {"cursor": 2})
 
-            if reload_during_retry == "policy":
+            if reload_during_retry != "none":
+                allow_retry = asyncio.Event()
+                if reload_during_retry == "replacement":
+                    await _reload_startup_replacing_only_bot(orchestrator, allow_retry)
+                    assert not service._loop.running
+                # A policy reload must defer delivery even if replay is still waiting for a live bot.
                 reloaded = orchestrator.config.model_copy(deep=True)
                 reloaded.triggers.script_check_timeout_seconds += 1
                 with patch.object(
@@ -7198,15 +7216,10 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
                         orchestrator.config_reload._update_config(),
                         SETTLE_TIMEOUT_SECONDS,
                     )
-                await _await_until(lambda: setup.await_count == 3)  # Startup room setup replayed, but is still blocked.
                 assert service._script_check_loop.running
                 assert not service._loop.running
-            elif reload_during_retry == "replacement":
-                allow_retry = asyncio.Event()
-                await _reload_startup_replacing_only_bot(orchestrator, allow_retry)
-                assert not service._loop.running
                 allow_retry.set()
-                await _await_until(lambda: setup.await_count == 3)  # The recovered bot's room setup is still blocked.
+                await _await_until(lambda: setup.await_count == 3)  # Replayed room setup is still blocked.
                 assert not service._loop.running
 
             (firing,) = store.list_firings(trigger_id=trigger_id)
@@ -7228,6 +7241,7 @@ async def test_script_checks_recur_while_startup_room_setup_retries(  # noqa: PL
         finally:
             await orchestrator.stop()
             await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+        assert (orchestrator._reminders._loop.running, orchestrator._budgets._loop.running) == (False, False)
 
 
 @pytest.mark.asyncio
@@ -7545,12 +7559,13 @@ def _startup_waiting_for_first_sync(tmp_path: Path) -> tuple[_MultiAgentOrchestr
 async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_path: Path) -> None:
     """A reload that wins the apply lock during first sync must leave script admission to startup."""
     orchestrator, config, slow = _startup_waiting_for_first_sync(tmp_path)
+    config.models["default"] = ModelConfig(provider="openai", id="test-model")
+    config.budgets = BudgetsConfig(fallback_model="default")
     service = orchestrator.reactive_triggers
     sync_support = orchestrator._sync_runtime_support_services
     sync = AsyncMock(wraps=service.sync_script_checks)
     with (
         _matrix_free_startup(orchestrator),
-        patch.object(orchestrator, "_services", (service,)),
         patch.object(service, "sync_script_checks", sync),
     ):
         startup = asyncio.create_task(orchestrator.start())
@@ -7569,9 +7584,12 @@ async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_
             await asyncio.wait_for(orchestrator.wait_until_runtime_ready(), SETTLE_TIMEOUT_SECONDS)
             sync.assert_awaited_once_with(config)
             assert service._script_check_loop.running
+            assert orchestrator._reminders._loop.running
+            assert orchestrator._budgets._loop.running
         finally:
             await orchestrator.stop()
             await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+        assert (orchestrator._reminders._loop.running, orchestrator._budgets._loop.running) == (False, False)
 
 
 @pytest.mark.asyncio
