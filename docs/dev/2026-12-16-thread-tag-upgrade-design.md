@@ -1,0 +1,23 @@
+# Upgrade Matrix thread tags without resolving threads again
+
+A room used to hold all tags on one thread in a single `com.mindroom.thread.tags` state event keyed by the root ID. Today a tag has its own key, the compact JSON pair `[root,tag]`. This prevents unrelated tag edits from overwriting one another. Chat and the workflow view can still display the old map, but canonical-only tools cannot see it. Waiting for someone to touch every old thread is not an upgrade strategy.
+
+## One writer, one format
+
+Use the backend's existing admitted-room recovery, including retained rooms outside the initial sync window and joins after startup. A person running Chat is not a proxy for everyone who has tagged a room. An automatic browser rewrite would attribute other people's tags to the viewer. No new client write path, manual command, local completion stamp or second tag store is needed. The migration must not hold up normal room readiness while rewriting historical rooms.
+
+Only republish native records when the Matrix sender can vouch for the setter: a self-attributed author or a verified managed writer. A name prefix alone does not grant that authority. Use a joined, permitted managed account whose attribution Chat can preserve for the room's audience. Check the room snapshot, not a partial sync roster. Do not publish old content into a wider history window: require shared history with proof that the source is covered. Leave uncertain audiences, unsupported payloads, ambiguous records and inaccessible rooms intact and report them. In particular, do not turn an old `snoozed` label into a scheduled wake; native snooze writers already use per-tag state.
+
+An occupied canonical key is never free. Existing edits, `{}` removals and draft-reopen removals take precedence regardless of timestamps. Under the existing per-thread mutation lock, check current state before writing a missing pair. Only a confirmed not-found response means absent. Preserve the original setter, date (including millisecond dates), note and data. Verify canonical coverage before clearing an unchanged source to `{}`. A refused read, failed write, interruption or unverifiable result leaves the source recoverable; the next pass fills only remaining gaps. Matrix has no conditional state PUT. Retire old writers first; a concurrent remote edit between the last read and the write is not fenced. Clearing content does not remove a state key or promise a smaller room.
+
+## An import is not an action
+
+A new Matrix event necessarily has a new server timestamp. Chat uses this clock, not `set_at`, to decide whether news arrived after resolution and which captures were recently resolved. A trusted republication may therefore carry **`io.mindroom.original_ts`**, the original event's server time in integer milliseconds, at the top level of an otherwise ordinary per-tag record. Never derive it from the claimed tag date. Only use a valid nonnegative integer no later than the publishing event, from a trusted sender. Ordinary edits do not carry it forward. This is canonical event provenance: it requires no lookup of the old state key. Ship the Chat interpretation before enabling writes.
+
+During the bridge, treat authenticated imports as observations, not new additions, in both live and restored trigger processing. Advance the normal checkpoint so a later genuine removal and re-add still fire. A user-supplied field cannot suppress automation. Do not precommit a fictitious presence to SQLite before a Matrix PUT: a crash or failed write could hide the next genuine addition.
+
+## Verification and retirement
+
+Test mixed old and new state, both removal forms, impersonation, restricted history, unreadable state, partial writes, restart, live joins and later genuine trigger transitions. Check the same thread's resolution time and subsequent activity before and after conversion. Run a disposable homeserver through restart and reload; verify a second pass makes no changes.
+
+After supported installations have run the bridge, audit for nonempty old maps and separately account for skipped, inaccessible and Chat-only rooms. Check that watchers have reconciled before removing import-specific trigger suppression. Only then remove the converter, its wiring, old-map readers in the backend, Chat and Watch, and the manual script. Canonical timestamps continue to stand alone. Retiring readers is independent of retaining immutable event history.
