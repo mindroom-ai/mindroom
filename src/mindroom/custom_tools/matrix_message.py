@@ -283,7 +283,7 @@ class MatrixMessageTools(Toolkit):
 
         Set recipient to an agent/team name from matrix_room(action="agents"), including yourself for a human requester. Only the named recipient is dispatched; names in the body don't start agents. Room-mode recipients use the timeline, not new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 
-        Send text, attachments, or both. attachments is an ordered list of att_* IDs or file paths inside the agent workspace (max 5). Use ./ for a filename starting with att_. Files arrive before recipient dispatch.
+        Send text, attachments, or both. Use ./ for workspace filenames starting with att_. Files arrive before recipient dispatch.
 
         edit/react require event_id; react uses message as emoji (default 👍). Interactive prompts require normal response delivery. Use matrix_room for room details and thread discovery.
 

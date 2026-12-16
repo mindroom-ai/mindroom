@@ -1889,7 +1889,7 @@ async def test_matrix_message_read_room_includes_every_msgtype_that_carries_a_bo
                             "body": "the corrected caption",
                             "url": "mxc://localhost/picture",
                             "filename": "picture.png",
-                            ATTACHMENT_IDS_KEY: ["att_picture", " att_picture ", "../not-an-id"],
+                            ATTACHMENT_IDS_KEY: ["att_picture", " att_picture ", "../not-an-id", "Makefile"],
                             "m.relates_to": {"m.in_reply_to": {"event_id": "$emote"}},
                         },
                     },

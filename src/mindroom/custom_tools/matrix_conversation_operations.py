@@ -73,7 +73,12 @@ _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessage) -> None:
     """Keep attachment IDs and the usable fields of native Matrix media."""
     content = message.content
-    if attachment_ids := parse_attachment_ids_from_event_source({"content": content}):
+    attachment_ids = [
+        attachment_id
+        for attachment_id in parse_attachment_ids_from_event_source({"content": content})
+        if attachment_id.startswith("att_")
+    ]
+    if attachment_ids:
         payload["attachment_ids"] = attachment_ids
     if message.event_type != "m.room.message" or not is_matrix_media_msgtype(content.get("msgtype")):
         return
