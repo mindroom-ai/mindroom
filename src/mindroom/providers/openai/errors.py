@@ -25,7 +25,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT, OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.errors import (
     IMAGE_DOWNLOAD_ERROR_CODES,
     classify_provider_error,
@@ -236,6 +236,15 @@ def _clear_http_rejection(error: APIStatusError, identity: ModelIdentity) -> boo
     if status != 503 and not (400 <= status < 500 and status not in {408, 409}):
         return False
     message, code, error_type, _ = _error_fields(error.body)
+    # This exact direct OpenAI 503 rejects admission; a generic server_error does not.
+    if (
+        status == 503
+        and identity.provider.casefold() == "openai"
+        and identity.endpoint == OPENAI_BASE_URL_DEFAULT
+        and error_type == "server_error"
+        and message == "The server is overloaded or not ready yet."
+    ):
+        error_type = "overloaded"
     text = message or error.response.text
     names = {name.strip().casefold() for name in (code, error_type) if name and name.strip()}
     if (

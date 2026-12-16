@@ -469,12 +469,25 @@ async def test_participation_cannot_charge_paid_overflow(paths: RuntimePaths, tr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [429, 402, 503])
+@pytest.mark.parametrize(
+    ("status", "fields"),
+    [
+        (429, {}),
+        (402, {}),
+        (503, {}),
+        pytest.param(
+            503,
+            {"error_type": "server_error", "message": "The server is overloaded or not ready yet."},
+            id="503-openai-overload",
+        ),
+    ],
+)
 async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
     paths: RuntimePaths,
     traffic: _Traffic,
     monkeypatch: pytest.MonkeyPatch,
     status: int,
+    fields: dict[str, str],
 ) -> None:
     monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 1)
     models = _models()
@@ -483,7 +496,7 @@ async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
     config = Config.model_validate({"models": models})
     provider = registry.build_model_provider(config, paths, "default@high", execution_identity=_identity(paths))
     sends = 1 if status == 402 else 2
-    traffic.replies.extend(_reject(status) for _ in range(sends))
+    traffic.replies.extend(_reject(status, **fields) for _ in range(sends))
     request = replace(
         _reply_request(),
         refused_routes={"direct:openai:gpt-5.6-sol:", "broker:openrouter:openai/gpt-5.6-sol:"},
@@ -510,6 +523,7 @@ async def test_openrouter_requires_an_explicit_uncommitted_openai_rejection(
         (503, {"code": "insufficient_quota"}, None),  # Status and classification disagree.
         (429, {"code": "invalid_api_key"}, 429),
         (503, {"code": "internal_server_error"}, 503),
+        (503, {"error_type": "server_error", "message": "The server had an error while processing your request."}, 503),
         (503, {"code": "UPSTREAM_TIMEOUT"}, 503),
         (503, {"code": "server_error", "error_type": "vector_store_timeout"}, 503),
         (503, {"message": "Upstream request timed out"}, 503),
