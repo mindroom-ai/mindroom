@@ -854,7 +854,8 @@ class _TeamTurn:
                     if not attempt.apply(event):
                         continue
                     chunk = attempt.chunk(finished=False, quiet=quiet)
-                    if chunk.content:
+                    # A quiet no-report audit needs the trace even when the projected body is empty.
+                    if chunk.content or (quiet and chunk.tool_trace):
                         shown = chunk.content
                         yield chunk
         except Exception as error:

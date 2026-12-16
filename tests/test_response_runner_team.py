@@ -26,7 +26,7 @@ from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEF
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
+from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
 from mindroom.reply_presentation import Segment
@@ -58,11 +58,12 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
+from tests.fakes.scripted_model import answer
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
 from tests.reply_span_helpers import seed_finished_reply
 from tests.response_attempt_helpers import install_direct_response_admission
-from tests.response_runner_helpers import recorded_reply_event
+from tests.response_runner_helpers import _plain_request, _target, recorded_reply_event
 from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import runtime_paths_for
@@ -72,6 +73,14 @@ from tests.support.turn_deps import replace_response_runner_deps, unwrap_extract
 from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
 from tests.team_turn_helpers import scripted_team_stream
+from tests.test_reply_endings_characterization import (
+    _auditable_schedule,
+    _body,
+    _team_reply,
+    _team_scripts,
+    _trace_events,
+    _turn,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
@@ -1676,6 +1685,43 @@ async def test_rejected_team_regeneration_edits_its_existing_reply_with_the_reas
     assert reply is not None
     assert reply.state is rl.ReplyState.COMPLETED
     assert reply.current_span_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "collected"])
+async def test_silent_team_audit_keeps_a_completed_delegation_without_visible_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    streaming: bool,
+) -> None:
+    """When every answer is a single no-report delta, only the audit shows the hidden delegation."""
+    no_report = answer("NO_REPLY", chunk=len("NO_REPLY"))
+    scripts = _team_scripts(consensus=no_report)
+    scripts.update({"writer-model": [no_report], "checker-model": [no_report]})
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        show_tool_calls=False,
+        scripts=scripts,
+    )
+    turn.bot.config.defaults.enable_streaming = streaming
+
+    request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
+    assert await _team_reply(turn, request) == Owned()
+
+    assert not turn.homeserver.writes
+    assert turn.homeserver.live_writes
+    for content in turn.homeserver.live_writes.values():
+        assert not _trace_events(content)
+        assert "NO_REPLY" not in _body(content)
+    [audit] = turn.homeserver.audits.values()
+    assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+    [delegation] = _trace_events(audit)
+    assert delegation["tool_name"] == "delegate_task_to_members"
+    assert delegation["type"] == "tool_call_completed"
 
 
 @pytest.mark.asyncio
