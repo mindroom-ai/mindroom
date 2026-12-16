@@ -77,6 +77,7 @@ from tests.workflow_helpers import (
     NodeFailed,
     WorkflowStack,
     assert_workflow_store_off_loop,
+    maintenance_deadline,
     owner_context,
     set_run,
     tool_args,
@@ -1649,13 +1650,6 @@ async def test_maintenance_timeout_attributes_offload(
     loop = asyncio.get_running_loop()
     run_in_executor = loop.run_in_executor
     ready, release = asyncio.Event(), threading.Event()
-    deadline = asyncio.timeout(None)
-    # Expire the real asyncio timeout at the desired boundary rather than depending on host scheduling speed.
-    monkeypatch.setattr(
-        workflow_runtime,
-        "asyncio",
-        SimpleNamespace(timeout=lambda _seconds: deadline, to_thread=asyncio.to_thread),
-    )
     prune = stack.store.prune
 
     def slow_prune(cutoff: str, held: Collection[str] | None, *, keep_headless: bool) -> int:
@@ -1675,7 +1669,7 @@ async def test_maintenance_timeout_attributes_offload(
                 ready.set()
             return future
 
-        with monkeypatch.context() as submitting:
+        with monkeypatch.context() as submitting, maintenance_deadline(monkeypatch) as (deadline, _):
             submitting.setattr(loop, "run_in_executor", submit)
             passing = asyncio.create_task(lifecycle._maintain())
             try:
@@ -1685,6 +1679,8 @@ async def test_maintenance_timeout_attributes_offload(
                 assert not any(entry["event"] == late_event for entry in logs)
             finally:
                 release.set()
+                passing.cancel()
+                await asyncio.gather(passing, return_exceptions=True)
                 await run_in_executor(pool, lambda: None)  # Drain the worker before ending log capture.
 
     [failed] = [entry for entry in logs if entry["event"] == "workflow_maintenance_pass_failed"]

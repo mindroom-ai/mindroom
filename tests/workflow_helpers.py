@@ -47,6 +47,7 @@ from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.message_target import MessageTarget
+from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker
@@ -604,6 +605,21 @@ def owner_context(
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
     )
+
+
+@contextmanager
+def maintenance_deadline(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[asyncio.Timeout, list[float]]]:
+    """Use a real timeout for one maintenance pass, armed by the test at its boundary."""
+    deadline = asyncio.timeout(None)
+    budgets: list[float] = []
+
+    def timeout(seconds: float) -> asyncio.Timeout:
+        budgets.append(seconds)
+        return deadline
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow_runtime, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
+        yield deadline, budgets
 
 
 class HeldWrite:
