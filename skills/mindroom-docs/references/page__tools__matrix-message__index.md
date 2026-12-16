@@ -122,10 +122,10 @@ Rows retain thread placement (or `thread_id_unknown` if it could not be determin
 `sender` is the Matrix account that sent the event, while `original_sender` can name the requester behind a trusted send (including an ordinary agent send) or an automation owner without implying they wrote the text.
 `automation_origin` identifies the kind of trusted automation, such as a schedule or trigger, even when relayed; `hook_source` identifies the hook when present.
 Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
-Consumers of earlier results should use the row fields instead of raw `content` or the separate `edit_options` list; neither is returned.
+`read` omits raw event content and tool traces.
 For diagnostics, if [`matrix_api_read`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api) is separately available and authorized to read the event, request `matrix_api_read(action="get_event", event_id=latest_event_id, room_id=source_room_id)`, where the source is the row's `room_id` or the result's `room_id` for local rows.
 For an edit, look in the raw event's `content["m.new_content"]` when that content is available; not every encrypted event can be decrypted.
-Native unencrypted Matrix media can include an `mxc_uri` handle without media metadata; `attachment_ids` lists existing MindRoom attachment IDs, not IDs derived from native media.
+Native unencrypted Matrix media can include an `mxc_uri` handle without media metadata; `attachment_ids` lists references carried by the message, not IDs inferred from native media, and does not guarantee the attachments are still available.
 
 ## Attachments
 
