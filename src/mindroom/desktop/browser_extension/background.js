@@ -1,3 +1,5 @@
+import { TAB_OWNERSHIP_STORAGE_KEY, INSTANCE_ID_STORAGE_KEY, RELOAD_HANDOFF_STORAGE_KEY, storedReloadState } from "./reload_handoff.js";
+
 const HOST_NAME = "chat.mindroom.browser";
 const DEBUGGER_VERSION = "1.3";
 const KEEPALIVE_ALARM = "mindroom-keepalive";
@@ -12,10 +14,7 @@ const MINDROOM_GROUP_TITLE = "MindRoom";
 const MINDROOM_GROUP_COLOR = "blue";
 const TAB_EDIT_RETRY_MS = 150;
 const TAB_GROUP_ID_NONE = chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-const TAB_OWNERSHIP_STORAGE_KEY = "mindroomTabOwnership";
-const INSTANCE_ID_STORAGE_KEY = "mindroomInstanceId";
 const PAUSED_STORAGE_KEY = "mindroomPaused";
-const RELOAD_HANDOFF_STORAGE_KEY = "mindroomReloadHandoff";
 const localStorageArea = chrome.storage?.local;
 const sessionStorageArea = chrome.storage?.session;
 const BLOCKED_PREFIXES = [
@@ -145,7 +144,7 @@ function ensureOwnershipLoaded() {
     if (paused) updateBadge();
     const stored = session.status === "fulfilled" ? session.value : undefined;
     const handoff = local.status === "fulfilled" ? local.value?.[RELOAD_HANDOFF_STORAGE_KEY] : undefined;
-    const savedId = stored?.[INSTANCE_ID_STORAGE_KEY] ?? handoff?.instanceId;
+    const { ownership: saved, instanceId: savedId } = storedReloadState(stored, handoff);
     instanceId = typeof savedId === "string" && savedId ? savedId : crypto.randomUUID();
     if (handoff) {
       try { await localStorageArea.remove(RELOAD_HANDOFF_STORAGE_KEY); } catch { /* best-effort */ }
@@ -154,8 +153,6 @@ function ensureOwnershipLoaded() {
       if (instanceId !== stored?.[INSTANCE_ID_STORAGE_KEY]) {
         await sessionStorageArea?.set({ [INSTANCE_ID_STORAGE_KEY]: instanceId });
       }
-      const sessionSaved = stored?.[TAB_OWNERSHIP_STORAGE_KEY];
-      const saved = sessionSaved && typeof sessionSaved === "object" ? sessionSaved : handoff;
       if (!saved || typeof saved !== "object") return;
       const liveTabs = await chrome.tabs.query({});
       const liveIds = new Set(
@@ -823,6 +820,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     await ensureOwnershipLoaded();
     switch (message?.action) {
       case "getStatus":
+        updateBadge(); // Restore the badge if the popup cleared it while the worker was unreachable.
         return await buildPopupStatus();
       case "checkReload":
         return { reloadVersion: await availableReloadVersion() };

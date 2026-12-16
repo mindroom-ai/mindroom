@@ -1202,6 +1202,24 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(
         await child_runner.cleanup()
 
 
+_RUN_EXTENSION_SCRIPT_JS = r"""
+function runExtensionScript(file, sandbox, expose = "") {
+  const context = vm.createContext(sandbox);
+  const script = new vm.SourceTextModule(fs.readFileSync(file, "utf8") + "\n" + expose, { context });
+  const dependencies = script.moduleRequests.map(({ specifier }) => {
+    const path = require("node:path");
+    const source = fs.readFileSync(path.join(path.dirname(file), specifier), "utf8");
+    const dependency = new vm.SourceTextModule(source, { context });
+    dependency.linkRequests([]);
+    return dependency;
+  });
+  script.linkRequests(dependencies);
+  script.instantiate();
+  void script.evaluate();
+}
+"""
+
+
 @pytest.mark.asyncio
 async def test_extension_background_open_focus_emulation_no_focus_steal_and_explicit_focus(tmp_path: Path) -> None:
     """Extension tabs open in background with focus emulation, never steal focus implicitly, and activate only on focus."""
@@ -1259,8 +1277,7 @@ const sandbox = {
     },
   },
 };
-const src = fs.readFileSync(process.argv[1], "utf8");
-vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
+runExtensionScript(process.argv[1], sandbox, ";globalThis.__handleRpc = handleRpc;");
 (async () => {
   const bg = await sandbox.__handleRpc("tabs.create", { url: "https://bg.example" });
   const fg = await sandbox.__handleRpc("tabs.create", { url: "https://fg.example", active: true });
@@ -1272,7 +1289,7 @@ vm.runInNewContext(src + "\n;globalThis.__handleRpc = handleRpc;", sandbox);
 """
         proc = await asyncio.to_thread(
             subprocess.run,
-            [node_bin, "-e", harness, str(bg_js)],
+            [node_bin, "--experimental-vm-modules", "-e", _RUN_EXTENSION_SCRIPT_JS + harness, str(bg_js)],
             capture_output=True,
             text=True,
             check=True,
@@ -1390,6 +1407,7 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     return store && {
       get: async (keys) => {
         if (record) calls.storageGet.push(keys);
+        if (typeof keys === "string") keys = [keys];
         return Object.fromEntries(keys.filter((key) => store.has(key)).map((key) => [key, JSON.parse(store.get(key))]));
       },
       set: async (items) => {
@@ -1447,14 +1465,58 @@ function createEnv({ withTabGroups = true, existingGroups = [], windowTypes = {}
     setTimeout: (fn) => { fn(); return 0; },
     setInterval: () => 0, clearInterval: noop, navigator: { userAgent: "Chrome/135" }, chrome,
   };
-  const src = fs.readFileSync(process.argv[1], "utf8");
-  vm.runInNewContext(
-    src + "\n;globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };",
-    sandbox,
-  );
+  runExtensionScript(process.argv[1], sandbox,
+    ";globalThis.__api = { handleRpc, handleIncomingMessage, agentCreatedTabs, userKeptTabs, agentTabGroupIds, windowGroupIds };");
   const popupMsg = (msg) => new Promise((resolve) => listeners.msg[0](msg, {}, resolve));
   return { api: sandbox.__api, chrome, tabs, groups, listeners, calls, popupMsg, debugger: chrome.debugger };
 }
+
+function openPopup(chrome, sendMessage) {
+  const makeEl = (tag = "div") => {
+    const classes = new Set();
+    const el = {
+      tag, textContent: "", title: "", type: "", disabled: false, children: [], listeners: {},
+      classList: {
+        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get className() { return Array.from(classes).join(" "); },
+      append: (...nodes) => el.children.push(...nodes),
+      replaceChildren: (...nodes) => { el.children = [...nodes]; },
+      addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn); },
+    };
+    return el;
+  };
+  const dom = {};
+  const html = fs.readFileSync(process.argv[2].replace(/\.js$/, ".html"), "utf8");
+  for (const [, id, classes] of html.matchAll(/ id="([^"]+)"(?: class="([^"]+)")?/g)) {
+    dom[id] = makeEl();
+    dom[id].className = classes || "";
+  }
+  let poll, notify;
+  const sent = [];
+  const sandbox = {
+    setInterval: (fn, ms) => { assert.equal(ms, 2000); poll = fn; },
+    document: { getElementById: (id) => dom[id], createElement: makeEl },
+    chrome: { ...chrome, runtime: { ...chrome.runtime,
+      onMessage: { addListener: (fn) => { notify = fn; } },
+      sendMessage: (msg) => { sent.push(msg); return sendMessage(msg); },
+    } },
+  };
+  runExtensionScript(process.argv[2], sandbox);
+  return {
+    dom, sent, poll, notify,
+    visible: (id) => Boolean(dom[id] && !dom[id].classList.contains("hidden")),
+    click: (id) => dom[id].listeners.click[0](),
+  };
+}
+
+const flushMessages = () => new Promise((r) => setImmediate(r));
+const missingReceiverMessage = "Could not establish connection. Receiving end does not exist.";
+const missingReceiver = () => { throw new Error(missingReceiverMessage); };
+
 """
 
 _BG_ATTACHMENT_TEARDOWN_HARNESS = (
@@ -1576,62 +1638,27 @@ _BG_TAB_GROUPS_HARNESS = (
   await e3.api.handleRpc("tabs.keep", { tabId: arcTab.tabId });
   await e3.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
 
-  const makeEl = (tag = "div") => {
-    const classes = new Set();
-    const el = {
-      tag, textContent: "", title: "", type: "", disabled: false, children: [], listeners: {},
-      classList: {
-        add: (c) => classes.add(c), remove: (c) => classes.delete(c),
-        toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
-        contains: (c) => classes.has(c),
-      },
-      set className(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
-      get className() { return Array.from(classes).join(" "); },
-      append: (...nodes) => el.children.push(...nodes),
-      replaceChildren: (...nodes) => { el.children = [...nodes]; },
-      addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn); },
-    };
-    return el;
-  };
-  const domIds = {};
-  for (const id of ["status-pill", "browser-label", "version-label", "error-banner", "update-banner", "update-text", "reload-btn", "attach-btn", "pause-btn", "activate-btn", "attached-count", "close-agent-tabs-btn", "detach-all-btn", "attached-list", "empty-tabs"]) {
-    domIds[id] = makeEl();
-  }
-  const popupSent = [];
-  let popupListener;
   let current = false;
   let attached = false;
   let refusedPopup = false;
   await e1.api.handleIncomingMessage({ t: "relay_status", connected: true });
-  const popupSandbox = {
-    setInterval: () => 0,
-    document: { getElementById: (id) => domIds[id], createElement: (tag) => makeEl(tag) },
-    chrome: {
-      runtime: {
-        getManifest: () => ({ version: "1.1" }),
-        onMessage: { addListener: (fn) => { popupListener = fn; } },
-        sendMessage: async (msg) => {
-          popupSent.push(msg);
-          if (msg.action === "togglePause") throw new Error("Connection lost.");
-          if (msg.action === "reloadExtension") await e1.popupMsg(msg);
-          return {
-            ok: true,
-            status: {
-              connected: true, relayConnected: true, paused: false, browserName: "Chrome",
-              reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
-              agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
-              attachedTabs: [
-                { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
-                { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
-              ],
-              activeTab: { attached, attachable: current, agentPopup: refusedPopup },
-            },
-          };
-        },
+  const { dom: domIds, sent: popupSent, notify: popupListener } = openPopup(e1.chrome, async (msg) => {
+    if (msg.action === "togglePause") throw new Error("Connection lost.");
+    if (msg.action === "reloadExtension") await e1.popupMsg(msg);
+    return {
+      ok: true,
+      status: {
+        connected: true, relayConnected: true, paused: false, browserName: "Chrome",
+        reloadVersion: current ? null : "1.2.0", isActivePeer: !current,
+        agentCreatedCount: msg.action === "closeAgentTabs" ? 0 : 1,
+        attachedTabs: [
+          { tabId: 1, title: "User", url: "https://u.test", agentCreated: false, attachable: true, attached: true },
+          { tabId: 2, title: "Agent", url: "https://a.test", agentCreated: true, attachable: true, attached: true },
+        ],
+        activeTab: { attached, attachable: current, agentPopup: refusedPopup },
       },
-    },
-  };
-  vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), popupSandbox);
+    };
+  });
   assert.equal(domIds["version-label"].textContent, "v1.1");
   await new Promise((r) => setImmediate(r));
   assert.equal(domIds["version-label"].textContent, "v1.1");
@@ -1858,12 +1885,20 @@ async def _run_extension_js_harness(script: str) -> dict[str, Any]:
     ext_dir = Path(__file__).resolve().parents[1] / "src/mindroom/desktop/browser_extension"
     proc = await asyncio.to_thread(
         subprocess.run,
-        [node_bin, "-e", script, str(ext_dir / "background.js"), str(ext_dir / "popup.js")],
+        [
+            node_bin,
+            "--experimental-vm-modules",
+            "-e",
+            _RUN_EXTENSION_SCRIPT_JS + script,
+            str(ext_dir / "background.js"),
+            str(ext_dir / "popup.js"),
+        ],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=30,
     )
+    assert proc.returncode == 0, proc.stderr
     result: dict[str, Any] = json.loads(proc.stdout)
     return result
 
@@ -2048,12 +2083,80 @@ async def test_extension_service_worker_restart_preserves_tab_ownership() -> Non
 
 
 @pytest.mark.asyncio
+async def test_popup_recovers_missing_receiver_without_replaying_actions() -> None:
+    """Only a missing receiver activates recovery; the timer and recovery click recheck status."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = createEnv();
+  let reachable = false;
+  const { dom, sent, poll, visible, click } = openPopup(e.chrome, async (msg) => {
+    if (!reachable) missingReceiver();
+    // Even a similarly worded application error is not a transport rejection.
+    if (msg.action === "attachActiveTab") return { ok: false, error: missingReceiverMessage };
+    return e.popupMsg(msg);
+  });
+  await flushMessages();
+  assert(!visible("error-banner"), "A missing receiver should not show a raw transport error");
+  assert(visible("recovery-banner"), "Reload must be available without a worker");
+  assert(!visible("actions") && !visible("tabs-section") && !visible("update-banner"));
+  assert.equal(e.calls.reload, 0);
+
+  reachable = true;
+  await poll();
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(dom["status-pill"].textContent, "Waiting for MindRoom");
+  assert(visible("actions") && visible("tabs-section") && !visible("recovery-banner"));
+  await poll();
+  assert.equal(sent.at(-1).action, "checkReload");
+
+  await e.api.handleIncomingMessage({ t: "relay_status", connected: true });
+  await click("attach-btn");
+  assert(visible("error-banner") && !visible("recovery-banner"));
+  assert.equal(e.calls.badges.at(-1), "ON");
+  reachable = false;
+  await poll();
+  assert.equal(sent.at(-1).action, "checkReload");
+  assert(visible("recovery-banner") && !visible("actions") && !visible("error-banner"));
+  assert.equal(e.calls.badges.at(-1), "");
+  await poll();
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(e.calls.reload, 0);
+
+  // This explicit click races a recovery: it must not reload a responding worker.
+  reachable = true;
+  await click("recover-btn");
+  assert.equal(sent.at(-1).action, "getStatus");
+  assert.equal(e.calls.reload, 0);
+  assert.equal(e.calls.badges.at(-1), "ON");
+  assert.equal(dom["status-pill"].textContent, "Connected");
+  assert(!visible("recovery-banner") && !visible("error-banner"));
+
+  reachable = false;
+  await click("pause-btn");
+  reachable = true;
+  await poll();
+  assert.equal(sent.filter((msg) => msg.action === "togglePause").length, 1);
+  assert.equal(dom["status-pill"].textContent, "Connected");
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_local_remove", [False, True], ids=["handoff-removed", "handoff-remove-failed"])
-async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(*, fail_local_remove: bool) -> None:
+@pytest.mark.parametrize("worker_missing", [False, True], ids=["staged-update", "popup-recovery"])
+async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
+    *,
+    fail_local_remove: bool,
+    worker_missing: bool,
+) -> None:
     """Reload restores the handoff, but a worker restart preserves subsequent ownership changes."""
     await _run_extension_js_harness(
         _BG_CREATE_ENV_JS
-        + f"const failLocalRemove = {json.dumps(fail_local_remove)};\n"
+        + f"const failLocalRemove = {json.dumps(fail_local_remove)}, workerMissing = {json.dumps(worker_missing)};\n"
         + r"""
 (async () => {
   const sessionStore = new Map(), localStore = new Map();
@@ -2072,7 +2175,23 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   await first.listeners.created[0](popup);
   assert.equal(first.calls.frames.find((m) => m.method === "chrome.tabs.onCreated").params[0].agentPopup, true);
   for (const calls of [first.calls.attach, first.calls.remove]) assert(!calls.includes(popup.id));
-  assert((await first.popupMsg({ action: "reloadExtension" })).ok);
+  if (workerMissing) {
+    const { click, visible, dom, sent } = openPopup(first.chrome, async () => missingReceiver());
+    await flushMessages();
+    const save = first.chrome.storage.local.set;
+    first.chrome.storage.local.set = async () => { throw new Error("Storage write failed"); };
+    assert(visible("recovery-banner"), "Reload must be available without a worker");
+    await click("recover-btn");
+    assert.equal(first.calls.reload, 0);
+    assert(visible("error-banner"));
+    assert.match(dom["error-banner"].textContent, /restart your browser/i);
+    assert(!localStore.has("mindroomReloadHandoff"));
+    first.chrome.storage.local.set = save;
+    await click("recover-btn");
+    assert.deepEqual(sent.map(({ action }) => action), ["getStatus", "getStatus", "getStatus"]);
+  } else {
+    assert((await first.popupMsg({ action: "reloadExtension" })).ok);
+  }
   assert.equal(first.calls.reload, 1);
   assert.equal(sessionStore.size, 0);
   first.tabs.delete(stale.tabId);
