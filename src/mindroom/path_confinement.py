@@ -86,6 +86,7 @@ def linux_mounts() -> list[LinuxMount]:
     msg = "Linux mount table is malformed"
     for line in lines:
         # show_mountinfo() uses literal space separators and can emit an empty mount source.
+        # Filesystem-provided sources and super options can themselves contain spaces, even at the end.
         fields = line.split(" ")
         try:
             separator = fields.index("-", 6)
@@ -100,8 +101,7 @@ def linux_mounts() -> list[LinuxMount]:
             or "" in fields[6:separator]
             or any("\t" in field for field in fields[: separator + 2])
             or not fields[separator + 1]
-            or not fields[separator + 3]
-            or not fields[-1]
+            or not any(field.strip() for field in fields[separator + 3 :])
         ):
             raise ValueError(msg)
         root = fields[3]
