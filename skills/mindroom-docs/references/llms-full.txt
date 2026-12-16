@@ -2602,26 +2602,32 @@ The check does not change billing or reserve usage: a single large request or si
 
 ### Use a paid API after verified Codex exhaustion
 
-Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
-Its `openai` field is a required model alias and `openrouter` is an optional model alias, both exact keys in `models` without a `@level` suffix.
-For example, with `direct_sol` and `router_sol` already configured for the same model as your Codex connection:
+Set `extra_kwargs.paid_overflow` to a nonempty ordered list of distinct configured model aliases on a model protected by `require_included_usage`; omit it to stop when the subscription is exhausted.
+Aliases must not name the guarded model itself or include an `@level` suffix; each uses its configured credentials.
+If you select `codex_alias@level`, MindRoom uses `paid_alias@level` for each paid alias that supports that level, and the paid alias's own default otherwise.
+If you select the bare Codex alias, Codex and each paid alias use their own defaults.
+For example, this tries OpenRouter first, then direct OpenAI, then a second OpenRouter alias with its own credentials:
 
 ```yaml
 extra_kwargs:
   auth_scope: user
   connection: work
   require_included_usage: true
-  paid_overflow:
-    openai: direct_sol
-    openrouter: router_sol
+  paid_overflow: [router_sol, direct_sol, router_sol_secondary]
 ```
 
-The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
+Both routes must use their official endpoints without overriding the model or configuring fallback chains.
+OpenRouter aliases can still set [provider preferences](https://docs.mindroom.chat/configuration/models/#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
+Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
+Loading a legacy mapping does not rewrite the file, but a structured save can convert it to a list that older versions cannot read.
+Keep a backup and restore the previous mapping or a compatible copy of the configuration before downgrading to a version that does not support lists.
 MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
-An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
-Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route is not skipped.
+MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
+If a retried model step still needs paid overflow, MindRoom resumes at the last paid alias it sent to, rather than restarting the list.
+An opened stream, timeout, or uncertain upstream outcome blocks further aliases for that model step, even across retries.
+Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route or one without credentials is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
 For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
@@ -5803,9 +5809,14 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler, and do not downgrade to a scheduler that cannot read pending slots.
+Before upgrading the scheduler, upgrade Chat to a version that reads both schedule event types and shows a legacy schedule and its matching slot as one schedule.
+Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
-Existing schedules do not need to be migrated.
+MindRoom automatically moves eligible pending schedules to slots when it restores a room, including at startup.
+This requires an owner or eligible successor that can keep using the room and a MindRoom account that can write the slot state.
+No manual migration is needed.
+If a move is refused or cannot be confirmed, an already-running schedule keeps running.
+If it is still pending and has not moved, MindRoom retries the move at the next scheduler startup, not during an in-process owner reload.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
@@ -5815,7 +5826,8 @@ Ordinary lists show pending schedules without looking through the timeline.
 
 The agent or team that saved a schedule runs it: it posts the trigger when the schedule is due.
 A schedule saved by an earlier release that the router ran moves to the first agent or team its message mentions that is joined to the room and may post its trigger, else to the one with the lowest Matrix ID that may.
-It stays pending while no agent or team in the room may post its trigger.
+A recurring schedule or one-shot that is already due waits if that first candidate is unavailable, since it may have already attempted delivery under that account.
+A future one-shot can instead move to the next eligible running agent or team that keeps the room.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](https://docs.mindroom.chat/rooms/#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
 Schedules keep running when their agent restarts, for example after a config edit: a one-time task that came due during the restart runs once the agent is back, and a recurring task runs the occurrence that came due if it is still within the catch-up window.
 A one-time task missed by less than 24 hours runs once its agent's Matrix sync is ready; an older one is marked failed instead.
@@ -6897,25 +6909,64 @@ Privacy:
 ### Routes for clients
 
 Clients reach the transcripts under `/api/call-transcripts/v1` with a client session, `Authorization: Bearer <session_token>` from `POST /api/client-sessions` (see [Plugin HTTP routes](https://docs.mindroom.chat/plugins/#http-routes)).
+URL-encode IDs in path and query parameters, for example `/destination?roomId=%21room%3Aexample.org`.
 
 | Route | Answer |
 |-------|--------|
-| `POST /rooms/{room_id}/call` | `{"call": Call}`: the room's live call, started if there is none; also the heartbeat |
+| `GET /destination?roomId=<room ID>` | `{"id": string, "label": string, "isPersonalAssistant": boolean}` for that exact recording destination only |
+| `POST /rooms/{room_id}/call` | `{"call": Call}`: join or renew a native call, or start or renew [external capture](#recording-calls-from-another-app) |
 | `POST /calls/{call_id}/leave` | `{}` |
 | `POST /calls/{call_id}/pause` with `{"paused": true}` or `{"paused": false}` | `{"call": Call}` |
 | `POST /calls/{call_id}/speech`, multipart form data with `audio` (WAV) and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
-| `GET /rooms/{room_id}/call`, optionally with `?after=<line ID>` | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
+| `GET /rooms/{room_id}/call`, with optional `after` and `agentOnly` query parameters | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
 
 A `Call` has `id`, `roomId`, `rowEventId` (null until the row is posted), `startedAt`, `endedAt` (null while live), `members` (whose apps are in the call now), and `pausedBy` (who paused, or null while not paused), with times in ISO 8601 UTC.
 A `Line` has `id`, `callId`, `userId`, `saidAt`, `seconds`, `kind` (`speech` or `gap`), and either `text` or, for a gap, `reason` (`paused` or `not-transcribed`).
-`GET /rooms/{room_id}/call` asks for a client session first in every room (401 without one), so nobody without one learns which rooms an agent answers calls in. Every route answers 404 while `calls.transcripts.enabled` is off, except that read in a room an agent answers calls in; the other routes answer 404 before they ask for a session.
+On well-formed requests both GET routes check the client session first; the POST routes return 404 before checking the session when `calls.transcripts.enabled` is off.
+With transcripts off, authenticated destination checks return 404, and live reads return 404 except in rooms an agent answers calls in.
+The destination response uses `Cache-Control: no-store`; `id` and `label` are both the requested Matrix room ID, and `isPersonalAssistant` is true only for the caller's verified private assistant room.
+Destination preflight checks eligibility without starting or reserving a call or authorizing later writes; start independently checks the destination and consent mode.
+A destination check can return 403 for ineligible destinations such as encrypted rooms, 404 for unavailable call transcripts or missing room access, 503 when verification is unavailable, or 422 for a missing or malformed `roomId`.
 In such a room without a live call between people, `GET /rooms/{room_id}/call` answers its caller with the agent's call while it runs (other members of the room read no call): `members` are the caller and the agent, `rowEventId` and `pausedBy` are null, each line is a `speech` line with `seconds` 0 in the order it was heard, and the agent's name is its configured `display_name`.
-A call's routes take the room from the call and answer 404 to anyone not in that room.
-Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
+Routes with `{call_id}` take the room from the call itself and answer 404 to anyone not in that room.
+Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused` or `call-in-progress`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
 A missing, unknown, or expired session answers 401 with `{"detail": "<sentence>"}` instead, as other errors from outside these rules do.
 Clients poll `GET /rooms/{room_id}/call` for new lines and the paused state: `lines` come in the order they were added, so the last one's ID is the next `after`, and an `after` that is not one of the live call's lines answers all of them.
-The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the message is posted, `transcript_event_id`.
+To read only the caller's live agent call, pass `agentOnly=true`; this works even during an external capture or when call transcripts are off.
+With that flag, the read returns an empty call if the agent is idle or the signed-in room member is not its caller, and 404 if no agent answers calls in the room.
+The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the transcript is posted, `transcript_event_id`.
+If external speech could not be transcribed at all, its thread gets a diagnostic instead, without a transcript link on the row.
 The message carries `io.mindroom.call_transcript` (see [Calling an agent about a thread](#calling-an-agent-about-a-thread)) and `io.mindroom.call_notes: {"call_id"}`.
+
+### Recording calls from another app
+
+A client that supports external capture can send microphone and remote app audio separately without starting a MatrixRTC call or inviting a bot into the external meeting.
+The recording is transcribed in the selected Matrix room, so choose a private assistant DM unless you want that room's members to see it.
+The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
+External capture posts to unencrypted rooms only.
+Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
+Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
+Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
+
+MindRoom processes uploaded audio in memory and does not store direct HTTP audio; uploads carried over Matrix HTTP can leave encrypted audio in the homeserver's media store.
+A large transcript can leave an unencrypted attachment in the homeserver's media store even if the final room post is refused, until the homeserver's operator purges it.
+
+For clients:
+
+- Start with `POST /rooms/{room_id}/call` and `{"source":"external","appName":"…"}` (at most 1 KiB; `appName` optional).
+- For a private assistant destination, include `"personalOnly":true` on the initial request; only the recorder can read live, and the same assistant must still be verified.
+  Omit the flag for an explicitly shared room.
+  Either way, the destination and recorder must remain eligible through upload, heartbeat, live reads, and delivery.
+  Confirmed loss discards unsent speech with no fallback; unavailable verification blocks access and delays delivery.
+- Starting external capture in a room with an active transcript call returns `409 call-in-progress`, even for the same recorder.
+- An active external call also blocks a native transcript in the same room, but does not control MatrixRTC media.
+- Every 30 seconds, heartbeat on the same route with `{"source":"external","callId":"<id from start>"}` to renew that call.
+- If the ID does not match the room's live external call or the recorder's 60-second presence expires, the heartbeat returns `404 not-found`; stop capture rather than retrying as a new start.
+- The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
+- Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
+- Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 
 ## Server requirements
 
@@ -30834,6 +30885,14 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## External call transcription
+
+Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.
+Before upgrading, close call transcript ingress over both direct HTTP and Matrix HTTP, stop all writers, and take a coordinated offline backup of configuration and persistent volumes, including `call_transcripts/` with its SQLite companion files.
+Reopen ingress only after all Core processes serving the deployment are on the new version.
+Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
+To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
 
 ## Room Files, share queue, and standing sharing rules removal
 

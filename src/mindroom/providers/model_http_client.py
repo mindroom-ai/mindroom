@@ -13,7 +13,7 @@ from httpx2._utils import get_environment_proxies
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
-__all__ = ["MODEL_HTTP_CLIENT", "aclose_model_http_client", "closing_model_connections"]
+__all__ = ["MODEL_HTTP_CLIENT", "PAID_MODEL_HTTP_CLIENT", "aclose_model_http_client", "closing_model_connections"]
 
 # The connection limits and TCP keep-alive probes the Anthropic SDK gives the client it builds when none is passed
 # in; the probes keep long silent requests alive through NAT idle timeouts. macOS names TCP_KEEPIDLE TCP_KEEPALIVE.
@@ -80,6 +80,8 @@ class _ModelHttpClient(httpx2.AsyncClient):
 
     async def send(self, request: httpx2.Request, **kwargs: Any) -> httpx2.Response:  # noqa: ANN401
         """Send the request through the running event loop's pool."""
+        if not self.follow_redirects:
+            kwargs["follow_redirects"] = False
         return await _loop_client().send(request, **kwargs)
 
     async def aclose(self) -> None:
@@ -87,7 +89,16 @@ class _ModelHttpClient(httpx2.AsyncClient):
 
 
 # Requests go through the loops' pooled clients, so this one needs no transport or proxy settings of its own.
-MODEL_HTTP_CLIENT: httpx2.AsyncClient = _ModelHttpClient(transport=httpx2.AsyncBaseTransport(), trust_env=False)
+MODEL_HTTP_CLIENT: httpx2.AsyncClient = _ModelHttpClient(
+    transport=httpx2.AsyncBaseTransport(),
+    trust_env=False,
+    follow_redirects=True,
+)
+PAID_MODEL_HTTP_CLIENT: httpx2.AsyncClient = _ModelHttpClient(
+    transport=httpx2.AsyncBaseTransport(),
+    trust_env=False,
+    follow_redirects=False,
+)
 
 
 async def aclose_model_http_client() -> None:

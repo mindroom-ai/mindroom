@@ -36,7 +36,7 @@ _RAW_WRITERS = {
     ("matrix_rtc/call_session.py", "CallSession._clear_membership", "room_put_state"): "RTC membership cleanup",
     ("orchestration/server_state.py", "publish_server_state", "room_put_state"): "server discovery state",
     ("room_settings.py", "write_room_setting", "room_put_state"): "room settings state",
-    ("scheduling/tasks.py", "_put_scheduled_task_state_content", "room_put_state"): "scheduled task state",
+    ("scheduling/tasks.py", "put_scheduled_task_state_content", "room_put_state"): "scheduled task state",
     ("steward_duties.py", "room_state_response_as_steward", "room_put_state"): "steward-owned state",
     ("thread_tags.py", "_put_thread_tag_state", "room_put_state"): "thread tag state",
     ("tool_jobs/publication.py", "JobStatePublisher._publish_room", "room_put_state"): "job progress state",

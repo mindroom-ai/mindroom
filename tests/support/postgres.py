@@ -62,8 +62,8 @@ _POSTGRES_JOURNAL_LOCALE = "en_US.utf8"
 # `du -x /` under-reports by the entire leak while `df` counts it. Trust `df`
 # and `docker system df -v`, not `du`.
 _POSTGRES_JOURNAL_DATA_DIR = "/var/lib/postgresql/data"
-# A cap, not an allocation: tmpfs pages are only backed as they are written, and
-# each worker retains test schemas for the full suite, including their indexes.
+# A cap, not an allocation: tmpfs pages are only backed as they are written.
+# Each test drops its schemas, but the shared server retains WAL and catalogs.
 # Docker's default of half of host RAM is left behind on purpose -- an uncapped
 # runaway on a shared machine is the same class of failure as the disk leak.
 _POSTGRES_JOURNAL_TMPFS_SIZE = "4g"
@@ -164,6 +164,7 @@ server=$!
 }}) &
 wait "$server"
 """
+_test_postgres_schemas: list[str] = []
 
 
 @contextmanager
@@ -603,7 +604,7 @@ class PostgresSchemaTarget:
 
 
 def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaTarget:
-    """Create a fresh schema on the shared Postgres test server."""
+    """Create a fresh schema on the worker database from the ``postgres_journal_url`` fixture."""
     from psycopg import connect, sql  # noqa: PLC0415
 
     from mindroom.postgres_utils import validate_postgres_schema_name  # noqa: PLC0415
@@ -611,8 +612,32 @@ def postgres_schema_target(database_url: str, *, prefix: str) -> PostgresSchemaT
     schema = validate_postgres_schema_name(f"{prefix}_{uuid.uuid4().hex}")
     with connect(database_url, autocommit=True) as db:
         db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    register_test_postgres_schema(schema)
     separator = "&" if "?" in database_url else "?"
     return PostgresSchemaTarget(database_url, schema, f"{database_url}{separator}options=-csearch_path%3D{schema}")
+
+
+def register_test_postgres_schema(schema: str) -> None:
+    """Claim a schema on the fixture's worker database, even if the test will create it later."""
+    _test_postgres_schemas.append(schema)
+
+
+def cleanup_test_postgres_schemas(database_url: str) -> None:
+    """Release this case's storage while leaving the session server available for the next case."""
+    global _test_postgres_schemas
+    schemas, _test_postgres_schemas = _test_postgres_schemas, []
+    if not schemas:
+        return
+
+    from psycopg import connect, sql  # noqa: PLC0415
+
+    if (postgres_utils := sys.modules.get("mindroom.postgres_utils")) is not None:
+        postgres_utils.close_all_postgres_pools()
+
+    statement = sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.SQL(", ").join(map(sql.Identifier, schemas)))
+    # Fixture owners close their transactions. Report a leaked lock rather than killing other sessions.
+    with connect(database_url, autocommit=True, connect_timeout=5, options="-c lock_timeout=1s") as db:
+        db.execute(statement)
 
 
 def postgres_journal_schema_url(database_url: str) -> str:

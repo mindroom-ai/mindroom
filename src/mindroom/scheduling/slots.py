@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from base64 import urlsafe_b64encode
 from secrets import token_urlsafe
 
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE
 
-__all__ = ["SETTLED_SCHEDULE_STATUSES", "new_slot_task_id", "schedule_address"]
+__all__ = ["SETTLED_SCHEDULE_STATUSES", "migrated_slot_id", "new_slot_task_id", "schedule_address"]
 
 SETTLED_SCHEDULE_STATUSES = frozenset({"completed", "cancelled", "failed"})
 # Tokens can contain underscores, so this must not be parsed by splitting on them.
@@ -19,12 +22,14 @@ def schedule_address(task_id: str) -> tuple[str, str]:
     match = _SLOT_ID.fullmatch(task_id)
     if match is not None:
         return SCHEDULED_SLOT_EVENT_TYPE, f"v1:{match[1]}"
-    # LEGACY_COMPAT: One dedicated state event per task.
-    # Legacy format: The task ID is the entire state key of com.mindroom.scheduled.task.
-    # Last legacy release: v2026.12.448 at the slot change's base; the replacement uses generation IDs for new tasks.
-    # Handling: Keep reading and writing the original address, including recurring jobs that may never settle.
-    # Coverage: tests/test_scheduling.py::test_restore_starts_overdue_and_recurring_runners_without_firing.
     return SCHEDULED_TASK_EVENT_TYPE, task_id
+
+
+def migrated_slot_id(room_id: str, legacy_id: str) -> str:
+    """Derive the full generation paired with a dedicated key, as in Chat's schedule contract."""
+    key = json.dumps(["mindroom.schedule.upgrade.v1", room_id, legacy_id]).encode()
+    digest = hashlib.sha256(key).digest()
+    return f"s1_{urlsafe_b64encode(digest[:12]).decode()}_{urlsafe_b64encode(digest[12:24]).decode()}"
 
 
 def new_slot_task_id(*, reuse: str | None = None) -> str:
