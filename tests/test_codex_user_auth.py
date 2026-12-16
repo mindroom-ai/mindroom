@@ -96,6 +96,7 @@ def _payload(*, exp: int = 4102444800) -> dict[str, object]:
 
 def _encrypted_paths(root: Path, key: bytes = b"a" * 32) -> RuntimePaths:
     return resolve_runtime_paths(
+        config_path=root / "config.yaml",
         storage_path=root,
         process_env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(key).decode()},
     )

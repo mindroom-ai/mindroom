@@ -147,9 +147,11 @@ INTERACTIVE_QUESTION_PROMPT = """For user choices, emit one Markdown block in yo
 ```interactive
 {"question": "How to proceed?", "options": [
   {"emoji": "🚀", "label": "Fast and automated", "value": "fast"},
-  {"emoji": "🐢", "label": "Careful and manual", "value": "slow"}
+  {"emoji": "🐢", "label": "Careful and manual", "value": "slow", "recommended": true}
 ]}
-```"""
+```
+Only when you recommend a choice, add the literal JSON field `"recommended": true` to that one option.
+Otherwise omit it. Do not append recommendation text to the option label."""
 
 SKILLS_TOOL_USAGE_PROMPT = (
     "Load skills via `skill(name=...)` if available (skill names are not callable tools); "

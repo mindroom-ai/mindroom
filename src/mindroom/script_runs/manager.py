@@ -350,6 +350,14 @@ class ScriptRunManager:
             if self._launches_in_progress == 0:
                 self._launches_drained.set()
 
+    async def create_in_process_run(self, run: ScriptRunRecord) -> ScriptRunRecord:
+        """Persist an in-process run under the same launch fence as process-backed runs."""
+        await self._admit_launch()
+        try:
+            return await run_blocking_until_complete(self.store.create_run, run)
+        finally:
+            await self._release_launch_admission()
+
     async def _resolve_launch_grants(
         self,
         context: ToolExecutionContext,

@@ -41,7 +41,7 @@ h2 { margin: 0; font-size: 12px; font-weight: 600; color: var(--muted); }
 .pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; color: #fff; }
 .pill-ok { background: var(--ok); }
 .pill-warn { background: var(--warn); }
-.pill-offline { background: var(--muted); }
+.pill-offline { background: var(--surface); color: var(--text); }
 .actions { display: flex; flex-direction: column; gap: 8px; }
 .action-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .btn {

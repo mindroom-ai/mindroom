@@ -207,7 +207,7 @@ class WorkflowRuntimeLifecycle:
 
     async def close_store(self) -> None:
         """Release the store after the job runtime has quiesced its workflow jobs."""
-        await asyncio.to_thread(self.engine.store.close)
+        await self.engine.close_store()
 
 
 def build_workflow_runtime(

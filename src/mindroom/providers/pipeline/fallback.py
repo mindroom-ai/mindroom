@@ -328,7 +328,7 @@ def _track_codex_send(request: ModelRequest, history: PaidOverflowHistory) -> Mo
         history.primary_dispatched = True
         await request.on_send(body)
 
-    return replace(request, on_send=on_send)
+    return replace(request, on_send=on_send, force_fresh_allowance=True)
 
 
 async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
@@ -391,14 +391,15 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 break
             continue
         provider, sent = target
-        direct = paid_overflow and is_fallback and member is chain[0]
+        # Only the first hop of an OpenAI → OpenRouter chain must qualify a second paid send.
+        direct_with_broker = paid_overflow and is_fallback and len(chain) > 1 and member is chain[0]
         if paid_overflow and is_fallback and allow_fallback is not None:
             # The route's retries and reissues must not reuse stale eligibility from chain entry.
             sent = _guard_paid_dispatch(sent, member.name, allow_fallback)
         if history is not None:
             if not is_fallback:
                 sent = _track_codex_send(sent, history)
-            elif direct:
+            elif direct_with_broker:
                 sent = replace(sent, paid_overflow_history=history)
         selected = ModelSelected(
             identity=provider.identity,
@@ -469,7 +470,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             if paid_overflow:
                 can_fail_over = (
                     history is not None
-                    and (not is_fallback or direct)
+                    and (not is_fallback or direct_with_broker)
                     and request.overrides.transient_retries != "caller"
                     and _may_overflow(history, error, primary=not is_fallback)
                 )

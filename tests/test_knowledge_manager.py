@@ -178,6 +178,7 @@ from tests.knowledge_test_support import (
     seed_collection,
     stored_rows,
 )
+from tests.process_helpers import with_sigterm_wait
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -7083,15 +7084,16 @@ async def test_terminate_refresh_subprocess_kills_surviving_process_group_member
     monkeypatch.setattr(knowledge_refresh_runner, "_TERMINATE_GRACE_SECONDS", 0.2)
     descendant_lock_path = tmp_path / "descendant.lock"
     ready_read_fd, ready_write_fd = os.pipe()
-    script = f"""
+    script = with_sigterm_wait(f"""
 import fcntl
 import os
-import signal
 import time
 
+block_sigterm()
 child_pid = os.fork()
 if child_pid == 0:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {{signal.SIGTERM}})
     lock_file = open({str(descendant_lock_path)!r}, "w")
     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
     os.write({ready_write_fd}, b"1")
@@ -7100,9 +7102,10 @@ if child_pid == 0:
     os._exit(0)
 
 os.close({ready_write_fd})
-signal.signal(signal.SIGTERM, lambda *_args: os._exit(0))
-time.sleep(60)
-"""
+signal.alarm(60)
+wait_for_sigterm()
+os._exit(0)
+""")
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -7133,28 +7136,23 @@ async def test_terminate_refresh_subprocess_gives_a_child_time_after_its_leader_
     """A child that finishes its work on SIGTERM gets the grace period, though its leader exits at once."""
     marker = tmp_path / "finished"
     ready_read_fd, ready_write_fd = os.pipe()
-    script = f"""
+    script = with_sigterm_wait(f"""
 import os
-import signal
 import time
 
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
-# Block before forking so both processes can consume SIGTERM with sigwait,
-# even if it arrives immediately after the child reports readiness.
-signal.pthread_sigmask(signal.SIG_BLOCK, {{signal.SIGTERM}})
-
+block_sigterm()
 if os.fork() == 0:
     os.write({ready_write_fd}, b"1")
     os.close({ready_write_fd})
-    signal.sigwait({{signal.SIGTERM}})
+    wait_for_sigterm()
     time.sleep(0.3)
     open({str(marker)!r}, "w").close()
     os._exit(0)
 
 os.close({ready_write_fd})
-signal.sigwait({{signal.SIGTERM}})
+wait_for_sigterm()
 os._exit(0)
-"""
+""")
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",

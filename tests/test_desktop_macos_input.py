@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 from importlib import import_module
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.desktop import macos_skylight
+from mindroom.desktop import macos_keycodes, macos_skylight
 from mindroom.desktop.accessibility import AccessibilityError, DesktopRect
 from mindroom.desktop.displays import DisplayMappingError, macos_displays
 from mindroom.desktop.macos_input import (
@@ -27,7 +28,7 @@ from mindroom.desktop.macos_input import (
     scroll_background,
     type_text_background,
 )
-from mindroom.desktop.os_safety import _MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
 from mindroom.desktop.provider import LocalDesktopProvider, _scroll_clicks
 
 if TYPE_CHECKING:
@@ -95,6 +96,7 @@ def quartz(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setitem(sys.modules, "Quartz", api)
     monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", lambda _delay: None)
+    monkeypatch.setattr(macos_keycodes, "_current_layout_letters", lambda **_kwargs: None)
     return api
 
 
@@ -589,7 +591,7 @@ def test_keypress_background_brackets_chord_with_pid_local_modifier_transitions(
     keypress_background(42, None, ("enter",))
     assert [(pid, ev["keycode"], ev["down"]) for pid, ev in quartz.pid_posted] == [(42, 36, True), (42, 36, False)]
     assert all(
-        "sl_fields" not in ev and ev["fields"] == {42: _MINDROOM_SYNTHETIC_EVENT_USER_DATA}
+        "sl_fields" not in ev and ev["fields"] == {42: MINDROOM_SYNTHETIC_EVENT_USER_DATA}
         for _, ev in quartz.pid_posted
     )
 
@@ -634,7 +636,7 @@ def test_macos_hid_keypress_guard_flags_and_tagging(quartz: SimpleNamespace) -> 
     ]
     cmd, shift = 0x00100008, 0x00020002
     assert [e["flags"] for e in events] == [cmd, cmd | shift, cmd | shift, cmd | shift, cmd, 0]
-    assert all(e[42] == _MINDROOM_SYNTHETIC_EVENT_USER_DATA for e in events)
+    assert all(e[42] == MINDROOM_SYNTHETIC_EVENT_USER_DATA for e in events)
 
 
 @pytest.mark.parametrize("guard_fails", [True, False])
@@ -656,3 +658,92 @@ def test_macos_hid_keypress_releases_only_posted_downs(quartz: SimpleNamespace, 
     with pytest.raises(UserInterruptedError):
         keypress(("command", "shift", "f"), before_deliver=guard)
     assert [(e["keycode"], e["down"]) for e in quartz.posted] == ([] if guard_fails else [(55, True), (55, False)])
+
+
+def test_macos_input_passes_synthetic_event_source(quartz: SimpleNamespace, skylight: SimpleNamespace) -> None:
+    """Quartz mouse, scroll, and keyboard events receive a zero-suppression tagged source."""
+    sources: list[dict[str, object]] = []
+
+    def create_source(state_id: int) -> dict[str, object]:
+        src: dict[str, object] = {"state_id": state_id}
+        sources.append(src)
+        return src
+
+    quartz.kCGEventSourceStateHIDSystemState = 1
+    quartz.CGEventSourceCreate = create_source
+    quartz.CGEventSourceSetLocalEventsSuppressionInterval = lambda src, interval: src.__setitem__(
+        "suppression",
+        interval,
+    )
+    quartz.CGEventSourceSetUserData = lambda src, data: src.__setitem__("user_data", data)
+    quartz.CGEventCreateMouseEvent = lambda source, kind, point, button: {
+        "source": source,
+        "kind": kind,
+        "point": point,
+        "button": button,
+    }
+    quartz.CGEventCreateScrollWheelEvent = lambda source, _unit, _axes, vertical, horizontal: {
+        "source": source,
+        "wheel": (vertical, horizontal),
+    }
+    quartz.CGEventCreateKeyboardEvent = lambda source, keycode, down: {
+        "source": source,
+        "keycode": keycode,
+        "down": down,
+    }
+    click(10, 20, button="left", count=1)
+    scroll(10, 20, clicks=-3, horizontal=False)
+    keypress(("command", "z"))
+    keypress_background(42, 99, ("command", "z"))
+
+    assert sources
+    assert all(
+        src == {"state_id": 1, "suppression": 0.0, "user_data": MINDROOM_SYNTHETIC_EVENT_USER_DATA} for src in sources
+    )
+    assert all(event["source"] is not None for event in quartz.posted)
+    assert all(event["source"] is not None for _, event, _ in skylight.posts)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_code"),
+    [
+        (("command", "v"), 9),
+        (("cmd", "k"), 40),
+        (("command", "shift", "f"), 3),
+        (("shift", "k"), 9),
+        (("k",), 9),
+    ],
+)
+def test_keypress_uses_command_layout_for_hid_and_pid_routes(
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    keys: tuple[str, ...],
+    expected_code: int,
+) -> None:
+    """Command aliases select the shortcut layer; other modifiers do not change the base key lookup."""
+    command_layout = {"v": 9, "k": 40, "f": 3}
+    plain_layout = {"v": 47, "k": 9, "f": 16}
+    monkeypatch.setattr(macos_keycodes, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(
+        macos_keycodes,
+        "_current_layout_letters",
+        lambda *, command: command_layout if command else plain_layout,
+    )
+
+    keypress(keys)
+    keypress_background(42, 99, keys)
+
+    assert [e["keycode"] for e in quartz.posted if e["down"] and "kind" not in e] == [expected_code]
+    assert [e["keycode"] for _, e, _ in skylight.posts if e["down"] and "kind" not in e] == [expected_code]
+
+
+@pytest.mark.usefixtures("quartz", "skylight")
+@pytest.mark.parametrize("keys", [(), ("cmd", "invalid")])
+def test_keypress_rejects_unsupported_keys_with_route_specific_error(keys: tuple[str, ...]) -> None:
+    """Neither route attempts keyboard delivery for an empty or unsupported chord."""
+    chord = re.escape(repr(list(keys)))
+    with pytest.raises(ValueError, match=rf"^Unsupported macOS key chord: {chord}\.$"):
+        keypress(keys)
+    with pytest.raises(ValueError, match=rf"^Unsupported macOS background key chord: {chord}\.$"):
+        keypress_background(42, 99, keys)

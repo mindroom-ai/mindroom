@@ -43,6 +43,11 @@ These checks control event visibility, not the text a sender included: user-auth
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
+The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
+Cross-room links require proof of audience access to the roots and markers. Mirrored unlinks do not disclose markers to people who could not read them.
+Cross-room markers contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation.
+Contact rooms are excluded.
 
 ## Protecting the primary from worker code
 
@@ -92,6 +97,8 @@ The Slack app's credentials (`slack_app`: bot token, signing secret, and app-lev
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
 The Connections portal reads personal Codex sign-ins and their per-connection usage only for the signed-in human; naming a connection neither limits who may select its model nor makes the destinations data boundaries.
+Chat’s client API reports only the authenticated human’s private Codex usage and identifies responders only when that viewer can discover them.
+The login’s normalized quota history stays beside its credentials in primary-only storage and is never used to authorize spending.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
 The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
 With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.
@@ -408,7 +415,7 @@ Every answer on the listener carries `Content-Security-Policy: frame-ancestors '
 On any other host, `GET /ask?domain=<host>` tells an on-demand TLS proxy whether the host's plugin says it serves it now, so certificates are issued only for hosts a plugin vouches for; the listener writes no access log line for its HTTP requests, since a path or query may carry a one-use link, while Uvicorn still logs each websocket handshake with its path.
 The call transcript routes under `/api/call-transcripts/v1/` take the same sessions and check rooms themselves through the room's steward: room membership to read a room's live call, permission to post messages to start or join a call, and for a call's own routes the room the call is in, never one the request names, answering 404 to anyone outside it.
 In a room an agent answers calls in, while no live call between people takes precedence, reading the room's live call checks room membership through that agent instead, also while call transcripts are off, and a call with the agent is read from the agent's transcript in memory, by its caller only, since other members could not tell they were heard.
-CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
+CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/codex-usage`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
 Browsers let only those origins read these paths' responses, with credentials off, and every response carries `Cache-Control: no-store`; behind a proxy that serves MindRoom under a root path, the paths are matched below that root path.
 CORS limits which pages may read a response, not which requests reach MindRoom: a simple request from any origin still reaches a public plugin route.
 

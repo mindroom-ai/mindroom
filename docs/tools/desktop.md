@@ -287,6 +287,7 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Enable Browser Control in **Browser extension** mode in MindRoom Chat or run `mindroom desktop install-browser-extension`, then reload the extension or restart the browser.
 - **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
+- **Not responding**: Keep the popup open while it retries, or click **Reload extension** if it does not recover.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
   For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
   Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
@@ -374,6 +375,13 @@ On macOS, app screenshots and routine input run in the background without bringi
 App-targeted Command shortcuts and paste stay in the background.
 A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
 An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
+
+While macOS Secure Event Input is active, MindRoom refuses foreground keystrokes, including clipboard paste.
+It also refuses background keystrokes and any clipboard-backed paste to the app macOS identifies as the owner, even if its Paste menu item is enabled.
+For app-targeted plain-text paste, MindRoom tries direct Accessibility insertion first when supported.
+To retry after a Secure Event Input refusal, leave the password or other secure input field first.
+If a foreground action is refused because a physical modifier or mouse button is held, release it and retry.
+
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
 A native scroll into view can leave an action `partial` without Esc if the bridge cannot safely send the follow-up click or wheel input.

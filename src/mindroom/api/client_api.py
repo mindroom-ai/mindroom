@@ -16,6 +16,7 @@ from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import share_app_state
 from mindroom.api.auth import verify_user
 from mindroom.api.client_agents import router as client_agents_router
+from mindroom.api.client_codex_usage import router as client_codex_usage_router
 from mindroom.api.composer import router as composer_router
 from mindroom.api.dictation import router as dictation_router
 from mindroom.api.github_requests import client_router as github_client_router
@@ -53,6 +54,7 @@ CLIENT_API_ROUTERS = (
     workspace_files_router,
     agent_profiles_router,
     client_agents_router,
+    client_codex_usage_router,
     room_triggers_router,
     client_triggers_router,
     agent_terminals_router,

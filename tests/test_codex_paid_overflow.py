@@ -21,7 +21,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.history.summary_fork import compaction_fork_request
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, QUOTA_EXHAUSTED, ProviderError
+from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, MISSING_API_KEY, QUOTA_EXHAUSTED, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import PaidOverflowHistory, complete
 from mindroom.participation import ParticipationGate
@@ -44,7 +44,7 @@ from tests.providers.test_openai_family_wire import (
     _responses_reply,
     _text_events,
 )
-from tests.test_codex_allowance_guard import _DENIED, _EXTRA, _EXTRA_LIMIT, _PAYLOAD, _login
+from tests.test_codex_allowance_guard import _DENIED, _EXTRA, _EXTRA_LIMIT, _PAYLOAD, _SAFE_PAYLOAD, _login
 from tests.test_codex_allowance_guard import traffic as traffic  # noqa: PLC0414 - share the transport fixture
 from tests.test_codex_user_auth import _ALICE, _REQUEST, _encrypted_paths
 
@@ -58,7 +58,9 @@ if TYPE_CHECKING:
     from tests.test_codex_allowance_guard import _Traffic
 
 _PAID = {"openai": "direct", "openrouter": "broker"}
+_BROKER_ONLY = {"openrouter": "broker"}
 _EXHAUSTED = _PAYLOAD | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}}
+_DEFAULT_EXHAUSTED = _EXHAUSTED | {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default"}}
 
 
 def _models() -> dict[str, dict[str, Any]]:
@@ -94,7 +96,17 @@ def _reply_request() -> ModelRequest:
     ("name", "patch"),
     [
         ("default", {"provider": "openai", "extra_kwargs": {"paid_overflow": _PAID}}),
-        ("default", {"extra_kwargs": _EXTRA | {"require_included_usage": False, "paid_overflow": _PAID}}),
+        ("default", {"extra_kwargs": _EXTRA | {"require_included_usage": False, "paid_overflow": _BROKER_ONLY}}),
+        *(
+            ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": paid}})
+            for paid in (
+                {},
+                {"openrouter": None},
+                _BROKER_ONLY | {"openai": None},
+                _BROKER_ONLY | {"openai": ""},
+                _BROKER_ONLY | {"openai": 123},
+            )
+        ),
         *(
             ("default", {"extra_kwargs": _EXTRA | {"paid_overflow": _PAID | patch}})
             for patch in (
@@ -146,7 +158,7 @@ async def test_overflow_starts_with_the_selected_subscription(tmp_path: Path, tr
     agent = spec(_provider(paths))
     traffic.paid = True
     # The official authenticated payload need not echo the account selected by the request header.
-    payload = _PAYLOAD.copy() if allowed else _EXHAUSTED.copy()
+    payload = (_PAYLOAD if allowed else _DEFAULT_EXHAUSTED).copy()
     del payload["account_id"]
     traffic.usage.extend([httpx.Response(200, json=payload), httpx.Response(200, json=_PAYLOAD)])
 
@@ -164,14 +176,35 @@ async def test_overflow_starts_with_the_selected_subscription(tmp_path: Path, tr
 
 
 @pytest.mark.asyncio
+async def test_next_overflow_eligible_step_rechecks_a_warm_allowance(paths: RuntimePaths, traffic: _Traffic) -> None:
+    models = _models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = {"openai": "direct"}
+    provider = _provider(paths, Config.model_validate({"models": models}))
+    traffic.usage.insert(0, httpx.Response(200, json=_SAFE_PAYLOAD))
+
+    first = await complete(provider, _reply_request())
+    assert first.message.meta.fallback_model is None
+
+    second = await complete(provider, _reply_request())
+    assert second.message.meta.fallback_model == "direct"
+    assert second.message.content == "Answered"
+    assert traffic.order == ["usage", "chatgpt.com", "usage", "api.openai.com"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "patch",
     [
+        {"rate_limit": _PAYLOAD["rate_limit"]},
         {"rate_limit": _PAYLOAD["rate_limit"], "additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},
         {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": {}}]},
         {"spend_control": {"reached": True}},
         {"spend_control": {"reached": 0}},
         {"rate_limit_reached_type": {"type": "spend_limit_reached"}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "other"}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": None}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default", "other": True}},
+        {"rate_limit_upsell": {}},
         {"account_id": "another-account"},
         {"rate_limit": _DENIED | {"limit_reached": False}},
         401,
@@ -191,7 +224,7 @@ async def test_unverified_exhaustion_never_authorizes_paid_sends(
     provider = _provider(paths, Config.model_validate({"models": models}))
     traffic.paid = True
     if isinstance(patch, dict):
-        traffic.usage.append(httpx.Response(200, json=_EXHAUSTED | patch))
+        traffic.usage.append(httpx.Response(200, json=_DEFAULT_EXHAUSTED | patch))
     elif patch == "stall":
         traffic.usage.append(asyncio.Event())
     else:
@@ -224,6 +257,38 @@ def paths(tmp_path: Path, traffic: _Traffic) -> RuntimePaths:
     traffic.paid = True
     traffic.usage.append(httpx.Response(200, json=_EXHAUSTED))
     return runtime
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [True, False])
+async def test_openrouter_only_requires_verified_exhaustion(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    verified: bool,
+) -> None:
+    models = _models()
+    del models["direct"]
+    del models["broker"]["api"]  # Use OpenRouter's default Chat Completions transport.
+    models["default"]["extra_kwargs"]["paid_overflow"] = _BROKER_ONLY
+    for model in models.values():
+        model["reasoning"] = {"levels": ["medium", "high"], "default": "medium"}
+    config = validate_config_with_runtime({"models": models}, paths)
+    provider = registry.build_model_provider(config, paths, "default@high", execution_identity=_identity(paths))
+    if not verified:
+        traffic.usage[0] = httpx.Response(200, json=_EXHAUSTED | {"plan_type": "unknown"})
+        with pytest.raises(ProviderError) as failed:
+            await complete(provider, _reply_request())
+        assert failed.value.code == CODEX_INCLUDED_USAGE_BLOCKED
+        assert traffic.order == ["usage"]
+        return
+
+    traffic.replies.append(encoded_response(_chat_reply(_chunk({"content": "Answered"}, finish_reason="stop"))))
+    turn = await complete(provider, _reply_request())
+    assert (turn.message.content, turn.message.meta.fallback_model) == ("Answered", "broker@high")
+    assert traffic.order == ["usage", "openrouter.ai"]
+    (send,) = traffic.sends
+    assert send.url.path == "/api/v1/chat/completions"
+    assert json.loads(send.content)["reasoning_effort"] == "high"
 
 
 @pytest.mark.asyncio
@@ -334,7 +399,7 @@ async def test_statusless_sse_failure_blocks_openrouter_after_http_rejection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("block", ["policy", "size", "effective_endpoint"])
+@pytest.mark.parametrize("block", ["policy", "size", "effective_endpoint", "missing_key"])
 async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, traffic: _Traffic, block: str) -> None:
     models = _models()
     options: dict[str, object] = {}
@@ -343,20 +408,34 @@ async def test_unavailable_direct_route_is_never_skipped(paths: RuntimePaths, tr
         models["default"]["tags"] = models["broker"]["tags"] = ["allowed"]
     elif block == "size":
         models["direct"]["context_window"] = 1
+    elif block == "missing_key":
+        del models["direct"]["api_key"]
     else:
         paths = replace(paths, env_file_values={"OPENAI_BASE_URL": "https://api.openai.com@proxy.example.org/v1"})
         with pytest.raises(ValueError, match="paid_overflow targets must use the official"):
             validate_config_with_runtime({"models": models}, paths)
     provider = _provider(paths, Config.model_validate({"models": models, **options}))
-    with pytest.raises(ProviderError, match="included usage is exhausted"):
+    with pytest.raises(
+        ProviderError,
+        match=None if block == "missing_key" else "included usage is exhausted",
+    ) as failed:
         await complete(provider, _reply_request())
+    assert failed.value.code == (MISSING_API_KEY if block == "missing_key" else CODEX_INCLUDED_USAGE_BLOCKED)
     assert traffic.order == ["usage"]
 
 
 @pytest.mark.asyncio
-async def test_run_cap_blocks_unpriced_paid_overflow(paths: RuntimePaths, traffic: _Traffic) -> None:
+@pytest.mark.parametrize("paid", [_PAID, _BROKER_ONLY], ids=["both", "broker-only"])
+async def test_run_cap_blocks_unpriced_paid_overflow(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    paid: dict[str, str],
+) -> None:
+    models = _models()
+    models["default"]["extra_kwargs"]["paid_overflow"] = paid
+    provider = _provider(paths, Config.model_validate({"models": models}))
     with run_cost_budget_scope(RunCostBudget(10)), pytest.raises(ProviderError, match="included usage is exhausted"):
-        await complete(_provider(paths), _reply_request())
+        await complete(provider, _reply_request())
     assert traffic.order == ["usage"]
 
 

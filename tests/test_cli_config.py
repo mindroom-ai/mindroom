@@ -709,6 +709,7 @@ class TestConfigInit:
             {"name": "matrix_room", "defer": True},
             {"name": "thread_model", "defer": True},
             {"name": "thread_tags", "defer": True},
+            {"name": "thread_links", "defer": True},
             {"name": "thread_summary", "defer": True},
             {"name": "thread_resolution", "defer": True},
             {"name": "thread_snooze", "defer": True},

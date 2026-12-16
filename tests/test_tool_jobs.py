@@ -481,6 +481,68 @@ async def test_quiescence_joins_job_cancellation_cleanup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [True, False], ids=["shutdown", "cancel"])
+async def test_job_cancellation_survives_expiring_timeout(tmp_path: Path, shutdown: bool) -> None:
+    """A timeout's cancellation must not stand in for the runtime's own request."""
+    runtime = await tool_job_runtime(tmp_path)
+    owner = job_owner()
+    timeout_cleanup: asyncio.Future[asyncio.Task[None]] = asyncio.get_running_loop().create_future()
+    release_timeout, release_if_swallowed = asyncio.Event(), asyncio.Event()
+    stop_reasons: list[bool] = []
+
+    async def operation() -> BackgroundOutcome:
+        try:
+            async with asyncio.timeout(0):
+                try:
+                    await asyncio.Future()
+                finally:
+                    task = asyncio.current_task()
+                    assert task is not None
+                    timeout_cleanup.set_result(task)
+                    await release_timeout.wait()
+        except TimeoutError:
+            await release_if_swallowed.wait()
+            raise
+        finally:
+            await asyncio.sleep(0)  # A second runtime cancel could interrupt this cleanup checkpoint.
+            stop_reasons.append(job_stopped_by_shutdown())
+
+    try:
+        job = await start_job(
+            runtime,
+            "cleanup",
+            tool_name="tool",
+            depth=0,
+            adapter={},
+            owner=owner,
+            operation=operation,
+        )
+        execution = await asyncio.wait_for(timeout_cleanup, JOB_TEST_TIMEOUT)
+        assert execution.cancelling() == 1  # The timeout has fired, but has not yet uncancelled the task.
+        if shutdown:
+            runtime.begin_shutdown()
+            settling = asyncio.create_task(runtime.quiesce())
+        else:
+            await runtime.request_cancel(job.job_id)
+            settling = asyncio.create_task(runtime.cancel(job.job_id, owner=owner, depth=0, drain=True))
+        release_timeout.set()
+        try:
+            done, _ = await asyncio.wait({settling}, timeout=JOB_TEST_TIMEOUT)
+            assert settling in done, "Job did not settle after cancellation"
+        finally:
+            release_if_swallowed.set()
+            await settling
+
+        assert execution.cancelling() == 1
+        assert stop_reasons == [shutdown]
+        assert (await saved_jobs(tmp_path))[job.job_id].status == ("interrupted" if shutdown else "cancelled")
+    finally:
+        release_timeout.set()
+        release_if_swallowed.set()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_fences_an_admission_publishing_its_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An accepted job whose admission resumes during shutdown is interrupted without running its operation."""
     runtime = await tool_job_runtime(tmp_path)

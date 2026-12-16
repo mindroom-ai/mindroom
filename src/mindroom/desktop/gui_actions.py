@@ -19,6 +19,7 @@ from mindroom.desktop.command_parameters import (
     optional_str_parameter,
     required_str_parameter,
 )
+from mindroom.desktop.macos_keycodes import macos_keycode_scope
 from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import (
     DESKTOP_SEMANTIC_CONTROL_ACTIONS,
@@ -29,7 +30,7 @@ from mindroom.desktop.protocol import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.desktop.accessibility import AccessibilityState, InputDestination
     from mindroom.desktop.os_safety import AppAccessRefusal
@@ -113,17 +114,22 @@ async def execute_fallback_control(
         allow_element_ref=False,
         allowed_extra_keys=_GUI_COMMAND_ENVELOPE_KEYS,
     )
+    keys: Sequence[str] = ()
     if action == "click":
         _drop_default_click_options(args)
     elif action == "paste":
         args["fmt"] = args.pop("format")
         args["deadline_monotonic"] = deadline_monotonic
+        keys = ("command", "v")
+    elif action == "keypress":
+        keys = cast("list[str]", args["keys"])
     if action in {"type_text", "paste"}:
         args["allow_value_change"] = allow_value_change
     args["is_interrupted"] = is_interrupted
     if "element_index" in args and destination.validation == "same_window":
         destination = replace(destination, validation="fresh_state")
-    await asyncio.to_thread(executor, destination=destination, **args)
+    with macos_keycode_scope(keys):
+        await asyncio.to_thread(executor, destination=destination, **args)
 
 
 def _raise_if_interrupted(is_interrupted: Callable[[], bool] | None) -> None:

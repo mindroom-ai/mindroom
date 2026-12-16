@@ -628,7 +628,7 @@ async def test_service_reuses_the_pr_client_until_stop(tmp_path: Path, monkeypat
     try:
         fake.calls.clear()
         store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
-        service.start()
+        await service.sync(cfg)
         assert await asyncio.wait_for(polls.get(), timeout=5) == 0
         store.nudge_github_pr_checkpoints(["pr-pool"], now=time.time() - 1)
         service.notify_work()
@@ -2245,7 +2245,7 @@ async def test_service_reconciles_webhook_watches_only_on_start(  # noqa: PLR091
 
         fake.calls.clear()
         fake.set_json(checks, {"check_runs": [_chk(1, "pytest", "failure")]}, etag='"failed"')
-        service.start()
+        await service.sync(cfg)
         try:
             assert await asyncio.wait_for(polls.get(), timeout=5) == 1
             assert [(path, etag) for path, etag, _ in fake.calls] == [(pr_path, '"ep"'), (checks, '"ek"')]
@@ -2266,7 +2266,7 @@ async def test_service_reconciles_webhook_watches_only_on_start(  # noqa: PLR091
             assert _cp(store, tid).next_poll_at == (future_poll if suite_gated else None)
 
             await service.stop()
-            service.start()
+            await service.sync(cfg)
             assert await asyncio.wait_for(polls.get(), timeout=5) == 1
             assert store.list_firings(trigger_id=tid)[0].event.kind == "github_pr.merged"
             assert _cp(store, tid).next_poll_at is None
@@ -2322,7 +2322,7 @@ async def test_startup_reconcile_failure_recovers_on_next_webhook(
 
         fake.calls.clear()
         fake.set_json(pr_path, {}, status=503)
-        service.start()
+        await service.sync(cfg)
         try:
             failed = await asyncio.wait_for(messages.get(), timeout=8)
             assert failed.startswith(f"⚠️ Trigger `{tid}` failed (`github_api_error`):")
@@ -2373,7 +2373,7 @@ async def test_service_notify_work_repoll_and_stop_cancels_inflight_poll(
 
     monkeypatch.setattr(service, "_poll_github_prs_once", _controlled_poll)
     monkeypatch.setattr(service, "_poll_room_messages_once", AsyncMock(return_value=0))
-    service.start()
+    await service.sync(cfg)
     try:
         await asyncio.wait_for(started1.wait(), timeout=5.0)
         service.notify_work(poll_github_prs=False)

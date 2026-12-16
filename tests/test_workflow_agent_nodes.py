@@ -71,7 +71,7 @@ from tests.scripted_agent_helpers import raising
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_mocks import install_model_providers
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import NodeFailed, WorkflowStack, maintenance_deadline, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -1217,38 +1217,26 @@ async def test_the_pass_that_ends_a_stopped_jobs_run_neither_cuts_that_end_short
     )
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
 
-    loop, pass_deadline = asyncio.get_running_loop(), asyncio.timeout(None)
-    budgets: list[float] = []
-
-    def timeout(seconds: float) -> asyncio.Timeout:
-        budgets.append(seconds)
-        return pass_deadline
-
-    monkeypatch.setattr(workflow_runtime, "asyncio", SimpleNamespace(timeout=timeout, to_thread=asyncio.to_thread))
-    passing: asyncio.Task[None] | None = None
-    try:
+    with maintenance_deadline(monkeypatch) as (deadline, budgets):
         passing = asyncio.create_task(lifecycle._maintain())
-        await asyncio.wait_for(asyncio.gather(stop_asked.wait(), second_launched.wait()), SETTLE_TIMEOUT_SECONDS)
-        assert not passing.done()
-        assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
+        try:
+            await asyncio.wait_for(asyncio.gather(stop_asked.wait(), second_launched.wait()), SETTLE_TIMEOUT_SECONDS)
+            assert not passing.done()
+            assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
 
-        # Expire the real timeout while recovery waits for the held stop, regardless of database speed.
-        pass_deadline.reschedule(loop.time())
-        await asyncio.wait_for(passing, SETTLE_TIMEOUT_SECONDS)
-        assert pass_deadline.expired()
-        assert budgets == [script_runtime.pass_timeout_seconds / 2]
-        assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
-        assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
-
-        release_stop.set()
-        await stack.until(lambda: stack.store.get_run(first).state is WorkflowRunState.CANCELLED)
-        assert _node(stack).state is WorkflowNodeState.INDETERMINATE
-    finally:
-        release_stop.set()
-        with suppress(RuntimeError):
-            pass_deadline.reschedule(loop.time())
-        if passing is not None:
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.wait_for(passing, SETTLE_TIMEOUT_SECONDS)
+            assert deadline.expired()
+            assert budgets == [script_runtime.pass_timeout_seconds / 2]
+            assert [stack.store.get_run(run_id).attempt for run_id in (first, second)] == [1, 2]
+            assert stack.store.get_run(first).state is not WorkflowRunState.CANCELLED
+        finally:
+            release_stop.set()
+            passing.cancel()
             await asyncio.gather(passing, return_exceptions=True)
+
+    await stack.until(lambda: stack.store.get_run(first).state is WorkflowRunState.CANCELLED)
+    assert _node(stack).state is WorkflowNodeState.INDETERMINATE
 
 
 @pytest.mark.asyncio

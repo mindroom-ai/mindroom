@@ -437,6 +437,10 @@ When a named connection has a priced model, including a price inherited from an 
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
+In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
+API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
+Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
@@ -444,7 +448,11 @@ This requires a named user sign-in on the official endpoint and no model fallbac
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
-MindRoom verifies included usage for the selected login before every send and does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.
+MindRoom checks included usage for the selected login and can reuse a verified result for up to 15 minutes while reported usage stays below 90% in every window.
+During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before MindRoom checks again.
+Response headers can update or invalidate that result, but cannot authorize a send on their own.
+Window resets, changed credentials, failed attempts, retries, and contradictory limits trigger a new check.
+MindRoom does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.
 The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
@@ -452,8 +460,8 @@ The check does not change billing or reserve usage: a single large request or si
 ### Use a paid API after verified Codex exhaustion
 
 Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
-Its `openai` field is a required model alias and `openrouter` is an optional model alias, both exact keys in `models` without a `@level` suffix.
-For example, with `direct_sol` and `router_sol` already configured for the same model as your Codex connection:
+Set `openai`, `openrouter`, or both to exact aliases in `models` without a `@level` suffix.
+For example, with `router_sol` configured for the same model as your Codex connection, this uses only OpenRouter for paid overflow and does not need a direct OpenAI API key:
 
 ```yaml
 extra_kwargs:
@@ -461,15 +469,16 @@ extra_kwargs:
   connection: work
   require_included_usage: true
   paid_overflow:
-    openai: direct_sol
     openrouter: router_sol
 ```
 
-The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
-MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
-An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
-Each paid destination must pass [AI policy](../ai-policy.md) and [USD budget](../budgets.md) checks before every send, including retries; a blocked route is not skipped.
+The `openai` alias must use the same model ID as Codex (such as `gpt-5.6-sol`), and the `openrouter` alias must prefix that ID with `openai/`.
+Both routes must use their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
+MindRoom tries the first configured paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+When both aliases are configured, MindRoom tries direct OpenAI first and tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
+With both aliases configured, any prior direct OpenAI attempt that opened a stream (even without output), timed out, or ended in an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
+Each paid destination must pass [AI policy](../ai-policy.md) and [USD budget](../budgets.md) checks before every send, including retries; a blocked route or one without credentials is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
 For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.

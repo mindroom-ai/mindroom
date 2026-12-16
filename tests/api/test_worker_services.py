@@ -56,7 +56,7 @@ from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
-from tests.process_helpers import linux_pid_is_running
+from tests.process_helpers import linux_pid_is_running, with_sigterm_wait
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup
 from tests.support.plugins import publish_test_plugins
 
@@ -83,18 +83,27 @@ _TOKEN = "runner-secret"  # noqa: S105 - isolated test credential
 _AUTH = {"X-Mindroom-Sandbox-Token": _TOKEN}
 # The key of the worker the agent ``coder``'s turns use, which the runner is pinned to.
 _WORKER_KEY = "v1:default:shared:coder"
+# A service child that takes a while to record a graceful stop.
+_HELLO_CHILD = with_sigterm_wait("""
+import time
+
+block_sigterm()
+signal.alarm(600)
+open('child-ready', 'w').close()
+wait_for_sigterm()
+time.sleep(0.3)
+open('child-term', 'w').close()
+""")
 # A service that records its pid, its child's, and the secret it read, and answers "hello" only with that secret.
-_HELLO = """
+_HELLO = f"""
 import json, os, subprocess, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 secret = sys.stdin.readline().strip()
-# A process the service starts, which a stop asks to end with it, as a TERM signal it takes a while to record.
-CHILD = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.3), sys.exit(open('child-term', 'w').close()))); open('child-ready', 'w').close(); time.sleep(600)"
-child = subprocess.Popen([sys.executable, "-c", CHILD])
+child = subprocess.Popen([sys.executable, "-c", {_HELLO_CHILD!r}])
 with open("service.json", "w") as record:
     runner_url = os.environ["MINDROOM_WORKER_SERVICE_RUNNER_URL"]
-    json.dump({"pid": os.getpid(), "child": child.pid, "secret": secret, "runner_url": runner_url}, record)
+    json.dump({{"pid": os.getpid(), "child": child.pid, "secret": secret, "runner_url": runner_url}}, record)
 
 
 class Hello(BaseHTTPRequestHandler):

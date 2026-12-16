@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HISTORY_SCOPED_STATE_TYPES",
     "RoomReadHistoryWindow",
+    "is_thread_summary_content",
     "read_history_scoped_state_content",
     "read_room_history_window",
 ]
@@ -57,7 +58,8 @@ def _history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
     return parsed[0] if parsed is not None else state_key
 
 
-def _summary_content(content: object) -> bool:
+def is_thread_summary_content(content: object) -> bool:
+    """Recognize a derived summary in original or replacement message content."""
     if not isinstance(content, Mapping):
         return False
     replacement = content.get("m.new_content")
@@ -258,11 +260,11 @@ class RoomReadHistoryWindow:
             if original is None or not await self._allows_raw_event(original, allow_replacement=False):
                 return False
             # The outer replacement relates to the original notice, not to the thread itself.
-            return not _summary_content(content) or (
+            return not is_thread_summary_content(content) or (
                 await self._allows_summary(_summary_thread(original.get("content")))
                 and (not (root := _summary_thread(content.get("m.new_content"))) or await self._allows_summary(root))
             )
-        return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
+        return not is_thread_summary_content(content) or await self._allows_summary(_summary_thread(content))
 
     async def _read_replacement_original(self, event_id: str) -> dict[str, Any] | None:
         if event_id not in self._replacement_originals:
@@ -471,7 +473,7 @@ class RoomReadHistoryWindow:
         if self.is_unrestricted:
             return True
         if message.original_timestamp_known:
-            if message.original_is_summary or _summary_content(message.content):
+            if message.original_is_summary or is_thread_summary_content(message.content):
                 return await self._allows_summary(message.thread_id or _summary_thread(message.content), thread_history)
             if message.edited_timestamp is None or message.original_content_known:
                 return True
@@ -489,14 +491,14 @@ class RoomReadHistoryWindow:
         if original is None or not await self.allows_timestamp(original.get("origin_server_ts")):
             return False
         original_content = original.get("content")
-        if not (_summary_content(original_content) or _summary_content(message.content)):
+        if not (is_thread_summary_content(original_content) or is_thread_summary_content(message.content)):
             return True
         original_thread = (
             message.thread_id or EventInfo.from_event(original).thread_id or _summary_thread(original_content)
         )
         if not await self._allows_summary(original_thread, thread_history):
             return False
-        replacement_thread = _summary_thread(message.content) if _summary_content(message.content) else None
+        replacement_thread = _summary_thread(message.content) if is_thread_summary_content(message.content) else None
         return (
             replacement_thread is None
             or replacement_thread == original_thread

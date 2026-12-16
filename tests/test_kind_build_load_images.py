@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.process_helpers import with_sigterm_wait
+
 _ROOT = Path(__file__).resolve().parents[1]
 _DOCKERFILES = {
     "platform-frontend": "saas-platform/Dockerfile.platform-frontend",
@@ -18,10 +20,9 @@ _DOCKERFILES = {
     "mindroom-minimal": "local/instances/deploy/Dockerfile.mindroom-minimal",
 }
 _IMAGES = {name: f"ghcr.io/mindroom-ai/{name}:latest" for name in (*_DOCKERFILES, "mindroom-tuwunel")}
-_FAKE_TOOL = """
+_FAKE_TOOL = with_sigterm_wait("""
 import json
 import os
-import signal
 import sys
 import time
 from pathlib import Path
@@ -43,25 +44,23 @@ def model_plugin():
         sys.exit(os.waitstatus_to_exitcode(status))
 
 
-def mark_on_term(name):
-    def stop(*_):
-        (state / f"{name}.stopped").touch()
-        sys.exit(143)
-
-    signal.signal(signal.SIGTERM, stop)
+def stop_job(name):
+    (state / f"{name}.stopped").touch()
+    sys.exit(143)
 
 
-def wait_for_cleanup():
+def wait_for_cleanup(name):
     signal.alarm(5)  # Don't leave a fake job behind if cleanup regresses.
-    signal.pause()
+    wait_for_sigterm()
+    stop_job(name)
 
 
 def cancel_archive(stage):
     if mode == f"cancel-{stage}":
         model_plugin()
-        mark_on_term(stage)
+        block_sigterm()
         os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
-        wait_for_cleanup()
+        wait_for_cleanup(stage)
 
 
 def await_started(*names):
@@ -162,16 +161,19 @@ else:
     name = image.rsplit("/", 1)[-1].split(":")[0]
     print(f"start {name}", flush=True)
 
-    if mode == "cancel-build" and name == "platform-frontend":
-        model_plugin()
-    mark_on_term(name)
+    if mode == "cancel-build":
+        if name == "platform-frontend":
+            model_plugin()
+        block_sigterm()
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: stop_job(name))
     (state / f"{name}.started").touch()
     # A barrier, not a timing threshold: no job can finish until all five have started.
     await_started(*image_names)
     if mode == "cancel-build":
         if name == "mindroom-tuwunel":
             os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
-        wait_for_cleanup()
+        wait_for_cleanup(name)
     if in_smoke:
         await_started("kind-create")
     (state / f"{name}.done").touch()
@@ -179,7 +181,7 @@ else:
     if mode == "failure" and name == "platform-backend":
         print("synthetic build failure", file=sys.stderr)
         sys.exit(17)
-"""
+""")
 
 
 def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:

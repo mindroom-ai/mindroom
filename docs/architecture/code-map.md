@@ -231,6 +231,7 @@ Matrix sync callback
 | `api/connections_session.py` | Connections portal sign-in: exchanges a Matrix OpenID token from MindRoom Chat for a portal session cookie |
 | `api/connections_contacts.py` | Contacts page routes under `/api/connections/contacts`: the signed-in owner's contacts with their own side's rules and tools, and accepting, declining, editing, and removing them without an approval card |
 | `api/connections_model_accounts.py` | Model Accounts routes under `/api/connections/model-accounts`: list, connect, cancel, and disconnect the signed-in user's personal Codex account |
+| `api/client_codex_usage.py` | Authenticated client discovery and private Codex usage, with responder names filtered for the viewer |
 | `api/shared_model_accounts.py` | Admin Dashboard routes under `/api/model-accounts`: list, connect, cancel, and disconnect the shared Codex account |
 | `api/connections_native.py` | Connections portal sign-in from the iOS app: the browser gets a pending cookie, and the app confirms it with its own token before the session starts |
 | `api/connections_session_cookie.py` | Signed, process-local portal session cookies with a fixed one-hour lifetime |
@@ -428,10 +429,11 @@ Matrix sync callback
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
 | `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/legacy_schedules.py` | One-way pending schedule publication and guarded legacy-key retirement at the upgrade bridge |
 | `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
-| `scheduling/ownership.py` | Which agent or team takes over a stored scheduled task the router owned, read from the room's full state |
+| `scheduling/ownership.py` | The room-state view and ordered candidates for inheriting a schedule the router owned |
 | `scheduling/errors.py` | `SchedulingError`, the one failure a scheduling operation reports, with subtypes for a missing task and failed task storage, which chat, the scheduler tool, and the schedules API each render |
 | `scheduling/scheduled_tool_calls.py` | Resolving a scheduled call on the agent's own live tools and running it once by task ID with its approval |
 | `scheduling/executor.py` | Fire one scheduled task: hook emission, visible or silent Matrix delivery, and failure notices |
@@ -483,6 +485,9 @@ Matrix sync callback
 | `providers/media_files.py` | Reads the attachment files every wire sends; a file that cannot be read raises `InvalidRequest`, so the media fallback replaces that file with its note |
 | `budgets/pricing.py` | Model tariff lookup, request rates, and lower bounds for aggregate usage |
 | `usage/evidence.py`, `usage/settlement.py` | Interpret live and retained billable evidence and apply settled or current prices |
+| `usage/codex_connections.py` | Owner-scoped Codex accounting and quota read shared by Chat and Connections |
+| `usage/codex_spend.py` | Deduplicates owner-proven Codex attempts and groups estimated API-equivalent spend |
+| `usage/codex_quota.py` | Primary-only checkpoint and display history for a personal Codex login |
 | `usage/provider_usage_scan.py` | Read-only SQLite accounting for provider limits outside the reply process; PostgreSQL uses the startup-pinned parent backend |
 | `budgets/spend.py` | Month-to-date per-requester spend derived from retained usage |
 | `budgets/caps.py` | Per-user monthly caps kept as runtime state under the storage root, written atomically and read lock-free |
@@ -517,7 +522,7 @@ Matrix sync callback
 | `history/turn_recorder.py` | `TurnRecorder`: what one turn did, which the turn driver writes, and the interrupted-replay snapshot the driver stores when the turn stops |
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |
 | `history/tool_pruning.py` | Versioned replay-only placeholders and selection rules for large stored tool results |
-| `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
+| `history/tool_output_lookup.py` | Binds inline result recall to the attempt's delivered direct results, its folds, and its stored conversation scope |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
 | `history/warm_frames.py` | Bounded replay-frame memo shared by manual and idle compaction, keyed by store, scope, and session |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
@@ -610,6 +615,7 @@ Matrix sync callback
 | `matrix/projected_thread_membership.py` | Thread-root proofs for tools and outbound mutations, read from the conversation projection like turns |
 | `matrix/thread_forks.py` | Forked threads: the parent chain's messages up to each fork point in front of a fork's reads, fork-root detection, and the parent threads a fork's attachments may come from |
 | `matrix_identifiers.py` | Matrix ID syntax validation and naming independent of the Matrix runtime |
+| `matrix/thread_links.py` | Matrix thread-link marker encoding and validation |
 | `matrix/identity.py` | Matrix ID parsing and persisted account identity helpers |
 | `matrix/mentions.py` | Matrix mention formatting |
 | `matrix/joined_members.py` | A room's joined members, read again while the durable client refuses a read that a membership change raced |
@@ -703,7 +709,7 @@ Matrix sync callback
 | `custom_tools/todo_template_render.py` | Full-Jinja rendering of workspace todo templates in a short-lived, memory- and CPU-limited child process |
 | `custom_tools/calculator.py` | Native calculator toolkit (`calculate`) with bounded `factorial` and `is_prime` arguments |
 | `custom_tools/sleep.py` | Native sleep toolkit with pauses capped at 300 seconds |
-| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of pruned inline results |
+| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of current, pruned, and compacted inline results |
 | `thread_export/workspace_sync.py` | Always-on debounced runner that keeps `<workspace>/thread_exports/` current through the live bots' clients and journal principals |
 | `background_tasks.py` | Background task management for non-blocking operations, and `SupervisedLoop`, which restarts a crashed long-running loop with backoff |
 | `desktop/share_publication.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |
@@ -727,7 +733,10 @@ Matrix sync callback
 | `desktop/os_safety.py` | Hard-blocked macOS security apps, lock-screen detection, IOKit display-sleep guard, credential redaction, passive physical Esc kill-switch, and per-app hints |
 | `desktop/displays.py` | Maps verified logical display bounds to capture pixel scale |
 | `desktop/input.py` | Defines the allowed application-local keyboard and scroll inputs |
-| `desktop/macos_input.py` | Sends bounded Quartz pointer input in global logical coordinates |
+| `desktop/macos_input.py` | Sends bounded Quartz pointer and keyboard input in global logical coordinates or background PID targets |
+| `desktop/macos_keycodes.py` | Resolves macOS letter keycodes via Carbon on the main thread, with a scoped keycode for worker dispatch and US QWERTY fallback |
+| `desktop/macos_secure_input.py` | Detects macOS Secure Event Input and its owning PID so synthetic keyboard actions fail cleanly instead of dropping silently |
+| `desktop/macos_event_source.py` | Configures Quartz `CGEventSource` local-event suppression and inspects live HID modifier and mouse-button conflicts |
 | `desktop/macos_capture.py` | Captures verified windows and displays through ScreenCaptureKit |
 | `desktop/native_config.py` | Validates and persists private native-helper configuration |
 | `desktop/native_protocol.py` | Parses and bounds requests on the local NDJSON channel |
@@ -813,6 +822,11 @@ Matrix sync callback
 | `custom_tools/stop_reply.py` | Agent tool that stops another agent's reply with a 🛑 reaction relaying the caller's requester |
 | `custom_tools/shared_directories.py` | Agent tool that creates shared directories, invites agents at once on behalf of a user who may use them or as pending invitations otherwise, and accepts or declines invitations through the invited agent |
 | `shared_directories/` | The primary-only membership ledger and storage of shared directories, the paths agents see, and the share roots `filesystem` accepts |
+| `custom_tools/thread_links.py` | Agent tool for listing, adding, and removing thread links |
+| `custom_tools/thread_link_access.py` | Requester and audience authorization for link evidence |
+| `custom_tools/thread_link_delivery.py` | Best-effort links after fresh Matrix message sends |
+| `custom_tools/thread_link_markers.py` | Link marker verification, pairing, and writes |
+| `custom_tools/thread_link_reads.py` | Bounded discovery and pagination of visible thread links |
 | `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |

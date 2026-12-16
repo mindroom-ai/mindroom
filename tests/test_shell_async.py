@@ -66,7 +66,7 @@ from mindroom.tools.shell import (
     _shell_output_policies,
     shell_tools,
 )
-from tests.process_helpers import assert_linux_pid_not_running
+from tests.process_helpers import assert_linux_pid_not_running, fork_child_holding_stdio_script
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -143,28 +143,6 @@ async def test_shell_without_a_worker_runs_commands_when_the_config_allows_it(tm
 
     assert result == "ran-here"
     assert marker.exists()
-
-
-def _fork_child_holding_stdio_script(*, parent_stderr: str = "", parent_exit_code: int = 0) -> str:
-    return (
-        "import os\n"
-        "import pathlib\n"
-        "import signal\n"
-        "import sys\n"
-        "import time\n"
-        "stop_file = pathlib.Path(sys.argv[2])\n"
-        "def stop_child(signum, frame):\n"
-        "    stop_file.write_text('stopped', encoding='utf-8')\n"
-        "    os._exit(0)\n"
-        f"sys.stderr.write({parent_stderr!r})\n"
-        "sys.stderr.flush()\n"
-        "pid = os.fork()\n"
-        "if pid:\n"
-        "    pathlib.Path(sys.argv[1]).write_text(str(pid), encoding='utf-8')\n"
-        f"    sys.exit({parent_exit_code})\n"
-        "signal.signal(signal.SIGTERM, stop_child)\n"
-        "time.sleep(30)\n"
-    )
 
 
 async def _wait_for_pid_file(pid_file: Path) -> int:
@@ -429,7 +407,7 @@ async def test_run_shell_command_returns_after_foreground_exit_with_inherited_pi
 
     pid_file = tmp_path / "child.pid"
     stop_file = tmp_path / "child.stopped"
-    command = [sys.executable, "-c", _fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
+    command = [sys.executable, "-c", fork_child_holding_stdio_script(), str(pid_file), str(stop_file)]
     started = time.perf_counter()
     task = asyncio.create_task(entrypoint(command, kill_after=10))
     child_pid: int | None = None
@@ -462,7 +440,7 @@ async def test_run_shell_command_nonzero_foreground_exit_with_inherited_pipe_chi
     command = [
         sys.executable,
         "-c",
-        _fork_child_holding_stdio_script(parent_stderr="foreground failed\n", parent_exit_code=7),
+        fork_child_holding_stdio_script(parent_stderr="foreground failed\n", parent_exit_code=7),
         str(pid_file),
         str(stop_file),
     ]

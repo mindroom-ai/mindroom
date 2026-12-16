@@ -225,9 +225,14 @@ In a room MindRoom did not create, a room admin may need to raise one MindRoom a
 MindRoom only acts on schedule state written by its own owner, agent, or team accounts; schedule state written by any other account, including a room admin, is ignored and logged.
 The homeserver must support `GET /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}?format=event` (Matrix spec v1.16), as Synapse, Tuwunel, and Dendrite do; otherwise reading tasks fails.
 
-Upgrade Chat to a version that reads both schedule event types before upgrading the scheduler, and do not downgrade to a scheduler that cannot read pending slots.
+Before upgrading the scheduler, upgrade Chat to a version that reads both schedule event types and shows a legacy schedule and its matching slot as one schedule.
+Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
-Existing schedules do not need to be migrated.
+MindRoom automatically moves eligible pending schedules to slots when it restores a room, including at startup.
+This requires an owner or eligible successor that can keep using the room and a MindRoom account that can write the slot state.
+No manual migration is needed.
+If a move is refused or cannot be confirmed, an already-running schedule keeps running.
+If it is still pending and has not moved, MindRoom retries the move at the next scheduler startup, not during an in-process owner reload.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
@@ -237,7 +242,8 @@ Ordinary lists show pending schedules without looking through the timeline.
 
 The agent or team that saved a schedule runs it: it posts the trigger when the schedule is due.
 A schedule saved by an earlier release that the router ran moves to the first agent or team its message mentions that is joined to the room and may post its trigger, else to the one with the lowest Matrix ID that may.
-It stays pending while no agent or team in the room may post its trigger.
+A recurring schedule or one-shot that is already due waits if that first candidate is unavailable, since it may have already attempted delivery under that account.
+A future one-shot can instead move to the next eligible running agent or team that keeps the room.
 Every agent restores the schedules it runs in a room when it joins that room, at startup, when it accepts an invitation, or when it joins a [room listed under one of its rooms](rooms.md#rooms-under-a-room), and its own pending configuration previews when `/config` is enabled.
 Schedules keep running when their agent restarts, for example after a config edit: a one-time task that came due during the restart runs once the agent is back, and a recurring task runs the occurrence that came due if it is still within the catch-up window.
 A one-time task missed by less than 24 hours runs once its agent's Matrix sync is ready; an older one is marked failed instead.

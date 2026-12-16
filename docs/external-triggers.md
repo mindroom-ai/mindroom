@@ -325,6 +325,9 @@ Users normally describe what they want in plain language in chat and let the age
 
 - **Authoring authority:** `triggers` stays `executes_code=False`. Creating a `watch_script` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix room turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns, event-source watch turns, tool-filtered turns, and personas without `script`/`workflow`; targeting a team via `target_agent` is still supported), and supported placement for the chosen runtime. An agent relying on `workflow` without `script` is refused (`workflow_approval_required`) whenever `workflow_write(action="start")` may require approval (grant `script` or allow unapproved `workflow_write` launch).
 - **Non-interactive fail-closed tick execution:** Each tick rechecks policy, placement, executing-agent capability, and owner authorization in the source room. Ticks are bounded by `script_check_timeout_seconds`, with at most 4 concurrent ticks globally, 1 per owner, and 1 per trigger.
+  Ready checks can run during startup room setup, but delivery of any resulting firings waits for setup to finish.
+  Each tick requires the source agent to have completed its first Matrix sync and MindRoom to confirm that the agent should [stay in the source room](rooms.md#room-management); an admin force-join alone isn't enough.
+  If the source room can't be confirmed, MindRoom defers the tick rather than counting it as a script failure.
   Both runtimes enforce a restricted-toolkit blocklist (blocking `triggers`, `script`, `workflow`, `delegate`, `terminal`, `desktop`, `scheduler`, `browser`, `browser_mcp`, `config_manager`, `oauth_connections`, `callback_manager`, `shared_directories`, and other sensitive toolkits) plus optional `triggers.script_check_allowed_tools`.
   Any tool call requiring live `tool_approval` or `ToolGate.CONFIRM` is denied immediately without posting Matrix approval cards or honoring transient `!auto_approve` windows.
   Any policy-, hook-, or approval-denied tool call fails the tick (`tool_denied` / `approval_required`) without committing `state` or firing even if caught inside `check()`.
@@ -342,7 +345,9 @@ A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.
 Triage is **strictly tool-less** and **fail-closed**: only a `True` decision can fire the trigger.
-A `False` decision, `None` result, timeout, missing API key, or provider error drops the candidate as `triaged_no` without incrementing `fire_count` or consuming `once=True`.
+A `False` decision, a `None` result (abstention), or a permanent error (such as missing credentials, an invalid request, a safeguard refusal, a non-retryable HTTP 4xx, or a configuration error) drops the candidate immediately as `triaged_no`.
+Transient failures such as timeouts, rate limits, capacity exhaustion, and temporary provider or transport errors leave the candidate pending and retry with exponential backoff. If the retry limit is reached, the firing is marked `failed`.
+Neither path increments `fire_count` or consumes `once=True`.
 If the selected alias is removed, including `default` for a rule that inherits it, triage fails closed with `unknown_judgment`; restore the alias or choose another one.
 
 ### Rate limits, cooldown, and expiry

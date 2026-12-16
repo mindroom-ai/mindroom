@@ -13,7 +13,7 @@
           <img class="logo" src="icons/icon-32.png" alt="MindRoom" width="20" height="20" />
           <h1>MindRoom Browser</h1>
         </div>
-        <span id="status-pill" class="pill pill-offline">Disconnected</span>
+        <span id="status-pill" class="pill pill-offline" role="status">Checking…</span>
       </header>
 
       <section class="meta">
@@ -27,7 +27,12 @@
         <button id="reload-btn" class="btn" type="button" title="Reload after updating MindRoom (or running mindroom desktop install-browser-extension)">Reload</button>
       </div>
 
-      <section class="actions">
+      <div id="recovery-banner" class="update hidden">
+        <span>Still trying to reach the extension.</span>
+        <button id="recover-btn" class="btn" type="button">Reload extension</button>
+      </div>
+
+      <section id="actions" class="actions hidden">
         <button id="attach-btn" class="btn btn-primary" type="button">Attach Active Tab</button>
         <div class="action-row">
           <button id="pause-btn" class="btn" type="button">Pause</button>
@@ -35,7 +40,7 @@
         </div>
       </section>
 
-      <section class="tabs-section">
+      <section id="tabs-section" class="tabs-section hidden">
         <div class="section-head">
           <h2>Attached Tabs (<span id="attached-count">0</span>)</h2>
           <div class="section-actions">

@@ -1,7 +1,8 @@
-"""Build sandbox-runner execute calls for tests that drive the runner below its HTTP endpoints."""
+"""Build sandbox-runner execute calls and decode execute HTTP responses for tests."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -12,9 +13,34 @@ from mindroom.tool_system.worker_routing import parse_tool_execution_identity_pa
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest, WorkerFailure
 
 if TYPE_CHECKING:
+    import httpx
+
     from mindroom.api.sandbox_worker_prep import PreparedWorkerRequest
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+
+
+def execute_response_json(response: httpx.Response) -> dict[str, Any]:
+    """Return an execute result after any NDJSON stream frames, or a plain JSON error response."""
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/x-ndjson":
+        payload = response.json()
+        assert isinstance(payload, dict), payload
+        return payload
+
+    def is_intermediate(frame: dict[str, Any]) -> bool:
+        return "progress" in frame or "t" in frame or frame.get("keepalive") is True
+
+    # Match the worker proxy's byte framing; Unicode line separators may be part of a JSON string.
+    frames = [json.loads(line) for line in response.content.split(b"\n") if line]
+    assert frames, "Expected an execute result frame, got an empty stream"
+    *preceding, result = frames
+    for frame in preceding:
+        assert isinstance(frame, dict), f"Expected an intermediate execute object, got: {frame!r}"
+        assert is_intermediate(frame), f"Unexpected intermediate execute frame: {frame!r}"
+    assert isinstance(result, dict), f"Expected an execute result object, got: {result!r}"
+    assert not is_intermediate(result), f"Expected a final execute result frame, got: {result!r}"
+    return result
 
 
 def execute_call(

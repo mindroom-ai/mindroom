@@ -2,7 +2,7 @@
 
 The steward rule also picks the account that observes a room's members for reply access.
 
-Both answers come from the live bots and each bot's own room cache at the moment of the call; nothing is saved.
+These answers come from live bots and their room caches (or a full state read during restore); nothing is saved.
 """
 
 from __future__ import annotations
@@ -22,7 +22,14 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
 
-__all__ = ["http_room_steward", "joined_bot", "membership_observers", "room_poster", "room_steward"]
+__all__ = [
+    "http_room_steward",
+    "joined_bot",
+    "membership_observers",
+    "room_poster",
+    "room_steward",
+    "room_steward_from_state",
+]
 
 
 def _pick_steward(candidates: Iterable[tuple[str, float]]) -> str | None:
@@ -51,6 +58,18 @@ def room_steward(bots: Mapping[str, AgentBot], room_id: str) -> AgentBot | None:
     which is above every power level for a creator of a room whose version gives creators unlimited power.
     """
     return _steward(_joined(bots, room_id))
+
+
+def room_steward_from_state(bots: Mapping[str, AgentBot], room: nio.MatrixRoom) -> AgentBot | None:
+    """Elect the same steward from a full state read, before Sliding has populated the room caches."""
+    return _steward(
+        (client.user_id, bot, room)
+        for bot in bots.values()
+        if bot.running
+        and (client := bot.client) is not None
+        and client.user_id in room.users
+        and client.user_id not in room.invited_users
+    )
 
 
 def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:

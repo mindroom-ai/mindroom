@@ -1773,7 +1773,7 @@ async def _fire_once(
     failure_reason = None if outcome == "delivered" else "no"
 
     with (
-        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(side_effect=[record, record])),
+        patch("mindroom.scheduling.runtime.get_scheduled_task", new=AsyncMock(return_value=record)),
         scheduled_call_approvals(**approvals),
         patch(
             "mindroom.scheduling.executor.execute_scheduled_workflow",

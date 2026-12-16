@@ -258,14 +258,26 @@ class RoomHistoryState:
         visibility = "shared" if visibility_event is None else visibility_event["content"].get("history_visibility")
         return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined, create_event)
 
-    async def history_for(self, client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
+    async def history_for(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        user_id: str,
+        *,
+        _verified_histories: dict[str, RoomHistory] | None = None,
+    ) -> RoomHistory | None:
         """Read where the member's current view starts; None unless they are joined."""
         member = self.joined_members.get(user_id)
         if member is None:
             return None
-        joined_at, invited_at = await _membership_start(client, room_id, member)
+        if _verified_histories is not None and (cached := _verified_histories.get(user_id)) is not None:
+            return cached
+        joined_at, invited_at, succeeded = await _membership_start(client, room_id, member)
         policy_timestamp = None if self.visibility_event is None else self.visibility_event["origin_server_ts"]
-        return RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
+        history = RoomHistory(self.visibility, joined_at, invited_at, policy_timestamp)
+        if succeeded and _verified_histories is not None:
+            _verified_histories[user_id] = history
+        return history
 
 
 async def read_authorization_room_state(
@@ -302,10 +314,11 @@ def _member_timestamp(event: Mapping[str, Any]) -> int:
     return timestamp
 
 
-async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int]:
+async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mapping[str, Any]) -> tuple[int, int, bool]:
     """Return when the member's current join began, and the invite it came from, else that join.
 
-    Profile changes are joins that replace a join, so the walk passes over them, and on over the invites before it.
+    Walk back through profile changes and invites. An unavailable predecessor still gives a conservative cutoff,
+    but it is not a reusable proof.
     """
     # The homeserver that sends an event sets its time, so only times the member's own homeserver set count.
     home = member["state_key"].partition(":")[2]
@@ -317,7 +330,7 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
             break
         response = await client.room_get_event(room_id, replaced)
         if isinstance(response, nio.RoomGetEventError) and response.status_code in _HIDDEN_EVENT_ERRCODES:
-            break
+            return joined_at, invited_at, False
         if not isinstance(response, nio.RoomGetEventResponse):
             msg = f"Membership event read failed: {response}"
             raise RuntimeError(msg)  # noqa: TRY004
@@ -329,4 +342,4 @@ async def _membership_start(client: nio.AsyncClient, room_id: str, member: Mappi
         invited_at = _member_timestamp(event)
         if membership == "join":
             joined_at = invited_at
-    return joined_at, invited_at
+    return joined_at, invited_at, True

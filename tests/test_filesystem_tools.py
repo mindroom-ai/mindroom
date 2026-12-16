@@ -1100,6 +1100,20 @@ def _use_ripgrep(monkeypatch: pytest.MonkeyPatch, ripgrep: bool) -> None:
         pytest.skip("ripgrep is not installed")
 
 
+def _ripgrep_match_line_numbers(pattern: str, path: Path) -> list[int]:
+    """Read match line numbers directly from the installed ripgrep."""
+    # Buffered ripgrep counts NULs as extra line terminators on explicit files; mmap does not.
+    result = subprocess.run(
+        ["rg", "--json", "--color=never", "--", pattern, str(path.absolute())],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    events = map(json.loads, result.stdout.splitlines())
+    return [event["data"]["line_number"] for event in events if event["type"] == "match"]
+
+
 class TestGrep:
     """Tests for FilesystemTools.grep."""
 
@@ -1524,12 +1538,15 @@ class TestGrep:
         A file named as the path that holds NUL bytes keeps its own line numbers too.
         """
         _use_ripgrep(monkeypatch, ripgrep=True)
-        (tmp_base / "crlf.txt").write_bytes(b"first\r\nsecond 42\nThird\n\x00\x00\nlast 7\n")
+        crlf_file = tmp_base / "crlf.txt"
+        crlf_file.write_bytes(b"first\r\nsecond 42\nThird\n\x00\x00\nlast 7\n")
+        digit_pattern = "[[:digit:]]+"
+        _, last_digit_line = _ripgrep_match_line_numbers(digit_pattern, crlf_file)
         unrestricted = FilesystemTools(base_dir=str(tmp_base), file_access="unrestricted")
 
         for pattern, expected in (
             (r"\r$", "crlf.txt:1:first"),
-            ("[[:digit:]]+", "crlf.txt:2:second 42\ncrlf.txt:5:last 7"),
+            (digit_pattern, f"crlf.txt:2:second 42\ncrlf.txt:{last_digit_line}:last 7"),
             (r"\p{Lu}", "crlf.txt:3:Third"),
         ):
             assert tools.grep(pattern, path="crlf.txt") == expected
@@ -1543,16 +1560,18 @@ class TestGrep:
     ) -> None:
         """A directory search stops at a file's first NUL, and a search of the file by name goes past it, in both modes."""
         _use_ripgrep(monkeypatch, ripgrep=True)
-        (tmp_base / "sub" / "notes.dat").write_bytes(
+        notes_file = tmp_base / "sub" / "notes.dat"
+        notes_file.write_bytes(
             b"needle before\n" + b"filler line\n" * 20000 + b"\x00\n" + b"needle after\n",
         )
+        _, after_nul_line = _ripgrep_match_line_numbers("needle", notes_file)
         unrestricted = FilesystemTools(base_dir=str(tmp_base), file_access="unrestricted")
 
         by_directory = tools.grep("needle", path="sub")
         by_name = tools.grep("needle", path="sub/notes.dat")
 
         assert by_directory == "sub/notes.dat:1:needle before"
-        assert by_name == "sub/notes.dat:1:needle before\nsub/notes.dat:20003:needle after"
+        assert by_name == f"sub/notes.dat:1:needle before\nsub/notes.dat:{after_nul_line}:needle after"
         assert unrestricted.grep("needle", path="sub") == by_directory
         assert unrestricted.grep("needle", path="sub/notes.dat") == by_name
 

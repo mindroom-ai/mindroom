@@ -53,7 +53,7 @@ _SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 OBSERVATION_STOPPED_ERROR = "Desktop access stopped before a new observation could be taken."
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
 USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
-_MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
+MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,7 +532,7 @@ def _cg_int(quartz: Any, event: object, attr: str, default_field: int) -> int:  
 def tag_macos_synthetic_event(quartz: Any, event: object) -> None:  # noqa: ANN401 - Dynamic PyObjC module.
     """Stamp a synthetic macOS CGEvent so the Esc kill-switch ignores MindRoom input."""
     if callable(set_field := getattr(quartz, "CGEventSetIntegerValueField", None)):
-        set_field(event, int(getattr(quartz, "kCGEventSourceUserData", 42)), _MINDROOM_SYNTHETIC_EVENT_USER_DATA)
+        set_field(event, int(getattr(quartz, "kCGEventSourceUserData", 42)), MINDROOM_SYNTHETIC_EVENT_USER_DATA)
 
 
 def _is_physical_escape_event(
@@ -548,7 +548,7 @@ def _is_physical_escape_event(
     return (
         event_type == quartz.kCGEventKeyDown
         and _cg_int(quartz, event, "kCGKeyboardEventKeycode", 9) == 53
-        and _cg_int(quartz, event, "kCGEventSourceUserData", 42) != _MINDROOM_SYNTHETIC_EVENT_USER_DATA
+        and _cg_int(quartz, event, "kCGEventSourceUserData", 42) != MINDROOM_SYNTHETIC_EVENT_USER_DATA
         and _cg_int(quartz, event, "kCGEventSourceUnixProcessID", 41) != pid
         and _cg_int(quartz, event, "kCGEventSourceStateID", 45) != private_state
     )
@@ -699,6 +699,7 @@ def per_app_guidance_hint(app_id: str) -> str | None:
 
 
 __all__ = [
+    "MINDROOM_SYNTHETIC_EVENT_USER_DATA",
     "OBSERVATION_STOPPED_ERROR",
     "SCREEN_LOCKED_ERROR",
     "USER_INTERRUPTED_ERROR",

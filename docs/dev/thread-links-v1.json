@@ -1,0 +1,40 @@
+{
+  "manualHalves": [
+    {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!work:example.org",
+      "event_id": "$localLink",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 1,
+        "op": "link",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "m.relates_to": {"rel_type": "m.reference", "event_id": "$planning"}
+      }
+    },
+    {
+      "type": "io.mindroom.thread.link",
+      "room_id": "!notes:example.org",
+      "event_id": "$remoteLink",
+      "sender": "@casey:example.org",
+      "content": {
+        "v": 1,
+        "op": "link",
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "m.relates_to": {"rel_type": "m.reference", "event_id": "$notes"}
+      }
+    }
+  ],
+  "unlink": {
+    "type": "io.mindroom.thread.link",
+    "room_id": "!notes:example.org",
+    "event_id": "$removedLink",
+    "sender": "@robin:example.org",
+    "content": {
+      "v": 1,
+      "op": "unlink",
+      "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "m.relates_to": {"rel_type": "m.reference", "event_id": "$notes"}
+    }
+  }
+}

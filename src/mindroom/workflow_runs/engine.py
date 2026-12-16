@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import time
 from collections import Counter, deque
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import (
     create_background_task,
+    drain_tasks,
     run_blocking_until_complete,
     run_coroutine_until_complete,
     wait_for_future_until_complete,
@@ -222,6 +223,9 @@ class WorkflowEngine:
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
+        # A launch or resume can still be resolving against the store after its engine task (if any) ends.
+        self._store_admissions: set[asyncio.Future[None]] = set()
+        self._store_closing = False
         # Shutdown drains engine tasks saving a run's outcome, but cancels watcher sleeps and retry backoff.
         self._finishing: set[asyncio.Task[Any]] = set()
         # One per run with a waiter or a launch in progress: `wait` sleeps on it, and a launch holds its lock.
@@ -409,6 +413,20 @@ class WorkflowEngine:
 
         task.add_done_callback(done)
         return task
+
+    @contextmanager
+    def _store_admission(self) -> Iterator[None]:
+        """Own finite admission work up to its result, not the rest of the caller's task."""
+        if self._store_closing:
+            msg = "Workflow run store is closed."
+            raise WorkflowRunStoreError(msg)
+        done = asyncio.get_running_loop().create_future()
+        self._store_admissions.add(done)
+        try:
+            yield
+        finally:
+            self._store_admissions.remove(done)
+            done.set_result(None)
 
     async def notify(self, run_id: str) -> None:
         """Wake the run's waiters after a call of it changed, and show whether the run waits for a person now."""
@@ -912,23 +930,24 @@ class WorkflowEngine:
         a replay. A `ScriptRuntimeNotReadyError` also leaves the run in `STARTING` when a job, a `turn:` direct-reply
         waiter, a nested caller, or recovery can retry it, including after shutdown begins.
         """
-        if self.closed or self.shutting_down:
-            return await run_blocking_until_complete(self.store.get_run, run_id)
-        launcher = asyncio.current_task()
+        with self._store_admission():
+            if self.closed or self.shutting_down:
+                return await run_blocking_until_complete(self.store.get_run, run_id)
+            launcher = asyncio.current_task()
 
-        def retry_not_ready() -> bool:
-            return recovering or task_is_process_shutdown(launcher)
+            def retry_not_ready() -> bool:
+                return recovering or task_is_process_shutdown(launcher)
 
-        task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch, retry_not_ready))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # The shielded launch can outlive the caller and its shutdown tag.
-            recovering = retry_not_ready()
-            if not task.cancelled() or (launcher is not None and launcher.cancelling()):
-                raise
-            # The stopping engine ended the launch; the run stays as it is, for the next primary to start.
-            return await run_blocking_until_complete(self.store.get_run, run_id)
+            task = self.spawn(None, self._launch(run_id, caller, limits, owner, epoch, retry_not_ready))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # The shielded launch can outlive the caller and its shutdown tag.
+                recovering = retry_not_ready()
+                if not task.cancelled() or (launcher is not None and launcher.cancelling()):
+                    raise
+                # The stopping engine ended the launch; the run stays as it is, for the next primary to start.
+                return await run_blocking_until_complete(self.store.get_run, run_id)
 
     async def _launch(
         self,
@@ -1356,6 +1375,20 @@ class WorkflowEngine:
         A run that moved on from *epoch* or is still live is refused. An ID that names no call is refused by name,
         a run that reached its cost limit requires a higher `max_cost_usd`, and `admit` must allow a new attempt.
         """
+        with self._store_admission():
+            return await self._validate_resume(run_id, caller, rerun, limits, max_cost_usd=max_cost_usd, epoch=epoch)
+
+    async def _validate_resume(
+        self,
+        run_id: str,
+        caller: ToolExecutionContext,
+        rerun: Sequence[str],
+        limits: WorkflowLimits | None,
+        *,
+        max_cost_usd: float | None,
+        epoch: int | None,
+    ) -> frozenset[str]:
+        """Validate a resume while the caller holds store admission."""
         run = await run_blocking_until_complete(self.store.get_run, run_id)
         if epoch is not None and run.epoch != epoch:
             raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
@@ -1401,7 +1434,7 @@ class WorkflowEngine:
         The saved calls stay: the next attempt replays the script, with *source* when given, and reuses them, except
         the calls *rerun* names.
 
-        Nothing changes before the resume takes the run (`resumable`), and it takes it in one write: the run becomes
+        Validation leaves the run unchanged. The resume takes it in one write: the run becomes
         *owner*'s, the invocation that resumes it, with *job_id* when that is a job, names no attempt, and the calls
         of *rerun* are marked. A run that is *owner*'s already was taken by this same invocation, delivered again,
         and is returned as it is. *epoch* is the one the run had when the resume was accepted: a run that another
@@ -1409,61 +1442,70 @@ class WorkflowEngine:
         live runs. A job was accepted with its request, so it waits here while `admit` cannot answer yet. *persona*
         is that of the turn the resume was accepted from: the run keeps what it, *context* and the run all keep.
         """
-        run = await run_blocking_until_complete(self.store.get_run, run_id)
-        if owner is not None and run.owner == owner:
-            return run
-        if epoch is not None and run.epoch != epoch:
-            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
-        expected_epoch = run.epoch if epoch is None else epoch
-        limits = limits or self.owner_limits(context, run.agent_name)
-        while job_id is not None and self.admit(run, context, limits) is None:  # noqa: ASYNC110 - access has no event
-            await asyncio.sleep(RECHECK_SECONDS)
-        text = run.source if source is None else source
-        rerun_keys = await self.resumable(
-            run_id,
-            context,
-            rerun,
-            limits,
-            max_cost_usd=max_cost_usd,
-            epoch=expected_epoch,
-        )
-        take = partial(
-            self.store.update_run,
-            run_id,
-            expected_epoch,
-            when=TERMINAL_RUN_STATES,
-            rerun=rerun_keys,
-            max_active=limits.max_concurrent_runs,
-            state=WorkflowRunState.STARTING,
-            source=text,
-            source_digest=hashlib.sha256(text.encode()).hexdigest(),
-            persona=ceiling(context, persona, run.persona),
-            turn_restrictions=context.turn_restrictions.derived(),
-            previous_source_digest=run.source_digest,
-            max_cost_usd=run.max_cost_usd if max_cost_usd is None else max_cost_usd,
-            runtime_seconds_left=limits.max_runtime_hours * 3600 if limits.max_runtime_hours else None,
-            idle_resumes=0,
-            owner=owner,
-            job_id=job_id,
-            script_run_id=None,
-            status_text=None,
-            result=None,
-            error=None,
-            budget_stop=None,
-            finished_at=None,
-        )
-        try:
-            async with self.condition(run_id):
-                # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
-                if owner is not None and run.owner is not None and run.job_id is None:
-                    report = await self.delivery(run)
-                    kept = await run_blocking_until_complete(
-                        partial(workflow_delivery_envelope, self.store, run, report=report, stop=run.budget_stop),
-                    )
-                    take = partial(take, kept_delivery=kept)
-                return await run_blocking_until_complete(take)
-        except SupersededAttemptError:
-            raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
+        with ExitStack() as admission:
+            admission.enter_context(self._store_admission())
+            run = await run_blocking_until_complete(self.store.get_run, run_id)
+            if owner is not None and run.owner == owner:
+                return run
+            if epoch is not None and run.epoch != epoch:
+                raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id))
+            expected_epoch = run.epoch if epoch is None else epoch
+            limits = limits or self.owner_limits(context, run.agent_name)
+            if job_id is not None and self.admit(run, context, limits) is None:
+                # Access may stay pending indefinitely. Only drain work that can proceed now.
+                admission.close()
+                while True:
+                    await asyncio.sleep(RECHECK_SECONDS)
+                    if self.admit(run, context, limits) is not None:
+                        break
+                admission.enter_context(self._store_admission())
+
+            text = run.source if source is None else source
+            rerun_keys = await self._validate_resume(
+                run_id,
+                context,
+                rerun,
+                limits,
+                max_cost_usd=max_cost_usd,
+                epoch=expected_epoch,
+            )
+            take = partial(
+                self.store.update_run,
+                run_id,
+                expected_epoch,
+                when=TERMINAL_RUN_STATES,
+                rerun=rerun_keys,
+                max_active=limits.max_concurrent_runs,
+                state=WorkflowRunState.STARTING,
+                source=text,
+                source_digest=hashlib.sha256(text.encode()).hexdigest(),
+                persona=ceiling(context, persona, run.persona),
+                turn_restrictions=context.turn_restrictions.derived(),
+                previous_source_digest=run.source_digest,
+                max_cost_usd=run.max_cost_usd if max_cost_usd is None else max_cost_usd,
+                runtime_seconds_left=limits.max_runtime_hours * 3600 if limits.max_runtime_hours else None,
+                idle_resumes=0,
+                owner=owner,
+                job_id=job_id,
+                script_run_id=None,
+                status_text=None,
+                result=None,
+                error=None,
+                budget_stop=None,
+                finished_at=None,
+            )
+            try:
+                async with self.condition(run_id):
+                    # Waited for also by a caller that is cancelled here, so the run it finds says whether it took it.
+                    if owner is not None and run.owner is not None and run.job_id is None:
+                        report = await self.delivery(run)
+                        kept = await run_blocking_until_complete(
+                            partial(workflow_delivery_envelope, self.store, run, report=report, stop=run.budget_stop),
+                        )
+                        take = partial(take, kept_delivery=kept)
+                    return await run_blocking_until_complete(take)
+            except SupersededAttemptError:
+                raise WorkflowRunStoreError(_TAKEN.format(run_id=run_id)) from None
 
     @asynccontextmanager
     async def publish_settlements(
@@ -1636,7 +1678,7 @@ class WorkflowEngine:
             if task not in self._finishing:
                 task.cancel(msg=RUNTIME_SHUTDOWN)
         # Preserve stop intents and resources while any in-flight stop or settlement is still saving its outcome.
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, *(asyncio.shield(done) for done in self._store_admissions), return_exceptions=True)
         holders = [st.worker_resources for st in self._runs.values() if st.worker_resources is not None]
         self._runs.clear()
         for run_id in tuple(self._budgets.bindings):
@@ -1644,6 +1686,12 @@ class WorkflowEngine:
         for holder in holders:
             with suppress(Exception):
                 await run_coroutine_until_complete(holder.release_parent())
+
+    async def close_store(self) -> None:
+        """Fence and drain admission results, including reads started while the job runtime quiesced."""
+        self._store_closing = True
+        await drain_tasks(self._store_admissions)
+        await run_blocking_until_complete(self.store.close)
 
     async def nest(self, child: WorkflowRun) -> None:
         """Show the nested run *child* in the run it is in, as a group under the call that started it.

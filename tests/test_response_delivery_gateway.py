@@ -1970,7 +1970,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway = _gateway(tmp_path, alice)
         delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Choose"})
         response = """```interactive
-{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
+{"question":"Pick","options":[{"emoji":"📄","label":"PDF","value":"pdf"},
+{"emoji":"📊","label":"Spreadsheet","value":"xlsx","recommended":true}]}
 ```"""
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
@@ -1979,9 +1980,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert outcome.event_id == "$sent"
         assert (await _turn_row(alice, DeliveryStage.FINAL)).payload["io.mindroom.interactive"] == {
             "creator_agent": "agent",
-            "option_labels": {"1": "Yes", "✅": "Yes"},
-            "options": {"1": "yes", "✅": "yes"},
+            "option_labels": {"1": "PDF", "2": "Spreadsheet", "📄": "PDF", "📊": "Spreadsheet"},
+            "options": {"1": "pdf", "2": "xlsx", "📄": "pdf", "📊": "xlsx"},
             "question_text": "Pick",
+            "recommended_key": "📊",
             "source_event_id": "$cause",
         }
 
@@ -2416,7 +2418,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         edited = DeliveredMatrixEvent("$placeholder", {"msgtype": "m.text", "body": "Choose"})
         interactive_text = (
             'Choose one.\n```interactive\n{"question":"Pick",'
-            '"options":[{"emoji":"✅","label":"Yes","value":"yes"}]}\n```'
+            '"options":[{"emoji":"✅","label":"Yes","value":"yes","recommended":true}]}\n```'
         )
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=edited)):
@@ -2435,11 +2437,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         prompt = new_content["io.mindroom.interactive"]
         assert prompt["question_text"] == "Pick"
         assert prompt["options"] == {"1": "yes", "✅": "yes"}
+        assert prompt["recommended_key"] == "✅"
         # The reply's records hold the body and its success; the result keeps only the question's registration facts.
         assert delivery.result is not None
         assert set(delivery.result) == {"interactive"}
         assert delivery.result["interactive"]["question_text"] == "Pick"
         assert delivery.result["interactive"]["option_map"] == {"1": "yes", "✅": "yes"}
+        assert delivery.result["interactive"]["recommended_key"] == "✅"
 
     async def test_large_final_edit_freezes_a_sendable_payload(
         self,

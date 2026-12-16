@@ -197,6 +197,21 @@ class Message:
     history_content: str | None = field(default=None, repr=False)
     # Only the live batch's hooks need the typed file receipt; the stored message has its presentation text.
     saved_tool_output: dict[str, object] | None = field(default=None, repr=False, compare=False)
+    _tool_notice_text: tuple[str, str] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def tool_text_for_recall(self) -> str | None:
+        """Unwrap only a still-current, verbatim notice append."""
+        if (notice := self._tool_notice_text) is not None and self.content is notice[1]:
+            return notice[0]
+        return self.content if isinstance(self.content, str) else None
+
+    def append_tool_notice(self, text: str) -> None:
+        """Append visible text without changing the underlying tool result for live recall."""
+        source = self.tool_text_for_recall
+        shown = f"{self.content}\n\n{text}" if self.content else text
+        self._tool_notice_text = (source, shown) if source is not None else None
+        self.content = shown
 
     def for_history(self) -> Message:
         """Snapshot the caller's message without its optional model-only augmentation."""

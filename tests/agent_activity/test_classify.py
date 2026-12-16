@@ -27,6 +27,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
         ("boxd", "boxd_files", {"status": "error", "message": "provider detail"}),
         ("twilio", "twilio_read", {"error": "provider detail"}),
         ("slack", "slack_send", {"status": "error", "tool": "slack", "message": "provider detail"}),
+        ("thread_links", "thread_links", {"status": "error", "tool": "thread_links", "message": "Thread unavailable"}),
         (
             "custom_api",
             "custom_api_request",
@@ -65,6 +66,9 @@ def test_native_write_inventory_uses_only_offered_functions() -> None:
     assert category_for("tool", "custom_api_request", "POST") == "external_write"
     assert category_for("tool", "thread_tags", "list") == "tool_call"
     assert category_for("tool", "thread_tags", "tag") == "external_write"
+    assert category_for("tool", "thread_links", "list") == "tool_call"
+    assert category_for("tool", "thread_links", "link") == "external_write"
+    assert category_for("tool", "thread_links", "unlink") == "external_write"
     for name in (
         "bitbucket_read",
         "shopify_store",

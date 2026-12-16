@@ -55,13 +55,13 @@ from mindroom.scheduling.errors import (
     refused_for_power,
 )
 from mindroom.scheduling.recurring_schedule import next_cron_run_utc
-from mindroom.scheduling.slots import SETTLED_SCHEDULE_STATUSES, new_slot_task_id, schedule_address
+from mindroom.scheduling.slots import SETTLED_SCHEDULE_STATUSES, migrated_slot_id, new_slot_task_id, schedule_address
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_approval_grants import ScheduledCallBinding, canonical_arguments
 from mindroom.tool_system.plugins import config_plugins
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -83,6 +83,8 @@ __all__ = [
     "list_scheduled_tasks",
     "pending_schedule_thread_ids_from_state",
     "persist_scheduled_task_state",
+    "put_scheduled_task_state_content",
+    "read_schedule_address",
     "require_scheduled_task",
     "save_edited_scheduled_task",
     "schedule_approved_tool_call",
@@ -113,7 +115,10 @@ _scheduled_task_state_locks: WeakValueDictionary[tuple[str, str, str, str], asyn
 
 def scheduled_task_state_lock(client: nio.AsyncClient, room_id: str, task_id: str) -> asyncio.Lock:
     """Serialize claims and mutations of one state address across local clients and task generations."""
-    key = (client.homeserver, room_id, *schedule_address(task_id))
+    address = schedule_address(task_id)
+    if address[0] == SCHEDULED_TASK_EVENT_TYPE:
+        address = schedule_address(migrated_slot_id(room_id, task_id))
+    key = (client.homeserver, room_id, *address)
     lock = _scheduled_task_state_locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -316,6 +321,12 @@ class ScheduledTaskRecord:
     # Matrix ID of the bot that runs the task. A record read from a room always has one: a task stored without an
     # owner reads with its last writer. None only on a record built without a read.
     owner_id: str | None = None
+    legacy_id: str | None = None
+
+    @property
+    def execution_id(self) -> str:
+        """Identify the existing trigger, recurring checkpoint and approval, not a Matrix state address."""
+        return self.legacy_id or self.task_id
 
 
 def _require_context_room(context: ToolRuntimeContext) -> nio.MatrixRoom:
@@ -565,6 +576,11 @@ class _StoredTask:
     content: dict[str, object]
     record: ScheduledTaskRecord | None
 
+    @property
+    def status(self) -> str:
+        """The stored status even when a historical workflow can no longer be parsed."""
+        return _stored_task_status(self.content)
+
 
 def _decode_task_event(
     room_id: str,
@@ -582,6 +598,8 @@ def _decode_task_event(
         or not isinstance(state_key, str)
         or not isinstance(sender, str)
         or not isinstance(content, dict)
+        or not content
+        or has_redaction_marker(event)
     ):
         return None
     if sender not in runtime_account_ids:
@@ -609,31 +627,41 @@ def _decode_task_event(
         # Coverage: tests/test_scheduled_task_runtime.py::test_task_saved_without_an_owner_keeps_its_writer_as_owner_through_a_rewrite.
         content = {**content, "owner": sender}
     record = _parse_scheduled_task_record(room_id, task_id, content)
-    if event_type == SCHEDULED_SLOT_EVENT_TYPE and (
-        record is None
-        or record.workflow.room_id != room_id
-        or not (record.owner_id or "").strip()
-        or record.status != content.get("status")
-        or not (
-            (record.revision or "").strip()
-            if record.status == "pending"
-            else record.status in SETTLED_SCHEDULE_STATUSES
-        )
-        or has_redaction_marker(event)
-    ):
-        return None
+    if event_type == SCHEDULED_SLOT_EVENT_TYPE:
+        if (
+            record is None
+            or record.workflow.room_id != room_id
+            or not (record.owner_id or "").strip()
+            or record.status != content.get("status")
+            or not (
+                (record.revision or "").strip()
+                if record.status == "pending"
+                else record.status in SETTLED_SCHEDULE_STATUSES
+            )
+        ):
+            return None
+        legacy_id = content.get("legacy_id")
+        if (
+            isinstance(legacy_id, str)
+            and legacy_id
+            and schedule_address(legacy_id)[0] == SCHEDULED_TASK_EVENT_TYPE
+            and migrated_slot_id(room_id, legacy_id) == task_id
+        ):
+            record.legacy_id = legacy_id
     return _StoredTask(task_id, content, record)
 
 
-def task_records(
+def _project_task_state(  # noqa: C901
     room_id: str,
     state_response: nio.RoomGetStateResponse,
     runtime_paths: RuntimePaths,
+    *,
     include_non_pending: bool = False,
-) -> list[ScheduledTaskRecord]:
-    """Parse runtime-authored scheduled task records from a room state response."""
+    include_claimed_sources: bool = False,
+) -> Iterator[_StoredTask]:
     runtime_account_ids = persisted_bot_user_ids(runtime_paths)
-    tasks: list[ScheduledTaskRecord] = []
+    tasks: list[_StoredTask] = []
+    claimed: set[str] = set()
     unmanaged: Counter[str] = Counter()
     for event in state_response.events:
         if not isinstance(event, dict) or event.get("type") not in SCHEDULED_TASK_EVENT_TYPES:
@@ -641,16 +669,47 @@ def task_records(
         sender = event.get("sender")
         if isinstance(sender, str) and sender not in runtime_account_ids and isinstance(event.get("content"), dict):
             unmanaged[sender] += 1
-        stored = _decode_task_event(room_id, event, runtime_account_ids, pending_only=not include_non_pending)
-        if stored is not None and stored.record is not None:
-            tasks.append(stored.record)
+        # Settlements can claim a pending source, but only slot events can make that claim.
+        pending_only = not include_non_pending and event["type"] == SCHEDULED_TASK_EVENT_TYPE
+        stored = _decode_task_event(room_id, event, runtime_account_ids, pending_only=pending_only)
+        if stored is not None:
+            if stored.record is not None and stored.record.legacy_id is not None:
+                claimed.add(stored.record.legacy_id)
+            tasks.append(stored)
 
     for sender, count in unmanaged.items():
         key = (room_id, sender)
         if key not in _logged_unmanaged_authors:
             _logged_unmanaged_authors.add(key)
             logger.info("scheduled_task_state_ignored_unmanaged_author", room_id=room_id, sender=sender, count=count)
-    return tasks
+    for stored in tasks:
+        pending = _stored_task_status(stored.content) == "pending"
+        if pending and stored.task_id in claimed and not include_claimed_sources:
+            continue
+        if pending or include_non_pending:
+            yield stored
+
+
+def task_records(
+    room_id: str,
+    state_response: nio.RoomGetStateResponse,
+    runtime_paths: RuntimePaths,
+    include_non_pending: bool = False,
+    *,
+    include_claimed_sources: bool = False,
+) -> list[ScheduledTaskRecord]:
+    """Project trusted current generations before filtering; only restore needs to see the shadowed sources."""
+    return [
+        stored.record
+        for stored in _project_task_state(
+            room_id,
+            state_response,
+            runtime_paths,
+            include_non_pending=include_non_pending,
+            include_claimed_sources=include_claimed_sources,
+        )
+        if stored.record is not None
+    ]
 
 
 async def _room_state_for_tasks(
@@ -700,61 +759,51 @@ def pending_schedule_thread_ids_from_state(
     )
 
 
-async def _homeserver_returns_full_state_events(client: nio.AsyncClient, room_id: str) -> bool:
-    """Return whether the homeserver honours ``format=event``, proven on the room's never-changing create event.
-
-    A server that ignores ``format=event`` answers both reads with the same content, which cannot hold itself
-    under ``content``.
-    """
-    failure = f"Failed to read the create event of room `{room_id}`"
-    try:
-        full, bare = [
-            await client._send(
-                nio.RoomGetStateEventResponse,
-                "GET",
-                nio.Api._build_path(["rooms", room_id, "state", "m.room.create", ""], query),
-                response_data=("m.room.create", "", room_id),
-            )
-            for query in ({"format": "event"}, None)
-        ]
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        msg = f"{failure}: {type(exc).__name__}: {exc}"
-        raise ScheduledTaskStateReadError(msg) from exc
-    if not isinstance(full, nio.RoomGetStateEventResponse) or not isinstance(bare, nio.RoomGetStateEventResponse):
-        msg = f"{failure}: {full} {bare}"
-        raise ScheduledTaskStateReadError(msg)
-    return full.content.get("content") == bare.content
-
-
-async def _read_task_event(
+async def _read_state_content(
     client: nio.AsyncClient,
     room_id: str,
-    task_id: str,
+    address: tuple[str, str],
+    failure: str,
+    *,
+    full: bool = True,
 ) -> dict[str, object] | None:
-    """Read one full state event at its physical address; only a bona fide missing response means empty."""
-    event_type, key = schedule_address(task_id)
-    failure = f"Failed to get scheduled task `{task_id}` from room `{room_id}`"
+    # Nio's default state-event read omits the sender; Synapse and Tuwunel honour format=event.
     try:
-        # Nio's state-event read omits the sender; Synapse and Tuwunel return the full event for format=event.
         response = await client._send(
             nio.RoomGetStateEventResponse,
             "GET",
-            nio.Api._build_path(["rooms", room_id, "state", event_type, key], {"format": "event"}),
-            response_data=(event_type, key, room_id),
+            nio.Api._build_path(["rooms", room_id, "state", *address], {"format": "event"} if full else None),
+            response_data=(*address, room_id),
         )
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         msg = f"{failure}: {type(exc).__name__}: {exc}"
         raise ScheduledTaskStateReadError(msg) from exc
+    if isinstance(response, nio.RoomGetStateEventResponse):
+        return response.content
     if isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
         return None
-    if not isinstance(response, nio.RoomGetStateEventResponse):
-        msg = f"{failure}: {response}"
-        raise ScheduledTaskStateReadError(msg)
-    event = response.content
+    msg = f"{failure}: {response}"
+    raise ScheduledTaskStateReadError(msg)
+
+
+async def _homeserver_returns_full_state_events(client: nio.AsyncClient, room_id: str) -> bool:
+    """Prove format=event on the room's immutable create event; bare content cannot hold itself under content."""
+    address = ("m.room.create", "")
+    failure = f"Failed to read the create event of room `{room_id}`"
+    full = await _read_state_content(client, room_id, address, failure)
+    bare = await _read_state_content(client, room_id, address, failure, full=False)
+    if full is None or bare is None:
+        raise ScheduledTaskStateReadError(failure)
+    return full.get("content") == bare
+
+
+async def _read_task_event(client: nio.AsyncClient, room_id: str, task_id: str) -> dict[str, object] | None:
+    """Read one full state event at its physical address; only a bona fide missing response means empty."""
+    address = schedule_address(task_id)
+    failure = f"Failed to get scheduled task `{task_id}` from room `{room_id}`"
+    event = await _read_state_content(client, room_id, address, failure)
+    if event is None:
+        return None
     if not isinstance(event.get("sender"), str) or not isinstance(event.get("content"), dict):
         msg = f"{failure}: was not returned as a full state event"
         raise ScheduledTaskStateReadError(msg)
@@ -763,21 +812,30 @@ async def _read_task_event(
     if not await _homeserver_returns_full_state_events(client, room_id):
         msg = f"{failure}: homeserver ignores format=event"
         raise ScheduledTaskStateReadError(msg)
-    if (event.get("type"), event.get("state_key")) != (event_type, key) or event.get("room_id", room_id) != room_id:
+    if (event.get("type"), event.get("state_key")) != address or event.get("room_id", room_id) != room_id:
         msg = f"{failure}: homeserver returned a different state address"
         raise ScheduledTaskStateReadError(msg)
     return event
 
 
-async def _read_scheduled_task_state(
+async def read_schedule_address(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
     runtime_paths: RuntimePaths,
-) -> _StoredTask | None:
+    *,
+    resolve_legacy: bool = False,
+) -> tuple[bool, _StoredTask | None]:
+    """Read occupancy separately from trust, optionally resolving old handles to an exact pair first."""
+    if resolve_legacy and schedule_address(task_id)[0] == SCHEDULED_TASK_EVENT_TYPE:
+        _, slot = await read_schedule_address(client, room_id, migrated_slot_id(room_id, task_id), runtime_paths)
+        if slot is not None and slot.record is not None and slot.record.legacy_id == task_id:
+            return True, slot
     event = await _read_task_event(client, room_id, task_id)
-    stored = _decode_task_event(room_id, event, persisted_bot_user_ids(runtime_paths)) if event is not None else None
-    return stored if stored is not None and stored.task_id == task_id else None
+    if event is None:
+        return False, None
+    stored = _decode_task_event(room_id, event, persisted_bot_user_ids(runtime_paths))
+    return True, stored if stored is not None and stored.task_id == task_id else None
 
 
 @asynccontextmanager
@@ -795,7 +853,11 @@ async def _claim_schedule_slot(context: ToolRuntimeContext) -> AsyncIterator[str
             continue
         async with scheduled_task_state_lock(client, room_id, candidate.task_id):
             try:
-                current = await _read_scheduled_task_state(client, room_id, candidate.task_id, paths)
+                _, current = await read_schedule_address(client, room_id, candidate.task_id, paths)
+                if current is not None and current.record is not None and current.record.legacy_id is not None:
+                    _, source = await read_schedule_address(client, room_id, current.record.legacy_id, paths)
+                    if source is not None and _stored_task_status(source.content) == "pending":
+                        continue
             except ScheduledTaskStateReadError as error:
                 logger.warning("schedule_slot_claim_read_failed", room_id=room_id, error=str(error))
                 continue
@@ -821,9 +883,11 @@ async def get_scheduled_task(
     room_id: str,
     task_id: str,
     runtime_paths: RuntimePaths,
+    *,
+    resolve_legacy: bool = True,
 ) -> ScheduledTaskRecord | None:
-    """Fetch and parse a single runtime-authored scheduled task from Matrix state."""
-    stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+    """Fetch trusted current state, following the exact paired slot for a legacy address by default."""
+    _, stored = await read_schedule_address(client, room_id, task_id, runtime_paths, resolve_legacy=resolve_legacy)
     if stored is None:
         return None
     if stored.record is None:
@@ -845,18 +909,16 @@ async def require_scheduled_task(
     return task
 
 
-async def _put_scheduled_task_state_content(
+async def put_scheduled_task_state_content(
     client: nio.AsyncClient,
     room_id: str,
     task_id: str,
     content: dict[str, typing.Any],
     writers: ScheduledTaskRuntime | None = None,
 ) -> None:
-    """Write scheduled-task state as the room's steward, whose power there no other running bot exceeds.
+    """Write as the cached steward, or as the running caller when the runtime has no cached steward.
 
-    ``client`` writes only where there is no runtime to name a steward.
-    A room without a steward, or whose steward lacks the power, gets the moderator-rights answer; any other failure
-    may succeed on a retry.
+    If no writer can be lent, or Matrix refuses the write, give the moderator-rights answer without trying another bot.
     """
     with nullcontext(client) if writers is None else writers.lend_client(room_id, client) as writer:
         if writer is None:
@@ -891,6 +953,7 @@ async def persist_scheduled_task_state(
     owner_id: str | None,
     status: str = "pending",
     created_at: datetime | None = None,
+    legacy_id: str | None = None,
     writers: ScheduledTaskRuntime | None = None,
 ) -> str:
     """Persist scheduled task state to Matrix and return its unique revision.
@@ -911,7 +974,9 @@ async def persist_scheduled_task_state(
     }
     if owner_id is not None:
         content["owner"] = owner_id
-    await _put_scheduled_task_state_content(
+    if legacy_id is not None:
+        content["legacy_id"] = legacy_id
+    await put_scheduled_task_state_content(
         client=client,
         room_id=room_id,
         task_id=task_id,
@@ -971,6 +1036,7 @@ async def save_edited_scheduled_task(
             owner_id=current_task.owner_id,
             status="pending",
             created_at=current_task.created_at,
+            legacy_id=current_task.legacy_id,
             writers=writers,
         )
 
@@ -1586,17 +1652,21 @@ async def _cancel_stored_task(
     two leaves a runnable task that asks again rather than a cancelled task whose approval still works.
     """
     task_id = stored.task_id
-    if stored.record is None or stored.record.workflow.pre_approved_call:
-        await withdraw_scheduled_call(task_id, reason=SCHEDULE_CANCELLED_REASON)
-    await _put_scheduled_task_state_content(
+    record = stored.record
+    if record is None or record.workflow.pre_approved_call:
+        await withdraw_scheduled_call(record.execution_id if record else task_id, reason=SCHEDULE_CANCELLED_REASON)
+    content = _cancelled_task_content(task_id, stored.content)
+    if record is not None and record.legacy_id is not None:
+        content["legacy_id"] = record.legacy_id
+    await put_scheduled_task_state_content(
         client=client,
         room_id=room_id,
         task_id=task_id,
-        content=_cancelled_task_content(task_id, stored.content),
+        content=content,
         writers=task_runtime,
     )
     if task_runtime is not None:
-        task_runtime.cancel_runner(task_id)
+        task_runtime.cancel_runner(room_id, task_id, record.legacy_id if record is not None else None)
 
 
 async def cancel_scheduled_task(
@@ -1613,7 +1683,7 @@ async def cancel_scheduled_task(
 
     """
     async with scheduled_task_state_lock(client, room_id, task_id):
-        stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+        _, stored = await read_schedule_address(client, room_id, task_id, runtime_paths, resolve_legacy=True)
         if stored is None:
             raise ScheduledTaskNotFoundError(task_id)
         status = _stored_task_status(stored.content)
@@ -1646,18 +1716,13 @@ async def cancel_all_scheduled_tasks(
     response = await _room_state_for_tasks(client, room_id)
     cancelled_count = 0
     failures: list[ScheduledTaskStateRefusedError | None] = []
-    runtime_account_ids = persisted_bot_user_ids(runtime_paths)
-
-    for event in response.events:
-        stored = _decode_task_event(room_id, event, runtime_account_ids, pending_only=True)
-        if stored is None:
-            continue
+    for stored in _project_task_state(room_id, response, runtime_paths):
         task_id = stored.task_id
         # The room snapshot only picks candidates; each task is re-read under its lock,
         # so an edit that is still writing cannot land after the cancellation.
         try:
             async with scheduled_task_state_lock(client, room_id, task_id):
-                current = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
+                _, current = await read_schedule_address(client, room_id, task_id, runtime_paths, resolve_legacy=True)
                 if current is None or _stored_task_status(current.content) != "pending":
                     continue
                 await _cancel_stored_task(client, room_id, current, task_runtime)
