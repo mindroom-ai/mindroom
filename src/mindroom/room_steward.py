@@ -26,6 +26,7 @@ __all__ = [
     "http_room_steward",
     "joined_bot",
     "membership_observers",
+    "pending_higher_priority_posters",
     "room_poster",
     "room_steward",
     "room_steward_from_state",
@@ -130,6 +131,26 @@ def _own_power(client: nio.AsyncClient, room_id: str) -> float:
     return 0 if room is None else room.power_levels.get_user_level(client.user_id)
 
 
+def _poster_priority(user_id: str, *, is_owner: bool) -> tuple[bool, str]:
+    return not is_owner, user_id
+
+
+def pending_higher_priority_posters(
+    bots: Mapping[str, AgentBot],
+    poster_id: str,
+    *,
+    is_disabled: Callable[[str], bool],
+) -> Iterator[str]:
+    """Yield potential posters still awaiting sync or retry, never bots the fleet won't retry."""
+    owner = bots.get(ROUTER_AGENT_NAME)
+    priority = _poster_priority(poster_id, is_owner=owner is not None and owner.agent_user.user_id == poster_id)
+    for name, bot in bots.items():
+        if not bot.first_sync_complete and not is_disabled(name):
+            user_id = bot.agent_user.user_id
+            if _poster_priority(user_id, is_owner=bot is owner) < priority:
+                yield user_id
+
+
 def room_poster(
     bots: Mapping[str, AgentBot],
     room_id: str,
@@ -145,7 +166,7 @@ def room_poster(
     owner = bots.get(ROUTER_AGENT_NAME)
 
     joined = (
-        (bot is not owner, user_id, bot)
+        (_poster_priority(user_id, is_owner=bot is owner), bot)
         for user_id, bot, _room in _joined(bots, room_id)
         if sender is None
         or (
@@ -154,5 +175,5 @@ def room_poster(
             and bot.client.device_id == sender[1]
         )
     )
-    poster = min(joined, key=lambda candidate: candidate[:2], default=None)
-    return None if poster is None else poster[2]
+    poster = min(joined, key=lambda candidate: candidate[0], default=None)
+    return None if poster is None else poster[1]
