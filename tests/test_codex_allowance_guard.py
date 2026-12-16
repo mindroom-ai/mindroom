@@ -892,7 +892,10 @@ async def test_high_passive_usage_needs_fresh_primary_exhaustion(
     provider = _guarded_provider(paths)
     traffic.replies.append(_reply(_HEADERS | {"x-codex-primary-used-percent": "100"}))
     payload = {
-        "primary-denied": {"rate_limit": _DENIED},
+        "primary-denied": {
+            "rate_limit": _DENIED,
+            "rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default"},
+        },
         "additional-denied": {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},
         "unverified": {"rate_limit": _DENIED, "spend_control": {"reached": True}},
     }[decision]
