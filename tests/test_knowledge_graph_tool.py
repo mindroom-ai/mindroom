@@ -73,11 +73,18 @@ class _Store:
         del scope, episode, usage
         raise AssertionError
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
         if self.failure is not None:
             raise self.failure
         self.queries.append((scope.graph_name, query, limit))
-        return [FACT]
+        return [] if current_only else [FACT]
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         self.queries.append((scope.graph_name, name, 0))

@@ -86,8 +86,15 @@ class _FakeStore:
         self.episodes.append((scope.graph_name, episode, usage))
         self.added.set()
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
-        del scope, query, limit
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
+        del scope, query, limit, current_only
         return []
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:

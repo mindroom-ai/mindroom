@@ -177,8 +177,15 @@ class GraphStore(Protocol):
     async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
-        """Return the scope's facts most relevant to ``query``."""
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
+        """Return the scope's facts most relevant to ``query``, optionally excluding superseded facts before ranking."""
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -562,12 +569,19 @@ class GraphitiStore:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
         await self._run_scoped(scope, functools.partial(self._add_episode, scope, episode, usage))
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``, without an LLM call."""
         query = _search_query(query)
         if not query:
             return []
-        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit))
+        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit, current_only))
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -622,15 +636,18 @@ class GraphitiStore:
                 ),
             )
 
-    async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
+    async def _search_facts(self, query: str, limit: int, current_only: bool, graphiti: Graphiti) -> list[GraphFact]:
         require_embedder_allowed(self._config_provider())
         from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
+        from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters  # noqa: PLC0415
 
+        invalid_at = [[DateFilter(comparison_operator=ComparisonOperator.is_null)]] if current_only else None
         # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
         results = await graphiti.search_(
             query,
             config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
             group_ids=None,
+            search_filter=SearchFilters(invalid_at=invalid_at),
         )
         return await _facts(graphiti.driver, results.edges)
 

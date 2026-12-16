@@ -42,7 +42,7 @@ async def graph_recall_candidates(
         with agent_ai_policy_scope(config, agent_name):
             async with asyncio.timeout(RECALL_DEADLINE_SECONDS):
                 scope = graph_scope(agent_name, config, runtime_paths, identity)
-                facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT)
+                facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT, current_only=True)
     except AIPolicyError:
         # AI policy already reported the denial; the writer can still recall what it is allowed to read.
         return [], "Knowledge graph recall was blocked by AI policy this turn.", None

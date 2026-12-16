@@ -10,7 +10,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import recalls_knowledge_graph
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.scope import graph_scope
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.tool_hooks import implicit_tool_read_allowed
@@ -44,11 +44,13 @@ def graph_recall_turn(ctx: ResponseTurnContext, config: Config, runtime_paths: R
 def allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: RuntimePaths) -> bool:
     """An implicit read must not bypass a restricted, replaced or approval-gated graph search."""
     context = get_tool_runtime_context()
+    authority = context or get_detached_requester_context()
     reader = build.spec.model_functions.get("knowledge_graph")
     if (
         build.surface.mode != "standard"
         or build.surface.worker_sandbox is not None
         or runs_in_sandbox_runner(runtime_paths)
+        or (authority is not None and authority.turn_restrictions.is_restricted)
         or (context is not None and context.tool_function_filter is not None)
         or reader is None
         or reader.registered_toolkit != "knowledge_graph"

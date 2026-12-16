@@ -19,13 +19,15 @@ async def search_graph_facts(
     scope: GraphScope,
     query: str,
     limit: int,
+    *,
+    current_only: bool = False,
 ) -> list[GraphFact]:
     """Search only the graph resolved for this agent and requester."""
     store = knowledge_graph_store()
     if store is None:
         msg = "The knowledge graph is not running"
         raise RuntimeError(msg)
-    return await store.search_facts(scope, query, limit)
+    return await store.search_facts(scope, query, limit, current_only=current_only)
 
 
 def _date(value: datetime | None) -> str:

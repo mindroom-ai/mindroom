@@ -56,6 +56,8 @@ from mindroom.knowledge_graph.store import (
     _MergedEntities,
 )
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
+from mindroom.memory.file_backend import RECALL_SEARCH_LIMIT
+from mindroom.memory.recall import graph_recall_candidates
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -199,6 +201,28 @@ async def test_search_facts_returns_validity_and_sources(store: GraphitiStore) -
     ]
     # Each scope is its own graph, so a search in one never returns another's facts.
     assert await store.search_facts(BETA, "Alice Project Atlas", limit=5) == []
+
+
+@pytest.mark.asyncio
+async def test_automatic_recall_finds_current_fact_below_the_historical_cutoff(store: GraphitiStore) -> None:
+    """Native hybrid search must remove superseded facts before they can fill the recall budget."""
+    config, paths = store._config_provider(), store._runtime_paths
+    scope = graph_scope("mind", config, paths, None)
+    query = "Alice leads Project Atlas"
+    for _ in range(RECALL_SEARCH_LIMIT):
+        await _seed_fact(store, scope, fact=query, source_description="conversation: old", valid_at=JAN, invalid_at=MAR)
+    current = "Alice now leads Project Atlas from the observatory."
+    await _seed_fact(store, scope, fact=current, source_description="conversation: new", valid_at=MAR)
+
+    historical = await store.search_facts(scope, query, RECALL_SEARCH_LIMIT)
+    assert [fact.fact for fact in historical] == [query] * RECALL_SEARCH_LIMIT
+    assert all(fact.invalid_at == MAR for fact in historical)
+
+    with patch.object(store_module, "_runtime_store", store):
+        candidates, notice, _ = await graph_recall_candidates(query, "mind", config, paths, None)
+
+    assert not notice
+    assert [candidate.item for candidate in candidates] == [current]
 
 
 @pytest.mark.asyncio

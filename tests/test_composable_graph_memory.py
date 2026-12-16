@@ -26,12 +26,14 @@ from mindroom.memory.functions import add_agent_memory, build_memory_prompt_part
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
-from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
+from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume, turn_tool_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
-from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.test_knowledge_graph_tool import FACT, FACT_ID, _Store
 from tests.test_memory_file_backend import _semantic_index
 
@@ -74,7 +76,7 @@ def _turn(paths: RuntimePaths, who: str = "alice") -> ResponseTurnContext:
 
 @pytest.fixture
 def graph_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
-    """Return an explicit historical hit and a current fact from the graph service boundary."""
+    """Include a superseded hit even on automatic reads to exercise recall's defensive check."""
     search = AsyncMock(return_value=[FACT, replace(FACT, fact=_GRAPH_TEXT, invalid_at=None)])
     monkeypatch.setattr(_Store, "search_facts", search)
     set_knowledge_graph_store(_Store())
@@ -247,7 +249,7 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert [row["memory"] for row in writer.results] == [_FILE_TEXT]
 
 
-@pytest.mark.parametrize("reload", [None, "approval", "generation"])
+@pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
 @pytest.mark.asyncio
 async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
     tmp_path: Path,
@@ -305,6 +307,7 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
         runtime_paths=paths,
         decisions={"sum": True},
         request_body=prompt,
+        turn_restrictions=UNATTENDED_TURN_RESTRICTIONS if reload == "unattended" else None,
     )
     assert isinstance(result, CompletedApprovalRun), result
     graph_search.assert_awaited_once()
@@ -370,6 +373,58 @@ async def test_implicit_read_requires_an_unrestricted_standard_graph_search(
 
 
 @pytest.mark.asyncio
+async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """A capability restriction disables implicit recall, not thread history or an allowed tool call."""
+    config = _config("knowledge_graph", background_tool_jobs={"enabled": False})
+    paths = make_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    requester = "@alice:example.test"
+    room, thread = "!room:example.test", "$root"
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="mind",
+        requester_id=requester,
+        room_id=room,
+        thread_id=thread,
+        resolved_thread_id=thread,
+        session_id=create_session_id(room, thread),
+    )
+    ctx = replace(
+        make_turn_context(
+            "mind",
+            session_id=identity.session_id,
+            room_id=room,
+            thread_id=thread,
+            requester_id=requester,
+        ),
+        reply_to_event_id="$next",
+        thread_history=[make_visible_message(sender=requester, body="The telescope arrived today.", event_id=thread)],
+        prompt=_QUERY,
+        execution_identity=identity,
+    )
+    call = tool_call("knowledge_graph", "read", action="search", query=_QUERY)
+    model = ScriptedModel([calls(call), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    tool_context = turn_tool_context(config, paths, identity).with_turn_restrictions(UNATTENDED_TURN_RESTRICTIONS)
+    with tool_runtime_context(tool_context):
+        result = await ai_response(ctx, paths, config)
+
+    assert result.completed is not None, result.text
+    first, second = (
+        "\n".join(message.get_content_string() for message in request.messages) for request in model.requests
+    )
+    assert "The telescope arrived today." in first
+    assert _GRAPH_TEXT not in first
+    assert FACT.fact in second
+    assert "(superseded)" in second
+    graph_search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
     tmp_path: Path,
     graph_search: AsyncMock,
@@ -380,7 +435,7 @@ async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
     reading = asyncio.Event()
 
-    async def pending(*_args: object) -> None:
+    async def pending(*_args: object, **_kwargs: object) -> None:
         reading.set()
         await asyncio.Event().wait()
 
@@ -488,7 +543,7 @@ async def test_graph_embedding_denial_keeps_keyword_memory_and_reports_policy(
     config = _config("file+knowledge_graph", ai_policy={"default": "any", "purposes": {"embedding": []}})
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
 
-    def require_policy(*_args: object) -> object:
+    def require_policy(*_args: object, **_kwargs: object) -> object:
         require_embedder_allowed(config)
         return graph_search.return_value
 
