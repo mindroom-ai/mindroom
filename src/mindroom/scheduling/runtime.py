@@ -26,6 +26,7 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import (
+    SCHEDULED_SLOT_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPE,
     SCHEDULED_TASK_EVENT_TYPES,
 )
@@ -511,23 +512,24 @@ class ScheduledTaskRuntime:
         snapshot: nio.MatrixRoom | None = None,
     ) -> None:
         """Mark one pending task failed because its owner was removed, and say so where it posts; log any failure."""
-        client, paths = bot.client, self.runtime_paths
+        client = bot.client
         assert client is not None
         try:
-            loan = self._lend_bot(room_id, client, snapshot) if snapshot is not None else nullcontext(bot)
-            with loan as actor:
-                async with scheduled_task_state_lock(client, room_id, task_id):
-                    task = await _get_pending_task_record(client, room_id, task_id, paths, resolve_legacy=True)
-                    if task is None or (admitted is not None and not await admitted()):
-                        return
-                    expected = client.user_id if prepared is not None else owner
-                    if task.owner_id != expected and (prepared is None or task.task_id != task_id):
-                        return
-                    sender = actor.client if actor is not None else None
-                    event_type, _ = schedule_address(task.task_id)
-                    if sender is None or (
-                        snapshot is not None
-                        and not snapshot.power_levels.can_user_send_state(sender.user_id, event_type)
+            async with scheduled_task_state_lock(client, room_id, task_id):
+                task = await _get_pending_task_record(client, room_id, task_id, self.runtime_paths, resolve_legacy=True)
+                if task is None or (admitted is not None and not await admitted()):
+                    return
+                expected = client.user_id if prepared is not None else owner
+                if task.owner_id != expected and (prepared is None or task.task_id != task_id):
+                    return
+                event_type, _ = schedule_address(task.task_id)
+                if snapshot is not None and event_type == SCHEDULED_SLOT_EVENT_TYPE:
+                    loan = self.lend_client(room_id, client)
+                else:
+                    loan = nullcontext(client if snapshot is not None else None)
+                with loan as writer:
+                    if snapshot is not None and (
+                        writer is None or not snapshot.power_levels.can_user_send_state(writer.user_id, event_type)
                     ):
                         logger.warning("scheduled_task_of_removed_owner_skipped", task_id=task_id, owner_id=owner)
                         return
@@ -536,16 +538,14 @@ class ScheduledTaskRuntime:
                     # Admit the prepared steward alongside non-fenced bots for this write alone.
                     steward = room_steward(prepared, room_id) if prepared is not None else None
                     prepared_client = steward.client if steward is not None else None
-                    writer = sender if snapshot is not None else None
                     await _save_task_status(prepared_client or client, task, "failed", writers=self, writer=writer)
-                assert actor is not None
-                logger.warning("scheduled_task_failed_owner_removed", room_id=room_id, task_id=task_id, owner=owner)
-                await scheduling_executor.send_scheduled_failure_notice(
-                    sender,
-                    MessageTarget.for_scheduled_task(task.workflow),
-                    f"❌ Schedule failed because its agent was removed: {task.workflow.description}\nTask ID: `{task_id}`",
-                    actor.conversation_reader,
-                )
+            logger.warning("scheduled_task_failed_owner_removed", room_id=room_id, task_id=task_id, owner=owner)
+            await scheduling_executor.send_scheduled_failure_notice(
+                client,
+                MessageTarget.for_scheduled_task(task.workflow),
+                f"❌ Schedule failed because its agent was removed: {task.workflow.description}\nTask ID: `{task_id}`",
+                bot.conversation_reader,
+            )
         except Exception:
             logger.exception("scheduled_task_owner_removal_failure_failed", task_id=task_id, owner=owner)
 
@@ -614,16 +614,6 @@ class ScheduledTaskRuntime:
         Room restore can supply an authoritative snapshot before Sliding has cached the room.
         Without a steward, only the exact running bot supplying ``own`` can write, subject to Matrix permissions.
         """
-        with self._lend_bot(room_id, own, snapshot) as bot:
-            yield bot.client if bot is not None else None
-
-    @contextmanager
-    def _lend_bot(
-        self,
-        room_id: str | None,
-        own: nio.AsyncClient | None,
-        snapshot: nio.MatrixRoom | None,
-    ) -> Iterator[AgentBot | None]:
         bots = {name: bot for name, bot in self.bots().items() if bot not in self._fenced or bot.client is own}
         running = (bot for bot in bots.values() if bot.running and bot.client is not None)
         if room_id is None:
@@ -634,8 +624,11 @@ class ScheduledTaskRuntime:
             bot = room_steward(bots, room_id)
         if bot is None and own is not None:
             bot = next((candidate for candidate in running if candidate.client is own), None)
-        with self._tracked(bot) if bot is not None else nullcontext():
-            yield bot
+        if bot is None or bot.client is None:
+            yield None
+            return
+        with self._tracked(bot):
+            yield bot.client
 
     def _ready_bot(self, entity_name: str) -> AgentBot | None:
         bot = self.bots().get(entity_name)

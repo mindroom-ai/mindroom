@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -21,6 +20,7 @@ from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.matrix_content_keys import SCHEDULED_SLOT_EVENT_TYPE, SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_TASK_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
+from mindroom.scheduling.executor import send_scheduled_failure_notice
 from mindroom.scheduling.recurring_schedule import plan_recurring_occurrence, prepare_recurring_delivery
 from mindroom.scheduling.slots import migrated_slot_id, schedule_address
 from mindroom.scheduling.tasks import (
@@ -388,57 +388,56 @@ async def test_only_live_retained_heir_is_pinned_regardless_of_restore_order(fle
     assert not fleet.bots["general"].client.room_put_state.await_count
 
 
-@pytest.mark.parametrize("removed", [False, True], ids=["ancient", "removed-owner"])
+@pytest.mark.parametrize("cut", ["ancient", "muted-observer", "encrypted-restorer"])
 @pytest.mark.asyncio
-async def test_cold_restore_settles_with_snapshot_steward(fleet: _ScheduleRoom, removed: bool) -> None:
-    """A low-power restorer uses the joined steward's client even before either room cache exists."""
-    fleet.seed(execute_at=datetime.now(UTC) + timedelta(days=2 if removed else -2))
-    if removed:
+async def test_cold_restore_separates_settlement_from_notice(fleet: _ScheduleRoom, cut: str) -> None:
+    """Snapshot power suffices for ancient settlement; removed-owner notices belong to the restorer."""
+    ancient, encrypted = cut == "ancient", cut == "encrypted-restorer"
+    fleet.seed(execute_at=datetime.now(UTC) + timedelta(days=-2 if ancient else 1))
+    reader, steward = (fleet.bots[name] for name in ("general", "steward"))
+    steward.client.rooms.clear()
+    if ancient:
+        reader.client.rooms.clear()
+    else:
         fleet.config.agents.pop("alpha")
         fleet.room.task(_OLD)["content"]["owner"] = fleet.ids["alpha"]
     levels = fleet.room.events["m.room.power_levels", ""]["content"]
     levels["events_default"] = 50
-    steward_bot, attempts = fleet.bots["steward"], []
-
-    def notice_transport(client: nio.AsyncClient) -> AsyncMock:
-        fallback = client._send
-
-        async def send(response: type, *args: str, **kwargs: object) -> object:
-            if response is not nio.RoomSendResponse:
-                return await fallback(response, *args, **kwargs)
-            allowed = levels["users"][client.user_id] >= levels["events_default"]
-            lock = scheduled_task_state_lock(client, _ROOM, _OLD)
-            loaned = runtime._in_flight.get(steward_bot)
-            attempts.append((client.user_id, allowed, lock.locked(), loaned, json.loads(args[2])))
-            return nio.RoomSendResponse("$notice", _ROOM) if allowed else nio.RoomSendError("muted", "M_FORBIDDEN")
-
-        return AsyncMock(side_effect=send)
-
-    for name, bot in fleet.bots.items():
-        bot.client.rooms.clear()
-        bot.client.access_token = "test"  # noqa: S105 - synthetic Matrix session
-        bot.client._send = notice_transport(bot.client)
-        bot.conversation_reader.latest_thread_event_id.return_value = f"${name}-reply"
-    reader, steward = (fleet.bots[name].client for name in ("general", "steward"))
+    if encrypted:
+        levels["users"][reader.client.user_id] = 50
+        fleet.room._put("m.room.encryption", "", {"algorithm": "m.megolm.v1.aes-sha2"}, steward.client.user_id)
+        reader.client.rooms[_ROOM].encrypted = True
+        reader.client.olm = steward.client.olm = MagicMock()
+        reader.client.room_send.return_value = nio.RoomSendResponse("$notice", _ROOM)
+        steward.client.room_send.side_effect = nio.LocalProtocolError("Room not in the nio cache")
+        for bot in (reader, steward):
+            bot.conversation_reader.latest_thread_event_id.return_value = "$tray"
     runtime = fleet.boot()
-    assert await runtime.restore_room(fleet.bots["general"], _ROOM) == 0
+    notice = AsyncMock(wraps=send_scheduled_failure_notice if encrypted else None)
+    with patch("mindroom.scheduling.executor.send_scheduled_failure_notice", notice):
+        assert await runtime.restore_room(reader, _ROOM) == 0
+        if cut == "muted-observer":
+            assert (await fleet.read()).status == "pending"
+            notice.assert_not_awaited()
+            assert await runtime.restore_room(steward, _ROOM) == 0
+        assert await runtime.restore_room(steward, _ROOM) == 0
+    restorer = reader if encrypted else steward
+    settled = fleet.room.task(_SLOT if ancient else _OLD)
+    assert (settled["content"]["status"], settled["sender"]) == ("failed", restorer.client.user_id)
     assert not runtime._runners
-    settled = fleet.room.task(_OLD if removed else _SLOT)
-    assert settled["content"]["status"] == "failed"
-    assert settled["sender"] == fleet.ids["steward"]
-    reader.room_put_state.assert_not_awaited()
-    assert reader.room_send.await_count == steward.room_send.await_count == 0
-    if removed:
-        assert await runtime.restore_room(steward_bot, _ROOM) == 0
-        steward.room_put_state.assert_awaited_once()
-        assert [attempt[:4] for attempt in attempts] == [(steward.user_id, True, False, 1)]
-        content = attempts[0][4]
-        assert "Schedule failed because its agent was removed" in content["body"]
-        assert content["m.relates_to"]["event_id"] == "$tray"
-        assert content["m.relates_to"]["m.in_reply_to"]["event_id"] == "$steward-reply"
-    else:
-        assert not attempts
+    if ancient:
+        notice.assert_not_awaited()
         assert fleet.room.task(_OLD)["content"] == {}
+        reader.client.room_put_state.assert_not_awaited()
+    else:
+        notice.assert_awaited_once()
+        assert notice.await_args.args[0] is restorer.client
+        assert notice.await_args.args[3] is restorer.conversation_reader
+        assert "Schedule failed because its agent was removed" in notice.await_args.args[2]
+        restorer.client.room_put_state.assert_awaited_once()
+    if encrypted:
+        reader.client.room_send.assert_awaited_once()
+        steward.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("restore", ["other-inline", "same-inline", "same-reported"])
