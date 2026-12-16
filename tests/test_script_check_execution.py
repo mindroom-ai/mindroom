@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, create_autospec, patch
 from urllib.error import URLError
 
+import aiohttp
 import httpx
 import nio
 import pytest
@@ -1188,6 +1189,7 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         ("removed", "deferred"),
         ("reload", "deferred"),
         ("unknown_dm", "deferred"),
+        ("truncated_dm", "deferred"),
     ],
 )
 async def test_tick_requires_positive_source_room_retention(tmp_path: Path, retention: str, expected: str) -> None:
@@ -1226,6 +1228,8 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
             config.triggers.script_check_timeout_seconds = 5
         if retention == "unknown_dm":
             client.room_get_state.return_value = nio.RoomGetStateError("Unavailable", "M_FORBIDDEN", room_id=_ROOM)
+        if retention == "truncated_dm":
+            client.list_direct_rooms.side_effect = aiohttp.ClientPayloadError("Truncated m.direct response")
 
         rule = _create_live_rule(h, "sc_retained_room", _SRC, runtime="monty")
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
@@ -1236,7 +1240,10 @@ async def test_tick_requires_positive_source_room_retention(tmp_path: Path, rete
             client.list_direct_rooms.assert_not_awaited()
             client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         if expected == "deferred":
-            assert outcome.error_code == "source_room_retention_unconfirmed"
+            error_code = (
+                "source_room_state_unreadable" if retention == "truncated_dm" else "source_room_retention_unconfirmed"
+            )
+            assert outcome.error_code == error_code
             assert h.script_store.list_runs() == []
 
 

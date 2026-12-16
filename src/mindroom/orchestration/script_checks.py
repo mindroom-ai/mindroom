@@ -334,17 +334,17 @@ class _ScriptCheckRunner:
         room_id = source_spec.room_id
         client = agent_bot.client
         if client is None or (observed_room := client.rooms.get(room_id)) is None:
-            if client is not None and config.matrix_sync.mode == "sliding":
-                # The discovery range can omit a retained room; request observation, not admission.
-                with contextlib.suppress(TimeoutError, ClientError, nio.LocalProtocolError, OperationalError):
-                    if (
-                        await agent_bot.is_room_retained(room_id)
-                        and room_id in (await agent_bot.current_joined_room_ids() or ())
-                        and self._source_bot_current(agent_bot, config)
-                        and agent_bot.client is client
-                        and room_id not in client.rooms
-                    ):
-                        await agent_bot.ensure_sliding_room_subscription(room_id)
+            # The discovery range can omit a retained room; request observation, not admission.
+            if (
+                client is not None
+                and config.matrix_sync.mode == "sliding"
+                and await agent_bot.is_room_retained(room_id)
+                and room_id in (await agent_bot.current_joined_room_ids() or ())
+                and self._source_bot_current(agent_bot, config)
+                and agent_bot.client is client
+                and room_id not in client.rooms
+            ):
+                await agent_bot.ensure_sliding_room_subscription(room_id)
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not await agent_bot.is_room_retained(room_id):
             return ScriptCheckTickOutcome(status="deferred", error_code="source_room_retention_unconfirmed")
@@ -398,7 +398,11 @@ class _ScriptCheckRunner:
         manager, agent_bot = self.manager_provider(), self.bots().get(source_spec.agent)
         if manager is None or agent_bot is None or agent_bot.client is None or not _source_bot_ready(agent_bot):
             return ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
-        room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
+        try:
+            room_err = await self._check_room_access(rule, source_spec, agent_bot, config)
+        except (TimeoutError, ClientError, nio.LocalProtocolError, OperationalError):
+            # Transient room I/O before launch is not a script failure.
+            room_err = ScriptCheckTickOutcome(status="deferred", error_code="source_room_state_unreadable")
         if not self._source_bot_current(agent_bot, config):
             room_err = ScriptCheckTickOutcome(status="deferred", error_code="runtime_unavailable")
         if room_err is not None:
