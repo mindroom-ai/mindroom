@@ -5617,11 +5617,7 @@ class TestMultiAgentOrchestrator:
             updated = await orchestrator.config_reload._update_config()
 
         assert updated is False
-        mock_sync_runtime.assert_awaited_once_with(
-            new_config,
-            previous_config=current_config,
-            defer_reactive_delivery=False,
-        )
+        mock_sync_runtime.assert_awaited_once_with(new_config, previous_config=current_config)
 
     @pytest.mark.asyncio
     async def test_sync_runtime_support_services_rebinds_approval_cards(self, tmp_path: Path) -> None:

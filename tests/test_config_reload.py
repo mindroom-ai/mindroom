@@ -313,8 +313,13 @@ async def _noop_sync_mcp_manager(
     return set()
 
 
-async def _noop_sync_runtime_support_services(*_args: object, **_kwargs: object) -> None:
-    pass
+async def _noop_sync_runtime_support_services(
+    self: _MultiAgentOrchestrator,
+    config: Config,
+    *,
+    previous_config: Config | None = None,
+) -> None:
+    del self, config, previous_config
 
 
 async def _noop_setup_rooms_and_memberships(self: RoomSetup, bots: list[AgentBot]) -> None:
