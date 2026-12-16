@@ -489,10 +489,11 @@ async def halt_goal(
     return await store.backend.write(write)
 
 
-def _interrupted_quiet_target(reply: Reply, span_id: str) -> bool:
-    """A Stop on the retired quiet reference reaches only unreclaimed work, including a held approval."""
+def _interrupted_quiet_target(reply: Reply, span_id: str, *, span_live: bool) -> bool:
+    """A retired quiet reference reaches only unreclaimed work, including an orphaned approval resume."""
     return (
-        reply.current_span_id is None
+        not span_live
+        and reply.current_span_id in {None, span_id}
         and reply.last_span_id == span_id
         and (
             reply.state is rl.ReplyState.ACTIVE
@@ -521,7 +522,10 @@ def _quiet_stop_reply(
     reply_id, span_id = owner
     load = reply_messages.lock if lock else reply_messages.load
     reply = load(transaction, principal_id, reply_id)
-    return reply if reply is not None and _interrupted_quiet_target(reply, span_id) else None
+    if reply is None:
+        return None
+    span_live = _runs_here(transaction, principal_id, reply, reply_spans.load(transaction, principal_id, span_id))
+    return reply if _interrupted_quiet_target(reply, span_id, span_live=span_live) else None
 
 
 def _record_stop(
@@ -865,14 +869,22 @@ def acknowledge_row(
     if reply is None:
         return None
     now_ns = time.time_ns()
+    facts = _write_facts(delivery)
+    span_live = facts.provisional_span_id is None or _runs_here(
+        transaction,
+        principal_id,
+        reply,
+        reply_spans.load(transaction, principal_id, delivery.span_id),
+    )
     applied = apply(
         transaction,
         principal_id,
         rl.write_acknowledged(
             reply,
-            _write_facts(delivery),
+            facts,
             event_id=event_id,
             membership_current=membership_current,
+            live_span_owned=span_live,
             now_ns=now_ns,
         ),
     )
@@ -883,8 +895,8 @@ def acknowledge_row(
     # owns the reply, an acknowledgement of the old reference can only retire it, never stop the new span.
     reaches_interrupted_span = (
         membership_current
-        and delivery.event_type == SILENT_SCHEDULE_RUN_EVENT_TYPE
-        and _interrupted_quiet_target(bound, delivery.span_id)
+        and facts.provisional_span_id is not None
+        and _interrupted_quiet_target(bound, delivery.span_id, span_live=span_live)
     )
     receipt_order = reply_messages.take_pending_stop(transaction, principal_id, event_id, bound.room_id)
     if not reaches_interrupted_span and event_id not in {bound.event_id, bound.live_event_id}:
@@ -1056,6 +1068,16 @@ class ReplyStore(PrincipalRows):
     async def span(self, span_id: str) -> Span | None:
         """Return one span."""
         return await self._read(reply_spans.load, span_id)
+
+    async def span_runs_here(self, reply_id: str, span_id: str) -> bool:
+        """Check whether an optional live delivery still belongs to the active generation."""
+        return await self._read(
+            lambda tx, principal: (
+                (reply := reply_messages.load(tx, principal, reply_id)) is not None
+                and reply.running
+                and _runs_here(tx, principal, reply, reply_spans.load(tx, principal, span_id))
+            ),
+        )
 
     async def spans(self, reply_id: str) -> tuple[Span, ...]:
         """Return every span of one reply, oldest first."""

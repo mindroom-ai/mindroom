@@ -708,6 +708,96 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert reply.state is (rl.ReplyState.COMPLETED if resumed else rl.ReplyState.CANCELLED)
         assert not await gateway.accepts_reply_stop("$old-live", _ROOM_ID)
 
+    @pytest.mark.parametrize("arrival", ["missing", "reconciled", "late-ack"])
+    async def test_a_quiet_create_cannot_rebind_to_an_approval_resume_from_an_old_generation(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        arrival: str,
+    ) -> None:
+        """Approval recovery can leave the dead span current, but never sends or revives its quiet reference."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        async with reply_span(
+            alice,
+            room_id=_ROOM_ID,
+            source_event_id="$cause",
+            placeholder_event_id="$waiting",
+        ) as first:
+            paused = await pause_shown_reply(
+                alice,
+                approval_continuation(
+                    room_id=_ROOM_ID,
+                    thread_id=None,
+                    response_event_id="$waiting",
+                    sources=first.span.sources,
+                ),
+                first.span,
+            )
+        assert paused is not None
+        runtime = first.runtime
+        async with runtime.span_scope() as slot:
+            _claimed, resumed = await runtime.claim_approval_resume(paused, placeholder="Thinking...")
+            assert resumed is not None
+            slot.handle = resumed
+            resumed.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+
+            async def take_over() -> None:
+                runtime.generation += "-restarted"
+                await runtime.start()
+                current = await alice.replies.load(resumed.reply_id)
+                assert current is not None
+                assert current.current_span_id == resumed.span_id
+
+            async def lose_attempt(*_a: object, **_kw: object) -> DeliveredMatrixEvent | MatrixDeliveryFailure:
+                if arrival == "missing":
+                    return _failed_delivery()
+                assert await gateway.stop_reply("$old-live", 20, room_id=_ROOM_ID, may_wait=True)
+                if arrival == "late-ack":
+                    await take_over()
+                    return DeliveredMatrixEvent("$old-live", {})
+                return _failed_delivery()
+
+            with patch("mindroom.delivery_gateway.send_frozen_outcome", side_effect=lose_attempt):
+                assert (
+                    await gateway.send_text(
+                        SendTextRequest(
+                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
+                            "Thinking...",
+                            provenance=SYSTEM_OUTPUT,
+                            reply_write=initial_write(resumed, resumed.base, placeholder_only=True),
+                        ),
+                    )
+                    is None
+                )
+            if arrival != "late-ack":
+                await take_over()
+            with (
+                patch(
+                    "mindroom.delivery_gateway.send_frozen_outcome",
+                    return_value=DeliveredMatrixEvent("$bad-resend", {}),
+                ) as resend,
+                patch(
+                    "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages",
+                    return_value="$old-live" if arrival == "reconciled" else None,
+                ) as resolve,
+            ):
+                assert (await gateway.recover_deliveries()).complete
+            resend.assert_not_awaited()
+            if arrival != "late-ack":
+                resolve.assert_awaited_once()
+            row = await _turn_row(alice, DeliveryStage.INITIAL, f"{resumed.span.delivery_id}:live:{resumed.span_id}")
+            assert row.retired is (arrival == "missing")
+            reply = await alice.replies.load(resumed.reply_id)
+            assert reply is not None
+            assert reply.event_id == "$waiting"
+            assert reply.live_event_id is None
+            if arrival != "missing":
+                assert row.acknowledged_event_id == "$old-live"
+                assert reply.stop_receipt_order == 20
+                assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
+
     @pytest.mark.parametrize(
         "text",
         [

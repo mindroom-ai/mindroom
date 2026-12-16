@@ -971,7 +971,7 @@ def enqueue_initial(
 
 def _live_reference_acknowledged(
     reply: Reply,
-    span_id: str,
+    span_id: str | None,
     *,
     event_id: str,
     membership_current: bool,
@@ -980,7 +980,12 @@ def _live_reference_acknowledged(
     """Bind a quiet target only to the span that sent it; otherwise retire the late arrival."""
     if not membership_current:
         return _unchanged(Outcome.STALE, reply)
-    if span_id != reply.current_span_id or not reply.running or reply.live_event_id not in {None, event_id}:
+    if (
+        span_id is None
+        or span_id != reply.current_span_id
+        or not reply.running
+        or reply.live_event_id not in {None, event_id}
+    ):
         updated = _with_redactions(reply, event_id)
     else:
         updated = replace(reply, live_event_id=event_id)
@@ -994,12 +999,13 @@ def write_acknowledged(
     event_id: str,
     membership_current: bool,
     now_ns: int,
+    live_span_owned: bool = True,
 ) -> Transition:
     """Apply Matrix's acknowledgement of one durable row."""
     if write.provisional_span_id is not None:
         return _live_reference_acknowledged(
             reply,
-            write.provisional_span_id,
+            write.provisional_span_id if live_span_owned else None,
             event_id=event_id,
             membership_current=membership_current,
             now_ns=now_ns,

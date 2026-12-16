@@ -2371,7 +2371,13 @@ class ResponseRunner:
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        if turn.collect_only or not request.progress_allowed:
+        if (
+            turn.collect_only
+            or not request.progress_allowed
+            or self.deps.delivery_gateway.deps.response_hooks.requires_whole_silent_reply(
+                silent=request.response_envelope.origin.silent,
+            )
+        ):
             use_streaming = False
         elif request.silent_schedule is None and _has_stopped_work():
             use_streaming = True

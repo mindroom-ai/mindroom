@@ -25,7 +25,7 @@ import threading
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import aiohttp
 import nio
@@ -77,6 +77,7 @@ from mindroom.hooks.types import (
     EVENT_MESSAGE_CANCELLED,
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
     EVENT_SESSION_STARTED,
+    EVENT_TOOL_BEFORE_CALL,
 )
 from mindroom.ingress_validation import IngressValidator
 from mindroom.llm.events import ToolCallOrigin
@@ -162,7 +163,7 @@ from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -176,6 +177,7 @@ if TYPE_CHECKING:
         CancelledResponseContext,
         FinalResponseTransformContext,
         SessionHookContext,
+        ToolBeforeCallContext,
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.ingress_validation import _InboundEvent
@@ -355,6 +357,7 @@ class _Hooks:
     """The response hooks that fired, in order, with their key payload fields."""
 
     fired: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    tools_shown: list[bool] = field(default_factory=list)
     suppress: bool = False
     rewrite: str | None = None
     hold_after: asyncio.Event | None = None
@@ -373,12 +376,22 @@ class _Hooks:
         return payload
 
 
+def _tool_visibility_hook(hooks: _Hooks) -> Callable[[ToolBeforeCallContext], Coroutine[Any, Any, None]]:
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        hooks.tools_shown.append(ctx.shown)
+
+    return before
+
+
 def _hook_registry(
     config: Config,
     runtime_paths: RuntimePaths,
     hooks: _Hooks,
     *,
     session_started: bool = False,
+    before_response: bool = True,
+    track_tools_shown: bool = False,
 ) -> HookRegistry:
     """Publish the bot's plugin, whose response hooks record into ``hooks``, and return its hooks.
 
@@ -440,7 +453,14 @@ def _hook_registry(
     async def on_session_started(ctx: SessionHookContext) -> None:
         hooks.fired.append(("session_started", {"session_id": ctx.session_id}))
 
-    callbacks = [before, transform, after, cancelled, *([on_session_started] if session_started else [])]
+    callbacks = [
+        *([before] if before_response else []),
+        transform,
+        after,
+        cancelled,
+        *([on_session_started] if session_started else []),
+        *([_tool_visibility_hook(hooks)] if track_tools_shown else []),
+    ]
     return publish_hook_plugin(config, runtime_paths, "reply-endings", callbacks).hooks
 
 
@@ -562,6 +582,8 @@ async def _turn(
     seed_source: bool = True,
     agent_name: str = "general",
     team: bool = False,
+    before_response: bool = True,
+    track_tools_shown: bool = False,
 ) -> _Turn:
     """Build a bot whose models play ``scripts``, optionally with ``$event`` already admitted and pending.
 
@@ -611,7 +633,13 @@ async def _turn(
     presence.last_active_ago = 0
     bot.client.get_presence = AsyncMock(return_value=presence)
     hooks = _Hooks()
-    bot.orchestrator.hook_registry_state.registry = _hook_registry(bot.config, bot.runtime_paths, hooks)
+    bot.orchestrator.hook_registry_state.registry = _hook_registry(
+        bot.config,
+        bot.runtime_paths,
+        hooks,
+        before_response=before_response,
+        track_tools_shown=track_tools_shown,
+    )
     return _Turn(
         bot=bot,
         runner=unwrap_extracted_collaborator(bot._response_runner),
@@ -1331,6 +1359,7 @@ async def test_silent_schedule_stop_retires_the_quiet_reference_and_creates_a_pu
         tmp_path,
         monkeypatch,
         streaming=False,
+        before_response=False,
         show_tool_calls=False,
         tools=[_ECHO_TOOL],
         scripts={
@@ -1390,6 +1419,7 @@ async def test_silent_hook_failure_after_a_substantive_checkpoint_creates_a_publ
         tmp_path,
         monkeypatch,
         streaming=True,
+        before_response=False,
         scripts={
             "default": [
                 [
@@ -2787,6 +2817,7 @@ async def test_silent_approved_tool_streams_quietly_and_stops_on_its_new_referen
         tmp_path,
         monkeypatch,
         streaming=True,
+        before_response=False,
         tools=[_ECHO_TOOL],
         scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("Done.")]},
     )
@@ -3798,6 +3829,65 @@ async def test_a_silent_schedule_s_resumed_report_is_shown_whole(
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert turn.homeserver.statuses == ["pending", "completed"]
     assert turn.homeserver.bodies[-1].endswith("A finding.")
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("resume", [False, True], ids=["start-redaction", "resume-suppression"])
+async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    resume: bool,
+) -> None:
+    """A hook can rewrite or suppress without either the public reply or live reference showing its input."""
+    draft = "Private draft example."
+    release = asyncio.Event()
+    running = asyncio.Event()
+    steps = [
+        Await(_past_edit_interval),
+        TextDelta(draft),
+        _blocks(running, release),
+        *answer(draft, chunk=len(draft))[1:],
+    ]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "sample-call", text="sample")), steps]},
+        track_tools_shown=True,
+    )
+    turn.hooks.suppress = resume
+    turn.hooks.rewrite = None if resume else "Public summary."
+    start_live_frames = Mock(return_value=None)
+    monkeypatch.setattr("mindroom.streaming._start_live_frames", start_live_frames)
+    request = _silent_schedule(_plain_request(_target(thread_id="$thread")))
+    operation = _respond_auto_approved(turn, request) if resume else turn.runner.generate_response(request)
+    response = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(running.wait(), timeout=10)
+        live = (await turn.reply()).live_event_id
+        assert live is not None
+        assert await turn.bot._delivery_gateway.accepts_reply_stop(live, _ROOM)
+        assert not turn.homeserver.live_checkpoint.is_set()
+        assert not turn.hooks.names
+        release.set()
+        await asyncio.wait_for(response, timeout=10)
+    finally:
+        if not response.done():
+            response.cancel()
+            await asyncio.gather(response, return_exceptions=True)
+
+    assert turn.hooks.payload("before")["text"].endswith(draft)
+    assert turn.hooks.tools_shown == [False]
+    start_live_frames.assert_not_called()
+    assert all(draft not in _body(content) for content in turn.homeserver.live_writes.values())
+    assert all(draft not in body for body in turn.homeserver.bodies)
+    assert not turn.homeserver.live_checkpoint.is_set()
+    assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert (await turn.reply()).state is (rl.ReplyState.FAILED if resume else rl.ReplyState.COMPLETED)
+    if not resume:
+        assert turn.homeserver.bodies == ["Public summary."]
 
 
 async def test_a_run_whose_reply_a_hook_suppressed_still_counts_as_succeeded(

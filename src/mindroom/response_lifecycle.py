@@ -997,6 +997,10 @@ class ResponseHookService:
     # `_emit_after_response` runs under.
     reply_mirror: Callable[[MessageEnvelope, str], Coroutine[Any, Any, None] | None] | None = None
 
+    def requires_whole_silent_reply(self, *, silent: bool) -> bool:
+        """Keep a silent draft private until any registered before-response hooks can vet it."""
+        return silent and self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE)
+
     async def apply_before_response(
         self,
         *,

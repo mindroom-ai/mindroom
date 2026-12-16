@@ -613,8 +613,7 @@ class MatrixDeliveryWorker:
     async def _provisional_outlived_span(self, row: MatrixDelivery) -> bool:
         if row.reply_id is None or row.event_type != SILENT_SCHEDULE_RUN_EVENT_TYPE:
             return False
-        reply = await self.store.replies.load(row.reply_id)
-        return reply is None or reply.current_span_id != row.span_id or not reply.running
+        return row.span_id is None or not await self.store.replies.span_runs_here(row.reply_id, row.span_id)
 
     async def _flush_current_delivery(
         self,

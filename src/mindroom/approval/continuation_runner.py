@@ -1036,6 +1036,7 @@ class ApprovalContinuationRunner:
             )
             if progress_event_id is not None
             and request.progress_allowed
+            and not self.deps.delivery_gateway.deps.response_hooks.requires_whole_silent_reply(silent=quiet)
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1571,7 +1572,9 @@ class ApprovalContinuationRunner:
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls and request.progress_allowed,
+            tool_calls_shown=continuation.show_tool_calls
+            and request.progress_allowed
+            and (not request.response_envelope.origin.silent or progress is not None),
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
         if on_tool_context is not None:
