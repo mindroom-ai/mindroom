@@ -19,7 +19,6 @@ from mindroom.custom_tools.attachments import (
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
 from mindroom.custom_tools.room_read_history import read_room_history_window
-from mindroom.custom_tools.thread_link_delivery import link_delivered_thread
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
@@ -132,11 +131,9 @@ class MatrixMessageOperations:
         *,
         tool_output_workspace_root: Path | None = None,
         file_access: FileAccess = "workspace",
-        link_thread_sends: bool = False,
     ) -> None:
         self._tool_output_workspace_root = tool_output_workspace_root
         self._file_access = file_access
-        self._link_thread_sends = link_thread_sends
 
     @staticmethod
     def _result(status: Literal["ok", "error"], **kwargs: object) -> MatrixMessageOperationResult:
@@ -515,7 +512,7 @@ class MatrixMessageOperations:
             if recipient_user_id is None and state.attachment_event_ids
             else state.event_id
         )
-        result = await self._complete_send(
+        return await self._complete_send(
             context,
             state,
             title=title,
@@ -524,14 +521,6 @@ class MatrixMessageOperations:
             send_claim=send_claim,
             contact_verdict=contact_verdict,
         )
-        if self._link_thread_sends and state.thread_id is not None and state.event_id is not None:
-            await link_delivered_thread(
-                context,
-                room_id=state.room_id,
-                thread_id=state.thread_id,
-                event_id=state.event_id,
-            )
-        return result
 
     async def _message_react(
         self,

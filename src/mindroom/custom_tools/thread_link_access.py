@@ -21,7 +21,7 @@ from mindroom.matrix.client_visible_messages import (
 )
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.room_membership import cached_joined_member_ids
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event, raw_room_messages_page
 from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
 from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, is_event_id, is_room_id
@@ -52,7 +52,7 @@ class LinkAccess:
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
 
     async def discovery_rooms(self) -> list[str]:
-        """Prefilter partial discovery; selected rooms and evidence still need live authorization."""
+        """Exclude known mismatches, not members missing from a lazy sync roster."""
         ctx = self.context
         output = await self.room(ctx.room_id)
         if output is None or output[0].history.visibility == "world_readable":
@@ -68,8 +68,10 @@ class LinkAccess:
             if room_id not in excluded
             and not room.encrypted
             and is_room_id(room_id)
-            and (joined := cached_joined_member_ids(room))
-            and all(not joined.isdisjoint(ids) for ids in required)
+            and (
+                not room_membership_is_complete(room)
+                or ((joined := cached_joined_member_ids(room)) and all(not joined.isdisjoint(ids) for ids in required))
+            )
         )
 
     def cached_encrypted(self, room_id: str) -> bool:

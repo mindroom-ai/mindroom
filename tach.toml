@@ -5172,6 +5172,7 @@ depends_on = [
     "mindroom.custom_tools.matrix_helpers",
     "mindroom.custom_tools.matrix_message_idempotency",
     "mindroom.custom_tools.room_read_history",
+    "mindroom.custom_tools.thread_link_delivery",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_summary.notices",
     "mindroom.tool_system.authoring",
@@ -5199,7 +5200,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_conversation_operations"
 depends_on = [
-    "mindroom.custom_tools.thread_link_delivery",
     "mindroom.custom_tools.room_read_history",
     "mindroom.constants",
     "mindroom.matrix_content_keys",

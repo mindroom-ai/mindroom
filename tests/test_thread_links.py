@@ -205,3 +205,28 @@ async def test_room_batches_scan_only_markers_and_targeted_list_can_skip_discove
     expected = [{"room_id": notes, "thread_id": "$notes"}]
     assert (await server.tool(room_page=1))["links"] == expected
     assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == expected
+
+
+@pytest.mark.parametrize("joined", [True, False])
+async def test_cross_room_discovery_checks_live_audience_with_lazy_membership(
+    server: ThreadLinksMatrix,
+    joined: bool,
+) -> None:
+    """An audience member missing from Sliding Sync may still be joined at the server."""
+    work, notes = server.rooms
+    reader = "@reader:example.org"
+    server.rooms[work].add_member(reader, "Reader", None)
+    counterpart = server.rooms[notes]
+    if joined:
+        counterpart.add_member(reader, "Reader", None)
+    server.state_overrides[notes] = room_state_from_room(counterpart)
+    counterpart.members_synced = False
+    counterpart.users.pop(reader, None)
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    for half in server.fixture["manualHalves"]:
+        await server.ingest(half)
+    expected = [{"room_id": notes, "thread_id": "$notes"}] if joined else []
+    targeted = await server.tool(room_id=notes, thread_id="$notes")
+    assert targeted.get("links", []) == expected
+    assert (await server.tool())["links"] == expected

@@ -11,6 +11,7 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
+from mindroom.file_locks import file_lock_is_held
 from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -137,6 +138,36 @@ async def test_keyed_send_does_not_repair_link_on_replay(server: ThreadLinksMatr
     assert replay["event_id"] == replay["thread_id"]
     assert server.events[notes, replay["event_id"]]["content"]["body"] == "The original"
     assert (await server.tool())["links"] == []
+
+
+async def test_keyed_send_releases_receipt_lock_before_link_writes(
+    server: ThreadLinksMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Optional marker transport cannot hold up other sends to the same room."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    root = server.context.runtime_paths.control_state_root
+    assert root is not None
+    lock_held_during_markers: list[bool] = []
+
+    async def observe_send(**kwargs: Any) -> object:  # noqa: ANN401
+        if kwargs["message_type"] == _MARKER:
+            (lock_path,) = (root / "matrix_message_sends").glob("*.lock")
+            lock_held_during_markers.append(file_lock_is_held(lock_path))
+        return await server.send_event(**kwargs)
+
+    monkeypatch.setattr(server.context.client, "room_send", observe_send)
+    result = await _message(
+        server,
+        action="send",
+        room_id=notes,
+        new_thread=True,
+        message="Continue here",
+        idempotency_key="one",
+    )
+    assert result["status"] == "ok", result
+    assert lock_held_during_markers == [False, False]
 
 
 @pytest.mark.parametrize("mode", ["new-root", "existing", "failed-file"])

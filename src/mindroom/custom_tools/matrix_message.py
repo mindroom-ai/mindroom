@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 from mindroom.contacts.parties import personal_room_of
 from mindroom.contacts.store import is_contact_room
 from mindroom.contacts.turns import contact_room
-from mindroom.custom_tools import matrix_conversation_operations
 from mindroom.custom_tools.attachment_helpers import (
     explicit_thread_root,
     resolve_context_thread_id,
@@ -20,12 +19,14 @@ from mindroom.custom_tools.attachment_helpers import (
     room_access_allowed,
 )
 from mindroom.custom_tools.matrix_agent_discovery import CONTACT_STATUS_UNAVAILABLE, available_room_agents
+from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOperationResult, MatrixMessageOperations
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_message_idempotency import (
     MatrixMessageIdempotencyError,
     claim_matrix_message_send,
 )
 from mindroom.custom_tools.room_read_history import read_room_history_window
+from mindroom.custom_tools.thread_link_delivery import link_delivered_thread
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
@@ -240,10 +241,9 @@ class MatrixMessageTools(Toolkit):
         tool_output_workspace_root: Path | None = None,
         file_access: FileAccess = "workspace",
     ) -> None:
-        self._operations = matrix_conversation_operations.MatrixMessageOperations(
+        self._operations = MatrixMessageOperations(
             tool_output_workspace_root=tool_output_workspace_root,
             file_access=file_access,
-            link_thread_sends=True,
         )
         super().__init__(name="matrix_message", tools=[self.matrix_message])
 
@@ -371,13 +371,32 @@ class MatrixMessageTools(Toolkit):
             attachments=references,
             limit=limit,
         )
+        first_delivery = True
         if idempotency_key is None:
-            return await dispatch(context)
-        try:
-            async with claim_matrix_message_send(context, resolved_room_id, idempotency_key) as claim:
-                return await dispatch(claim.context, send_claim=claim)
-        except (MatrixMessageIdempotencyError, OSError, ValueError) as exc:
-            return self._payload("error", action="send", room_id=resolved_room_id, message=str(exc))
+            result = await dispatch(context)
+        else:
+            try:
+                async with claim_matrix_message_send(context, resolved_room_id, idempotency_key) as claim:
+                    context = claim.context
+                    first_delivery = claim.intent is None  # Pending and completed replays both skip pairing.
+                    result = await dispatch(context, send_claim=claim)
+            except (MatrixMessageIdempotencyError, OSError, ValueError) as exc:
+                return self._payload("error", action="send", room_id=resolved_room_id, message=str(exc))
+        # The receipt is durable and the store lock is released before any optional marker I/O.
+        if (
+            action == "send"
+            and first_delivery
+            and result.status == "ok"
+            and isinstance(delivered_thread_id := result.fields.get("thread_id"), str)
+            and isinstance(delivered_event_id := result.fields.get("event_id"), str)
+        ):
+            await link_delivered_thread(
+                context,
+                room_id=resolved_room_id,
+                thread_id=delivered_thread_id,
+                event_id=delivered_event_id,
+            )
+        return self._payload(result.status, **result.fields)
 
     async def _dispatch_action(
         self,
@@ -394,12 +413,12 @@ class MatrixMessageTools(Toolkit):
         attachments: list[str],
         limit: int | None,
         send_claim: MatrixMessageSendClaim | None = None,
-    ) -> str:
+    ) -> MatrixMessageOperationResult:
         child = running_child_run() if action == "send" and room_id == context.room_id else None
         rate_limit = partial(self._check_rate_limit, context, room_id, weight=1 + len(attachments))
         # Keep the original rate-limit order except where a child's final target must be checked first.
         if child is None and (error := rate_limit()) is not None:
-            return self._payload("error", room_id=room_id, message=error)
+            return MatrixMessageOperationResult("error", {"room_id": room_id, "message": error})
         if action == "read" and room_id == context.room_id and thread_id == context.resolved_thread_id:
             # The active root is already canonical; use the same path as an implicit current-thread read.
             thread_id = None
@@ -413,7 +432,7 @@ class MatrixMessageTools(Toolkit):
             send_claim=send_claim,
         )
         if isinstance(target, str):
-            return self._payload("error", message=target)
+            return MatrixMessageOperationResult("error", {"message": target})
         if (
             child is not None
             and (
@@ -427,7 +446,7 @@ class MatrixMessageTools(Toolkit):
             )
             is not None
         ):
-            return self._payload("error", room_id=room_id, message=error)
+            return MatrixMessageOperationResult("error", {"room_id": room_id, "message": error})
         # Opening a claim hasn't prepared a send yet. Honor already prepared sends, including pending retries.
         if (
             action == "send"
@@ -440,13 +459,15 @@ class MatrixMessageTools(Toolkit):
             and (send_claim is None or send_claim.intent is None)
             and not _human_approved_send()
         ):
-            return self._payload(
+            return MatrixMessageOperationResult(
                 "error",
-                action=action,
-                room_id=room_id,
-                message='Write the message directly in your normal response instead of calling matrix_message(action="send").',
+                {
+                    "action": action,
+                    "room_id": room_id,
+                    "message": 'Write the message directly in your normal response instead of calling matrix_message(action="send").',
+                },
             )
-        result = await self._operations.dispatch_action(
+        return await self._operations.dispatch_action(
             context,
             action=action,
             message=message,
@@ -463,4 +484,3 @@ class MatrixMessageTools(Toolkit):
             history_window=target.history_window,
             read_limit=max(1, min(limit if limit is not None else self._DEFAULT_READ_LIMIT, self._MAX_READ_LIMIT)),
         )
-        return self._payload(result.status, **result.fields)
