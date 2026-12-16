@@ -831,12 +831,11 @@ async def _resolve_scheduled_task_state(
     runtime_paths: RuntimePaths,
 ) -> _StoredTask | None:
     """Resolve an old handle only to its exact, trusted generation, even if the source is gone."""
-    stored = await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
     if schedule_address(task_id)[0] == SCHEDULED_TASK_EVENT_TYPE:
         slot = await _read_scheduled_task_state(client, room_id, migrated_slot_id(room_id, task_id), runtime_paths)
         if slot is not None and slot.record is not None and slot.record.legacy_id == task_id:
             return slot
-    return stored
+    return await _read_scheduled_task_state(client, room_id, task_id, runtime_paths)
 
 
 @asynccontextmanager
@@ -887,7 +886,7 @@ async def get_scheduled_task(
     *,
     resolve_legacy: bool = True,
 ) -> ScheduledTaskRecord | None:
-    """Fetch a trusted task; runners read their exact address, which is never upgraded while active."""
+    """Fetch trusted current state, following the exact paired slot for a legacy address by default."""
     read = _resolve_scheduled_task_state if resolve_legacy else _read_scheduled_task_state
     stored = await read(client, room_id, task_id, runtime_paths)
     if stored is None:
@@ -965,16 +964,20 @@ async def upgrade_scheduled_task(  # noqa: C901
         record = stored.record if stored is not None else None
         return record if record is not None and record.legacy_id == legacy_id else None
 
-    source, task = None, snapshot
-    with suppress(ScheduledTaskStateReadError):
+    try:
         source = await _read_scheduled_task_state(client, room_id, legacy_id, paths)
-        task = source.record if source is not None else None
-    free, slot = False, None
-    with suppress(ScheduledTaskStateReadError):
         event = await _read_task_event(client, room_id, slot_id)
-        free, slot = event is None, paired(event)
+    except ScheduledTaskStateReadError:
+        # Recover execution authority, not permission to move state. A trusted slot wins without reading the source.
+        source = await _resolve_scheduled_task_state(client, room_id, legacy_id, paths)
+        slot = source.record if source is not None and source.task_id == slot_id else None
+        writer = None
+    else:
+        slot = paired(event)
+        publish = publish and event is None
     elected = None
     if slot is None:
+        task = source.record if source is not None else None
         if task is None or (task.status, task.workflow.room_id, task.owner_id) != (
             "pending",
             room_id,
@@ -984,8 +987,9 @@ async def upgrade_scheduled_task(  # noqa: C901
         elected = await choose_owner(task)
         if not await admitted():
             return None
-        if not publish or not free or source is None or writer is None or elected is None:
+        if not publish or writer is None or elected is None:
             return task, elected
+        assert source is not None
         try:
             await _put_scheduled_task_state_content(
                 writer,

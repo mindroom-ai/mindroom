@@ -141,7 +141,7 @@ def test_migrated_id_matches_chat_vector() -> None:
 @pytest.mark.parametrize("cut", ["refused", "not-confirmed", "accepted"])
 @pytest.mark.asyncio
 async def test_reconcile_publication_before_starting_either_generation(fleet: _ScheduleRoom, cut: str) -> None:
-    """Only a known refusal can fall back immediately; an acknowledged slot wins."""
+    """An observed trusted slot wins; otherwise the runner follows current state from the legacy address."""
     fleet.seed()
     owner, steward = fleet.bots["general"], fleet.bots["steward"]
     write = steward.client.room_put_state.side_effect
@@ -301,6 +301,58 @@ async def test_late_pair_cancellation_stops_legacy_runner(fleet: _ScheduleRoom, 
     owner.client.room_send.assert_not_awaited()
     assert fleet.room.task(_OLD)["content"] == {}
     assert fleet.room.task(_SLOT)["content"]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("cut", ["pinned-pair", "edited-source"])
+@pytest.mark.asyncio
+async def test_transient_preflight_uses_current_router_authority(fleet: _ScheduleRoom, cut: str) -> None:
+    """A missing observation must not reserve the runner under a speculative heir."""
+    workflow = fleet.seed(
+        router_owned=True,
+        message="@alpha check the trays",
+        execute_at=datetime.now(UTC),
+        new_thread=True,
+        thread_id=None,
+    )
+    alpha, general = fleet.bots["alpha"], fleet.bots["general"]
+    alpha.running = True
+    source = fleet.room.task(_OLD)["content"]
+    paired = cut == "pinned-pair"
+    if paired:
+        slot = source | {"task_id": _SLOT, "legacy_id": _OLD, "owner": fleet.ids["general"]}
+        fleet.room._put(*schedule_address(_SLOT), slot, fleet.ids["steward"])
+    delivery_workflow = workflow if paired else workflow.model_copy(update={"message": "@general use the new tray"})
+    edited = source | {"workflow": delivery_workflow.model_dump_json(), "revision": "edited-after-scan"}
+    client = general.client
+    client.room_send.return_value = nio.RoomSendResponse("$nursery", _ROOM)
+    read = client.room_get_state_event.side_effect
+    outage_at = schedule_address(_SLOT if paired else _OLD)
+    interrupted = False
+
+    async def get(**kwargs: object) -> nio.Response:
+        nonlocal interrupted
+        if not interrupted and (kwargs["event_type"], kwargs["state_key"]) == outage_at:
+            interrupted = True
+            if not paired:  # The scan already saw the original workflow.
+                fleet.room._put(*schedule_address(_OLD), edited, fleet.ids["general"])
+            return nio.RoomGetStateEventError("gateway busy", "M_UNKNOWN", http_status=503)
+        return await read(**kwargs)
+
+    runtime = fleet.boot()
+    with patch.object(client, "room_get_state_event", AsyncMock(side_effect=get)) as reads:
+        assert await runtime.restore_room(general, _ROOM) == 1
+        await asyncio.wait_for(asyncio.gather(*(task for _, task in runtime._runners.values())), timeout=2)
+    assert interrupted
+    if paired:
+        assert sum(call.kwargs["event_type"] == SCHEDULED_TASK_EVENT_TYPE for call in reads.await_args_list) == 1
+    alpha.client.room_send.assert_not_awaited()
+    client.room_send.assert_awaited_once()
+    digest = hashlib.sha256(delivery_workflow.model_dump_json().encode()).hexdigest()[:16]
+    assert client.room_send.await_args.kwargs["tx_id"] == f"schedule_{_ROOM}_{_OLD}_{digest}"
+    settled = fleet.room.task(_SLOT if paired else _OLD)["content"]
+    assert settled["status"] == "completed"
+    steward_writes = fleet.bots["steward"].client.room_put_state.await_args_list
+    assert [write.kwargs["content"]["status"] for write in steward_writes] == ["completed"]
 
 
 @pytest.mark.parametrize("first", ["steward", "general"])

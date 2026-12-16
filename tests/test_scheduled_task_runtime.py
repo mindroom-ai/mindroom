@@ -652,7 +652,6 @@ async def test_restore_by_a_bot_that_does_not_own_the_task_starts_no_runner(tmp_
         handoff=False,
         legacy_id=TASK_ID,
         source_owner=None,
-        router_snapshot=None,
     )
 
 
@@ -921,7 +920,6 @@ async def test_restore_keeps_the_stored_owner_when_the_room_would_now_pick_anoth
         handoff=False,
         legacy_id=TASK_ID,
         source_owner=None,
-        router_snapshot=None,
     )
 
 

@@ -17,7 +17,8 @@ Neither this cleanup nor an ordinary retry is a cancellation.
 - Before publication the original is the only task. An unrelated occupant never authorizes a write and must not prevent cancelling the original.
 - After publication the exact trusted pair represents one task, even if cleanup failed, the slot was edited, or the slot is already terminal. Project the pair before filtering by status or thread. Retry cleanup, not publication.
 - Serialize conversion and mutations on the same physical lock. Recheck current state, not just a startup snapshot.
-- Restore one logical runner even if the move failed or could not be observed. A legacy runner resolves its exact paired slot before delivery and settlement; a slot runner needs only its slot. Do not retry an uncertain PUT or retire the source without observing the trusted pair.
+- Restore one logical runner even if a move failed or could not be observed, but never elect from the room scan. After a failed preflight, read the current pair once for restore only, preferring a trusted slot over the source. Leave still-unreadable state pending.
+- A legacy runner resolves its exact paired slot before delivery and settlement; a slot runner needs only its slot. Do not retry an uncertain PUT or retire the source without observing the trusted pair.
 - Never reuse a migrated slot while the old pending source could resurface. A later generation does not inherit the old handle, workflow, or execution identity.
 
 Matrix has no compare-and-swap across keys.

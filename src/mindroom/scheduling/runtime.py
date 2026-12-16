@@ -136,7 +136,6 @@ class ScheduledTaskRuntime:
         handoff: bool = False,
         legacy_id: str | None = None,
         source_owner: str | None = None,
-        router_snapshot: ScheduledWorkflow | None = None,
     ) -> bool:
         """Start one runner; a ready router heir may replace one that never borrowed its bot."""
         if self._stopping or not workflow.room_id:
@@ -152,7 +151,7 @@ class ScheduledTaskRuntime:
                 logger.debug("Scheduled task already running; skipping duplicate start", task_id=task_id)
                 return False
             running[1].cancel()
-        runner = _TaskRunner(self, owner, workflow.room_id, task_id, legacy_id, source_owner, router_snapshot)
+        runner = _TaskRunner(self, owner, workflow.room_id, task_id, legacy_id, source_owner)
         run = runner.run_once(workflow) if workflow.schedule_type == "once" else runner.run_cron(workflow)
         # A schedule outlives the tool call that creates it, and a turn's contextvars hold its Agent and tools.
         self._runners[task_id] = (runner, asyncio.create_task(run, name=f"scheduled_task_{task_id}", context=Context()))
@@ -370,7 +369,6 @@ class ScheduledTaskRuntime:
                     handoff=handoff,
                     legacy_id=task.legacy_id,
                     source_owner=task.owner_id if legacy and not converted else None,
-                    router_snapshot=task.workflow if handoff and task is snapshot else None,
                 )
 
         event_type, _ = schedule_address(task.task_id)
@@ -630,7 +628,6 @@ class _TaskRunner:
     task_id: str
     legacy_id: str | None = None
     source_owner: str | None = None
-    router_snapshot: ScheduledWorkflow | None = None
     # Whether this runner ever borrowed its owner's bot; one that did is never replaced.
     used_owner: bool = field(default=False, init=False)
 
@@ -646,10 +643,10 @@ class _TaskRunner:
 
     async def _pending_task(self, client: nio.AsyncClient) -> ScheduledTaskRecord | None:
         task = await _get_pending_task_record(
-            client,
-            self.room_id,
-            self.task_id,
-            self.runtime.runtime_paths,
+            client=client,
+            room_id=self.room_id,
+            task_id=self.task_id,
+            runtime_paths=self.runtime.runtime_paths,
             resolve_legacy=self.source_owner is not None,
         )
         if task is None or self.source_owner is None:
@@ -658,9 +655,6 @@ class _TaskRunner:
         expected = self.source_owner if at_source else client.user_id
         if task.owner_id != expected or task.workflow.room_id != self.room_id:
             return None
-        if at_source and self.router_snapshot is not None and task.workflow != self.router_snapshot:
-            return None  # Do not reuse an election made from an unverified, now changed router workflow.
-        self.router_snapshot = None
         return task
 
     async def _runnable_task(self) -> ScheduledTaskRecord | None:  # noqa: C901
