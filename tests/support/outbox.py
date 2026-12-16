@@ -128,6 +128,7 @@ class FakeOutbox:
                 existing,
                 room_id=room_id,
                 thread_id=thread_id,
+                legacy_thread_id=None,
                 payload=frozen,
                 response_intent=response_intent,
                 result=dict(result) if result is not None else None,

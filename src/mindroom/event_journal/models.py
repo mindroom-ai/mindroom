@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
@@ -513,6 +513,8 @@ class MatrixDelivery:
     # An earlier create must bind the edit target before this row can be claimed.
     edit_target_pending: bool = False
     response_intent: Mapping[str, Any] | None = None
+    # Exact stored text for the preparation CAS when thread_id decoded to None.
+    legacy_thread_id: str | None = field(default=None, repr=False)
 
     @property
     def permanently_failed(self) -> bool:

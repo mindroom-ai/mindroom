@@ -310,7 +310,7 @@ def _materialize_intent(
             None if pending.result is None else _canonical_json(pending.result),
             pending.room_id,
             pending.membership_epoch,
-            encode_thread_id(pending.thread_id),
+            pending.legacy_thread_id or encode_thread_id(pending.thread_id),
             pending.reply_id,
             pending.span_id,
             pending.reply_sequence,
@@ -1078,13 +1078,15 @@ def _outbox_json_object(row: Row, column: str) -> dict[str, object] | None:
 
 
 def _delivery(row: Row) -> MatrixDelivery:
+    stored_thread_id = row["thread_id"]
+    thread_id = decode_thread_id(stored_thread_id)
     return MatrixDelivery(
         delivery_id=row["delivery_id"],
         stage=DeliveryStage(row["stage"]),
         event_type=row["event_type"],
         room_id=row["room_id"],
         membership_epoch=int(row["membership_epoch"]),
-        thread_id=decode_thread_id(row["thread_id"]),
+        thread_id=thread_id,
         transaction_id=row["transaction_id"],
         payload=_outbox_json_object(row, "payload_json"),
         response_intent=_outbox_json_object(row, "response_intent_json"),
@@ -1101,6 +1103,7 @@ def _delivery(row: Row) -> MatrixDelivery:
         span_id=row["span_id"],
         reply_sequence=None if row["reply_sequence"] is None else int(row["reply_sequence"]),
         reply_row=None if row["reply_row_json"] is None else _reply_row(str(row["reply_row_json"])),
+        legacy_thread_id=stored_thread_id if thread_id is None and stored_thread_id else None,
     )
 
 

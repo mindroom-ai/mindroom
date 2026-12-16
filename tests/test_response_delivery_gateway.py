@@ -2103,6 +2103,58 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert retry.kwargs["content"] == frozen.payload == acknowledged.payload
         assert retry.kwargs["tx_id"] == pending.transaction_id
 
+    @pytest.mark.parametrize(
+        ("journal_database", "stored_thread_id"),
+        [
+            pytest.param("sqlite", "$" + "x" * 256, id="sqlite-overlong"),
+            pytest.param("postgres", "$" + "x" * 256, id="postgres-overlong"),
+            pytest.param("sqlite", "$old\x00thread", id="sqlite-nul"),
+        ],
+        indirect=["journal_database"],
+    )
+    async def test_recovery_acknowledges_a_final_with_a_legacy_thread_id(
+        self,
+        tmp_path: Path,
+        journal_database: Callable[[], EventJournalStore],
+        stored_thread_id: str,
+    ) -> None:
+        """A committed FINAL with an old invalid thread ID still freezes and sends after restart."""
+        store = journal_database()
+        alice = store.principal("agent@alice")
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.upload.side_effect = nio.LocalProtocolError("upload unavailable")
+
+        outcome = await final_in_span(gateway, alice, self._final_request("x" * 70_000))
+        assert outcome.ending == Owed()
+        pending = await _turn_row(alice, DeliveryStage.FINAL)
+        assert pending.response_intent is not None
+        assert not pending.attempted
+        client.room_send.assert_not_awaited()
+        # Simulate the raw thread text accepted by older writers, not by today's enqueue.
+        await store.backend.write(
+            lambda tx: tx.execute(
+                "UPDATE matrix_delivery_outbox SET thread_id = ? WHERE principal_id = ? AND transaction_id = ?",
+                (stored_thread_id, alice.principal_id, pending.transaction_id),
+            ),
+        )
+        await store.close()
+
+        alice = journal_database().principal("agent@alice")
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/recovered"), None)
+        client.room_send.return_value = nio.RoomSendResponse("$recovered", _ROOM_ID)
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).thread_id is None
+
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
+        client.room_send.assert_awaited_once()
+        assert client.room_send.await_args.kwargs["tx_id"] == pending.transaction_id
+        acknowledged = await _turn_row(alice, DeliveryStage.FINAL)
+        assert acknowledged.acknowledged_event_id == "$recovered"
+        assert acknowledged.attempted
+        assert acknowledged.response_intent is None
+
     async def test_deferred_final_message_recovers_without_a_reply_span(
         self,
         tmp_path: Path,
