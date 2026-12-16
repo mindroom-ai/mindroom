@@ -88,7 +88,9 @@ Only provisional progress gives way to a collapsed audit.
 A reply that already showed findings keeps them across restarts or [tool approval](tool-approval.md) and finishes in place.
 An approval with no findings also finishes in place.
 
-[Explicitly silent wakes](scheduling.md#silent-delivery) do not stream and use their own no-report rule.
+[Explicitly silent wakes](scheduling.md#silent-delivery) show Working without a typing indicator and use a temporary, collapsed progress entry rather than a room message.
+Stop is available from that entry when enabled, including for replies delivered whole; permitted streaming and tool updates appear when you expand it.
+A finding becomes a regular message, not an edit to the temporary entry. Silent wakes use the final-line `NO_REPLY` rule.
 See [Silent Delivery](scheduling.md#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence
