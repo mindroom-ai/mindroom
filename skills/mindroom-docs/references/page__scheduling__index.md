@@ -219,6 +219,8 @@ Upgrade Chat to a version that reads both schedule event types before upgrading 
 Upgrade the deployment together: do not run an older scheduler alongside it or downgrade to a writer that does not understand the paired state keys.
 If a room grants write power separately for the legacy `com.mindroom.scheduled.task` type, grant it for `com.mindroom.scheduled.slot` too.
 On startup and when restoring a room, MindRoom automatically moves pending schedules from dedicated state keys to slots when it can write the slot state. No manual migration is needed.
+If a move is refused or cannot be confirmed, an already-running schedule keeps running.
+If it is still pending and has not moved, MindRoom retries the move at the next scheduler startup, not during an in-process owner reload.
 
 The dashboard API's `GET /api/schedules?include_cancelled=true` includes completed, cancelled, and failed schedules still available to the room's MindRoom steward in Matrix state or timeline history.
 Retention, redaction, and room history visibility can remove older results; MindRoom keeps no separate archive.
