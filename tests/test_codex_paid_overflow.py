@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
 _PAID = {"openai": "direct", "openrouter": "broker"}
 _EXHAUSTED = _PAYLOAD | {"rate_limit": _DENIED, "rate_limit_reached_type": {"type": "rate_limit_reached"}}
+_DEFAULT_EXHAUSTED = _EXHAUSTED | {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default"}}
 
 
 def _models() -> dict[str, dict[str, Any]]:
@@ -146,7 +147,7 @@ async def test_overflow_starts_with_the_selected_subscription(tmp_path: Path, tr
     agent = spec(_provider(paths))
     traffic.paid = True
     # The official authenticated payload need not echo the account selected by the request header.
-    payload = _PAYLOAD.copy() if allowed else _EXHAUSTED.copy()
+    payload = (_PAYLOAD if allowed else _DEFAULT_EXHAUSTED).copy()
     del payload["account_id"]
     traffic.usage.extend([httpx.Response(200, json=payload), httpx.Response(200, json=_PAYLOAD)])
 
@@ -181,11 +182,16 @@ async def test_next_overflow_eligible_step_rechecks_a_warm_allowance(paths: Runt
 @pytest.mark.parametrize(
     "patch",
     [
+        {"rate_limit": _PAYLOAD["rate_limit"]},
         {"rate_limit": _PAYLOAD["rate_limit"], "additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": _DENIED}]},
         {"additional_rate_limits": [_EXTRA_LIMIT | {"rate_limit": {}}]},
         {"spend_control": {"reached": True}},
         {"spend_control": {"reached": 0}},
         {"rate_limit_reached_type": {"type": "spend_limit_reached"}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "other"}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": None}},
+        {"rate_limit_reached_type": {"type": "rate_limit_reached", "details": "default", "other": True}},
+        {"rate_limit_upsell": {}},
         {"account_id": "another-account"},
         {"rate_limit": _DENIED | {"limit_reached": False}},
         401,
@@ -205,7 +211,7 @@ async def test_unverified_exhaustion_never_authorizes_paid_sends(
     provider = _provider(paths, Config.model_validate({"models": models}))
     traffic.paid = True
     if isinstance(patch, dict):
-        traffic.usage.append(httpx.Response(200, json=_EXHAUSTED | patch))
+        traffic.usage.append(httpx.Response(200, json=_DEFAULT_EXHAUSTED | patch))
     elif patch == "stall":
         traffic.usage.append(asyncio.Event())
     else:
