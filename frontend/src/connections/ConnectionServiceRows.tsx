@@ -299,9 +299,6 @@ export function ConnectionServiceRows({
               )}
               {status.service_account !== undefined && (
                 <span>
-                  <span aria-hidden="true" className="me-1.5">
-                    ·
-                  </span>
                   {status.service_account
                     ? "Server service account"
                     : service.is_shared
