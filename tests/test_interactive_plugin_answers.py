@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import nio
 import pytest
 
 from mindroom import response_runner
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.dispatch_handoff import PreparedIngress
@@ -23,8 +24,9 @@ from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.orchestration.plugin_actions import bind_plugin_runtime
-from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
+from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
 from mindroom.reply_lifecycle import WriteStage
+from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_turn import ResponseTurnContext
 
 _ROOM = "!room:localhost"
 _REQUESTER = "@user:localhost"
@@ -378,9 +381,87 @@ async def test_uncached_room_is_not_found_for_a_running_bot(tmp_path: Path) -> N
     client.rooms = {}
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
     client.joined_members.assert_not_awaited()
-    bot.running = False
-    with pytest.raises(RuntimeError, match="not running"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["missing", "stopped", "draining", "no_client", "fence_refused"])
+async def test_unavailable_owner_does_not_disclose_private_prompts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unavailable: str,
+) -> None:
+    """Until membership is verified, owner availability must not distinguish real and missing question IDs."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    match unavailable:
+        case "missing":
+            monkeypatch.setattr(type(bot.orchestrator), "agent_bots", {})
+        case "stopped":
+            bot.running = False
+        case "draining":
+            bot._runtime_view.phase = RunPhase.DRAINING
+        case "no_client":
+            bot.client = None
+        case "fence_refused":
+            fence = MagicMock()
+            fence.__aenter__.side_effect = ResponseAdmissionRefusedError
+            monkeypatch.setattr(bot, "new_work_admission_fence", Mock(return_value=fence))
+
+    for requester in (_REQUESTER, "@former_member:localhost"):
+        missing = await answer_interactive_question("$missing", 1, acting_user_id=requester)
+        assert missing == InteractiveAnswerResult("not_found")
+        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=requester) == missing
+    client.joined_members.assert_not_awaited()
+    assert not await bot.journal_principal().pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question_id", [_QUESTION, "$missing"])
+async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question_id: str,
+) -> None:
+    """A primary runtime change is a retryable failure for both real and unknown prompts."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    lookup = EventJournalStore.interactive_question_owner
+
+    async def stop_after_lookup(store: EventJournalStore, question_event_id: str) -> tuple[str, str] | None:
+        owner = await lookup(store, question_event_id)
+        bind_plugin_runtime(None)
+        return owner
+
+    monkeypatch.setattr(EventJournalStore, "interactive_question_owner", stop_after_lookup)
+    with pytest.raises(RuntimeError, match="Primary runtime stopped"):
+        await answer_interactive_question(question_id, 1, acting_user_id=_REQUESTER)
+    client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("joined", [False, True])
+async def test_session_change_is_only_disclosed_to_a_joined_requester(tmp_path: Path, joined: bool) -> None:
+    """A session move during the room check is retryable only after the caller's membership was verified."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, *([_REQUESTER] if joined else []))
+    await _prompt(bot)
+    previous_roster = client.joined_members.return_value
+
+    async def read_members(_room_id: str) -> nio.JoinedMembersResponse:
+        bot.client = None
+        return previous_roster
+
+    client.joined_members.side_effect = read_members
+    if joined:
+        with pytest.raises(RuntimeError, match="changed sessions"):
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    else:
+        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+            "not_found",
+        )
+    assert not await bot.journal_principal().pending()
 
 
 @pytest.mark.asyncio
@@ -419,25 +500,25 @@ async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, m
 
     guarded: list[bool] = []
 
-    async def generate(_request: ResponseRequest) -> Unclaimed:
+    async def model(*_args: object, **_kwargs: object) -> str:
         guarded.append(send_refused(CONTACT_ROOM))
-        return Unclaimed(UnclaimedReason.DECLINED)
+        return "The requester chose blue."
 
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    generated = AsyncMock(side_effect=generate)
-    monkeypatch.setattr(runner, "generate_response", generated)
+    generated = AsyncMock(side_effect=model)
+    monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(generated))
     await runner.handoff_runtime_source(source)
     await bot._coalescing_gate.drain_all()
     await runner.inbox.wait_for_source_owned_inbox_responses()
     generated.assert_awaited_once()
-    request: ResponseRequest = generated.await_args.args[0]
+    context: ResponseTurnContext = generated.await_args.args[0]
     assert guarded == [True]
-    assert request.user_id == CO_OWNER
-    assert request.response_envelope.origin.transport_sender_id == OWNER
-    assert request.response_envelope.target.reply_to_event_id == _QUESTION
-    assert request.existing_event_id is None
-    assert "blue" in request.prompt
+    assert context.requester_id == CO_OWNER
+    assert context.current_sender_id == OWNER
+    assert context.reply_to_event_id == _QUESTION
+    assert "blue" in context.prompt
     assert not await principal.is_pending(source.event_id)
+    # The collected contact answer runs normally but has no real source event to receive an 👀.
     client.room_send.assert_not_awaited()
 
 

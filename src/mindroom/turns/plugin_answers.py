@@ -61,18 +61,16 @@ async def answer_interactive_question(
         msg = "Only a human requester can answer an interactive question"
         raise InteractiveAnswerRefusedError(msg)
     owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
-    if runtime is not get_plugin_runtime() or not runtime.running:
-        msg = "Primary runtime stopped while locating the interactive question"
-        raise RuntimeError(msg)
-    if owner is None:
+    _require_current_runtime(runtime)
+    bot = _owning_bot(runtime, owner[0]) if owner is not None else None
+    # Until membership is verified, an unavailable bot must look like a missing prompt.
+    if owner is None or bot is None or _live_client(runtime, bot) is None:
         return InteractiveAnswerResult("not_found")
-    principal, room_id = owner
-    bot = _require_owning_bot(runtime, principal)
-    _require_live_client(runtime, bot)
+    _, room_id = owner
     try:
         async with bot.new_work_admission_fence():
-            client = _require_live_client(runtime, bot)
-            if room_id not in client.rooms:
+            client = _live_client(runtime, bot)
+            if client is None or room_id not in client.rooms:
                 return InteractiveAnswerResult("not_found")
             authorized = await _authorize(
                 runtime,
@@ -82,11 +80,12 @@ async def answer_interactive_question(
                 acting_user_id,
                 requester,
             )
-            if _require_live_client(runtime, bot) is not client:
-                msg = "The interactive question's owning agent changed sessions"
-                raise RuntimeError(msg)
+            current_client = _live_client(runtime, bot)
             if authorized is None or room_id not in client.rooms:
                 return InteractiveAnswerResult("not_found")
+            if current_client is not client:
+                msg = "The interactive question's owning agent changed sessions"
+                raise RuntimeError(msg)
             physical_sender, contact_owner, encrypted = authorized
             claimed = await bot.journal_principal().claim_plugin_answer(
                 room_id=room_id,
@@ -99,9 +98,9 @@ async def answer_interactive_question(
             if isinstance(claimed, str):
                 return InteractiveAnswerResult(claimed)
             bot.wake_journal_dispatch()
-    except ResponseAdmissionRefusedError as error:
-        msg = "The interactive question's owning agent is not admitting new work"
-        raise RuntimeError(msg) from error
+    except ResponseAdmissionRefusedError:
+        _require_current_runtime(runtime)
+        return InteractiveAnswerResult("not_found")
     if contact_owner is None:
         await _send_receipt(client, room_id, physical_sender, claimed, encrypted=encrypted)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
@@ -130,29 +129,24 @@ def _require_runtime() -> OrchestratorRuntime:
     return runtime
 
 
-def _require_owning_bot(runtime: OrchestratorRuntime, principal: str) -> AgentBot:
+def _require_current_runtime(runtime: OrchestratorRuntime) -> None:
+    if runtime is not get_plugin_runtime() or not runtime.running:
+        msg = "Primary runtime stopped while answering an interactive question"
+        raise RuntimeError(msg)
+
+
+def _owning_bot(runtime: OrchestratorRuntime, principal: str) -> AgentBot | None:
     from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal  # noqa: PLC0415
 
     bot = runtime.agent_bots.get(agent_of_principal(principal))
-    if bot is None or bot.matrix_id.full_id != matrix_user_of_principal(principal):
-        msg = "The interactive question's owning agent is unavailable"
-        raise RuntimeError(msg)
-    return bot
+    return bot if bot is not None and bot.matrix_id.full_id == matrix_user_of_principal(principal) else None
 
 
-def _require_live_client(runtime: OrchestratorRuntime, bot: AgentBot) -> nio.AsyncClient:
-    client = bot.client
-    if (
-        runtime is not get_plugin_runtime()
-        or not runtime.running
-        or runtime.agent_bots.get(bot.agent_name) is not bot
-        or not bot.running
-        or not bot.accepting_work
-        or client is None
-    ):
-        msg = "The interactive question's owning agent is not running"
-        raise RuntimeError(msg)
-    return client
+def _live_client(runtime: OrchestratorRuntime, bot: AgentBot) -> nio.AsyncClient | None:
+    _require_current_runtime(runtime)
+    if runtime.agent_bots.get(bot.agent_name) is not bot or not bot.running or not bot.accepting_work:
+        return None
+    return bot.client
 
 
 async def _authorize(

@@ -261,6 +261,11 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
     return existing_event(request)[1]
 
 
+def _visible_source_event_ids(request: ResponseRequest) -> tuple[str, ...]:
+    """Use the explicit Matrix sources, including no source for a synthetic turn."""
+    return request.sources.logical_source_event_ids if request.visible_event_ids is None else request.visible_event_ids
+
+
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """Record what started this turn, so stored runs show which automation asked or that MindRoom wrote the prompt.
 
@@ -1987,6 +1992,9 @@ class ResponseRunner:
         it reads the contact again: a contact removed while the turn prepared or waited on its participation gets none.
         Like typing, it is best-effort, so failing to send it never fails the turn.
         """
+        visible_sources = _visible_source_event_ids(request)
+        if not visible_sources:
+            return
         try:
             if self._runs_nothing(request) is not None:
                 return
@@ -1994,7 +2002,7 @@ class ResponseRunner:
                 await self.deps.delivery_gateway.send_judgment_reaction(
                     turn_id=request.response_envelope.source_event_id,
                     room_id=request.room_id,
-                    event_id=request.sources.logical_source_event_ids[-1],
+                    event_id=visible_sources[-1],
                     key="👀",
                     kind="contact_turn",
                 )
@@ -2486,15 +2494,17 @@ class ResponseRunner:
                     progress=progress,
                 )
                 # Only a participation check that chose to stay silent ends a turn declined.
+                visible_sources = _visible_source_event_ids(request)
                 if (
-                    request.participation is not None
+                    visible_sources
+                    and request.participation is not None
                     and request.participation.decline_reaction is not None
                     and delivery.ending == DECLINED.ending
                 ):
                     await self.deps.delivery_gateway.send_judgment_reaction(
                         turn_id=request.response_envelope.source_event_id,
                         room_id=request.room_id,
-                        event_id=request.sources.logical_source_event_ids[-1],
+                        event_id=visible_sources[-1],
                         key=request.participation.decline_reaction,
                         kind="participation_decline",
                     )

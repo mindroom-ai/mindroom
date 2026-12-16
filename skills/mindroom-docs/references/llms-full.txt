@@ -23947,12 +23947,13 @@ In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.re
 In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
 `InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
-An absent question, an acting user with no joined identity, and an owning agent that has left the room all return `"not_found"`.
+An absent question, an acting user with no joined identity, and an unavailable owning agent or one that has left the room all return `"not_found"`.
 Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
 MindRoom queues the normal answer turn in the question's conversation and tries to post a notice; a notice failure does not undo the answer.
 Contact rooms skip the notice and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
 A joined requester without send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
-Invalid input raises `TypeError` or `ValueError`. An unavailable runtime, agent session, or Matrix state, or calling from a tool, raises `RuntimeError`.
+Invalid input raises `TypeError` or `ValueError`.
+An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
