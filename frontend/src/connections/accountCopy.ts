@@ -90,7 +90,7 @@ export function disconnectDescription(
       (scope === "user" || scope === "unscoped") &&
       "This also affects other agents that use this connection.",
     services.length > 0 &&
-      `On this agent, these services stop working until an account is connected again: ${formatList(services)}.`,
+      `${scope ? "On this agent, these" : "These"} services stop working until an account is connected again: ${formatList(services)}.`,
   ]
     .filter(Boolean)
     .join(" ");

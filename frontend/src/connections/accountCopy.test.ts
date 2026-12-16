@@ -43,7 +43,7 @@ describe("account copy", () => {
         "GitHub (a/b)",
       ]),
     ).toBe(
-      "This removes the saved GitHub connection for Personal Mind. On this agent, these services stop working until an account is connected again: GitHub and GitHub (a/b).",
+      "This removes the saved GitHub connection for Personal Mind. These services stop working until an account is connected again: GitHub and GitHub (a/b).",
     );
     expect(disconnectDescription("GitHub", "Personal Mind", [])).toBe(
       "This removes the saved GitHub connection for Personal Mind.",
@@ -51,10 +51,18 @@ describe("account copy", () => {
   });
 
   it.each(["user", "unscoped", "user_agent", "shared"] as const)(
-    "describes the agents affected by a %s disconnect even without local dependents",
+    "describes local dependents and cross-agent impact for a %s disconnect",
     (scope) => {
       const impact = "This also affects other agents that use this connection.";
-      const text = disconnectDescription("GitHub", "Personal Mind", [], scope);
+      const text = disconnectDescription(
+        "GitHub",
+        "Personal Mind",
+        ["GitHub"],
+        scope,
+      );
+      expect(text).toContain(
+        "On this agent, these services stop working until an account is connected again: GitHub.",
+      );
       if (scope === "user" || scope === "unscoped")
         expect(text).toContain(impact);
       else expect(text).not.toContain(impact);

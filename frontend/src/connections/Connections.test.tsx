@@ -1968,7 +1968,7 @@ describe("shared accounts on agent cards", () => {
       within(
         screen.getByRole("dialog", { name: "Disconnect Mail?" }),
       ).getByText(
-        "This removes the saved Mail connection for Personal assistant. On this agent, these services stop working until an account is connected again: Mail API, Mail labels, and Mail.",
+        "This removes the saved Mail connection for Personal assistant. These services stop working until an account is connected again: Mail API, Mail labels, and Mail.",
       ),
     ).toBeVisible();
   });
