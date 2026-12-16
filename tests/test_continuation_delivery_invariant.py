@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         FinalAnswerEnqueue,
         MatrixDelivery,
         PermanentDeliveryFailure,
+        PreparedMatrixDelivery,
     )
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest, ReplyStore
@@ -186,6 +187,7 @@ class _WatchedOutbox:
         delivery_id: str,
         stage: DeliveryStage,
         sending_device_id: str | None = None,
+        prepared: PreparedMatrixDelivery | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery, noting the claim on the timeline first."""
         self.timeline.append(f"claim:{stage.value}")
@@ -193,6 +195,7 @@ class _WatchedOutbox:
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=sending_device_id,
+            prepared=prepared,
         )
 
     async def record_matrix_delivery_device(

@@ -426,7 +426,7 @@ def acknowledge_delivery(
         stage=stage,
         event_id=event_id,
     )
-    if not bound:
+    if bound is None:
         # Lost the row. Whatever is on it now is the answer this delivery
         # resolves to, and the caller has to be told that rather than its
         # own event id -- everything downstream records what `flush`
@@ -466,14 +466,13 @@ def acknowledge_delivery(
                 receipt_order=0,
                 membership_epoch=ownership[1],
             )
-    delivery = outbox.load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
     reply_applied = (
         None
-        if delivery is None
+        if bound.reply_write is None
         else replies.acknowledge_row(
             transaction,
             principal_id,
-            delivery,
+            *bound.reply_write,
             event_id=event_id,
             membership_current=ownership is not None,
         )

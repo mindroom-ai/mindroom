@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         MatrixDelivery,
         PendingPage,
         PermanentDeliveryFailure,
+        PreparedMatrixDelivery,
         RefreshRequest,
         RoomPage,
         SemanticConsumer,
@@ -657,13 +658,15 @@ class MatrixDeliveryView(_MembershipEpochView):
         delivery_id: str,
         stage: DeliveryStage,
         sending_device_id: str | None = None,
+        prepared: PreparedMatrixDelivery | None = None,
     ) -> MatrixDelivery | None:
-        """Freeze one delivery before network I/O and return the row as it stood."""
+        """Freeze and claim one delivery, installing prepared wire data only for its matching intent."""
         return await self._write(
             outbox.claim,
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=sending_device_id,
+            prepared=prepared,
         )
 
     async def record_matrix_delivery_device(
@@ -689,29 +692,6 @@ class MatrixDeliveryView(_MembershipEpochView):
         """Return recorded run outcomes only when the source's final answer was confirmed."""
         return await self._read(matrix_delivery_rows.acknowledged_response_outcomes, source_event_ids)
 
-    async def materialize_matrix_delivery(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        expected_response_intent: Mapping[str, object],
-        expected_result: Mapping[str, object] | None,
-        payload: Mapping[str, object],
-        result: Mapping[str, object] | None,
-        edits_event_id: str | None = None,
-    ) -> bool:
-        """Install a wire payload only if the intent and result read before preparation are unchanged."""
-        return await self._write(
-            outbox.materialize_intent,
-            delivery_id=delivery_id,
-            stage=stage,
-            expected_response_intent=expected_response_intent,
-            expected_result=expected_result,
-            payload=payload,
-            result=result,
-            edits_event_id=edits_event_id,
-        )
-
     async def record_permanent_matrix_delivery_failure(
         self,
         *,
@@ -734,7 +714,7 @@ class MatrixDeliveryView(_MembershipEpochView):
         )
 
     async def retire_unattempted_intent(self, delivery: MatrixDelivery) -> bool:
-        """Retire a stale intent unless another worker materialized it."""
+        """Retire a stale intent only while it has no frozen wire data."""
         return await self._write(
             outbox.retire_unattempted_intent,
             delivery_id=delivery.delivery_id,

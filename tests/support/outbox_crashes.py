@@ -11,6 +11,7 @@ from mindroom.event_journal.models import (
     FinalAnswerEnqueue,
     MatrixDelivery,
     PermanentDeliveryFailure,
+    PreparedMatrixDelivery,
 )
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.views import MatrixDeliveryView
@@ -146,12 +147,14 @@ class DiesAfterAcknowledgement:
         delivery_id: str,
         stage: DeliveryStage,
         sending_device_id: str | None = None,
+        prepared: PreparedMatrixDelivery | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before network I/O and return what to send."""
         return await self.inner.claim_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=sending_device_id,
+            prepared=prepared,
         )
 
     async def record_matrix_delivery_device(
@@ -171,28 +174,6 @@ class DiesAfterAcknowledgement:
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return await self.inner.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
-
-    async def materialize_matrix_delivery(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        expected_response_intent: Mapping[str, object],
-        expected_result: Mapping[str, object] | None,
-        payload: Mapping[str, object],
-        result: Mapping[str, object] | None,
-        edits_event_id: str | None = None,
-    ) -> bool:
-        """Install a prepared payload before the wrapped store claims it."""
-        return await self.inner.materialize_matrix_delivery(
-            delivery_id=delivery_id,
-            stage=stage,
-            expected_response_intent=expected_response_intent,
-            expected_result=expected_result,
-            payload=payload,
-            result=result,
-            edits_event_id=edits_event_id,
-        )
 
     async def record_permanent_matrix_delivery_failure(
         self,

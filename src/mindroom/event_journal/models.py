@@ -47,6 +47,7 @@ __all__ = [
     "MatrixDelivery",
     "PendingPage",
     "PermanentDeliveryFailure",
+    "PreparedMatrixDelivery",
     "RefreshRequest",
     "ReplyRowFacts",
     "ResponseRecoveryState",
@@ -527,6 +528,16 @@ class MatrixDelivery:
     def has_interactive_prompt(self) -> bool:
         """Return whether this frozen payload carries an interactive prompt."""
         return self.payload is not None and INTERACTIVE_PROMPT_KEY in self.payload
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedMatrixDelivery:
+    """Wire data prepared without locks, valid only for the pending row it was built from."""
+
+    pending: MatrixDelivery
+    payload: Mapping[str, object]
+    result: Mapping[str, object] | None
+    edits_event_id: str | None
 
 
 @dataclass(frozen=True, slots=True)

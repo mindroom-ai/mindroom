@@ -1,7 +1,7 @@
 """Deliver frozen Matrix events from the durable shared outbox.
 
 Responses become durable intents before any upload. The worker installs the
-wire payload before claiming it, and only the claimed payload can be sent.
+wire payload when claiming it, and only the claimed payload can be sent.
 Every crash boundary leaves either the intent or the frozen event to recover.
 
 Ordinary responses additionally hand their journal sources to the outbox in
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Mapping
     from typing import Any
 
-    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery, PreparedMatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import PostCommitEffect, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
     from mindroom.event_journal.views import MatrixDeliveryView
@@ -159,7 +159,7 @@ class _DeliveryPass:
 
 
 class _PrepareDelivery(Protocol):
-    """Materialize an intent; return false only for a retryable preparation error."""
+    """Prepare an intent; return None for a retryable preparation error."""
 
     async def __call__(
         self,
@@ -168,7 +168,7 @@ class _PrepareDelivery(Protocol):
         *,
         resolved_edits_event_id: str | None,
         for_recovery: bool,
-    ) -> bool:
+    ) -> PreparedMatrixDelivery | None:
         """Prepare without holding a database transaction."""
         ...
 
@@ -240,7 +240,7 @@ class MatrixDeliveryWorker:
         edits_event_id: str | None = None,
         turn_key: str | None = None,
     ) -> str | None:
-        """Enqueue, materialize if needed, claim, send, and acknowledge one delivery.
+        """Enqueue, prepare if needed, claim, send, and acknowledge one delivery.
 
         Enqueueing an already-attempted delivery leaves the stored payload
         alone, so a turn that ran twice still sends what was sent the first
@@ -484,7 +484,7 @@ class MatrixDeliveryWorker:
         delivery_id: str,
         stage: DeliveryStage,
         cancellation: _DeliveryPass,
-    ) -> _FlushOutcome | None:
+    ) -> PreparedMatrixDelivery | _FlushOutcome | None:
         """Check eligibility and prepare without a SQL transaction before claiming."""
         pending = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
         if pending is None or pending.attempted or pending.resolved or pending.response_intent is None:
@@ -512,31 +512,31 @@ class MatrixDeliveryWorker:
                 return _FlushOutcome(event_id=None, retry_reason="blocked_by_initial")
         # If cancellation already arrived while enqueue was committing, do not start the upload.
         cancellation.propagate()
-        return await self._materialize_pending_delivery(pending, target, cancellation)
+        return await self._prepare_current_intent(pending, target, cancellation)
 
-    async def _materialize_pending_delivery(
+    async def _prepare_current_intent(
         self,
         pending: MatrixDelivery,
         target: str | None,
         cancellation: _DeliveryPass,
-    ) -> _FlushOutcome | None:
-        """Install a wire payload or record the definitive refusal of the still-current intent."""
+    ) -> PreparedMatrixDelivery | _FlushOutcome | None:
+        """Prepare wire data or record the definitive refusal of the still-current intent."""
         if self.prepare_before_claim is None:
             return _FlushOutcome(event_id=None, retry_reason="retry_required")
         try:
-            if not await self.prepare_before_claim(
+            prepared = await self.prepare_before_claim(
                 pending,
                 resolved_edits_event_id=target,
                 for_recovery=cancellation.for_recovery,
-            ):
-                return _FlushOutcome(event_id=None, retry_reason="retry_required")
+            )
+            return prepared or _FlushOutcome(event_id=None, retry_reason="retry_required")
         except PermanentDeliveryError as error:
             outcome = await self._record_permanent_failure(pending, error)
             current = await self.store.load_matrix_delivery(delivery_id=pending.delivery_id, stage=pending.stage)
             if current is None or current.resolved:
                 self._notify_reply_row_resolved(pending)
                 return outcome if current is None else replace(outcome, event_id=current.acknowledged_event_id)
-            # A concurrent enqueue or materialization won the CAS. Only the store's row can be claimed.
+            # A concurrent enqueue or claim won the CAS. Only the store's row can be claimed.
         return None
 
     async def _flush(
@@ -549,12 +549,12 @@ class MatrixDeliveryWorker:
         """Prepare cancellably, then claim and send while holding the delivery lock."""
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
-        preparation_outcome = await self._prepare_pending_delivery(delivery_id, stage, cancellation)
-        if preparation_outcome is not None:
-            return preparation_outcome
+        prepared = await self._prepare_pending_delivery(delivery_id, stage, cancellation)
+        if isinstance(prepared, _FlushOutcome):
+            return prepared
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
-        claim_and_send = self._claim_and_flush(delivery_id, stage, cancellation)
+        claim_and_send = self._claim_and_flush(delivery_id, stage, cancellation, prepared)
         if cancellation.drain_claimed_delivery:
             return await cancellation.finish(claim_and_send)
         return await claim_and_send
@@ -564,6 +564,7 @@ class MatrixDeliveryWorker:
         delivery_id: str,
         stage: DeliveryStage,
         cancellation: _DeliveryPass,
+        prepared: PreparedMatrixDelivery | None,
     ) -> _FlushOutcome:
         """Claim the prepared row and resolve it without letting a later live write overtake it."""
         if cancellation.stopping():
@@ -572,6 +573,7 @@ class MatrixDeliveryWorker:
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=self.sending_device_id,
+            prepared=prepared,
         )
         if claimed is None:
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
@@ -657,11 +659,13 @@ class MatrixDeliveryWorker:
         cancellation: _DeliveryPass,
     ) -> _FlushOutcome:
         """Finish an accepted Matrix attempt before propagating local cancellation."""
-        await self.store.record_matrix_delivery_device(
-            delivery_id=claimed.delivery_id,
-            stage=claimed.stage,
-            device_id=self.sending_device_id,
-        )
+        # A first claim already committed this device. Retries rebind only after reconciliation.
+        if claimed.attempted or claimed.sending_device_id != self.sending_device_id:
+            await self.store.record_matrix_delivery_device(
+                delivery_id=claimed.delivery_id,
+                stage=claimed.stage,
+                device_id=self.sending_device_id,
+            )
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
         try:

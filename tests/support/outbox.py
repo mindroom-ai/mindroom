@@ -11,6 +11,7 @@ from mindroom.event_journal.models import (
     FinalAnswerEnqueue,
     MatrixDelivery,
     PermanentDeliveryFailure,
+    PreparedMatrixDelivery,
 )
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent
@@ -162,6 +163,7 @@ class FakeOutbox:
         delivery_id: str,
         stage: DeliveryStage,
         sending_device_id: str | None = None,
+        prepared: PreparedMatrixDelivery | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before any network call, returning its prior state.
 
@@ -176,6 +178,15 @@ class FakeOutbox:
         if stage is DeliveryStage.INITIAL and not row.attempted and final is not None and not final.edit_target_pending:
             del self.rows[key]
             return None
+        if prepared is not None and row == prepared.pending and row.response_intent is not None:
+            row = replace(
+                row,
+                payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, prepared.payload),
+                response_intent=None,
+                result=prepared.result,
+                edits_event_id=prepared.edits_event_id,
+                edit_target_pending=False,
+            )
         if row.payload is None:
             return None
         initial = self.rows.get((delivery_id, DeliveryStage.INITIAL.value))
@@ -210,40 +221,6 @@ class FakeOutbox:
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""
         return self.rows.get((delivery_id, stage.value))
-
-    async def materialize_matrix_delivery(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        expected_response_intent: Mapping[str, object],
-        expected_result: Mapping[str, object] | None,
-        payload: Mapping[str, object],
-        result: Mapping[str, object] | None,
-        edits_event_id: str | None = None,
-    ) -> bool:
-        """Install a payload only for the exact pending intent."""
-        key = (delivery_id, stage.value)
-        row = self.rows.get(key)
-        if (
-            row is None
-            or row.attempted
-            or row.resolved
-            or row.payload is not None
-            or row.response_intent != expected_response_intent
-            or row.result != expected_result
-            or (row.edit_target_pending and edits_event_id is None)
-        ):
-            return False
-        self.rows[key] = replace(
-            row,
-            payload=matrix_delivery_payload(self.principal_id, delivery_id, stage, payload),
-            result=result,
-            response_intent=None,
-            edits_event_id=edits_event_id or row.edits_event_id,
-            edit_target_pending=False,
-        )
-        return True
 
     async def record_permanent_matrix_delivery_failure(
         self,

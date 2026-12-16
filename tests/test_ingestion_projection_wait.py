@@ -562,10 +562,9 @@ async def test_live_upload_in_another_room_does_not_block_ingestion(
     uploading, release = asyncio.Event(), asyncio.Event()
     outcomes: list[RecoveryOutcome] = []
 
-    async def prepare(_delivery: MatrixDelivery, **_options: object) -> bool:
+    async def prepare(_delivery: MatrixDelivery, **_options: object) -> None:
         uploading.set()
         await release.wait()
-        return False
 
     worker = MatrixDeliveryWorker(
         store=principal,

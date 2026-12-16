@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, PermanentDeliveryError
+from mindroom.event_journal.models import PreparedMatrixDelivery
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -802,72 +804,95 @@ def test_gateway_failure_vocabulary_covers_every_failure_kind() -> None:
 
 
 @pytest.mark.asyncio
-async def test_materialization_cas_protects_against_concurrent_preparers(
+async def test_prepared_claim_cas_protects_against_concurrent_preparers(
     journal_database: Callable[[], EventJournalStore],
 ) -> None:
-    """Only the current intent can be installed or failed, and only one payload can win."""
-    first, second = journal_database(), journal_database()
-    try:
-        one, two = first.principal("@agent:localhost"), second.principal("@agent:localhost")
-        key = {"delivery_id": "response", "stage": DeliveryStage.FINAL}
-        old = {"content": {"body": "old"}}
-        new = {"content": {"body": "new"}}
-        await one.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=old)
-        assert await one.claim_matrix_delivery(**key) is None
-        await two.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=new)
-        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=old, reason="stale refusal")
-        assert not await one.materialize_matrix_delivery(
-            **key,
-            expected_response_intent=old,
-            expected_result=None,
-            payload={"body": "stale"},
-            result=None,
-        )
-        # Re-enqueueing just the result must invalidate the old preparation too.
-        updated_result = {"answer": "new result"}
-        await two.enqueue_matrix_delivery(
-            **key,
-            room_id="!room:localhost",
-            thread_id=None,
-            response_intent=new,
-            result=updated_result,
-        )
-        assert not await one.materialize_matrix_delivery(
-            **key,
-            expected_response_intent=new,
-            expected_result=None,
-            payload={"body": "stale result"},
-            result=None,
-        )
-        pending = await one.load_matrix_delivery(**key)
-        assert pending is not None
-        assert pending.result == updated_result
-        winners = await asyncio.gather(
-            *(
-                contender.materialize_matrix_delivery(
-                    **key,
-                    expected_response_intent=new,
-                    expected_result=updated_result,
-                    payload={"body": label},
-                    result={**updated_result, "winner": label},
-                )
-                for contender, label in ((one, "one"), (two, "two"))
-            ),
-        )
-        winner = "one" if winners == [True, False] else "two"
-        assert sum(winners) == 1
-        assert not await two.retire_unattempted_intent(pending)  # Even before the winner claims.
-        await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=new, reason="late refusal")
-        claimed = await one.claim_matrix_delivery(**key)
-        assert claimed is not None
-        assert claimed.payload is not None
-        assert claimed.response_intent is None
-        assert claimed.payload["body"] == winner
-        assert claimed.result == {**updated_result, "winner": winner}
-        assert not await two.retire_unattempted_intent(pending)
-    finally:
-        await first.close()
-        await second.close()
+    """Two writers may reclaim, but only the unmodified intent and its first device can win."""
+    one, two = (journal_database().principal("@agent:localhost") for _ in range(2))
+    key = {"delivery_id": "response", "stage": DeliveryStage.FINAL}
+    old = {"content": {"body": "old"}}
+    new = {"content": {"body": "new"}}
+    await one.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=old)
+    assert await one.claim_matrix_delivery(**key) is None
+    stale = await one.load_matrix_delivery(**key)
+    assert stale is not None
+    prepared = PreparedMatrixDelivery(stale, {"body": "stale"}, None, None)
+    await two.enqueue_matrix_delivery(**key, room_id="!room:localhost", thread_id=None, response_intent=new)
+    await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=old, reason="stale refusal")
+    assert await one.claim_matrix_delivery(**key, prepared=prepared) is None
+
+    # Re-enqueueing just the result must invalidate the old preparation too.
+    stale = await one.load_matrix_delivery(**key)
+    assert stale is not None
+    updated_result = {"answer": "new result"}
+    await two.enqueue_matrix_delivery(
+        **key,
+        room_id="!room:localhost",
+        thread_id=None,
+        response_intent=new,
+        result=updated_result,
+    )
+    assert await one.claim_matrix_delivery(**key, prepared=replace(prepared, pending=stale)) is None
+    pending = await one.load_matrix_delivery(**key)
+    assert pending is not None
+    assert (pending.result, pending.payload) == (updated_result, None)
+    claims = await asyncio.gather(
+        *(
+            contender.claim_matrix_delivery(
+                **key,
+                sending_device_id=label,
+                prepared=PreparedMatrixDelivery(pending, {"body": label}, {**updated_result, "winner": label}, None),
+            )
+            for contender, label in ((one, "one"), (two, "two"))
+        ),
+    )
+    assert all(claim is not None for claim in claims)
+    [winner] = [claim for claim in claims if claim is not None and not claim.attempted]
+    [retry] = [claim for claim in claims if claim is not None and claim.attempted]
+    assert winner.sending_device_id == ("one" if winner is claims[0] else "two")
+    assert winner.payload is not None
+    assert winner.payload["body"] == winner.sending_device_id
+    assert winner.result == {**updated_result, "winner": winner.sending_device_id}
+    assert (winner.response_intent, winner.transaction_id) == (None, pending.transaction_id)
+    assert retry == replace(winner, attempted=True)
+    assert not await two.retire_unattempted_intent(pending)
+    await one.record_permanent_matrix_delivery_failure(**key, expected_response_intent=new, reason="late refusal")
+    assert await two.load_matrix_delivery(**key) == retry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempted_initial", [False, True])
+async def test_prepared_claim_respects_stage_ordering(
+    journal_database: Callable[[], EventJournalStore],
+    attempted_initial: bool,
+) -> None:
+    """A prepared INITIAL can be superseded, but a claimed one still blocks FINAL until ACK."""
+    one, two = (journal_database().principal("@agent:localhost") for _ in range(2))
+    initial = {"delivery_id": "response", "stage": DeliveryStage.INITIAL}
+    final = {**initial, "stage": DeliveryStage.FINAL}
+    room = "!room:localhost"
+    await one.enqueue_matrix_delivery(**initial, room_id=room, thread_id=None, response_intent={"body": "initial"})
+    pending_initial = await one.load_matrix_delivery(**initial)
+    assert pending_initial is not None
+    prepared_initial = PreparedMatrixDelivery(pending_initial, {"body": "initial wire"}, None, None)
+    if attempted_initial:
+        assert await one.claim_matrix_delivery(**initial, prepared=prepared_initial)
+    await two.enqueue_matrix_delivery(**final, room_id=room, thread_id=None, response_intent={"body": "final"})
+    pending_final = await two.load_matrix_delivery(**final)
+    assert pending_final is not None
+    prepared_final = PreparedMatrixDelivery(pending_final, {"body": "final wire"}, None, None)
+    if attempted_initial:
+        assert await two.claim_matrix_delivery(**final, prepared=prepared_final) is None
+        assert await one.load_matrix_delivery(**final) == pending_final
+        await one.acknowledge_matrix_delivery(**initial, event_id="$initial", delivered_projections=())
+    else:
+        assert await one.claim_matrix_delivery(**initial, prepared=prepared_initial) is None
+        assert await two.load_matrix_delivery(**initial) is None
+    claimed = await two.claim_matrix_delivery(**final, prepared=prepared_final)
+    assert claimed is not None
+    assert not claimed.attempted
+    assert claimed.payload is not None
+    assert claimed.payload["body"] == "final wire"
 
 
 @pytest.mark.asyncio
@@ -883,18 +908,19 @@ async def test_prepare_refusal_reports_an_ack_that_won_after_the_refusal_cas(jou
     )
     record_failure = store.record_permanent_matrix_delivery_failure
 
-    async def prepare(pending: MatrixDelivery, *, resolved_edits_event_id: str | None, for_recovery: bool) -> bool:
+    async def prepare(
+        pending: MatrixDelivery,
+        *,
+        resolved_edits_event_id: str | None,
+        for_recovery: bool,
+    ) -> PreparedMatrixDelivery | None:
         assert resolved_edits_event_id is None
         assert not for_recovery
         assert pending.response_intent is not None
-        assert await store.materialize_matrix_delivery(
+        assert await store.claim_matrix_delivery(
             **key,
-            expected_response_intent=pending.response_intent,
-            expected_result=None,
-            payload={"body": "winner's wire payload"},
-            result=None,
+            prepared=PreparedMatrixDelivery(pending, {"body": "winner's wire payload"}, None, None),
         )
-        assert await store.claim_matrix_delivery(**key)
         msg = "losing preparer's refusal"
         raise PermanentDeliveryError(msg)
 

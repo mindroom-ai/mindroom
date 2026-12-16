@@ -34,6 +34,7 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
+from mindroom.event_journal.models import PreparedMatrixDelivery
 from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
@@ -2900,8 +2901,8 @@ class DeliveryGateway:
         resolved_edits_event_id: str | None,
         for_recovery: bool,
         on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
-    ) -> bool:
-        """Materialize the actual event and any continuations before the first claim."""
+    ) -> PreparedMatrixDelivery | None:
+        """Prepare the actual event and continuations without holding the claim transaction."""
         assert pending.response_intent is not None
         intent = cast("_ResponseIntent", pending.response_intent)
         client = self._ready_client()
@@ -2910,7 +2911,7 @@ class DeliveryGateway:
         if isinstance(encryption, MatrixDeliveryFailure):
             if on_failure is not None:
                 on_failure(encryption)
-            return False
+            return None
         edits_event_id = resolved_edits_event_id or pending.edits_event_id
         content = intent["content"]
         if edits_event_id is not None:
@@ -2967,22 +2968,10 @@ class DeliveryGateway:
             except MatrixSidecarUploadError as error:
                 if on_failure is not None:
                     on_failure(MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, str(error)))
-                return False
+                return None
             except MatrixEventTooLargeError as error:
                 failure = MatrixDeliveryFailure(MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE, str(error))
                 if on_failure is not None:
                     on_failure(failure)
                 raise PermanentDeliveryError(_matrix_delivery_failure_reason(failure)) from error
-        installed = await self.deps.outbox.materialize_matrix_delivery(
-            delivery_id=pending.delivery_id,
-            stage=pending.stage,
-            expected_response_intent=pending.response_intent,
-            expected_result=pending.result,
-            payload=prepared,
-            result=result,
-            edits_event_id=edits_event_id,
-        )
-        if not installed:
-            logger.debug("matrix_delivery_materialization_superseded", delivery_id=pending.delivery_id)
-        # Even if another process won, claim only reads the payload installed in the outbox.
-        return True
+        return PreparedMatrixDelivery(pending=pending, payload=prepared, result=result, edits_event_id=edits_event_id)

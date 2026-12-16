@@ -26,11 +26,12 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.reply_lifecycle import WriteFacts
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
@@ -40,6 +41,7 @@ from .models import MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction
+    from .models import PreparedMatrixDelivery
 
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
@@ -52,7 +54,6 @@ __all__ = [
     "has_attempted_unacknowledged_prompt_delivery",
     "is_attempted",
     "load",
-    "materialize_intent",
     "matrix_delivery_payload",
     "record_matrix_delivery_device",
     "record_permanent_failure",
@@ -71,6 +72,16 @@ _OUTBOX_COLUMNS = """
     payload_json, response_intent_json, result_json, edits_event_id, edit_target_pending, acknowledged_event_id,
     created_at_ns, attempted, retired, permanent_failure_reason, sending_device_id,
     reply_id, span_id, reply_sequence, reply_row_json
+"""
+_CLAIM_COLUMNS = """
+    attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id,
+    payload_json IS NOT NULL AS materialized
+"""
+_UNRESOLVED_INITIAL = """
+    SELECT 1 FROM matrix_delivery_outbox
+    WHERE principal_id = ? AND delivery_id = ? AND stage = 'initial'
+      AND attempted = 1 AND acknowledged_event_id IS NULL
+      AND retired = 0 AND permanent_failure_reason IS NULL
 """
 _DELIVERY_STAGE_VALUES = frozenset(item.value for item in DeliveryStage)
 _UNSET_THREAD = object()
@@ -260,43 +271,57 @@ def enqueue(
     return transaction_id
 
 
-def materialize_intent(
+def _materialize_intent(
     transaction: Transaction,
     principal_id: str,
-    *,
-    delivery_id: str,
-    stage: DeliveryStage,
-    expected_response_intent: Mapping[str, object],
-    expected_result: Mapping[str, object] | None,
-    payload: Mapping[str, object],
-    result: Mapping[str, object] | None,
-    edits_event_id: str | None = None,
-) -> bool:
-    """Install a wire payload only if the intent and result read before preparation are unchanged."""
-    installed = transaction.fetchone(
-        """
+    prepared: PreparedMatrixDelivery,
+) -> Row | None:
+    """Install only matching preparation that can be claimed, locking the row on success."""
+    pending = prepared.pending
+    assert pending.response_intent is not None
+    return transaction.fetchone(
+        f"""
         UPDATE matrix_delivery_outbox
         SET payload_json = ?, response_intent_json = NULL, result_json = ?,
-            edits_event_id = COALESCE(?, edits_event_id), edit_target_pending = 0
+            edits_event_id = ?, edit_target_pending = 0
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
           AND attempted = 0 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
           AND payload_json IS NULL AND response_intent_json = ? AND result_json IS NOT DISTINCT FROM ?
-          AND (edit_target_pending = 0 OR CAST(? AS TEXT) IS NOT NULL)
-        RETURNING delivery_id
-        """,
+          AND room_id = ? AND membership_epoch = ? AND thread_id = ?
+          AND reply_id IS NOT DISTINCT FROM ? AND span_id IS NOT DISTINCT FROM ?
+          AND reply_sequence IS NOT DISTINCT FROM ?
+          AND edits_event_id IS NOT DISTINCT FROM ? AND edit_target_pending = ?
+          AND (edit_target_pending = 0 OR EXISTS (
+              SELECT 1 FROM reply_messages AS reply
+              WHERE reply.principal_id = matrix_delivery_outbox.principal_id
+                AND reply.reply_id = matrix_delivery_outbox.reply_id AND reply.event_id = ?
+          ))
+          AND (stage <> 'final' OR CAST(? AS TEXT) IS NOT NULL OR NOT EXISTS ({_UNRESOLVED_INITIAL}))
+        RETURNING {_CLAIM_COLUMNS}
+        """,  # noqa: S608 - fixed SQL fragments
         (
-            _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            None if result is None else _canonical_json(result),
-            edits_event_id,
+            _delivery_payload_json(principal_id, pending.delivery_id, pending.stage, prepared.payload),
+            None if prepared.result is None else _canonical_json(prepared.result),
+            prepared.edits_event_id,
             principal_id,
-            delivery_id,
-            stage.value,
-            _canonical_json(expected_response_intent),
-            None if expected_result is None else _canonical_json(expected_result),
-            edits_event_id,
+            pending.delivery_id,
+            pending.stage.value,
+            _canonical_json(pending.response_intent),
+            None if pending.result is None else _canonical_json(pending.result),
+            pending.room_id,
+            pending.membership_epoch,
+            encode_thread_id(pending.thread_id),
+            pending.reply_id,
+            pending.span_id,
+            pending.reply_sequence,
+            pending.edits_event_id,
+            int(pending.edit_target_pending),
+            prepared.edits_event_id,
+            prepared.edits_event_id,
+            principal_id,
+            pending.delivery_id,
         ),
     )
-    return installed is not None
 
 
 def _delete_superseded_initial(transaction: Transaction, principal_id: str, *, delivery_id: str) -> bool:
@@ -380,6 +405,7 @@ def claim(  # noqa: C901, PLR0911
     delivery_id: str,
     stage: DeliveryStage,
     sending_device_id: str | None,
+    prepared: PreparedMatrixDelivery | None = None,
 ) -> MatrixDelivery | None:
     """Freeze one delivery and atomically record its first device intent.
 
@@ -398,17 +424,21 @@ def claim(  # noqa: C901, PLR0911
     """
     if stage is not DeliveryStage.INITIAL:
         _lock_delivery_stages(transaction, principal_id, delivery_id)
-    # Lock the current row as well: a concurrent enqueue could otherwise replace
-    # its materialized payload with a new response intent before the claim writes.
-    current = transaction.fetchone(
-        """
-        UPDATE matrix_delivery_outbox SET attempted = attempted
-        WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-        RETURNING attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id,
-                  payload_json IS NOT NULL AS materialized
-        """,
-        (principal_id, delivery_id, stage.value),
-    )
+    installed = None
+    if prepared is not None and (prepared.pending.delivery_id, prepared.pending.stage) == (delivery_id, stage):
+        installed = _materialize_intent(transaction, principal_id, prepared)
+    # Installation already locked this row. Otherwise lock the stored winner (or unseen intent)
+    # so a concurrent enqueue cannot replace it while claim decides its stage and target.
+    current = installed
+    if current is None:
+        current = transaction.fetchone(
+            f"""
+            UPDATE matrix_delivery_outbox SET attempted = attempted
+            WHERE principal_id = ? AND delivery_id = ? AND stage = ?
+            RETURNING {_CLAIM_COLUMNS}
+            """,  # noqa: S608 - a fixed column list
+            (principal_id, delivery_id, stage.value),
+        )
     if current is None or bool(current["retired"]) or current["permanent_failure_reason"] is not None:
         return None
     if (
@@ -450,28 +480,24 @@ def claim(  # noqa: C901, PLR0911
             """,
             (current_edits_event_id, principal_id, delivery_id, DeliveryStage.FINAL.value),
         )
-    if stage is DeliveryStage.FINAL and current_edits_event_id is None:
-        unresolved_initial = transaction.fetchone(
-            """
-            SELECT 1 AS present FROM matrix_delivery_outbox
-            WHERE principal_id = ? AND delivery_id = ? AND stage = ?
-              AND attempted = 1 AND acknowledged_event_id IS NULL
-              AND retired = 0 AND permanent_failure_reason IS NULL
-            """,
-            (principal_id, delivery_id, DeliveryStage.INITIAL.value),
-        )
-        if unresolved_initial is not None:
-            return None
+    if (
+        installed is None
+        and stage is DeliveryStage.FINAL
+        and current_edits_event_id is None
+        and transaction.fetchone(_UNRESOLVED_INITIAL, (principal_id, delivery_id)) is not None
+    ):
+        return None
+    if current["attempted"]:
+        return load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
     marked = transaction.fetchone(
-        """
+        f"""
         UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 0
-        RETURNING delivery_id
-        """,
+        RETURNING {_OUTBOX_COLUMNS}
+        """,  # noqa: S608 - a fixed column list
         (sending_device_id, principal_id, delivery_id, stage.value),
     )
-    delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
-    return None if delivery is None else replace(delivery, attempted=marked is None)
+    return None if marked is None else replace(_delivery(marked), attempted=False)
 
 
 def record_matrix_delivery_device(
@@ -501,6 +527,13 @@ def record_matrix_delivery_device(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundAcknowledgement:
+    """An ACK winner's reply work, without loading the wire payload."""
+
+    reply_write: tuple[str, WriteFacts] | None = None
+
+
 def acknowledge(
     transaction: Transaction,
     principal_id: str,
@@ -508,10 +541,10 @@ def acknowledge(
     delivery_id: str,
     stage: DeliveryStage,
     event_id: str,
-) -> bool:
+) -> _BoundAcknowledgement | None:
     """Record the Matrix event a claimed delivery produced, if nothing else has.
 
-    Returns whether this call is the one that bound the row. Acknowledgement is
+    Returns facts only to the call that bound the row. Acknowledgement is
     first-writer-wins, so a second caller for the same delivery changes nothing
     here -- and anything it wanted to write *beside* the acknowledgement must
     not be written either. A losing caller that carried on would leave the row
@@ -538,11 +571,13 @@ def acknowledge(
         UPDATE matrix_delivery_outbox
         SET acknowledged_event_id = ?, permanent_failure_reason = NULL
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND acknowledged_event_id IS NULL
-        RETURNING delivery_id
+        RETURNING reply_id, span_id, reply_sequence, edits_event_id, reply_row_json
         """,
         (event_id, principal_id, delivery_id, stage.value),
     )
-    if bound is not None and stage is DeliveryStage.INITIAL:
+    if bound is None:
+        return None
+    if stage is DeliveryStage.INITIAL:
         # The event now shows the approval card this delivery carries, if any.
         transaction.execute(
             """
@@ -566,7 +601,20 @@ def acknowledge(
             """,
             (event_id, principal_id, delivery_id, DeliveryStage.FINAL.value),
         )
-    return bound is not None
+    if bound["reply_id"] is None or bound["span_id"] is None or bound["reply_sequence"] is None:
+        return _BoundAcknowledgement()
+    row = None if bound["reply_row_json"] is None else _reply_row(str(bound["reply_row_json"]))
+    return _BoundAcknowledgement(
+        reply_write=(
+            str(bound["reply_id"]),
+            WriteFacts(
+                stage=stage,
+                sequence=int(bound["reply_sequence"]),
+                creates_event=bound["edits_event_id"] is None,
+                placeholder_only=row is not None and row.placeholder_only,
+            ),
+        ),
+    )
 
 
 def _signal_shown_request_card(transaction: Transaction, principal_id: str, *, delivery_id: str, event_id: str) -> None:

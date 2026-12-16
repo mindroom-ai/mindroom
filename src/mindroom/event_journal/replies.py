@@ -813,15 +813,14 @@ def _write_facts(delivery: MatrixDelivery) -> rl.WriteFacts:
 def acknowledge_row(
     transaction: Transaction,
     principal_id: str,
-    delivery: MatrixDelivery,
+    reply_id: str,
+    write: rl.WriteFacts,
     *,
     event_id: str,
     membership_current: bool,
 ) -> AppliedTransition | None:
     """Apply Matrix's acknowledgement of one reply row, then any Stop that waited for its event."""
-    if delivery.reply_id is None or delivery.span_id is None or delivery.reply_sequence is None:
-        return None
-    reply = reply_messages.lock(transaction, principal_id, delivery.reply_id)
+    reply = reply_messages.lock(transaction, principal_id, reply_id)
     if reply is None:
         return None
     now_ns = time.time_ns()
@@ -830,14 +829,14 @@ def acknowledge_row(
         principal_id,
         rl.write_acknowledged(
             reply,
-            _write_facts(delivery),
+            write,
             event_id=event_id,
             membership_current=membership_current,
             now_ns=now_ns,
         ),
     )
     bound = applied.transition.reply or reply
-    if delivery.edits_event_id is not None:
+    if not write.creates_event:
         return applied
     # A Stop reaction in another room never reaches this reply, whatever event it names.
     receipt_order = (

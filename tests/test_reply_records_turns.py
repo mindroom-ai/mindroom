@@ -27,6 +27,7 @@ from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
+from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
 from mindroom.history.types import (
@@ -92,14 +93,16 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import ResponseIdentity
+    from mindroom.event_journal.models import MatrixDelivery, PreparedMatrixDelivery
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import ResponseTurnContext
 
 pytestmark = pytest.mark.asyncio
 
 
-async def _streaming_bot(tmp_path: Path) -> AgentBot:
-    bot = _bot(tmp_path)
+async def _streaming_bot(tmp_path: Path, *, journal_store: EventJournalStore | None = None) -> AgentBot:
+    bot = _bot(tmp_path, journal_store=journal_store)
     # Startup makes this bot instance the owner of its replies, so a Stop finds its spans live.
     await bot._take_over_replies()
     # Ingress admitted the request, so the journal holds it pending until a reply settles it.
@@ -230,6 +233,91 @@ async def test_streamed_answer_completes_its_reply(tmp_path: Path) -> None:
     assert final.reply_sequence == reply.reply_sequence
     assert not await principal.is_pending("$event")
     assert _sent_bodies(bot)[-1] == "Hello there, friend."
+
+
+@pytest.mark.parametrize("journal_database", ["sqlite"], indirect=True)
+async def test_streamed_initial_freezes_in_one_claim(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    record_property: Callable[[str, object], None],
+) -> None:
+    """The real runner commits an intent, freezes it once, and ACKs before the model starts."""
+    bot = await _streaming_bot(tmp_path, journal_store=journal_store)
+    bot._sending_device_id = bot.client.device_id
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    principal = bot._reply_runtime.store
+    backend = journal_store.backend
+    assert isinstance(backend, SqliteBackend)
+    key = {"delivery_id": "$event", "stage": DeliveryStage.INITIAL}
+    statements: list[str] = []
+    steps: dict[str, tuple[int, MatrixDelivery | None, bool]] = {}
+    original_prepare = DeliveryGateway._prepare_unattempted_delivery
+    original_send = bot.client.room_send.side_effect
+
+    async def measure(boundary: str) -> None:
+        writes = statements.count("SAVEPOINT journal_write")
+        controls = ("BEGIN ", "COMMIT", "SAVEPOINT ", "RELEASE ")
+        sql = sum(not statement.startswith(controls) for statement in statements)
+        record_property(boundary, (writes, sql, len(statements)))
+        steps[boundary] = (writes, await principal.load_matrix_delivery(**key), await principal.is_pending("$event"))
+
+    async def prepare(
+        gateway: DeliveryGateway,
+        pending: MatrixDelivery,
+        *,
+        resolved_edits_event_id: str | None,
+        for_recovery: bool,
+        on_failure: Callable[[MatrixDeliveryFailure], None] | None = None,
+    ) -> PreparedMatrixDelivery | None:
+        if "prepare" not in steps:
+            await measure("prepare")
+        return await original_prepare(
+            gateway,
+            pending,
+            resolved_edits_event_id=resolved_edits_event_id,
+            for_recovery=for_recovery,
+            on_failure=on_failure,
+        )
+
+    async def send(*args: object, **kwargs: object) -> nio.RoomSendResponse:
+        if "send" not in steps:
+            await measure("send")
+        return original_send(*args, **kwargs)
+
+    async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
+        await measure("model")
+        yield "An answer."
+
+    bot.client.room_send.side_effect = send
+    backend._writer.set_trace_callback(statements.append)
+    try:
+        await _pending_turn(bot)
+        with (
+            patch.object(DeliveryGateway, "_prepare_unattempted_delivery", prepare),
+            patch_response_runner_module(
+                stream_agent_response=stream,
+                should_use_streaming=AsyncMock(return_value=True),
+                typing_indicator=_noop_typing,
+            ),
+        ):
+            assert await runner.generate_response(_plain_request(_target())) == Owned()
+    finally:
+        backend._writer.set_trace_callback(None)
+
+    pending, frozen, acked = (steps[name][1] for name in ("prepare", "send", "model"))
+    assert pending is not None
+    assert pending.response_intent is not None
+    assert (pending.payload, pending.attempted) == (None, False)
+    assert frozen is not None
+    assert (frozen.response_intent, frozen.attempted, frozen.acknowledged_event_id) == (None, True, None)
+    assert frozen.sending_device_id == bot.client.device_id
+    sent = bot.client.room_send.await_args_list[0].kwargs
+    assert (frozen.transaction_id, frozen.payload) == (sent["tx_id"], sent["content"])
+    assert acked == replace(frozen, acknowledged_event_id="$sent1")
+    assert all(step[2] for step in steps.values())
+    assert not await principal.is_pending("$event")
+    assert _sent_bodies(bot)[-1] == "An answer."
+    assert {name: step[0] for name, step in steps.items()} == {"prepare": 3, "send": 4, "model": 5}
 
 
 async def test_a_streamed_answer_that_fails_after_showing_content_reports_it(tmp_path: Path) -> None:

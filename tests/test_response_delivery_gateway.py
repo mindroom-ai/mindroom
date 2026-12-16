@@ -47,7 +47,7 @@ from mindroom.event_journal.matrix_delivery import (
     RecoveryOutcome,
     StuckDelivery,
 )
-from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent, PreparedMatrixDelivery
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
@@ -2084,13 +2084,14 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             frozen.stage,
             original,
         )
-        assert not await alice.materialize_matrix_delivery(
-            delivery_id=frozen.delivery_id,
-            stage=frozen.stage,
-            expected_response_intent=pending.response_intent,
-            expected_result=pending.result,
-            payload={"body": "must not replace"},
-            result=None,
+        assert (
+            await alice.claim_matrix_delivery(
+                delivery_id=frozen.delivery_id,
+                stage=frozen.stage,
+                sending_device_id="not the attempted device",
+                prepared=PreparedMatrixDelivery(pending, {"body": "must not replace"}, None, None),
+            )
+            == frozen
         )
 
         assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
@@ -4860,6 +4861,12 @@ class TestTurnDeliverySerialization:
             thread_id=None,
             payload={"msgtype": "m.text", "body": "final"},
         )
+        assert await outbox.claim_matrix_delivery(
+            delivery_id="turn-1",
+            stage=DeliveryStage.FINAL,
+            sending_device_id="DEVICE0",
+        )
+        resolve = AsyncMock(return_value=None)
         device_write_started = asyncio.Event()
         finish_device_write = asyncio.Event()
         original_record_sending_device = outbox.record_matrix_delivery_device
@@ -4871,6 +4878,7 @@ class TestTurnDeliverySerialization:
             stage: DeliveryStage,
             device_id: str | None,
         ) -> None:
+            resolve.assert_awaited_once()
             device_write_started.set()
             await finish_device_write.wait()
             await original_record_sending_device(
@@ -4888,11 +4896,12 @@ class TestTurnDeliverySerialization:
             send=send,
             observe_delivered=ignore_delivered_projection,
             sending_device_id="DEVICE1",
+            resolve_delivered=resolve,
             process_shutdown_requested=current_task_is_process_shutdown,
         )
         with patch.object(outbox, "record_matrix_delivery_device", side_effect=record_device_then_wait):
             recovery = asyncio.create_task(delivery.recover())
-            await device_write_started.wait()
+            await asyncio.wait_for(device_write_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             request_task_cancel(recovery, process_shutdown=True)
             finish_device_write.set()
 
@@ -4964,6 +4973,7 @@ class TestTurnDeliverySerialization:
             delivery_id: str,
             stage: DeliveryStage,
             sending_device_id: str | None = None,
+            prepared: PreparedMatrixDelivery | None = None,
         ) -> MatrixDelivery | None:
             claim_started.set()
             await finish_claim.wait()
@@ -4971,6 +4981,7 @@ class TestTurnDeliverySerialization:
                 delivery_id=delivery_id,
                 stage=stage,
                 sending_device_id=sending_device_id,
+                prepared=prepared,
             )
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -5016,6 +5027,7 @@ class TestTurnDeliverySerialization:
             delivery_id: str,
             stage: DeliveryStage,
             sending_device_id: str | None = None,
+            prepared: PreparedMatrixDelivery | None = None,
         ) -> MatrixDelivery | None:
             claim_started.set()
             await finish_claim.wait()
@@ -5023,6 +5035,7 @@ class TestTurnDeliverySerialization:
                 delivery_id=delivery_id,
                 stage=stage,
                 sending_device_id=sending_device_id,
+                prepared=prepared,
             )
 
         async def send(delivery: MatrixDelivery) -> str:
@@ -5061,31 +5074,33 @@ class TestTurnDeliverySerialization:
 
     async def test_process_shutdown_before_matrix_send_leaves_marked_row_for_recovery(
         self,
+        journal_store: EventJournalStore,
     ) -> None:
-        """A committed device marker is recoverable when shutdown precedes the send."""
-        outbox = FakeOutbox()
-        device_write_started = asyncio.Event()
-        finish_device_write = asyncio.Event()
-        original_record_sending_device = outbox.record_matrix_delivery_device
-        sent: list[DeliveryStage] = []
+        """A committed prepared claim is recoverable when shutdown precedes the send."""
+        outbox = journal_store.principal("agent@alice")
+        claim_committed, release_claim = asyncio.Event(), asyncio.Event()
+        original_claim = outbox.claim_matrix_delivery
+        send = AsyncMock(return_value="$final")
 
-        async def record_device_then_wait(
+        async def claim_then_wait(
             *,
             delivery_id: str,
             stage: DeliveryStage,
-            device_id: str | None,
-        ) -> None:
-            device_write_started.set()
-            await finish_device_write.wait()
-            await original_record_sending_device(
+            sending_device_id: str | None,
+            prepared: PreparedMatrixDelivery | None,
+        ) -> MatrixDelivery | None:
+            claimed = await original_claim(
                 delivery_id=delivery_id,
                 stage=stage,
-                device_id=device_id,
+                sending_device_id=sending_device_id,
+                prepared=prepared,
             )
+            claim_committed.set()
+            await release_claim.wait()
+            return claimed
 
-        async def send(delivery: MatrixDelivery) -> str:
-            sent.append(delivery.stage)
-            return "$final"
+        async def prepare(pending: MatrixDelivery, **_kwargs: object) -> PreparedMatrixDelivery:
+            return PreparedMatrixDelivery(pending, {"msgtype": "m.text", "body": "final wire"}, None, None)
 
         delivery = MatrixDeliveryWorker(
             store=outbox,
@@ -5093,31 +5108,29 @@ class TestTurnDeliverySerialization:
             observe_delivered=ignore_delivered_projection,
             sending_device_id="DEVICE1",
             process_shutdown_requested=current_task_is_process_shutdown,
+            prepare_before_claim=prepare,
         )
-        with patch.object(outbox, "record_matrix_delivery_device", side_effect=record_device_then_wait):
+        key = {"delivery_id": "turn-1", "stage": DeliveryStage.FINAL}
+        with patch.object(type(outbox), "claim_matrix_delivery", side_effect=claim_then_wait):
             final = asyncio.create_task(
-                delivery.deliver(
-                    delivery_id="turn-1",
-                    stage=DeliveryStage.FINAL,
-                    room_id=_ROOM_ID,
-                    thread_id=None,
-                    payload={"msgtype": "m.text", "body": "final"},
-                ),
+                delivery.deliver(**key, room_id=_ROOM_ID, thread_id=None, response_intent={"body": "final"}),
             )
-            await device_write_started.wait()
-            request_task_cancel(final, process_shutdown=True)
-            finish_device_write.set()
+            try:
+                await asyncio.wait_for(claim_committed.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+                stored = await outbox.load_matrix_delivery(**key)
+                assert stored is not None
+                assert stored.payload is not None
+                assert (stored.response_intent, stored.attempted, stored.acknowledged_event_id) == (None, True, None)
+                assert (stored.sending_device_id, stored.payload["body"]) == ("DEVICE1", "final wire")
+            finally:
+                request_task_cancel(final, process_shutdown=True)
+                release_claim.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await final
 
-            with pytest.raises(asyncio.CancelledError):
-                await final
-
-        stored = await outbox.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-        assert stored is not None
-        assert stored.acknowledged_event_id is None
-        assert stored.sending_device_id == "DEVICE1"
-        assert sent == []
+        send.assert_not_awaited()
         assert await delivery.recover() == RecoveryOutcome(recovered=1)
-        assert sent == [DeliveryStage.FINAL]
+        send.assert_awaited_once_with(stored)
 
 
 async def test_a_recovered_answer_keeps_its_event_through_a_concurrent_redaction(
