@@ -63,7 +63,7 @@ from mindroom.usage.stats_storage import (
     iter_usage_storage_rows,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
-from tests.support.postgres import postgres_schema_target, trace_protocol
+from tests.support.postgres import postgres_schema_target, register_test_postgres_schema, trace_protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -492,6 +492,7 @@ def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedS
     assert pg_database.postgres_schema is not None
     assert pg_database.database_url is not None
     schema = pg_database.postgres_schema + "_new"
+    register_test_postgres_schema(pg_database.database_url, schema)
     db = replace(
         pg_database,
         postgres_schema=schema,

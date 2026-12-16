@@ -223,6 +223,14 @@ def postgres_journal_url(worker_id: str, testrun_uid: str) -> Iterator[str]:
 
 
 @pytest.fixture(autouse=True)
+def _reclaim_postgres_schemas() -> Iterator[None]:
+    """Reclaim test-owned schema storage after the case's stores have torn down."""
+    yield
+    if (postgres := _loaded_module_for_isolation("tests.support.postgres")) is not None:
+        postgres.cleanup_test_postgres_schemas()
+
+
+@pytest.fixture(autouse=True)
 def _restore_published_plugins() -> Iterator[None]:
     """Restore the published plugin generation and the installed plugin modules a test loads or publishes.
 

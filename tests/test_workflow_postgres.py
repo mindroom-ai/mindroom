@@ -23,7 +23,7 @@ from mindroom.workflow_runs import peers, postgres_backend
 from mindroom.workflow_runs.models import WorkflowNodeState
 from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError, open_workflow_run_store
-from tests.support.postgres import postgres_schema_target, trace_protocol
+from tests.support.postgres import postgres_schema_target, register_test_postgres_schema, trace_protocol
 from tests.test_workflow_run_store import _node, _run, _seed_settlement_history
 
 if TYPE_CHECKING:
@@ -70,6 +70,7 @@ def test_generation_guard_is_readonly_and_rejects_future_schema(tmp_path: Path, 
 
     target = postgres_schema_target(postgres_journal_url, prefix="workflow_gen")
     schema = f"{target.schema}_new"  # An explicitly configured schema that doesn't exist yet.
+    register_test_postgres_schema(target.database_url, schema)
     path = tmp_path / "unused.sqlite3"
     settings = replace(target.store_database(), postgres_schema=schema)
     required = replace(
@@ -168,6 +169,7 @@ def test_both_stores_can_bootstrap_the_same_absent_schema(tmp_path: Path, postgr
 
     target = postgres_schema_target(postgres_journal_url, prefix="store_bootstrap")
     schema = f"{target.schema}_new"
+    register_test_postgres_schema(target.database_url, schema)
     settings = replace(target.store_database(), postgres_schema=schema)
     with connect(target.database_url) as raw:
         assert raw.execute("SELECT to_regnamespace(%s)", (schema,)).fetchone() == (None,)
