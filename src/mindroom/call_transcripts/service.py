@@ -380,7 +380,7 @@ class CallTranscriptService:
         self._notes = notes
         self._clock = clock
         self._started_at = clock()
-        """When this MindRoom began serving calls: every app gets a full minute from then to check in."""
+        """When this MindRoom began serving calls, for native restart grace."""
         self._room_locks: dict[str, asyncio.Lock] = {}
         self._uploading: dict[str, list[_UploadSlot]] = {}
         """A person's pending uploads and transcription slots, one per known speaker role."""
@@ -606,11 +606,10 @@ class CallTranscriptService:
         if call is None and agent_room is not None:
             return await agent_room.live(user_id, after=after)
         if call is not None and call.source_kind == "external":
-            if call.owner_user_id != user_id:
-                if call.private_assistant_user_id is not None:
-                    raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
-                await self._require_member(room_id, user_id, access.NOT_IN_ROOM)
-            call = await self._external.require(call)
+            viewer_id = None if call.owner_user_id == user_id else user_id
+            if viewer_id is not None and call.private_assistant_user_id is not None:
+                raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
+            call = await self._external.require(call, viewer_id=viewer_id)
         else:
             await self._require_member(room_id, user_id, access.NOT_IN_ROOM)
         if call is None or call.ended_at is not None:
@@ -757,13 +756,14 @@ class CallTranscriptService:
     async def _present(self, call: StoredCall, now: float) -> frozenset[str]:
         """Return whose apps are in the call now: checked in within the last 60 seconds and not left since.
 
-        From when this MindRoom began serving calls, as after a restart, each app gets a full 60 seconds to check in.
+        Native apps get a full minute after service startup; external calls keep their persisted deadline.
         """
         presence = await asyncio.to_thread(self._store.presence, call.id)
+        native_grace = call.source_kind == "native" and now - self._started_at <= _PRESENCE_SECONDS
         return frozenset(
             user_id
             for user_id, app in presence.items()
-            if not app.left and now - max(app.present_at, self._started_at) <= _PRESENCE_SECONDS
+            if not app.left and (native_grace or now - app.present_at <= _PRESENCE_SECONDS)
         )
 
     async def _admit(self, call: StoredCall, user_id: str, *, said_at: float, seconds: float, now: float) -> None:

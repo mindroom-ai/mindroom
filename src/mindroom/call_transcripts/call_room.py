@@ -141,8 +141,8 @@ class CallRoom:
         """Return whether an account that posts call messages is joined to the room; None while not ready."""
         return self.poster(room_id) is not None if self.ready(room_id) else None
 
-    async def external_room(self, room_id: str, user_id: str) -> ExternalRoom | None:
-        """Read one new snapshot for external admission, not the cache used by polls and heartbeats."""
+    async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
+        """Read fresh external eligibility, including an optional viewer, without the native cache."""
         if not self.ready(room_id):
             return None
         client = self.reader(room_id)
@@ -164,6 +164,7 @@ class CallRoom:
             poster_may_post=poster is not None and state.joined(poster.user_id) and state.may_post(poster.user_id),
             encrypted=state.message_type() == "m.room.encrypted",
             personal=personal,
+            viewer_joined=viewer_id is not None and state.joined(viewer_id),
         )
 
     async def is_member(self, room_id: str, user_id: str) -> bool | None:

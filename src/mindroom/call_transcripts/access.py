@@ -53,6 +53,7 @@ class ExternalRoom:
     poster_may_post: bool | None = None
     encrypted: bool = False
     personal: bool = False
+    viewer_joined: bool = False
 
 
 def require_poster(may_post: bool | None, *, message: str = "You may not post messages in this room.") -> None:

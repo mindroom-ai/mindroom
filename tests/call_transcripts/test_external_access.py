@@ -25,9 +25,9 @@ class AccessState:
     reads: int = 0
     revocations: int = 0
 
-    async def external_room(self, room_id: str, user_id: str) -> ExternalRoom | None:
+    async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
         """Read synthetic room state for the pinned recorder."""
-        assert (room_id, user_id) == (ROOM, RECORDER)
+        assert (room_id, user_id, viewer_id) == (ROOM, RECORDER, None)
         return self.snapshot
 
     async def private_assistant(self, room_id: str, owner_user_id: str, /) -> str:

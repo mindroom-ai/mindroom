@@ -157,7 +157,7 @@ class FakeRoom:
         del room_id
         return self.router_posts if self.readable and self.ready else None
 
-    async def external_room(self, room_id: str, user_id: str) -> ExternalRoom | None:
+    async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
         """Fake the authoritative room snapshot used at external permission checks."""
         if not self.readable or not self.ready:
             return None
@@ -167,6 +167,7 @@ class FakeRoom:
             poster_may_post=self.router_posts and self.router_in_room,
             encrypted=self.encrypted,
             personal=room_id == ROOM and self.known_personal,
+            viewer_joined=viewer_id is not None and viewer_id in self.members,
         )
 
     def _gated(self, room_id: str) -> bool:
@@ -543,6 +544,22 @@ async def test_a_restart_does_not_end_a_call_whose_apps_check_in_again(world: Wo
     world.clock.advance(61)
     await world.tick()
     assert (await world.service.live(ROOM, ANN)).call is None
+
+
+@pytest.mark.asyncio
+async def test_external_presence_expires_from_persisted_heartbeat_across_restart(world: World) -> None:
+    """Restarting shortly before the recorder's deadline gives the app no new time to check in."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    await world.settled()
+    world.clock.advance(59)
+    world.restart()
+    world.clock.advance(2)
+
+    await _refused("not-found", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+    replacement = await world.service.join(ROOM, ANN, source_kind="external")
+    assert replacement.id != call.id
+    assert replacement.members == (ANN,)
+    await world.settled()
 
 
 @pytest.mark.asyncio

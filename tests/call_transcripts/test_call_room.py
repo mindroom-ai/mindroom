@@ -15,18 +15,22 @@ import pytest
 from aiohttp import web
 
 from mindroom.call_transcripts import call_room
+from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.call_room import CallRoom
-from mindroom.call_transcripts.service import CallTranscript, EndedRow, TranscriptMessage, _Turn
+from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, EndedRow, TranscriptMessage, _Turn
+from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.matrix import message_content
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
+from tests.call_transcripts.test_service import FakeClock, FakeNotes, FakeTranscriber
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
 from tests.test_matrix_room_state_read import authorization_state_client
 
 if TYPE_CHECKING:
     import io
     from collections.abc import Callable
+    from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
 
@@ -350,6 +354,37 @@ async def test_external_permission_uses_one_fresh_state_read_even_with_a_warm_ca
 
     client.state[ROOM] = [*joined, _power_levels(users={ANN: "not a power level"})]
     assert await room.external_room(ROOM, ANN) is None
+
+
+@pytest.mark.asyncio
+async def test_external_live_read_refuses_departed_viewer_with_warm_native_cache(tmp_path: Path) -> None:
+    """A shared capture uses current membership, and refusing its viewer does not revoke the recorder."""
+    levels = _power_levels(events_default=50, users={ANN: 50, ROUTER: 100})
+    client = FakeRouterClient(state={ROOM: [_create("11"), levels, _member(ANN), _member(ROUTER), _member(BOB)]})
+    room = _room(client)
+    service = CallTranscriptService(
+        CallTranscriptStore(tmp_path),
+        room,
+        FakeTranscriber(),
+        FakeNotes(),
+        clock=FakeClock(),
+    )
+    try:
+        call = await service.join(ROOM, ANN, source_kind="external")
+        await service._settling[call.id]
+        assert (await service.live(ROOM, BOB)).call is not None  # A viewer need not be able to post.
+        assert await room.is_member(ROOM, BOB) is True
+        client.state[ROOM][-1] = _member(BOB, "leave")
+        assert await room.is_member(ROOM, BOB) is True  # The native cache is deliberately still warm.
+
+        reads = client.state_reads
+        with pytest.raises(CallRefusedError) as refused:
+            await service.live(ROOM, BOB)
+        assert refused.value.code == "not-found"
+        assert client.state_reads == reads + 1
+        assert (await service.heartbeat_external(ROOM, ANN, call.id)).id == call.id
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio

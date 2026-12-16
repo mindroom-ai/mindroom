@@ -19,7 +19,7 @@ __all__ = ["ExternalAccess", "ExternalRoomReader"]
 class ExternalRoomReader(Protocol):
     """Read only the state needed to verify an external recording destination."""
 
-    async def external_room(self, room_id: str, user_id: str) -> ExternalRoom | None:
+    async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
         """Read fresh admission state; None when the room cannot be checked."""
         ...
 
@@ -48,10 +48,20 @@ class ExternalAccess:
         user_id: str,
         *,
         personal_only: bool | None = None,
-        expected_assistant: str | None = None,
     ) -> str | None:
         """Verify an explicit destination and return its assistant only for a private audience."""
         evidence = await self._room.external_room(room_id, user_id)
+        return await self._verify(room_id, user_id, evidence, personal_only=personal_only)
+
+    async def _verify(
+        self,
+        room_id: str,
+        user_id: str,
+        evidence: ExternalRoom | None,
+        *,
+        personal_only: bool | None,
+        expected_assistant: str | None = None,
+    ) -> str | None:
         if evidence is None:
             raise CallRefusedError(code="unavailable", message=access.UNREADABLE)
         if not evidence.joined:
@@ -75,14 +85,19 @@ class ExternalAccess:
         access.require_poster(evidence.poster_may_post, message="MindRoom cannot post messages in this room.")
         return None
 
-    async def require(self, call: StoredCall) -> StoredCall:
+    async def require(self, call: StoredCall, *, viewer_id: str | None = None) -> StoredCall:
         """Verify the pinned recorder and consent mode; confirmed loss ends capture, even after Stop."""
         assert call.owner_user_id is not None
         if not call.privacy_revoked:
+            evidence = await self._room.external_room(call.room_id, call.owner_user_id, viewer_id=viewer_id)
+            # A viewer's departure refuses that read, not the recorder's capture.
+            if viewer_id is not None and evidence is not None and not evidence.viewer_joined:
+                raise CallRefusedError(code="not-found", message=access.NOT_IN_ROOM)
             try:
-                await self.verify(
+                await self._verify(
                     call.room_id,
                     call.owner_user_id,
+                    evidence,
                     personal_only=call.private_assistant_user_id is not None,
                     expected_assistant=call.private_assistant_user_id,
                 )
