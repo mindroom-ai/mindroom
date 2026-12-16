@@ -38,7 +38,6 @@ THREAD_LINK_FIXTURE = Path(__file__).resolve().parents[2] / "docs/dev/thread-lin
 class _LinkArguments(TypedDict, total=False):
     room_id: str
     thread_id: str
-    room_page: int
     result_page: int
 
 

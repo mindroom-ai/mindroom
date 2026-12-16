@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
-from itertools import batched
+from heapq import nsmallest
 from typing import TYPE_CHECKING, Any
 
 import nio
@@ -55,7 +55,7 @@ class LinkAccess:
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
 
     async def discovery_rooms(self, *, limit: int) -> list[str]:
-        """Return a bounded prefix of rooms verified for the requester and output audience."""
+        """Verify only one small window of cached room candidates."""
         ctx = self.context
         output = await self.room(ctx.room_id)
         if output is None or output[0].history.visibility == "world_readable":
@@ -69,14 +69,17 @@ class LinkAccess:
         def includes_audience(joined: AbstractSet[str]) -> bool:
             return all(not joined.isdisjoint(ids) for ids in required)
 
-        # Use complete cached rosters only to skip rooms, never to authorize a page hint.
-        candidates = sorted(
-            room_id
-            for room_id, room in ctx.client.rooms.items()
-            if room_id not in excluded
-            and not room.encrypted
-            and is_room_id(room_id)
-            and (not room_membership_is_complete(room) or includes_audience(cached_joined_member_ids(room)))
+        # Only complete cached rosters can rule out a candidate. Never backfill failed live checks.
+        candidates = nsmallest(
+            limit,
+            (
+                room_id
+                for room_id, room in ctx.client.rooms.items()
+                if room_id not in excluded
+                and not room.encrypted
+                and is_room_id(room_id)
+                and (not room_membership_is_complete(room) or includes_audience(cached_joined_member_ids(room)))
+            ),
         )
 
         async def verify(room_id: str) -> str | None:
@@ -87,16 +90,7 @@ class LinkAccess:
                         return room_id
             return None
 
-        authorized: list[str] = []
-        # Verify just enough for the requested page and one lookahead, without unbounded fan-out or wait.
-        with suppress(TimeoutError):
-            async with asyncio.timeout(5):
-                for batch in batched(candidates, 8, strict=False):
-                    verified = await asyncio.gather(*(verify(room_id) for room_id in batch))
-                    authorized.extend(room_id for room_id in verified if room_id is not None)
-                    if len(authorized) >= limit:
-                        break
-        return authorized[:limit]
+        return [room_id for room_id in await asyncio.gather(*(verify(room_id) for room_id in candidates)) if room_id]
 
     def cached_encrypted(self, room_id: str) -> bool:
         """Treat either sync encryption signal as a denial, even after a clear snapshot."""

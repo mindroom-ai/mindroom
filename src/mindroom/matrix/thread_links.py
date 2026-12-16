@@ -36,18 +36,18 @@ def _matrix_id(value: object, prefix: str) -> TypeIs[str]:
         and value.startswith(prefix)
         and len(value) > 1
         and storable_matrix_id(value) is not None
-        and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 or char in "/?#\\" for char in value[1:])
+        and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 or char in "?#\\" for char in value[1:])
     )
 
 
 def is_event_id(value: object) -> TypeIs[str]:
     """Recognize a concrete Matrix event ID, including legacy IDs with a server suffix."""
-    return _matrix_id(value, "$")
+    return _matrix_id(value, "$")  # Room v3's standard-base64 hashes can contain a slash.
 
 
 def is_room_id(value: object) -> TypeIs[str]:
     """Recognize a concrete Matrix room ID."""
-    return _matrix_id(value, "!")
+    return _matrix_id(value, "!") and "/" not in value
 
 
 def new_link_id() -> str:

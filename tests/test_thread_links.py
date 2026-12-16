@@ -64,6 +64,16 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
     assert not (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
 
 
+async def test_links_room_v3_event_ids(server: ThreadLinksMatrix) -> None:
+    """Write and discover a link to an event ID using standard base64."""
+    work, notes = server.rooms
+    root = "$xFy2y5EqWpXSNf2FeT5li/ly9S4HIpxM9ZEPdB+3mYU"
+    await server.message(work, "$planning")
+    await server.message(notes, root)
+    assert (await server.tool("link", room_id=notes, thread_id=root))["changed"]
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": root}]
+
+
 @pytest.mark.parametrize(
     "damage",
     ["none", "wrong-sender", "redacted", "foreign-selector", "acting-requester", "unlinked"],
@@ -196,47 +206,43 @@ async def test_truncated_marker_relations_do_not_prove_an_active_pair(server: Th
     assert server.attempts == []
 
 
-async def test_room_batches_scan_only_markers_and_targeted_list_can_skip_discovery(server: ThreadLinksMatrix) -> None:
-    """Bound broad discovery while allowing a direct check of a known endpoint."""
+async def test_link_writes_reserve_unlinks_within_raw_relation_limit(server: ThreadLinksMatrix) -> None:
+    """Malformed relations still consume raw slots; each outstanding ID reserves a tombstone."""
+    work, _ = server.rooms
+    for root in ("$planning", "$first", "$second", "$third"):
+        await server.message(work, root)
+    marker = server.fixture["manualHalves"][0]
+    for i in range(96):
+        await server.ingest({**marker, "event_id": f"$malformed-{i}", "content": {**marker["content"], "v": 0}})
+    for root in ("$first", "$second"):
+        assert (await server.tool("link", thread_id=root))["changed"]
+    assert (await server.tool("link", thread_id="$third"))["status"] == "error"
+    assert len(server.attempts) == 4
+    assert not (await server.tool("link", thread_id="$first"))["changed"]
+    for root in ("$first", "$second"):
+        assert (await server.tool("unlink", thread_id=root))["changed"]
+    assert not (await server.tool("unlink", thread_id="$second"))["changed"]  # Exactly 100, still complete.
+
+
+async def test_discovery_stops_at_one_window_but_targeted_list_checks_both_roots(server: ThreadLinksMatrix) -> None:
+    """Do not seek further rooms when the first eight lazy candidates fail live audience checks."""
     work, notes = server.rooms
-    await server.message(work, "$planning")
-    await server.message(notes, "$notes")
-    for i in range(8):
-        server.add_room(f"!before-notes-{i}:example.org")
+    reader = "@reader:example.org"
+    for room_id, root in ((work, "$planning"), (notes, "$notes")):
+        server.rooms[room_id].add_member(reader, "Reader", None)
+        await server.message(room_id, root)
     for half in server.fixture["manualHalves"]:
         await server.ingest(half)
-    page = await server.tool()
-    assert page["links"] == []
-    assert page["next_room_page"] == 1
-    expected = [{"room_id": notes, "thread_id": "$notes"}]
-    assert (await server.tool(room_page=1))["links"] == expected
-    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == expected
-
-
-@pytest.mark.parametrize("with_link", [False, True])
-async def test_inaccessible_lazy_rooms_do_not_affect_discovery_pages(
-    server: ThreadLinksMatrix,
-    with_link: bool,
-) -> None:
-    """Neither page hints nor link results depend on which inaccessible rooms the bot has joined."""
-    work, notes = server.rooms
-    for room_id in (work, notes):
-        server.rooms[room_id].add_member("@reader:example.org", "Reader", None)
-    await server.message(work, "$planning")
-    await server.message(notes, "$notes")
-    if with_link:
-        for half in server.fixture["manualHalves"]:
-            await server.ingest(half)
     expected = await server.tool()
-    assert expected["next_room_page"] is None
-    assert expected["links"] == ([{"room_id": notes, "thread_id": "$notes"}] if with_link else [])
-    # Some rooms exclude the requester; the others still exclude another member of the output audience.
+    assert expected["links"] == [{"room_id": notes, "thread_id": "$notes"}]
     for i in range(9):
-        room = server.add_room(f"!hidden-{i}:example.org")
-        room.members_synced = False
-        if i % 2 == 0:
-            room.users.pop(server.context.requester_id)
+        server.add_room(f"!unreadable-{i}:example.org").members_synced = False
     assert await server.tool() == expected
+    for i in range(8):
+        server.add_room(f"!before-notes-{i}:example.org").members_synced = False
+    assert await server.tool() == {**expected, "links": []}
+    assert "next_room_page" not in expected
+    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == expected["links"]
 
 
 @pytest.mark.parametrize("joined", [True, False])

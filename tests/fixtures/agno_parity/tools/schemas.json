@@ -13380,13 +13380,9 @@
               "type": "string",
               "description": "Counterpart Matrix room ID, alias or name. Defaults to this room."
             },
-            "room_page": {
-              "type": "integer",
-              "description": "For an unfiltered list, pass the previous result's next_room_page to scan more rooms."
-            },
             "result_page": {
               "type": "integer",
-              "description": "Pass next_result_page with the same room_page for more results in that room batch."
+              "description": "Pass next_result_page for more verified results from the same discovery window."
             }
           },
           "required": [
