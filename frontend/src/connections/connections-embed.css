@@ -122,6 +122,12 @@
   );
 }
 
+button.glass-control {
+  border-color: var(--embed-border);
+  border-radius: 0.5625rem;
+  background: color-mix(in srgb, var(--embed-surface) 78%, var(--embed-card));
+}
+
 .glass-control:hover:not(:disabled),
 .glass-control:active:not(:disabled) {
   background: color-mix(in srgb, var(--embed-primary) 12%, var(--embed-card));

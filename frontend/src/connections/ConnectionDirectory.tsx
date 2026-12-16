@@ -113,7 +113,7 @@ export function DirectoryDisclosure({
         </bdi>
         <span
           id={summaryId}
-          className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.8125rem] text-muted-foreground tabular-nums"
+          className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[0.8125rem] text-muted-foreground tabular-nums"
         >
           {summary}
         </span>
@@ -220,18 +220,15 @@ export function ServiceDirectory({
                 }
                 summary={
                   <>
-                    <span>
+                    <bdi>
                       {grants.length} {grants.length === 1 ? "agent" : "agents"}
-                    </span>{" "}
+                    </bdi>{" "}
                     {grants.every(
                       ({ service }) => service.connected !== undefined,
                     ) && (
-                      <span>
-                        <span aria-hidden="true" className="me-1.5">
-                          ·
-                        </span>{" "}
+                      <bdi>
                         {connected} of {grants.length} connected
-                      </span>
+                      </bdi>
                     )}
                     {grants.some(({ agent, service }) =>
                       hasIssue(agent, service),

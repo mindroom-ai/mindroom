@@ -58,18 +58,16 @@ function AgentSummary({ agent }: { agent: AgentConnections }) {
   const summary = `${set} of ${total} ${counted} set`;
   return (
     <>
-      <span>
-        <span aria-hidden="true" className="me-1.5">
+      <bdi className="whitespace-nowrap">
+        {agent.is_shared ? "Shared" : "Personal"}{" "}
+        <span aria-hidden="true" className="mx-0.5">
           ·
         </span>{" "}
         {tools}
-      </span>
-      <span>
-        <span aria-hidden="true" className="me-1.5">
-          ·
-        </span>{" "}
+      </bdi>
+      <bdi>
         {pending ? pendingLabel : total === 0 ? "No setup needed" : summary}
-      </span>
+      </bdi>
     </>
   );
 }
@@ -191,7 +189,6 @@ export function AgentTable({
         onToggle={() => toggle(agent.agent_name)}
         summary={
           <>
-            <span>{agent.is_shared ? "Shared" : "Personal"}</span>
             <AgentSummary agent={agent} />
             {agent.services.some((service) => hasIssue(agent, service)) && (
               <IssueBadge />
@@ -215,9 +212,9 @@ export function AgentTable({
   const dir =
     globalThis.document?.documentElement.dir === "rtl" ? "rtl" : "ltr";
   const segments =
-    "h-auto max-w-full items-stretch gap-0.5 self-start rounded-[10px] p-0.5";
+    "h-auto max-w-full flex-wrap items-stretch gap-0.5 self-start rounded-[10px] p-0.5 ring-1 ring-border ring-inset";
   const segment =
-    "min-h-11 min-w-0 flex-1 rounded-[8px] px-2 text-center text-[0.8125rem] wrap-anywhere whitespace-normal data-[state=on]:font-semibold data-[state=on]:shadow-none @md:pointer-fine:min-h-9";
+    "min-h-11 min-w-11 flex-auto rounded-[8px] px-1 text-center text-[0.8125rem] wrap-normal whitespace-normal data-[state=on]:shadow-none @md:px-2 @md:pointer-fine:min-h-9";
   return (
     <section
       className="@container min-w-0 space-y-3"
