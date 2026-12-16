@@ -62,6 +62,23 @@ function hrefFor(view: ConnectionsView, agentName?: string) {
   }
 }
 
+/** Persist only explicit, known portal destinations, not the host's permissive fallback routing. */
+export function standaloneReturnPath(address: URL): string | undefined {
+  const { origin, pathname, hash } = address;
+  if (address.href !== `${origin}${pathname}${hash}`) return undefined;
+  const path = pathname.replace(/\/$/, "");
+  const { view, agentName } = readAddress(address);
+  if (
+    (path === PORTAL && (hash === "#model-accounts" || agentName)) ||
+    (path === `${PORTAL}/egress` && (!hash || agentName)) ||
+    (!hash &&
+      ["apps", "contacts", "models"].some(
+        (section) => path === `${PORTAL}/${section}`,
+      ))
+  )
+    return hrefFor(view, agentName);
+}
+
 const navigate = (view: ConnectionsView, agentName?: string) =>
   openConnectionsAddress(hrefFor(view, agentName));
 

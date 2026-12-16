@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { agentLinkToOpen, openAgentLink, openChatSignIn } from "./navigation";
 import { setSignedInUser } from "./request";
+import { standaloneReturnPath } from "./StandaloneConnectionsHost";
 
 const SESSION_PATH = "/api/connections/session";
 const READY_MESSAGE = "mindroom:connections-ready";
@@ -9,6 +10,8 @@ const OPENID_MESSAGE = "mindroom:connections-openid";
 // MindRoom Chat answers with a few requests to its homeserver; an opener that is not Chat never answers.
 const ANSWER_TIMEOUT_MS = 5000;
 const SENT_TO_CHAT = "mindroom-connections-sent-to-chat";
+// Use the same return window as the /handoff report landing (report_publishing._RETURN_SECONDS).
+const RETURN_WINDOW_MS = 600_000;
 const OPEN_FROM_CHAT =
   "Sign in to MindRoom Chat in your browser, then go to Settings → Agents & servers → Open Connections. If offered, select Open in Browser.";
 const NOT_AVAILABLE = "Connections are not available for this account.";
@@ -42,8 +45,7 @@ async function readBody(response: Response): Promise<Record<string, unknown>> {
   }
 }
 
-async function signedIn(response: Response): Promise<Gate> {
-  const { matrix_user_id: user } = await readBody(response);
+function signedIn({ matrix_user_id: user }: Record<string, unknown>): Gate {
   if (typeof user !== "string" || !user) return blocked(RELOAD);
   setSignedInUser(user);
   return { state: "ready" };
@@ -60,14 +62,31 @@ function chatSignInUrl(value: unknown): string | null {
   }
 }
 
-/** Whether this tab was just sent to Chat to sign in, forgetting it; without storage there is no loop guard, so yes. */
-function backFromChat(): boolean {
+/** Consume the tab's mark. If storage is blocked, keep the loop guard but no destination. */
+function takeChatMark(): string | null {
   try {
-    const sent = window.sessionStorage.getItem(SENT_TO_CHAT) !== null;
+    const sent = window.sessionStorage.getItem(SENT_TO_CHAT);
     window.sessionStorage.removeItem(SENT_TO_CHAT);
     return sent;
   } catch {
-    return true;
+    return "1";
+  }
+}
+
+function restoreDestination(mark: string | null) {
+  const { origin, href } = window.location;
+  // This is the default handoff landing; reports and explicit portal addresses take priority.
+  if (href !== `${origin}/connections/`) return;
+  const match = mark?.match(/^(\d+) (\/\S+)$/);
+  if (!match) return;
+  const [, sent, path] = match;
+  const age = Date.now() - Number(sent);
+  if (age < 0 || age >= RETURN_WINDOW_MS) return;
+  try {
+    if (standaloneReturnPath(new URL(path, origin)) === path)
+      window.history.replaceState(window.history.state, "", path);
+  } catch {
+    // Unusable destination or history; the signed-in portal can still open at the root.
   }
 }
 
@@ -82,16 +101,23 @@ async function sessionGate(
   const response = await fetch(SESSION_PATH, {
     signal,
     credentials: "same-origin",
-  });
-  // Read after the probe, so a run that is cancelled first (React runs effects twice in development) keeps it.
-  const back = backFromChat();
-  if (response.status === 403) return blocked(NOT_AVAILABLE);
-  if (useSession && response.ok) return signedIn(response);
-  if (!response.ok && response.status !== 401) return blocked(RELOAD);
-  const url = chatSignInUrl((await readBody(response)).sign_in_url);
+  }).catch(() => null);
+  const body = response ? await readBody(response) : {};
+  // An aborted probe (including React's first StrictMode run) must not consume the mark.
+  if (signal.aborted) return blocked(RELOAD);
+  const back = takeChatMark();
+  if (response?.status === 403) return blocked(NOT_AVAILABLE);
+  if (useSession && response?.ok) {
+    const gate = signedIn(body);
+    if (gate.state === "ready") restoreDestination(back);
+    return gate;
+  }
+  if (!response || (!response.ok && response.status !== 401))
+    return blocked(RELOAD);
+  const url = chatSignInUrl(body.sign_in_url);
   if (!url) return blocked(OPEN_FROM_CHAT);
   // Still signed out right after Chat's page: sending the visitor there again would loop.
-  return back ? linkToChat(url) : { state: "chat", url };
+  return back !== null ? linkToChat(url) : { state: "chat", url };
 }
 
 /**
@@ -156,7 +182,7 @@ async function signInLateAnswer(
   signal: AbortSignal,
 ): Promise<Gate | null> {
   const response = await postAnswer(answer, signal);
-  return response.ok ? signedIn(response) : null;
+  return response.ok ? signedIn(await readBody(response)) : null;
 }
 
 async function signIn(
@@ -176,7 +202,7 @@ async function signIn(
   // signed in to another account than the browser's session: sign in through Chat's page instead.
   if (!answer) return sessionGate(signal, false);
   const response = await postAnswer(answer, signal);
-  if (response.ok) return signedIn(response);
+  if (response.ok) return signedIn(await readBody(response));
   if (response.status !== 401 && response.status !== 403)
     return blocked(RELOAD);
   const { detail } = await readBody(response);
@@ -186,7 +212,11 @@ async function signIn(
 /** Remember that this tab leaves for Chat's sign-in page; `false` when the tab cannot remember it. */
 function markSentToChat(): boolean {
   try {
-    window.sessionStorage.setItem(SENT_TO_CHAT, "1");
+    const path = standaloneReturnPath(new URL(window.location.href));
+    window.sessionStorage.setItem(
+      SENT_TO_CHAT,
+      path ? `${Date.now()} ${path}` : "1",
+    );
     return true;
   } catch {
     return false;
@@ -227,8 +257,14 @@ export function ConnectionsSignIn({ children }: { children: ReactNode }) {
         else if (signedInLate) return;
         else if (next.state !== "chat") setGate(next);
         // Without the mark, a visitor who comes back still signed out would be sent again and again.
-        else if (markSentToChat()) openChatSignIn(next.url);
-        else setGate(linkToChat(next.url));
+        else if (markSentToChat()) {
+          try {
+            openChatSignIn(next.url);
+          } catch {
+            takeChatMark();
+            setGate(linkToChat(next.url));
+          }
+        } else setGate(linkToChat(next.url));
       });
     return () => controller.abort();
   }, []);

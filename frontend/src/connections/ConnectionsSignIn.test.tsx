@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionsSignIn } from "./ConnectionsSignIn";
@@ -12,6 +12,7 @@ vi.mock("./navigation", async (importOriginal) => ({
 }));
 
 const SESSION = "/api/connections/session";
+const ROOT = "/connections/";
 const OPEN_FROM_CHAT =
   "Sign in to MindRoom Chat in your browser, then go to Settings → Agents & servers → Open Connections. If offered, select Open in Browser.";
 const NOT_AVAILABLE = "Connections are not available for this account.";
@@ -57,11 +58,23 @@ const sessionCalls = (method: string) =>
     .mocked(fetch)
     .mock.calls.filter(([, init]) => (init?.method ?? "GET") === method);
 
+function PortalContent() {
+  const [path] = useState(() =>
+    window.location.href.slice(window.location.origin.length),
+  );
+  return (
+    <>
+      <p>Portal content</p>
+      <output aria-label="Initial portal address">{path}</output>
+    </>
+  );
+}
+
 function renderGate() {
   return render(
     <StrictMode>
       <ConnectionsSignIn>
-        <p>Portal content</p>
+        <PortalContent />
       </ConnectionsSignIn>
     </StrictMode>,
   );
@@ -465,6 +478,142 @@ describe("ConnectionsSignIn sending signed-out visitors to MindRoom Chat", () =>
     await openedChat(1);
     expect(openChatSignIn).toHaveBeenCalledWith(CHAT_SIGN_IN);
     expect(screen.getByRole("status")).toHaveTextContent("Signing in");
+  });
+
+  async function leaveForChat(path: string) {
+    window.history.replaceState(null, "", path);
+    installBackend({ get: signedOut() });
+    renderGate();
+    await openedChat(1);
+    expect(openChatSignIn).toHaveBeenCalledExactlyOnceWith(CHAT_SIGN_IN);
+    cleanup();
+  }
+
+  async function returnSignedIn(path = ROOT) {
+    window.history.replaceState(null, "", path);
+    installBackend({ get: json({ matrix_user_id: "@alice:example.org" }) });
+    renderGate();
+    return (await screen.findByLabelText("Initial portal address")).textContent;
+  }
+
+  it.each([
+    ["/connections/apps", "/connections/apps"],
+    ["/connections/#model-accounts", "/connections/#model-accounts"],
+    [
+      "/connections/egress#egress-agent-mind-agent",
+      "/connections/egress#egress-agent-mind-agent",
+    ],
+    ["/connections/#agent-mind%5Fagent", "/connections/#agent-mind_agent"],
+  ])(
+    "restores %s before the portal mounts and never replays it",
+    async (path, expected) => {
+      await leaveForChat(path);
+      const length = window.history.length;
+      expect(await returnSignedIn()).toBe(expected);
+      expect(window.history.length).toBe(length);
+      cleanup();
+      expect(await returnSignedIn()).toBe(ROOT);
+    },
+  );
+
+  it.each([
+    "/connections/apps/other",
+    "/connections/apps?notice=admin-only",
+    "/connections/egress#egress-agent-mind%2Fother",
+    "/connections/#unknown",
+  ])("does not save %s as a return address", async (path) => {
+    await leaveForChat(path);
+    expect(await returnSignedIn()).toBe(ROOT);
+  });
+
+  it.each([
+    "/connections/contacts",
+    "/connections/#agent-new",
+    "/connections/?notice=admin-only",
+  ])(
+    "keeps the explicit return address %s and discards the old one",
+    async (path) => {
+      await leaveForChat("/connections/apps");
+      expect(await returnSignedIn(path)).toBe(path);
+      cleanup();
+      expect(await returnSignedIn()).toBe(ROOT);
+    },
+  );
+
+  it("opens a next link in preference to the saved address", async () => {
+    await leaveForChat("/connections/apps");
+    const link = "/api/oauth/slack/authorize?connect_token=t";
+    window.history.replaceState(
+      null,
+      "",
+      `${ROOT}?next=${encodeURIComponent(link)}`,
+    );
+    installBackend({ get: json({ matrix_user_id: "@alice:example.org" }) });
+    renderGate();
+    await vi.waitFor(() =>
+      expect(openAgentLink).toHaveBeenCalledExactlyOnceWith(link),
+    );
+    expect(screen.queryByText("Portal content")).not.toBeInTheDocument();
+    cleanup();
+    expect(await returnSignedIn()).toBe(ROOT);
+  });
+
+  it("keeps the destination through an aborted probe", async () => {
+    await leaveForChat("/connections/apps");
+    window.history.replaceState(null, "", ROOT);
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(fetch).mockImplementation(async () => {
+      await pending;
+      return json({ matrix_user_id: "@alice:example.org" });
+    });
+    renderGate().unmount();
+    await act(async () => finish());
+    expect(await returnSignedIn()).toBe("/connections/apps");
+  });
+
+  it.each([
+    (mark: string) => `${mark} unexpected`,
+    () => `${Date.now()} //other.example/connections/apps`,
+    () => `${Date.now() - 600_000} /connections/apps`,
+  ])("discards an unusable stored destination", async (corrupt) => {
+    await leaveForChat("/connections/apps");
+    const key = "mindroom-connections-sent-to-chat";
+    window.sessionStorage.setItem(
+      key,
+      corrupt(window.sessionStorage.getItem(key)!),
+    );
+    expect(await returnSignedIn()).toBe(ROOT);
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("offers a link and drops the destination if leaving for Chat throws", async () => {
+    vi.mocked(openChatSignIn).mockImplementationOnce(() => {
+      throw new DOMException("Navigation failed");
+    });
+    window.history.replaceState(null, "", "/connections/apps");
+    installBackend({ get: signedOut() });
+    renderGate();
+    expect(
+      await screen.findByRole("link", { name: "Open MindRoom Chat" }),
+    ).toHaveAttribute("href", CHAT_SIGN_IN);
+    cleanup();
+    expect(await returnSignedIn()).toBe(ROOT);
+  });
+
+  it("drops the destination when a handoff returns without a session", async () => {
+    await leaveForChat("/connections/apps");
+    window.history.replaceState(null, "", ROOT);
+    installBackend({ get: signedOut() });
+    renderGate();
+    expect(
+      await screen.findByRole("link", { name: "Open MindRoom Chat" }),
+    ).toHaveAttribute("href", CHAT_SIGN_IN);
+    expect(openChatSignIn).toHaveBeenCalledTimes(1);
+    cleanup();
+    expect(await returnSignedIn()).toBe(ROOT);
   });
 
   it("shows the copy instead of sending the visitor to Chat twice in a row", async () => {
