@@ -247,18 +247,17 @@ def _clear_http_rejection(error: APIStatusError, identity: ModelIdentity) -> boo
         error_type = "overloaded"
     text = message or error.response.text
     names = {name.strip().casefold() for name in (code, error_type) if name and name.strip()}
+    metadata = error.body.get("metadata") if isinstance(error.body, Mapping) else None
+    # OpenRouter's 402 credit gate returns only a null provider name, before trying any upstream.
+    ambiguous_metadata = metadata is not None and not (status == 402 and metadata == {"provider_name": None})
     if (
         names & _TIMEOUT_CODES
         or _TIMEOUT_MESSAGE.search(text)
         or (
             _is_openrouter(identity.provider, identity.endpoint)
-            and (
-                (isinstance(error.body, Mapping) and error.body.get("metadata") is not None)
-                or text.casefold().startswith(_OPENROUTER_PROVIDER_ERROR.casefold())
-            )
+            and (ambiguous_metadata or text.casefold().startswith(_OPENROUTER_PROVIDER_ERROR.casefold()))
         )
     ):
-        # A broker status with upstream metadata does not prove the upstream never started work.
         return False
     allowed = _PAID_REJECTION_CODES.get(status)
     if allowed is None:

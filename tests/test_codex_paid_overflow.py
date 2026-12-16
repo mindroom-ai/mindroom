@@ -357,6 +357,46 @@ async def test_three_paid_aliases_send_in_order_with_their_own_credentials(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "patch"),
+    [
+        (402, {}),
+        (402, {"metadata": {"provider_name": "upstream"}}),
+        (402, {"metadata": {"provider_name": None, "raw": "Upstream error"}}),
+        (402, {"metadata": {"provider_name": None, "unknown": True}}),
+        (402, {"message": "Provider returned error"}),
+        (402, {"message": "Upstream request timed out"}),
+        (429, {"message": "Rate limited"}),
+        (503, {"code": "service_unavailable", "message": "Unavailable"}),
+    ],
+)
+async def test_broker_credit_gate_metadata(
+    paths: RuntimePaths,
+    traffic: _Traffic,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    patch: dict[str, object],
+) -> None:
+    monkeypatch.setattr(retry, "_MAX_TRANSIENT_RETRIES", 0)
+    provider = _provider(paths, Config.model_validate({"models": _ordered_models()}))
+    error = {
+        "code": status,
+        "message": "This request requires more credits, or fewer max_tokens.",
+        "metadata": {"provider_name": None},
+    } | patch
+    traffic.replies.append(httpx.Response(status, json={"error": error}))
+
+    if status == 402 and not patch:
+        assert (await complete(provider, _reply_request())).message.meta.fallback_model == "direct"
+        assert traffic.order == ["usage", "openrouter.ai", "api.openai.com"]
+    else:
+        with pytest.raises(ProviderError) as failed:
+            await complete(provider, _reply_request())
+        assert failed.value.status_code == status
+        assert traffic.order == ["usage", "openrouter.ai"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("api", "retries"), [("chat_completions", 0), ("responses", 1)])
 async def test_wrapped_middle_rejection_blocks_the_next_alias(
     paths: RuntimePaths,
