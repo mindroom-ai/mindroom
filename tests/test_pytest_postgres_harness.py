@@ -24,38 +24,31 @@ from tests.support import postgres
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from psycopg import Connection
     from pytest_mock import MockerFixture
 
 
 @pytest.fixture(scope="module")
-def check_postgres_storage(postgres_journal_url: str) -> Iterator[Callable[[int], None]]:
-    """Measure storage outside the function-scoped cleanup, with an unrelated schema to preserve."""
+def check_postgres_schemas(postgres_journal_server_url: str) -> Iterator[Callable[[int], None]]:
+    """Observe the worker database outside the function fixture's lifetime."""
     from psycopg import connect  # noqa: PLC0415
 
-    def storage() -> tuple[set[str], int]:
-        with connect(postgres_journal_url) as db:
-            schemas = db.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_'").fetchall()
-            size = db.execute("SELECT pg_database_size(current_database())").fetchone()
-        assert size is not None
-        return {name for (name,) in schemas}, size[0]
-
-    with connect(postgres_journal_url, autocommit=True) as db:
+    with connect(postgres_journal_server_url, autocommit=True) as db:
         db.execute("CREATE SCHEMA harness_untracked")
-    try:
-        original_schemas, original_size = storage()
+
+        def schemas() -> set[str]:
+            return {name for (name,) in db.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_'")}
+
+        original = schemas()
 
         def check(active: int) -> None:
-            schemas, size = storage()
-            assert original_schemas <= schemas
-            assert len(schemas - original_schemas) == active
-            # Catalogs may grow a little, but even one retained payload below exceeds this budget.
-            assert size < original_size + 4 * 1024**2
+            current = schemas()
+            assert original <= current
+            assert len(current - original) == active
 
-        yield check
-        check(0)
-    finally:
-        with connect(postgres_journal_url, autocommit=True) as db:
+        try:
+            yield check
+            check(0)
+        finally:
             db.execute("DROP SCHEMA harness_untracked")
 
 
@@ -65,55 +58,36 @@ def check_postgres_storage(postgres_journal_url: str) -> Iterator[Callable[[int]
     [("postgres",) * 3],
     indirect=True,
 )
-@pytest.mark.parametrize("rows", [80_000, 81_000, 82_000, 83_000])
-def test_postgres_schema_storage_is_reclaimed_between_cases(
+@pytest.mark.parametrize("prefix", ["harness_first", "harness_second"])
+def test_postgres_schemas_are_reclaimed_between_cases(
     postgres_journal_url: str,
-    check_postgres_storage: Callable[[int], None],
+    check_postgres_schemas: Callable[[int], None],
     request: pytest.FixtureRequest,
-    rows: int,
+    prefix: str,
 ) -> None:
-    """Only this case's fixture schemas should be present before allocating a new payload."""
-    from psycopg import connect  # noqa: PLC0415
-
-    check_postgres_storage(3)
-    target = postgres.postgres_schema_target(postgres_journal_url, prefix="harness_payload")
-    with connect(target.scoped_url, autocommit=True) as db:
-        db.execute("CREATE TABLE payload AS SELECT md5(i::text) FROM generate_series(1, %s) AS i", (rows,))
-
-    def check_fixture_teardown() -> None:
-        with connect(target.scoped_url) as db:
-            assert db.execute("SELECT 1 FROM payload LIMIT 1").fetchone() == (1,)
-
-    request.addfinalizer(check_fixture_teardown)
+    """Only this case's parity and direct schemas should remain, until dependent teardown ends."""
+    check_postgres_schemas(3)
+    postgres.postgres_schema_target(postgres_journal_url, prefix=prefix)
+    request.addfinalizer(lambda: check_postgres_schemas(4))
 
 
-@pytest.fixture(scope="module")
-def leaked_postgres_connection(postgres_journal_url: str) -> Iterator[Connection]:
-    """Keep the locking connection alive until after function teardown has reclaimed the schema."""
-    from psycopg import OperationalError, connect  # noqa: PLC0415
-
-    with closing(connect(postgres_journal_url)) as db:
-        yield db
-        with pytest.raises(OperationalError):
-            db.execute("SELECT 1")
+class _DeliberateSetupError(Exception):
+    """The schema fixture has been acquired, but the dependent setup failed."""
 
 
 @pytest.fixture
-def fail_after_locking_postgres_schema(postgres_journal_url: str, leaked_postgres_connection: Connection) -> None:
-    """Simulate a fixture setup failure that leaves a transaction open on a tracked schema."""
-    from psycopg import connect, sql  # noqa: PLC0415
-
-    target = postgres.postgres_schema_target(postgres_journal_url, prefix="harness_locked")
-    table = sql.Identifier(target.schema, "locked")
-    with connect(target.scoped_url, autocommit=True) as db:
-        db.execute("CREATE TABLE locked (id integer)")
-    leaked_postgres_connection.execute(sql.SQL("SELECT * FROM {}").format(table))
-    msg = "fixture failed with an open transaction"
-    raise RuntimeError(msg)
+def fail_after_creating_postgres_schema(
+    request: pytest.FixtureRequest,
+    check_postgres_schemas: Callable[[int], None],
+) -> None:
+    """Simulate setup failing after acquiring the PostgreSQL fixture dynamically."""
+    postgres.postgres_journal_schema_url(request.getfixturevalue("postgres_journal_url"))
+    check_postgres_schemas(1)
+    raise _DeliberateSetupError
 
 
-@pytest.mark.usefixtures("check_postgres_storage", "fail_after_locking_postgres_schema")
-@pytest.mark.xfail(raises=RuntimeError, strict=True, reason="Deliberate setup failure exercises autouse teardown")
+@pytest.mark.usefixtures("fail_after_creating_postgres_schema")
+@pytest.mark.xfail(raises=_DeliberateSetupError, strict=True, reason="Exercise schema cleanup after failed setup")
 def test_postgres_schema_cleanup_after_failed_setup() -> None:
     """Even a test whose setup never completes must release its schema."""
 

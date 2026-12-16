@@ -492,7 +492,7 @@ def test_generation_guard_and_pooler_mode(tmp_path: Path, pg_database: ResolvedS
     assert pg_database.postgres_schema is not None
     assert pg_database.database_url is not None
     schema = pg_database.postgres_schema + "_new"
-    register_test_postgres_schema(pg_database.database_url, schema)
+    register_test_postgres_schema(schema)
     db = replace(
         pg_database,
         postgres_schema=schema,
