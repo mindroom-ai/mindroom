@@ -215,13 +215,15 @@ async def test_sync_invite_does_not_give_a_router_schedule_to_an_outgoing_agent(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refuse_publication", [False, True], ids=["low-power-heir", "refused-writer"])
+@pytest.mark.parametrize("scenario", ["low-power-heir", "refused-writer", "remove-low-power", "remove-sole-writer"])
 async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR0915 - share the late-join flow
     tmp_path: Path,
     bot_factory: _BotFactory,
-    refuse_publication: bool,
+    scenario: str,
 ) -> None:
     """A late heir can fire, and only the chosen authenticated writer can publish and settle."""
+    refuse_publication = scenario == "refused-writer"
+    removing = scenario.startswith("remove")
     room_id = "!direct:localhost"
     config = bind_schedule_runtime(
         Config(agents={"general": AgentConfig(display_name="General")}, matrix_sync=MatrixSyncConfig(mode="sliding")),
@@ -230,7 +232,8 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
     router = bot_factory(ROUTER_AGENT_NAME, config, (room_id,))
     helper = bot_factory("general", config, ())
     router_id, helper_id = router.agent_user.user_id, helper.agent_user.user_id
-    room = SharedRoom({router_id: 100, helper_id: 60 if refuse_publication else 0}, room_id=room_id)
+    helper_power = 60 if scenario in {"refused-writer", "remove-sole-writer"} else 0
+    room = SharedRoom({router_id: 100, helper_id: helper_power}, room_id=room_id)
     room.events["m.room.power_levels", ""]["content"]["events"] = dict.fromkeys(
         (SCHEDULED_TASK_EVENT_TYPE, SCHEDULED_SLOT_EVENT_TYPE),
         50,
@@ -242,7 +245,8 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
     room._put("m.room.member", helper_id, {"membership": "invite"}, router_id)
     source = SCHEDULED_TASK_EVENT_TYPE, "old"
     slot = migrated_slot_id(room_id, "old")
-    payload = {"workflow": make_workflow().model_copy(update={"room_id": room_id}).model_dump_json()}
+    workflow = make_workflow(due=not removing).model_copy(update={"room_id": room_id})
+    payload = {"workflow": workflow.model_dump_json()}
     room._put(*source, payload, router_id)
     runtime = router.orchestrator.scheduled_tasks
     runtime.bots = lambda: {ROUTER_AGENT_NAME: router, "general": helper}
@@ -270,6 +274,7 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
         with (
             patch.object(helper, "has_initial_room_state", new=AsyncMock(return_value=True)),
             patch.object(scheduling_executor, "execute_scheduled_workflow", new=send),
+            patch.object(scheduling_executor, "send_scheduled_failure_notice", new_callable=AsyncMock) as notice,
         ):
             await helper._restore_joined_room(room_id)
             assert await wait_for_background_tasks(timeout=2, owner=helper._runtime_view)
@@ -284,6 +289,27 @@ async def test_router_schedule_retries_when_a_dm_responder_joins(  # noqa: PLR09
             assert room.task(slot)["content"]["owner"] == helper_id
             assert room.events[source]["content"] == {}
             runner = runtime._runners[slot][1]
+            if removing:
+                if scenario == "remove-sole-writer":
+                    router.running = False
+                await runtime.release({helper.agent_name})
+                await runtime.fail_removed({helper.agent_name})
+                assert runner.cancelled()
+                assert room.task(slot)["content"]["status"] == "failed"
+                assert room.task(slot)["sender"] == (router_id if router.running else helper_id)
+                notice.assert_awaited_once()
+                assert notice.await_args.args[0] is helper_client
+                send.assert_not_awaited()
+                router.running = True
+                async with asyncio.timeout(2):
+                    batch = runtime.queue_room_recovery(router, {room_id})
+                    assert batch is not None
+                    await batch
+                assert not runtime._runners
+                assert not router_client.rooms
+                notice.assert_awaited_once()
+                send.assert_not_awaited()
+                return
             release.set()
             await asyncio.wait_for(runner, timeout=3)
             assert not router_client.rooms

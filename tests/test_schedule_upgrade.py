@@ -1043,10 +1043,23 @@ async def test_snapshot_does_not_lend_an_ineligible_writer(owner_and_steward: _O
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_and_steward", [0], indirect=True)
-async def test_unresolved_cancellation_uses_the_migrated_slots_writer(owner_and_steward: _OwnerAndSteward) -> None:
+@pytest.mark.parametrize("unreadable_authority", [False, True])
+async def test_unresolved_cancellation_uses_the_migrated_slots_writer(
+    owner_and_steward: _OwnerAndSteward,
+    unreadable_authority: bool,
+) -> None:
     """A valid old handle cancels by writing a settled slot, not by erasing its source."""
     room, owner, steward, runtime = owner_and_steward
     steward.client.rooms.clear()
+    if unreadable_authority:
+        owner.client.room_get_state.side_effect = None
+        owner.client.room_get_state.return_value = nio.RoomGetStateError("unavailable", "M_UNAVAILABLE")
+        with pytest.raises(ScheduledTaskStorageError, match="Unable to read schedule writer authority"):
+            await cancel_scheduled_task(owner.client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
+        assert schedule_address(_MIGRATED_SLOT) not in room.events
+        assert room.events[_SOURCE]["content"]
+        steward.client.room_put_state.assert_not_awaited()
+        return
     await cancel_scheduled_task(owner.client, ROOM_ID, LEGACY_TASK_ID, runtime.runtime_paths, runtime)
     assert room.task(_MIGRATED_SLOT)["content"]["status"] == "cancelled"
     assert room.task(_MIGRATED_SLOT)["sender"] == steward.client.user_id

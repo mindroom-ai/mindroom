@@ -396,7 +396,13 @@ class ScheduledTaskRuntime:
                 # Admit the prepared steward alongside non-fenced bots for this write alone.
                 steward = room_steward(prepared, room_id) if prepared is not None else None
                 prepared_client = steward.client if steward is not None else None
-                await _save_task_status(prepared_client or client, task, "failed", writers=self)
+                await _save_task_status(
+                    prepared_client or client,
+                    task,
+                    "failed",
+                    writers=self,
+                    prepared_removal=prepared is not None,
+                )
             logger.warning("scheduled_task_failed_owner_removed", room_id=room_id, task_id=task_id, owner=owner)
             await scheduling_executor.send_scheduled_failure_notice(
                 client,
@@ -489,25 +495,15 @@ class ScheduledTaskRuntime:
         *,
         snapshot: nio.MatrixRoom | None = None,
         migrated: bool = False,
+        prepared_removal: bool = False,
     ) -> AsyncIterator[nio.AsyncClient | None]:
         """Lend one tracked writer; only a fresh room view can authorize an uncached peer."""
-        if snapshot is None:
+        if snapshot is None and not migrated:
             with self.lend_client(room_id, client) as writer:
-                # Preserve the exact prepared-client exception, even when its room is not cached.
-                if not migrated or any(bot.client is client for bot in self._fenced):
-                    yield writer
-                    return
-                if writer is not None and (cached := writer.rooms.get(room_id)) is not None:
-                    powers = cached.power_levels
-                    # nio starts with state_default=0 before it sees power state. That is not proof of power.
-                    if (
-                        event_type in powers.events or powers.defaults.state_default != 0
-                    ) and powers.can_user_send_state(
-                        writer.user_id,
-                        event_type,
-                    ):
-                        yield writer
-                        return
+                yield writer
+            return
+        allow_prepared = snapshot is None and prepared_removal
+        if snapshot is None:
             try:
                 async with asyncio.timeout(SCHEDULE_STATE_PROBE_TIMEOUT_SECONDS):
                     state = await read_filtered_room_state(
@@ -519,8 +515,8 @@ class ScheduledTaskRuntime:
                 msg = f"Unable to read schedule writer authority in {room_id}: {exc}"
                 raise ScheduledTaskStateReadError(msg) from exc
             if not isinstance(state, nio.RoomGetStateResponse) or state.room_id != room_id:
-                yield None
-                return
+                msg = f"Unable to read schedule writer authority in {room_id}: {state}"
+                raise ScheduledTaskStateReadError(msg)
             snapshot = room_from_state(room_id, client.user_id, state.events)
         if (
             snapshot.room_id != room_id
@@ -540,7 +536,10 @@ class ScheduledTaskRuntime:
                 and other.user_id in trusted
                 and is_joined(snapshot, other.user_id)
                 and powers.can_user_send_state(other.user_id, event_type)
-                and self._active_recovery_bot(peer, other)
+                and (
+                    self._active_recovery_bot(peer, other)
+                    or (allow_prepared and other is client and peer.running and not self._stopping)
+                )
             ),
             key=lambda peer: (-powers.get_user_level(peer.agent_user.user_id), peer.agent_user.user_id),
             default=None,
@@ -1001,6 +1000,7 @@ async def _save_task_status(
     status: str,
     *,
     writers: ScheduledTaskRuntime,
+    prepared_removal: bool = False,
 ) -> None:
     """Persist a task's new status, keeping its stored owner, without touching its runner."""
     await persist_scheduled_task_state(
@@ -1008,6 +1008,7 @@ async def _save_task_status(
         replace(task, status=status),
         config=writers.config_provider(),
         writers=writers,
+        prepared_removal=prepared_removal,
     )
 
 
