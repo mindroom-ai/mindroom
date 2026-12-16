@@ -120,8 +120,8 @@ The check does not change billing or reserve usage: a single large request or si
 ### Use a paid API after verified Codex exhaustion
 
 Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
-Its `openai` field is a required model alias and `openrouter` is an optional model alias, both exact keys in `models` without a `@level` suffix.
-For example, with `direct_sol` and `router_sol` already configured for the same model as your Codex connection:
+Set `openai`, `openrouter`, or both to exact aliases in `models` without a `@level` suffix.
+For example, with `router_sol` configured for the same model as your Codex connection, this uses only OpenRouter for paid overflow and does not need a direct OpenAI API key:
 
 ```yaml
 extra_kwargs:
@@ -129,16 +129,16 @@ extra_kwargs:
   connection: work
   require_included_usage: true
   paid_overflow:
-    openai: direct_sol
     openrouter: router_sol
 ```
 
-The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+The `openai` alias must use the same model ID as Codex (such as `gpt-5.6-sol`), and the `openrouter` alias must prefix that ID with `openai/`.
+Both routes must use their official endpoints with no model overrides, dynamic model routing, or fallback chains.
 MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
+MindRoom tries the first configured paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+When both aliases are configured, MindRoom tries direct OpenAI first and tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
 An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
-Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route is not skipped.
+Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route or one without credentials is not skipped.
 With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
 When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
 For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.

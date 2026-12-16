@@ -617,13 +617,13 @@ class Config(BaseModel):
         return self
 
     def _validate_paid_overflow(self) -> None:
-        """Require two distinct routes to the same model, without redirect or chain settings."""
+        """Require each paid route to match the Codex model, without redirect or chain settings."""
         for name, model in self.models.items():
             field = f"models.{name}.extra_kwargs.paid_overflow"
             try:
                 overflow = model.codex_paid_overflow
             except ValidationError as exc:
-                msg = f"{field} must contain an openai alias and, optionally, an openrouter alias"
+                msg = f"{field} must contain an openai alias, an openrouter alias, or both; omit openai when unused"
                 raise ValueError(msg) from exc
             if overflow is None:
                 continue
