@@ -16,6 +16,8 @@ export interface RequestErrorMessages {
   forbiddenDetail?: boolean;
   /** Show a 503 string detail for an endpoint that supplies only public messages. */
   unavailableDetail?: boolean;
+  /** This action cannot be retried with the same input after a 409. */
+  preconditionOnConflict?: boolean;
 }
 
 /** A stale mutation precondition requires review, not retrying the same action. */
@@ -193,7 +195,10 @@ async function readResponse<T>(
   if (USER_FACING_DETAIL_STATUSES.has(response.status)) {
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
-    if (response.status === 412)
+    if (
+      response.status === 412 ||
+      (response.status === 409 && messages.preconditionOnConflict)
+    )
       throw new PreconditionFailedError(
         message ?? "Could not complete the request.",
       );

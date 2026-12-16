@@ -152,6 +152,7 @@ function ConsentGroupRow({
                 ? { expected_account_scopes: expectedScopes }
                 : {}),
             },
+            embedded ? { preconditionOnConflict: true } : undefined,
           ),
         signal,
         // The lead may have been skipped while another member was granted.

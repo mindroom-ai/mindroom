@@ -829,6 +829,46 @@ it("refreshes a real tool row when a hidden return-code exchange is unconfirmed"
   ).toEqual([`${api}/agents/reader/files/connect`, `${api}/oauth/complete`]);
 });
 
+it("ends a rejected grouped sign-in and leaves individual Connect actions available", async () => {
+  const detail =
+    "The services available for this sign-in do not match. Connect each service individually.";
+  const start = vi.fn((_path: string) => json({ detail }, 409));
+  render(
+    <ConnectionsWorkspace
+      {...workspaceProps((path, init) => {
+        if (path === api) return json({ agents: [groupedAgent] });
+        if (path.endsWith("/status"))
+          return json({
+            connected: false,
+            can_connect: true,
+            reset_required: false,
+          });
+        if (init.method === "POST") return start(path);
+        return baseResponse(path);
+      })}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Expand Reader agent" }),
+  );
+  const group = { name: "Connect all Example docs services for Reader agent" };
+  fireEvent.click(await screen.findByRole("button", group));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(detail);
+  expect(
+    dialog.queryByRole("link", { name: "Continue in browser" }),
+  ).toBeNull();
+  expect(dialog.queryByRole("button", { name: "Try again" })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+  expect(screen.getByRole("button", group)).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Connect Files for Reader agent" }),
+  ).toBeEnabled();
+  expect(start.mock.calls).toEqual([
+    [`${api}/agents/reader/consent-groups/docs/connect`],
+  ]);
+});
+
 it("completes the original grouped consent after resizing the default Agents pane", async () => {
   resizeWorkspace(1100);
   let granted = false;
