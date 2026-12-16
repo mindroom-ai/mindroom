@@ -13,7 +13,7 @@ import pytest_asyncio
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
-from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.interactive_answers import bind_interactive_answers
@@ -126,6 +126,7 @@ async def test_an_answer_posts_the_option_number_for_the_person(code: PrincipalS
         "m.in_reply_to": {"event_id": "$question"},
     }
     assert (content[SOURCE_KIND_KEY], content[ORIGINAL_SENDER_KEY]) == (TRUSTED_INTERNAL_RELAY_SOURCE_KIND, _REQUESTER)
+    assert content[INTERACTIVE_ANSWER_TARGET_KEY] == "$question"
     expected_transaction = uuid5(NAMESPACE_URL, f"mindroom-interactive-answer:$question:{_REQUESTER}:2")
     assert sent.await_args.kwargs["transaction_id"] == str(expected_transaction)
 
@@ -162,23 +163,35 @@ async def test_an_option_must_be_an_int() -> None:
             await answer_interactive_question("$question", acting_user_id=_REQUESTER, option=option)  # type: ignore[arg-type]
 
 
-async def test_only_the_question_a_typed_number_answers_can_be_answered(
+async def test_an_answer_selects_its_own_question_while_older_ones_are_open(
     code: PrincipalStore,
     journal_store: EventJournalStore,
     sent: AsyncMock,
 ) -> None:
-    """A newer question waits for the older one, and another agent's open question in the thread refuses both."""
+    """The relayed number names its question, so it selects that one; a plain typed number still selects the oldest."""
     await _ask(code, "$older", ts=1_500)
     await _ask(code, "$newer")
-    with pytest.raises(InteractiveAnswerRefusedError, match="earlier question"):
-        await answer_interactive_question("$newer", acting_user_id=_REQUESTER, option=1)
-
     other = journal_store.principal(journal_principal_id("research", "@mindroom_research:localhost"))
     await admit(other, "$turn")
     await _ask(other, "$research", agent="research", sender="@mindroom_research:localhost")
-    with pytest.raises(InteractiveAnswerRefusedError, match="Another agent's question"):
-        await answer_interactive_question("$older", acting_user_id=_REQUESTER, option=1)
-    sent.assert_not_awaited()
+
+    assert await answer_interactive_question("$newer", acting_user_id=_REQUESTER, option=2) == (
+        InteractiveAnswerResult("answered")
+    )
+    content = sent.await_args.args[2]
+    assert content[INTERACTIVE_ANSWER_TARGET_KEY] == "$newer"
+
+    await admit(code, "$relayed", thread_id=_THREAD, content=content, ts=2_500)
+    await admit(other, "$relayed", thread_id=_THREAD, content=content, ts=2_500)
+    selection = await code.claim_interactive_text(source_event_id="$relayed")
+    assert selection is not None
+    assert (selection.question_event_id, selection.selected_value) == ("$newer", "careful")
+    assert await other.claim_interactive_text(source_event_id="$relayed") is None
+
+    await admit(code, "$typed", thread_id=_THREAD, content=text("1"), ts=2_600)
+    typed = await code.claim_interactive_text(source_event_id="$typed")
+    assert typed is not None
+    assert typed.question_event_id == "$older"
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY
 from mindroom.interactive_models import (
     InteractivePrompt,
     InteractiveSelection,
@@ -289,7 +290,7 @@ def _snapshot_selection(
 
 
 def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
-    """Parse the prompt target and selection key; a text answer has no specific target."""
+    """Parse the prompt target and selection key; a text answer targets a question only when it names one."""
     if event.event_class is not EventClass.ACTIONABLE or event.kind not in {EventKind.MESSAGE, EventKind.REACTION}:
         return None
     content = event.source.get("content")
@@ -299,7 +300,8 @@ def source_candidate(event: InboundEvent) -> tuple[str | None, str] | None:
     if event.kind is EventKind.MESSAGE:
         body = content.get("body")
         digit = body.strip() if isinstance(body, str) else ""
-        return (None, digit) if len(digit) == 1 and digit.isdigit() else None
+        is_answer = len(digit) == 1 and digit.isdigit()
+        return (storable_matrix_id(content.get(INTERACTIVE_ANSWER_TARGET_KEY)), digit) if is_answer else None
     relation = content.get("m.relates_to")
     if not isinstance(relation, dict):
         return None
@@ -448,10 +450,6 @@ class AnswerableQuestion:
     # The label of each option a single typed digit selects, by that digit.
     numbered_labels: dict[str, str]
     answered: bool
-    # Whether a digit typed in its thread now selects this question.
-    oldest_open: bool
-    # Whether another agent's question in its thread is open, which the same digit could answer too.
-    other_agent_open: bool
 
 
 def answerable_question(transaction: Transaction, question_event_id: str) -> AnswerableQuestion | None:
@@ -479,13 +477,6 @@ def answerable_question(transaction: Transaction, question_event_id: str) -> Ans
     if int(row["membership_epoch"]) != membership_epoch:
         return None
     thread_id = decode_thread_id(str(row["thread_id"]))
-    oldest = oldest_open_text_prompt(
-        transaction,
-        principal_id,
-        room_id=room_id,
-        thread_id=thread_id,
-        membership_epoch=membership_epoch,
-    )
     payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
     options = cast("dict[str, object]", payload["options"])
     labels = cast("dict[str, object]", payload["option_labels"])
@@ -497,12 +488,6 @@ def answerable_question(transaction: Transaction, question_event_id: str) -> Ans
             key: str(labels.get(key, value)) for key, value in options.items() if len(key) == 1 and key.isdigit()
         },
         answered=row["consumed_by_source_event_id"] is not None,
-        oldest_open=oldest is not None and oldest["question_event_id"] == question_event_id,
-        other_agent_open=transaction.fetchone(
-            _OPEN_TEXT_PROMPTS + " AND iq.principal_id != ? LIMIT 1",
-            (room_id, encode_thread_id(thread_id), principal_id),
-        )
-        is not None,
     )
 
 

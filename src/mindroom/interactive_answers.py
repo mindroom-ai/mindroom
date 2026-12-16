@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from uuid import NAMESPACE_URL, uuid5
 
-from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.constants import INTERACTIVE_ANSWER_TARGET_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.requester_identity import (
@@ -61,11 +61,10 @@ async def answer_interactive_question(
 ) -> InteractiveAnswerResult:
     """Answer one interactive question with option number ``option`` as ``acting_user_id``.
 
-    The answer is posted in the question's thread on the person's behalf, and the agent that asked then answers it
-    exactly as if the person had typed the number there.
-    The person must be joined to the question's room and allowed to use its agent there, and the question must be
-    the only agent's open question in its thread and that agent's oldest there, because a typed number answers each
-    agent's oldest one.
+    The answer is posted in the question's thread on the person's behalf, as the option number naming this
+    question, so it answers this question even when older ones in the thread are still open, as a reaction on it
+    would; the agent that asked then answers it as if the person had chosen there.
+    The person must be joined to the question's room and allowed to use its agent there.
     Raises ``InteractiveAnswerRefusedError`` when the answer is refused and ``RuntimeError`` when MindRoom cannot
     answer questions now or the call comes from inside a tool call.
     """
@@ -92,14 +91,6 @@ async def answer_interactive_question(
         return InteractiveAnswerResult("already_answered")
     if str(option) not in question.numbered_labels:
         msg = f"This question has no option {option}"
-        raise InteractiveAnswerRefusedError(msg)
-    if not question.oldest_open:
-        msg = (
-            "An earlier question from the same agent in this thread is still open, and a typed number answers that one"
-        )
-        raise InteractiveAnswerRefusedError(msg)
-    if question.other_agent_open:
-        msg = "Another agent's question in this thread is also open, and a typed number would answer it too"
         raise InteractiveAnswerRefusedError(msg)
     outcome = await send_message_outcome(
         client,
@@ -175,7 +166,7 @@ def _answer_relay_content(
     requester_id: str,
     display_name: str,
 ) -> dict[str, object]:
-    """Return the message that answers ``question`` for ``requester_id``: a bare digit, as the person would type."""
+    """Return the message that answers ``question`` for ``requester_id``: its option number, naming the question."""
     from mindroom.matrix.message_builder import build_message_content  # noqa: PLC0415 - keeps markdown off import
 
     label = question.numbered_labels[str(option)]
@@ -189,5 +180,6 @@ def _answer_relay_content(
         extra_content={
             SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
             ORIGINAL_SENDER_KEY: requester_id,
+            INTERACTIVE_ANSWER_TARGET_KEY: question_event_id,
         },
     )

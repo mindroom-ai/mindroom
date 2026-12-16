@@ -7805,7 +7805,7 @@ async def test_a_plugin_answer_answers_the_question_for_the_person(
     await _project_text_prompt(room, principal, asker_id)
     question = await journal_store.answerable_interactive_question("$question")
     assert question is not None
-    assert (question.oldest_open, question.answered, question.numbered_labels) == (True, False, {"1": "One"})
+    assert (question.answered, question.numbered_labels) == (False, {"1": "One"})
     content = _answer_relay_content("$question", question, option=1, requester_id=_SENDER, display_name="User")
     answer = nio.RoomMessageText.from_dict(
         {

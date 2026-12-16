@@ -2640,10 +2640,11 @@ async def on_button(question_event_id: str, user_id: str, option: int) -> None:
         ...  # Show the person str(error), such as that an older open question needs an answer first.
 ```
 
-`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers exactly as if that person had typed the option number in the question's thread: MindRoom posts the number there on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
+`await answer_interactive_question(question_event_id, *, acting_user_id, option)` answers that question for that person: MindRoom posts the option number in the question's thread on their behalf, showing "<name> chose <number>: <label>", and the agent that asked continues.
+The posted number names its question, so it answers this one as a reaction on it would, even when older questions in the thread are still open.
 `question_event_id` is the Matrix event ID of the agent's message that shows the question, and `option` is the `int` shown beside the chosen option, from 1.
 It returns an `InteractiveAnswerResult` whose `status` is `"answered"` when the answer was posted, `"already_answered"` when the question was already answered, or `"not_found"` for an unknown question or one no longer open.
-It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, when the question has no such option, or when a typed number would not answer this question: an older question from the same agent, or any other agent's question, is still open in that thread.
+It raises `InteractiveAnswerRefusedError` when `acting_user_id` is not a person who is joined to the question's room and allowed to use its agent there, or when the question has no such option.
 It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
 A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
