@@ -42,6 +42,58 @@ def test_linux_mounts_rejects_invalid_backing_roots(monkeypatch: pytest.MonkeyPa
         linux_mounts()
 
 
+@pytest.mark.parametrize(
+    ("line", "root"),
+    [
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs  rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw shared:7 - tmpfs  rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs - rw,relatime", "/"),
+        ("50 20 0:4 / /mnt/pvc rw - tmpfs custom source - name rw", "/"),
+        ("50 20 0:4 net:[42] /mnt/pvc rw - nsfs nsfs rw,label=custom - value", "/net:[42]"),
+    ],
+)
+def test_linux_mounts_parses_source_and_options(monkeypatch: pytest.MonkeyPatch, line: str, root: str) -> None:
+    """Kernel sources and super options can contain spaces and dashes."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"{line}\n")
+    assert linux_mounts() == [LinuxMount("0:4", Path(root), Path("/mnt/pvc"))]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "50 20 8:1 / /mnt/pvc rw ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc - - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw - ext4",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda",
+        "50 20 8:1 / /mnt/pvc rw -  /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc  - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw  - ext4 /dev/vda rw",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda ",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda  rw",
+        "50 20 8:1 / /mnt/pvc rw - ext4 /dev/vda rw ",
+        "50\t20\t8:1\t/\t/mnt/pvc\trw\t-\text4\t/dev/vda\trw",
+        "50 20 8:1 / /mnt/pvc\trw shared:7 - ext4 /dev/vda rw",
+        "\uff150 20 8:1 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "50 \uff120 8:1 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "50 20 8:\uff11 / /mnt/pvc rw - ext4 /dev/vda rw",
+        "",
+    ],
+)
+def test_linux_mounts_rejects_malformed_lines(monkeypatch: pytest.MonkeyPatch, line: str) -> None:
+    """Reject the whole snapshot when any line is malformed."""
+    monkeypatch.setattr(Path, "read_text", lambda _: f"49 20 8:1 / /mnt rw - ext4 /dev/vda rw\n{line}\n")
+    with pytest.raises(ValueError, match=r"^Linux mount table is malformed$"):
+        linux_mounts()
+
+
+def test_linux_mounts_rejects_empty_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing snapshot cannot be treated as having no mounts."""
+    monkeypatch.setattr(Path, "read_text", lambda _: "")
+    with pytest.raises(ValueError, match=r"^Linux mount table is empty$"):
+        linux_mounts()
+
+
 @pytest.mark.parametrize("source", ["inside", "link", "nested/../inside"])
 def test_resolve_internal_links(tmp_path: Path, source: str) -> None:
     """Internal links and traversal that stays under the root remain supported."""
