@@ -1008,14 +1008,16 @@ async def leave_non_dm_rooms(
     room_ids: list[str],
     *,
     leave_room_action: Callable[[str], Awaitable[bool]] | None = None,
-) -> None:
-    """Leave non-DM rooms, settling each departure before continuing, and skip rooms whose DM status is unknown."""
+) -> set[str]:
+    """Settle non-DM departures in order and return confirmed DMs, not rooms of unknown status."""
+    dms: set[str] = set()
     for room_id in room_ids:
         is_dm = await is_dm_room(client, room_id)
         if is_dm is None:
             logger.warning("dm_room_status_unknown_leave_skipped", room_id=room_id)
             continue
         if is_dm:
+            dms.add(room_id)
             logger.debug("dm_room_preserved", room_id=room_id)
             continue
         operation = asyncio.create_task(
@@ -1029,3 +1031,4 @@ async def leave_non_dm_rooms(
         cancellation = await _await_leave_operation(operation)
         if cancellation is not None:
             raise cancellation
+    return dms
