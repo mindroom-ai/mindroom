@@ -1217,6 +1217,7 @@ async def test_a_silent_draft_is_withheld_when_a_hook_is_enabled_during_frame_en
     ) -> LiveSendOutcome:
         outcome = await send_live_frame(client, room_id, frame, transaction_id=transaction_id, withhold=withhold)
         if draft in json.dumps(frame):
+            assert outcome is LiveSendOutcome.WITHHELD
             frame_processed.set()
         return outcome
 

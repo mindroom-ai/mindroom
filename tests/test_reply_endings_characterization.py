@@ -4144,18 +4144,26 @@ async def test_a_quiet_checkpoint_rechecks_hook_privacy_after_matrix_preparation
     assert turn.homeserver.bodies == ["Public summary."]
 
 
+@pytest.mark.parametrize(
+    ("line_break", "fragment"),
+    [("\n\n", "NO_"), ("\r", "NO_RE")],
+    ids=["newline", "carriage-return"],
+)
 async def test_a_split_no_report_marker_does_not_reach_a_quiet_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    line_break: str,
+    fragment: str,
 ) -> None:
     """A checkpoint preserves narration while holding an incomplete no-report line."""
     narration = "Checked the inbox."
-    text = f"{narration}\n\nNO_REPLY"
+    text = f"{narration}{line_break}NO_REPLY"
 
     async def checkpoint() -> None:
         await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
 
-    steps = [TextDelta(f"{narration}\n\nNO_"), Await(checkpoint), TextDelta("REPLY"), *answer(text)[-2:]]
+    suffix = "NO_REPLY".removeprefix(fragment)
+    steps = [TextDelta(f"{narration}{line_break}{fragment}"), Await(checkpoint), TextDelta(suffix), *answer(text)[-2:]]
     turn = await _turn(
         tmp_path,
         monkeypatch,
