@@ -2247,9 +2247,20 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
     context, runtime = await _managed_context(tmp_path)
     saved = {"mindroom_tool_output": {"status": "saved_to_file", "path": "report.txt", "bytes": 42}}
 
+    error = {"status": "error", "error": "unwritable"}
+    grep = "grep: schema fields mindroom_tool_output and saved_to_file"
+    misses = ("saved", "error", "serialized-save", "serialized-error")
+
     async def export_report(kind: str) -> object:
         if kind == "error":
-            return {"mindroom_tool_output": {"status": "error", "error": "unwritable"}}
+            return {"mindroom_tool_output": error}
+        if kind == "grep":
+            return grep
+        if kind == "serialized-save":
+            return json.dumps(saved)
+        if kind == "serialized-error":
+            child = {**error, "runtime": {"status": "completed"}, "subagent_receipt": "Subagent ID: child-1"}
+            return json.dumps({"mindroom_tool_output": child})
         return ToolOutcome(content="Saved report.txt", saved_output=saved) if kind == "rewrite" else saved
 
     @hook(EVENT_TOOL_RESULT_TRANSFORM)
@@ -2260,11 +2271,12 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
     tool = job_tool(export_report)
     model = ScriptedModel(
         [
-            calls(*(tool_call("export_report", kind, kind=kind) for kind in ("rewrite", "saved", "error"))),
+            calls(*(tool_call("export_report", kind, kind=kind) for kind in ("rewrite", "grep", *misses))),
             calls(
                 tool_call("read_tool_output", "find", query="Report written"),
                 tool_call("read_tool_output", "path", query="report.txt"),
-                *(tool_call("read_tool_output", f"find-{kind}", tool_call_id=kind) for kind in ("saved", "error")),
+                tool_call("read_tool_output", "find-grep", query="schema fields"),
+                *(tool_call("read_tool_output", f"page-{kind}", tool_call_id=kind) for kind in ("grep", *misses)),
             ),
             answer("done"),
         ],
@@ -2289,8 +2301,9 @@ async def test_live_recall_reads_only_policy_approved_inline_text(tmp_path: Path
         results = {entry.tool_call_id: str(entry.result) for entry in record.tools}
         assert results["find"].splitlines()[-1] == "Report written"
         assert results["path"].startswith("No matches")
-        assert results["find-saved"].startswith("No retained tool output")
-        assert results["find-error"].startswith("No retained tool output")
+        exposed = {kind for kind in misses if not results[f"page-{kind}"].startswith("No retained tool output")}
+        exposed.update(key for key in ("find-grep", "page-grep") if results[key].splitlines()[-1] == grep)
+        assert exposed == {"find-grep", "page-grep"}
     finally:
         await runtime.shutdown()
 

@@ -25,6 +25,7 @@ __all__ = [
     "apply_pruned_tool_outputs",
     "can_prune_tool_outputs",
     "is_inline_prunable_tool_output",
+    "is_live_inline_tool_output",
     "is_prunable_tool_output",
     "live_tool_output_ids",
     "log_tool_output_pruning",
@@ -127,19 +128,36 @@ def is_inline_prunable_tool_output(message: Message, *, folded: bool = False) ->
     return text is not None and _tool_output_source(text) == "inline"
 
 
-def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+def is_live_inline_tool_output(message: Message) -> bool:
+    """Filter already-proven direct results without applying historical recovery heuristics."""
+    text = _prunable_text(message, min_bytes=0)
+    if text is None:
+        return False
+    receipt = _parse_output(text, allow_literal=_SAVED_OUTPUT_KEY in text)
+    if isinstance(receipt, dict) and receipt.keys() == {_SAVED_OUTPUT_KEY}:
+        match receipt[_SAVED_OUTPUT_KEY]:
+            case {"status": "saved_to_file", "path": str()} | {"status": "error", "error": str()}:
+                return False
+    return True
+
+
+def _parse_output(text: str, *, allow_literal: bool = False) -> object:
     text = text.lstrip()
     if not text.startswith("{"):
         return None
     try:
-        receipt = json.loads(text)
+        return json.loads(text)
     except RecursionError:
         return None
     except ValueError:
         try:
-            receipt = literal_eval(text) if _looks_like_saved_output(text) else None
+            return literal_eval(text) if allow_literal or _looks_like_saved_output(text) else None
         except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
             return None
+
+
+def _saved_output(text: str) -> tuple[str, int, dict[str, object]] | None:
+    receipt = _parse_output(text)
     if not isinstance(receipt, dict):
         return None
     outcome = receipt.get("outcome")

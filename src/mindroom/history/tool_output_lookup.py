@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from itertools import chain, islice
+from itertools import islice
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.history.tool_pruning import SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS, is_inline_prunable_tool_output
+from mindroom.history.tool_pruning import (
+    SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
+    is_inline_prunable_tool_output,
+    is_live_inline_tool_output,
+)
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -122,8 +126,13 @@ class ToolOutputReader:
     ) -> list[Message]:
         seen: set[str] = set()
 
-        def accepts(message: Message, folded: bool) -> bool:
-            if message.id in seen or not is_inline_prunable_tool_output(message, folded=folded) or not matches(message):
+        def accepts(message: Message, folded: bool, *, live: bool = False) -> bool:
+            if message.id in seen:
+                return False
+            eligible = (
+                is_live_inline_tool_output(message) if live else is_inline_prunable_tool_output(message, folded=folded)
+            )
+            if not eligible or not matches(message):
                 return False
             seen.add(message.id)
             return True
@@ -132,10 +141,11 @@ class ToolOutputReader:
             islice(
                 (
                     message
-                    for message in chain(reversed(self._live), reversed(self._run_local))
+                    for live, source in ((True, self._live), (False, self._run_local))
+                    for message in reversed(source)
                     if (tool_call_id is None or message.tool_call_id == tool_call_id)
                     and (message_id is None or message.id == message_id)
-                    and accepts(message, folded=True)
+                    and accepts(message, folded=True, live=live)
                 ),
                 limit,
             ),

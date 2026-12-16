@@ -7,6 +7,7 @@ Allow the owning attempt's authorized callers to look up a successful direct inl
 Successful means the loop did not report the invocation as failed, regardless of status fields in the returned data.
 This does not extend recall to a sibling result from the same batch, an earlier attempt's input, failed or withheld results, media, or saved-output and background-job receipts.
 Recall uses the final, policy-approved text, including plain text that replaced a file receipt. It never falls back to the original receipt or reads the file.
+A verbatim appended notice does not change the recalled text; a notice that reserializes a structured result is not unwrapped.
 A job handoff remains a handoff even when its text is rewritten.
 The live view ends when dispatch ends, including on cancellation, and cannot be read from a retired attempt.
 
