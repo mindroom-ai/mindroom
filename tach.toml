@@ -10125,6 +10125,16 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.scheduling.legacy_schedules"
+depends_on = [
+    "mindroom.logging_config",
+    "mindroom.scheduling.errors",
+    "mindroom.scheduling.slots",
+    "mindroom.scheduling.tasks",
+]
+visibility = ["mindroom.scheduling.runtime"]
+
+[[modules]]
 path = "mindroom.scheduling.tasks"
 depends_on = [
     "mindroom.scheduling.slots",
@@ -10151,6 +10161,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",
     "mindroom.matrix_content_keys",

@@ -106,8 +106,7 @@ def _owner_schedule(
                 return membership
             content = membership
         else:
-            assert (event_type, state_key) == address
-            if not state:
+            if (event_type, state_key) != address or not state:
                 return nio.RoomGetStateEventError("missing", "M_NOT_FOUND")
             content = state.copy()
         return nio.RoomGetStateEventResponse(content, event_type, state_key, room_id)
@@ -928,7 +927,7 @@ def test_router_owned_task_goes_to_an_eligible_joined_agent(
     """A legacy task goes to the first joined mention, or the lowest joined agent ID without a mention."""
     room = ownership.room_from_state(_OWNER_ROOM, reader, _owner_room_state(members))
 
-    owner = ownership.legacy_router_task_owner(room, _owner_workflow(), agent_ids=candidates)
+    owner = next(ownership.legacy_router_task_candidates(room, _owner_workflow(), agent_ids=candidates), None)
 
     assert owner == _BETA
 
@@ -942,5 +941,5 @@ def test_router_owned_task_with_no_agent_is_skipped() -> None:
     muted_state[0]["content"]["events_default"] = 50
     muted = ownership.room_from_state(_OWNER_ROOM, _ROUTER_ID, muted_state)
 
-    assert ownership.legacy_router_task_owner(router_only, workflow, agent_ids=candidates) is None
-    assert ownership.legacy_router_task_owner(muted, workflow, agent_ids=candidates) is None
+    assert not list(ownership.legacy_router_task_candidates(router_only, workflow, agent_ids=candidates))
+    assert not list(ownership.legacy_router_task_candidates(muted, workflow, agent_ids=candidates))

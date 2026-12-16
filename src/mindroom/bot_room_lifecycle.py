@@ -891,7 +891,7 @@ class BotRoomLifecycle:
         raise RuntimeError(msg)
 
     async def _room_joined(self, room_id: str) -> None:
-        """Finish a room this bot joined or rejoined, its state now synced, and follow the rooms it lists."""
+        """Restore after the configured, invite or canonical-listing admission; then follow the room's listings."""
         await self.deps.on_room_joined(room_id)
         self._follow_listed_rooms(room_id)
 
