@@ -40,6 +40,7 @@ __all__ = [
     "ToolFunction",
     "ToolGate",
     "ToolOutcome",
+    "ToolReceiptText",
     "ToolRunBind",
     "ToolValue",
     "ToolkitClose",
@@ -320,6 +321,12 @@ async def close_toolkits(closes: list[ToolkitClose]) -> None:
     """Close what ``connect_toolkits`` connected, the last one first, emptying ``closes``."""
     while closes:
         await closes.pop()()
+
+
+class ToolReceiptText(str):
+    """A job or output-file receipt with ordinary string behavior on the wire."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

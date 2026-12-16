@@ -98,6 +98,7 @@ from mindroom.origins import BUNDLED_CONNECTIONS_ORIGIN, allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
+from mindroom.usage.codex_connections import CodexUsageReader
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
     lease_configured_primary_worker_manager,
@@ -147,6 +148,7 @@ _CLIENT_ORIGIN_PATHS = (
     OWNED_AGENTS_PATH,
     "/api/client-sessions",
     "/api/client/agents",
+    "/api/client/codex-usage",
     "/api/client/triggers",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,
@@ -418,7 +420,9 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
 
 def bind_embedded_runtime(api_app: FastAPI, runtime: EmbeddedRuntime) -> None:
     """Lend the dashboard API what `mindroom run` shares with it, until `unbind_embedded_runtime`."""
-    ensure_app_state(api_app).embedded = runtime
+    state = ensure_app_state(api_app)
+    state.embedded = runtime
+    state.codex_usage = CodexUsageReader()
     bind_agent_cli_registry(api_app, runtime.agent_cli_registry)
     bind_script_tool_broker(api_app, runtime.script_broker)
     bind_workflow_engine(api_app, runtime.workflow_engine)
@@ -429,9 +433,10 @@ def unbind_embedded_runtime(api_app: FastAPI) -> None:
     bind_workflow_engine(api_app, None)
     bind_script_tool_broker(api_app, None)
     bind_agent_cli_registry(api_app, None)
-    app_state = ensure_app_state(api_app)
-    app_state.connections_sessions = None
-    app_state.embedded = None
+    state = ensure_app_state(api_app)
+    state.connections_sessions = None
+    state.codex_usage = None
+    state.embedded = None
 
 
 @asynccontextmanager

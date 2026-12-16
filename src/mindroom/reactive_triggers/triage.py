@@ -47,6 +47,7 @@ class TriageOutcome:
     act: bool
     reason: str | None = None
     failure: str | None = None
+    retryable: bool = False
 
 
 @with_ai_policy_scope(lambda *, config, rule, **_: entity_ai_policy_scope(config, rule.target.agent))
@@ -135,7 +136,7 @@ async def _run_triage_evaluator(
             reason=_format_triage_reason(judgment_cfg.provider, result.model_id, result.probability),
             failure=None,
         )
-    return TriageOutcome(act=False, reason=None, failure=result.failure)
+    return TriageOutcome(act=False, reason=None, failure=result.failure, retryable=result.retryable)
 
 
 def _clip_triage_text(text: str | None, *, max_bytes: int = _MAX_TRIAGE_FIELD_BYTES) -> str | None:

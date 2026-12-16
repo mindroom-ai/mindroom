@@ -399,7 +399,6 @@ _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workf
 _._validate_codex_connection  # Pydantic model validator (src/mindroom/config/models.py)
 _._validate_included_usage_guard  # Pydantic model validator (src/mindroom/config/models.py)
 _.reported_tokens_7d  # FastAPI response field (src/mindroom/usage/codex_connections.py)
-_.limits_observed_at  # FastAPI response field (src/mindroom/usage/codex_connections.py)
 _.remaining_percent  # PassiveWindow dataclass field serialized via fields(self) (src/mindroom/usage/limit_store.py)
 _._get_firing  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
@@ -467,6 +466,7 @@ _clear_fork_frames  # Reset the compaction fork cache between tests.
 _wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
 _stored_usage  # Read projected session usage in storage tests.
 _clear_cache  # Reset the provider limits cache between tests.
+_clear_allowance_cache  # Reset the Codex allowance cache between tests.
 _._log_path  # BackgroundProcess property used by shell lifecycle tests (src/mindroom/shell/registry.py).
 
 _.tool_search  # Exposed via toolkit schema registration (src/mindroom/custom_tools/dynamic_tools.py)

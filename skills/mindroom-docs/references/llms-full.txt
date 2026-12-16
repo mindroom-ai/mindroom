@@ -2580,6 +2580,10 @@ When a named connection has a priced model, including a price inherited from an 
 Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
+In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
+API-equivalent cost estimates what that reported use would cost at the configured API rates; it is not a bill, and attempts without recorded usage or prices can leave totals incomplete.
+Quota readings update with Codex use and can include other Codex clients; reconnecting starts a new quota history but does not erase MindRoom usage for the connection.
+
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
@@ -2587,10 +2591,43 @@ This requires a named user sign-in on the official endpoint and no model fallbac
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
-MindRoom verifies included usage for the selected login before every send and stops if OpenAI reports no included usage or MindRoom cannot verify it, even when paid credits are available.
+MindRoom checks included usage for the selected login and can reuse a verified result for up to 15 minutes while reported usage stays below 90% in every window.
+During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before MindRoom checks again.
+Response headers can update or invalidate that result, but cannot authorize a send on their own.
+Window resets, changed credentials, failed attempts, retries, and contradictory limits trigger a new check.
+MindRoom does not send to Codex when included usage is exhausted or cannot be verified, even when the login has paid credits.
 The check supports personal plans and fixed-seat Business plans that report an included Codex allowance; unknown and usage-based plans are not treated as permission.
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
+
+### Use a paid API after verified Codex exhaustion
+
+Set `extra_kwargs.paid_overflow` on a model protected by `require_included_usage` to opt into separate API billing; omit it to stop when the subscription is exhausted.
+Its `openai` field is a required model alias and `openrouter` is an optional model alias, both exact keys in `models` without a `@level` suffix.
+For example, with `direct_sol` and `router_sol` already configured for the same model as your Codex connection:
+
+```yaml
+extra_kwargs:
+  auth_scope: user
+  connection: work
+  require_included_usage: true
+  paid_overflow:
+    openai: direct_sol
+    openrouter: router_sol
+```
+
+The aliases must use `openai` with the same model ID (such as `gpt-5.6-sol`) and `openrouter` with `openai/` before that ID, respectively, on their official endpoints with no model overrides, dynamic model routing, or fallback chains.
+MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
+MindRoom tries direct OpenAI only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
+It tries OpenRouter only after a matching OpenAI HTTP 402/429 quota or rate-limit rejection, or an HTTP 503 service-unavailable rejection, before streaming starts.
+An earlier opened OpenAI stream (even without output), a timeout, or an uncertain server or gateway failure blocks OpenRouter for that model step, even across retries.
+Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route is not skipped.
+With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
+When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
+For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
+Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
+OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
+Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.
 
 ## Kimi Models with Kimi Code Login
 
@@ -2900,7 +2937,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `paid_overflow`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -3231,7 +3268,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 | [Mid-turn coalescing](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing) | `defaults.mid_turn` or `agents.<id>.mid_turn` | `0.8` | Opt-in block; requires a backend and inherits `judgments.default` when enabled. `"disabled"` is rejected; opt out with `enabled: false`. |
 | [Cold-cache model switching](https://docs.mindroom.chat/configuration/models/#cold-cache-model) | `defaults.cold_cache` or `agents.<id>.cold_cache` | `0.8` | Opt-in block and compatible `cheap_model`; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, `cheap_model` itself decides. |
 | [Agent contact rule checks](https://docs.mindroom.chat/agent-contacts/) | `contacts.judgment`, `contacts.threshold` | `0.8` | Active when `contacts` is configured; inherits `judgments.default`. `"disabled"` is allowed. Without a judge, skips the check and warns at startup or reload if `rules` exist, unless explicitly disabled. A judged check fails closed. |
-| [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, an error, or `unknown_judgment` prevents firing. |
+| [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, `unknown_judgment`, or a permanent error prevents firing (`triaged_no`). A transient error defers the firing and retries with backoff; the firing is marked `failed` if retries are exhausted. |
 | [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm`. Judgment reranking has its own eight-slot limit. |
 | [Plugins & hooks](https://docs.mindroom.chat/plugins/) | Plugin-specific settings; [`judgment:completed`](https://docs.mindroom.chat/hooks/#built-in-events) | Plugin-specific | Plugins choose how to judge; the observer hook reports completed evaluations and does not select a backend. |
 
@@ -4062,8 +4099,8 @@ These are advisory estimates based on the primary model's sized request, not com
 Text compaction keeps every run in the conversation database and replays a merged summary in place of the older ones.
 On a cold turn or to avoid compaction, MindRoom may replay large earlier tool results as short notices instead of their full text.
 The original results remain in stored history, and a notice for saved output still names the file.
-Agents can retrieve pruned and compacted inline tool outputs with `read_tool_output(tool_call_id=...)`, or find them with `read_tool_output(query=...)`.
-Recall covers pruned outputs and text-compacted folds, not outputs hidden only by a provider-native checkpoint.
+Agents can find inline tool outputs with a literal `read_tool_output(query=...)` and page the original text using the returned tool-call and message IDs.
+Recall covers successful direct inline results already shown to the model in the current attempt, pruned outputs, and text-compacted folds, but not outputs hidden only by a provider-native checkpoint.
 Run-local compaction keeps recall available for the current run only; replies resuming after approval cannot recall compacted outputs from stored history.
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
@@ -7147,6 +7184,7 @@ agents:
 | `options[].emoji` | string | No | Reaction button for the option. Defaults to `"❓"`. |
 | `options[].label` | string | No | Text shown for the option. Defaults to `"Option"`. |
 | `options[].value` | string | No | Value passed back to the agent. Defaults to the label in lowercase. |
+| `options[].recommended` | boolean | No | Set to `true` on exactly one option with an explicit, distinct `emoji` to suggest it without selecting it; omitting `emoji` does not recommend the default reaction. |
 
 MindRoom replaces repeated emojis, including repeated `❓` defaults, with distinct reactions so every option stays selectable by emoji or number.
 
@@ -12299,6 +12337,7 @@ Restricted pages, such as browser settings and the Chrome Web Store, cannot be a
   Enable Browser Control in **Browser extension** mode in MindRoom Chat or run `mindroom desktop install-browser-extension`, then reload the extension or restart the browser.
 - **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
   Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
+- **Not responding**: Keep the popup open while it retries, or click **Reload extension** if it does not recover.
 - **Updates**: Chrome Web Store installs update automatically through the browser.
   For an unpacked install in the default folder, start computer access with **Browser extension** enabled or run `mindroom desktop install-browser-extension` to sync newer files.
   Then click **Reload** when the update banner appears in the popup. If the running unpacked version predates this check and shows no banner, reload it once from the browser's extensions page. Later updates can be detected directly from the unpacked files, whether Chat or the CLI staged them.
@@ -20559,6 +20598,8 @@ The Slack app's credentials (`slack_app`: bot token, signing secret, and app-lev
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
 The Connections portal reads personal Codex sign-ins and their per-connection usage only for the signed-in human; naming a connection neither limits who may select its model nor makes the destinations data boundaries.
+Chat’s client API reports only the authenticated human’s private Codex usage and identifies responders only when that viewer can discover them.
+The login’s normalized quota history stays beside its credentials in primary-only storage and is never used to authorize spending.
 The dashboard-managed shared Codex login stays in `primary_runtime_scoped_credentials/model_accounts/codex/shared/` under the same policy and is used only at the official Codex endpoint.
 The direct HTTP dashboard app authorizes shared device sign-in at `/api/model-accounts` through `verify_user` and requires mapped Matrix users to be in `administrators`.
 With `MINDROOM_CONNECTIONS_AGENT`, trusted-upstream operators must also map to a Matrix administrator; without it, email-only trusted-upstream dashboard operators are allowed.
@@ -20887,7 +20928,7 @@ Every answer on the listener carries `Content-Security-Policy: frame-ancestors '
 On any other host, `GET /ask?domain=<host>` tells an on-demand TLS proxy whether the host's plugin says it serves it now, so certificates are issued only for hosts a plugin vouches for; the listener writes no access log line for its HTTP requests, since a path or query may carry a one-use link, while Uvicorn still logs each websocket handshake with its path.
 The call transcript routes under `/api/call-transcripts/v1/` take the same sessions and check rooms themselves through the room's steward: room membership to read a room's live call, permission to post messages to start or join a call, and for a call's own routes the room the call is in, never one the request names, answering 404 to anyone outside it.
 In a room an agent answers calls in, while no live call between people takes precedence, reading the room's live call checks room membership through that agent instead, also while call transcripts are off, and a call with the agent is read from the agent's transcript in memory, by its caller only, since other members could not tell they were heard.
-CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
+CORS for `/api/client-sessions`, `/api/client/agents`, `/api/client/codex-usage`, `/api/client/triggers`, `/api/plugins`, `/api/plugins/`, `/api/call-transcripts/`, `/api/rooms/`, and `/api/github/` reuses `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, the list that admits MindRoom Chat to worker computers, so an origin trusted for computers is trusted for these routes too, and there is no separate list.
 Browsers let only those origins read these paths' responses, with credentials off, and every response carries `Cache-Control: no-store`; behind a proxy that serves MindRoom under a root path, the paths are matched below that root path.
 CORS limits which pages may read a response, not which requests reach MindRoom: a simple request from any origin still reaches a public plugin route.
 
@@ -24821,6 +24862,7 @@ ResponseResult(
 - `wake_mentioned=False` keeps the message's mentions, but no agent it mentions is woken by that mention or counts as mentioned earlier in its thread; a mentioned person still keeps agents from answering, as with any mention of a person.
 - `extra_content` can set standard fields of the message content, such as `"msgtype": "m.notice"` for a notice, which agents never answer, or a `formatted_body` of your own in place of the HTML rendered from `text`; without `mentions`, an `m.mentions` in it only adds to the mentions found in `text`.
 - `trigger_dispatch=True` sends the message as `source_kind` `"hook_dispatch"`, which agents may answer without a mention, subject to normal permissions and routing.
+  A direct `bot:ready` dispatch can ask for `NO_REPLY` when there are no findings: a successful, standalone `NO_REPLY` is recorded instead of being posted as a reply.
 - Hook-sent text never runs as a chat command, even when it starts with `!`; agents receive it as conversation.
 - A hook-sent message passes through `message:received` once, skipping the plugin that sent it if the send came from `message:received`.
   Messages sent by hooks in response to hook-sent messages are still posted, but they skip `message:received` and do not trigger agent replies, which prevents feedback loops.
@@ -25246,7 +25288,9 @@ A backend must exist to enable triage; `"disabled"` is not accepted.
 
 Event content is placed inside explicit untrusted-data boundaries.
 Triage is **strictly tool-less** and **fail-closed**: only a `True` decision can fire the trigger.
-A `False` decision, `None` result, timeout, missing API key, or provider error drops the candidate as `triaged_no` without incrementing `fire_count` or consuming `once=True`.
+A `False` decision, a `None` result (abstention), or a permanent error (such as missing credentials, an invalid request, a safeguard refusal, a non-retryable HTTP 4xx, or a configuration error) drops the candidate immediately as `triaged_no`.
+Transient failures such as timeouts, rate limits, capacity exhaustion, and temporary provider or transport errors leave the candidate pending and retry with exponential backoff. If the retry limit is reached, the firing is marked `failed`.
+Neither path increments `fire_count` or consumes `once=True`.
 If the selected alias is removed, including `default` for a rule that inherits it, triage fails closed with `unknown_judgment`; restore the alias or choose another one.
 
 ### Rate limits, cooldown, and expiry

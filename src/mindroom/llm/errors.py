@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from mindroom.llm.usage import MessageMetrics
@@ -97,6 +98,13 @@ class ProviderError(Exception):
         self.retry_budget: object | None = None
 
 
+class CodexIncludedUsageExhausted(ProviderError):  # noqa: N818
+    """A fresh pre-send guard check verified exhaustion of the selected Codex subscription."""
+
+    def __init__(self, message: str, *, provider: str) -> None:
+        super().__init__(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
+
+
 class AuthenticationFailed(ProviderError):  # noqa: N818
     """The provider rejected the request's credentials, or the route has none; a retry cannot succeed."""
 
@@ -108,10 +116,18 @@ class ContextWindowExceeded(ProviderError):  # noqa: N818
     """
 
 
+@dataclass(frozen=True, slots=True)
+class InlineFileRejection:
+    """A recognized file-only rejection: nonempty IDs are exact, empty IDs have no learnable route."""
+
+    ids: frozenset[str]
+    route: str | None
+
+
 class InvalidRequest(ProviderError):  # noqa: N818
     """The provider rejected the request body; retrying the same body cannot succeed."""
 
-    rejected_inline_route: str | None = None  # Only set when rejected_media is traced to a wire MIME rejection.
+    inline_file_rejection: InlineFileRejection | None = None  # None means no recognized inline file rejection.
 
 
 class ToolFreeRequestUnsupported(ProviderError):  # noqa: N818
@@ -259,7 +275,9 @@ __all__ = [
     "TOKENS_PER_MINUTE",
     "TRANSPORT_TIMEOUT",
     "AuthenticationFailed",
+    "CodexIncludedUsageExhausted",
     "ContextWindowExceeded",
+    "InlineFileRejection",
     "InvalidRequest",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",

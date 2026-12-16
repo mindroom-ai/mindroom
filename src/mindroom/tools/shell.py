@@ -70,7 +70,7 @@ from mindroom.tool_system.tool_environment import (
     current_shell_scratch,
     current_tool_environment,
 )
-from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
+from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
@@ -901,8 +901,10 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 spill_policy=spill_policy,
                 launch_failure_exits=named_worker,
             )
+            message = result.message
             if bg_scope is not None and result.handle is not None:
                 bg_scope.had_backgrounded = True
+                message = ToolReceiptText(message)
             if result.not_started:
                 report_tool_metadata(not_started=True)
             elif result.return_code is not None:
@@ -920,7 +922,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     saved_output=saved,
                 )
                 if result.failed
-                else result.message
+                else message
             )
             if saved is not None or result.output_file_handled or (spill_policy is not None and result.handle is None):
                 return ToolOutputFileHandled(value)

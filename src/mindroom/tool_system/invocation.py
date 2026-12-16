@@ -35,7 +35,9 @@ from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     SERVICE_ARGUMENT,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
+    is_output_error_receipt,
     media_reference,
     normalize_output_path_argument,
     read_service,
@@ -89,7 +91,7 @@ class ToolCallContext:
     context's ``active_model_name`` around the call's middleware; None leaves that as the surrounding context names it.
     A team member's call carries the leader's model; its innermost step (``teams.members``) shows the tool the member's.
     ``compaction_requests`` is the enclosing run's shared mapping of scopes to queued mid-turn compaction requests, or
-    None when the call runs outside a model loop. ``tool_output_reader`` recalls pruned or folded results.
+    None when the call runs outside a model loop. ``tool_output_reader`` recalls live, pruned, or folded inline results.
     """
 
     run_id: str
@@ -384,7 +386,12 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
         return ToolOutcome(content=result.failure_text, stop_after_call=function.stop_after_call, is_error=True)
     if isinstance(result.value, ToolOutcome):
         return replace(result.value, stop_after_call=function.stop_after_call or result.value.stop_after_call)
-    value = result.value if isinstance(result.value, ToolValue) else ToolValue(content=str(result.value))
+    value = result.value
+    if not isinstance(value, ToolValue):
+        text = str(value)
+        if isinstance(value, ToolReceiptText) or is_output_error_receipt(value):
+            text = ToolReceiptText(text)
+        value = ToolValue(content=text)
     return tool_outcome(
         value,
         stop_after_call=function.stop_after_call,
@@ -394,13 +401,20 @@ def model_tool_outcome(function: ToolFunction, result: CallResult) -> ToolOutcom
 
 
 async def _run_chain(call: ToolCall, middleware: Sequence[ToolMiddleware]) -> object:
+    handed_off = False
+
     async def leaf(arguments: dict[str, Any]) -> object:
-        return await _run_entrypoint(call.function, arguments)
+        nonlocal handed_off
+        value = await _run_entrypoint(call.function, arguments)
+        handed_off |= isinstance(value, ToolReceiptText)
+        return value
 
     call_next: ToolNext = leaf
     for step in reversed((*middleware, *call.function.middleware)):
         call_next = _link(step, call, call_next)
-    return await call_next(call.arguments)
+    value = await call_next(call.arguments)
+    # Masking and hooks change the shown text, not whether the job handed off.
+    return ToolReceiptText(value) if handed_off and isinstance(value, str) else value
 
 
 def _link(step: ToolMiddleware, call: ToolCall, call_next: ToolNext) -> ToolNext:

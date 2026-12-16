@@ -1,0 +1,97 @@
+{
+  "as_of": "2026-12-15T12:00:00Z",
+  "pending": false,
+  "accounts": [
+    {
+      "connection": "fictional-work",
+      "reported_tokens_7d": 1100000,
+      "api_equivalent_usd_7d": 2.05,
+      "incomplete": false,
+      "by_day": [
+        {
+          "label": "2026-12-14",
+          "tokens": 1100000,
+          "api_equivalent_usd": 2.05,
+          "incomplete": false
+        }
+      ],
+      "by_model": [
+        {
+          "label": "fictional-codex",
+          "tokens": 1100000,
+          "api_equivalent_usd": 2.05,
+          "incomplete": false
+        }
+      ],
+      "by_agent": [
+        {
+          "label": "Research",
+          "tokens": 1100000,
+          "api_equivalent_usd": 2.05,
+          "incomplete": false
+        }
+      ],
+      "windows": [
+        {
+          "id": "five_hour",
+          "used_percent": 24.0,
+          "resets_at": "2026-12-15T15:00:00Z",
+          "kind": "session",
+          "label": "5-hour window",
+          "remaining_percent": 76.0,
+          "window_duration_mins": 300
+        },
+        {
+          "id": "seven_day",
+          "used_percent": 42.0,
+          "resets_at": "2026-12-20T12:00:00Z",
+          "kind": "weekly",
+          "label": "7-day window",
+          "remaining_percent": 58.0,
+          "window_duration_mins": 10080
+        }
+      ],
+      "limits_observed_at": "2026-12-15T12:00:00Z",
+      "stale": false,
+      "history": [
+        {
+          "id": "five_hour",
+          "observed_at": "2026-12-15T11:00:00Z",
+          "resets_at": "2026-12-15T15:00:00Z",
+          "used_percent": 16.0
+        },
+        {
+          "id": "seven_day",
+          "observed_at": "2026-12-15T11:00:00Z",
+          "resets_at": "2026-12-20T12:00:00Z",
+          "used_percent": 41.0
+        },
+        {
+          "id": "five_hour",
+          "observed_at": "2026-12-15T12:00:00Z",
+          "resets_at": "2026-12-15T15:00:00Z",
+          "used_percent": 24.0
+        },
+        {
+          "id": "seven_day",
+          "observed_at": "2026-12-15T12:00:00Z",
+          "resets_at": "2026-12-20T12:00:00Z",
+          "used_percent": 42.0
+        }
+      ]
+    },
+    {
+      "connection": null,
+      "reported_tokens_7d": null,
+      "api_equivalent_usd_7d": null,
+      "incomplete": true,
+      "by_day": [],
+      "by_model": [],
+      "by_agent": [],
+      "windows": [],
+      "limits_observed_at": null,
+      "stale": false,
+      "history": []
+    }
+  ]
+}

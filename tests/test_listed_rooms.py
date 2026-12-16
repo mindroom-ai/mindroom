@@ -503,7 +503,7 @@ async def test_a_cleanup_reads_only_rooms_whose_synced_list_names_the_dropped_ro
     bot = _Bot(tmp_path, {PARENT: [_create(), _child(ROOM)], ROOM: [_create(), _parent(PARENT)]}, joined=(PARENT, ROOM))
     bot.client.rooms[PARENT].children.clear()
 
-    assert await bot.lifecycle._rooms_to_leave() == [ROOM]
+    assert (await bot.lifecycle._room_cleanup_plan(None))[0] == [ROOM]
     bot.client.room_get_state.assert_not_awaited()
 
 
@@ -608,7 +608,7 @@ async def test_room_cleanup_during_a_follow_keeps_the_room(tmp_path: Path) -> No
 
     async def join_during_cleanup(room_id: str, target_membership: str, **kwargs: object) -> bool:
         joined = await change_membership(room_id, target_membership, **kwargs)
-        rooms_to_leave.append(await bot.lifecycle._rooms_to_leave())
+        rooms_to_leave.append((await bot.lifecycle._room_cleanup_plan(None))[0])
         return joined
 
     bot.lifecycle.deps = replace(bot.lifecycle.deps, change_membership=join_during_cleanup)

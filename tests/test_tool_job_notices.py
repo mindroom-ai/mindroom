@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from ast import literal_eval
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Never
@@ -24,6 +25,7 @@ from mindroom.delegation.parent_updates import (
     serialize_parent_channel,
 )
 from mindroom.history.summary_input import build_summary_input
+from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
@@ -44,6 +46,7 @@ from mindroom.tool_jobs.notices import (
     turn_start_job_context_messages,
 )
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
@@ -129,6 +132,7 @@ async def _run(
     *,
     notices: bool = True,
     entity_name: str = "leader",
+    with_lookup: bool = False,
 ) -> RunRecord:
     """Run one model of the reply, the leader's unless `entity_name` names a team member, whose tools can end jobs."""
 
@@ -141,12 +145,13 @@ async def _run(
         return "nothing"
 
     generated = tuple(adapt_callable(tool) for tool in (end_jobs, noop))
+    reader = bind_tool_output_reader(None) if with_lookup else None
+    if with_lookup:
+        generated += tool_output_offer().project().functions
     model = ScriptedModel(list(turns))
-    with tool_runtime_context(conversation.context):
-        if not notices:
-            return await run_job_turn(job_actor(name=entity_name), model, "work", generated=generated)
-        with job_notice_context(JobNotices()):
-            return await run_job_turn(job_actor(name=entity_name), model, "work", generated=generated)
+    with tool_runtime_context(conversation.context), job_notice_context(JobNotices()) if notices else nullcontext():
+        actor = job_actor(name=entity_name)
+        return await run_job_turn(actor, model, "work", generated=generated, tool_output_reader=reader)
 
 
 def _tool_results(record: RunRecord) -> list[str]:
@@ -173,15 +178,21 @@ async def test_jobs_that_end_between_steps_are_reported_once_together(tmp_path: 
             [
                 calls(tool_call("end_jobs", "end", job_ids=["job_a", "job_b"])),
                 calls(tool_call("noop", "noop")),
+                calls(
+                    tool_call("read_tool_output", "exact", tool_call_id="end"),
+                    tool_call("read_tool_output", "query", query="ended"),
+                ),
                 answer("done"),
             ],
+            with_lookup=True,
         )
-        first, second = _tool_results(response)
+        first, second, exact, query = _tool_results(response)
         assert first.startswith("ended")
         assert first.count(BACKGROUND_JOBS_ENDED_NOTICE) == 1
         assert "`job_a`" in first
         assert "`job_b`" in first
         assert second == "nothing"
+        assert exact.splitlines()[-1] == query.splitlines()[-1] == "ended"
     finally:
         await conversation.runtime.shutdown()
 
@@ -257,13 +268,16 @@ async def test_background_notice_keeps_structured_delivery_json(
         await conversation.end("job_a")
         return envelope if tool_name == "write_report" else json.dumps(envelope)
 
-    model = ScriptedModel([calls(tool_call(tool_name, "structured")), answer("done")])
-    generated = (replace(adapt_callable(deliver), name=tool_name),)
+    find = tool_call("read_tool_output", "find", tool_call_id="structured")
+    model = ScriptedModel([calls(tool_call(tool_name, "structured")), calls(find), answer("done")])
+    generated = (replace(adapt_callable(deliver), name=tool_name), *tool_output_offer().project().functions)
+    reader = bind_tool_output_reader(None)
     try:
         await conversation.start("job_a")
         with tool_runtime_context(conversation.context), job_notice_context(JobNotices()):
-            response = await run_job_turn(job_actor(), model, "work", generated=generated)
-        [message] = _tool_results(response)
+            response = await run_job_turn(job_actor(), model, "work", generated=generated, tool_output_reader=reader)
+        message, lookup_reply = _tool_results(response)
+        assert lookup_reply.startswith("No retained tool output")
         delivery = literal_eval(message) if tool_name == "write_report" else json.loads(message)
         notice = delivery.get("mindroom_tool_output", delivery).pop("notices")
         assert "`job_a`" in notice

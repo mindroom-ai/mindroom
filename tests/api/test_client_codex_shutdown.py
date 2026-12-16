@@ -1,0 +1,142 @@
+"""Private accounting cannot outlive its serving runtime."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from threading import Event
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+
+from mindroom import orchestrator
+from mindroom.api import main
+from mindroom.api.app_state import app_state
+from mindroom.runtime_state import get_api_server_address, set_api_server_address
+from mindroom.usage import codex_connections, provider_usage_scan
+from mindroom.usage.codex_quota import CodexQuota
+from tests.api.conftest import publish_api_payload
+from tests.api.test_client_codex_usage import _bearer, _retain_usage
+from tests.api.test_connections_model_accounts import _ALICE, _CLIENT_PATH, _CODEX, _ORIGIN
+from tests.api.test_connections_model_accounts import portal as portal  # noqa: PLC0414 - pytest fixture
+from tests.test_orchestrator_runtime import _serving_runtime
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from pydantic import TypeAdapter
+
+    from mindroom.constants import RuntimePaths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["scan", "quota"])
+@pytest.mark.parametrize("cancel_during_drain", [False, True], ids=["graceful", "grace-expired"])
+async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercise both drain paths through API shutdown
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    blocked: str,
+    *,
+    cancel_during_drain: bool,
+) -> None:
+    """Join accounting and withdraw the bindings even if cancellation interrupts shutdown."""
+    paths, _ = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}, "agents": {"research": {"display_name": "Research"}}})
+    _retain_usage(paths, "research", tokens=13)
+    started, draining, scan_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_scan, release_quota, quota_finished = asyncio.Event(), Event(), Event()
+    scan_task: asyncio.Task[object] | None = None
+    loop = asyncio.get_running_loop()
+    shutdown = asyncio.Event()
+
+    async def scan[T](_plan: provider_usage_scan._SQLiteScan, _adapter: TypeAdapter[T]) -> T:
+        nonlocal scan_task
+        scan_task = asyncio.current_task()
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            scan_cancelled.set()
+            await release_scan.wait()
+        raise AssertionError  # pragma: no cover - the pending scan must be cancelled
+
+    def read_quota(
+        _paths: RuntimePaths,
+        _user: str,
+        _connection: str | None,
+        _now: datetime,
+        **_kwargs: bool,
+    ) -> CodexQuota:
+        loop.call_soon_threadsafe(started.set)
+        assert release_quota.wait(timeout=10)
+        quota_finished.set()
+        return CodexQuota()
+
+    async def serve(server: orchestrator._SignalAwareUvicornServer) -> None:
+        set_api_server_address("127.0.0.1", 8765)
+        assert server._on_started is not None
+        await server._on_started("127.0.0.1", 8765)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+            if blocked == "scan":
+                response = await client.get(_CLIENT_PATH, headers=_bearer(_ALICE))
+                assert response.json()["pending"] is True
+                await asyncio.wait_for(started.wait(), timeout=5)
+            else:
+                task = asyncio.create_task(client.get(_CLIENT_PATH, headers=_bearer(_ALICE)))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        shutdown.set()
+
+    close = codex_connections.CodexUsageReader.close
+
+    async def close_reader(reader: codex_connections.CodexUsageReader) -> None:
+        draining.set()
+        await close(reader)
+
+    if blocked == "scan":
+        monkeypatch.setattr(provider_usage_scan, "_scan_sqlite", scan)
+        monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)
+    else:
+        monkeypatch.setattr(codex_connections, "read_codex_quota", read_quota)
+    monkeypatch.setattr(orchestrator._SignalAwareUvicornServer, "serve", serve)
+    monkeypatch.setattr(codex_connections.CodexUsageReader, "close", close_reader)
+    runtime = _serving_runtime(paths)
+    state = app_state(main.app)
+    api = asyncio.create_task(orchestrator._run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=7)
+        if blocked == "scan":
+            await asyncio.wait_for(scan_cancelled.wait(), timeout=2)
+        assert runtime.matrix_http_target is None
+        if cancel_during_drain:
+            api.cancel()  # The grace deadline cancels the API task, not the accepted storage work.
+            await asyncio.sleep(0)
+        assert not api.done()
+        assert state.embedded is not None
+        assert state.room_members is not None
+        assert runtime.script_runtime._api_ready.is_set()
+        assert get_api_server_address() is not None
+    finally:
+        release_scan.set()
+        release_quota.set()
+        try:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(api, timeout=5)
+        finally:
+            if scan_task is not None and not scan_task.done():
+                scan_task.cancel()
+                await asyncio.gather(scan_task, return_exceptions=True)
+    assert api.cancelled() == cancel_during_drain
+    assert scan_task.done() if scan_task is not None else quota_finished.is_set()
+    assert not runtime.script_runtime._api_ready.is_set()
+    assert state.room_members is None
+    assert state.embedded is None
+    assert state.codex_usage is None
+    assert state.agent_cli_registry is None
+    assert main.app.state.script_tool_broker is None
+    assert main.app.state.workflow_engine is None
+    assert get_api_server_address() is None

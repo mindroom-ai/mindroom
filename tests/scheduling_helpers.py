@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 
 SCHEDULE_WRITER_ID = "@mindroom_router:server"
+NATIVE_SLOT_ID = "s1_abc_defghijklmno_ABC_DEFGHIJKLMNO"
 _STATE_EVENT_PATH_PREFIX = "/_matrix/client/v3/rooms/"
 
 
@@ -206,6 +207,7 @@ def scheduling_bot(
     bot.client = client
     bot.running = True
     bot.first_sync_complete = True
+    bot.has_initial_room_state.return_value = True
     bot.conversation_reader = conversation_reader if conversation_reader is not None else AsyncMock()
     bot.hook_context.matrix_admin.return_value = matrix_admin
     return bot

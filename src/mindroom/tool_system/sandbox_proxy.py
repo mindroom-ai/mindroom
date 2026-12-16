@@ -55,6 +55,7 @@ from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
+    ToolReceiptText,
     ToolValue,
     normalize_output_path_argument,
 )
@@ -814,6 +815,8 @@ def _format_named_worker_result(
     if isinstance(result, str) or (isinstance(result, ToolOutcome) and result.saved_output is None):
         content = result if isinstance(result, str) else result.content
         shown = f"{header}\n{content}"
+        if isinstance(content, ToolReceiptText):
+            shown = ToolReceiptText(shown)
         return shown if isinstance(result, str) else replace(result, content=shown)
     if isinstance(result, ToolOutcome):
         updated = _format_named_worker_result(result.saved_output, header=header, admitted_sandbox=admitted_sandbox)

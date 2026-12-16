@@ -192,6 +192,7 @@ def is_webp_transcode_candidate(
         "image" not in remaining
         or not local_images
         or not (isinstance(error, InvalidRequest) or error.status_code == _UNSUPPORTED_MEDIA_TYPE_STATUS)
+        or (isinstance(error, InvalidRequest) and error.inline_file_rejection is not None)
         or error.status_code == PAYLOAD_TOO_LARGE_STATUS
         or is_image_capability_gap
         or error.provider_code == _INVALID_IMAGE_URL_CODE

@@ -1,18 +1,23 @@
-"""Bind recall of pruned and compacted inline tool output to one running turn."""
+"""Bind recall of current, pruned and compacted inline tool output to one running turn."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.history.tool_pruning import SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS, is_inline_prunable_tool_output
+from mindroom.history.tool_pruning import (
+    SUPPORTED_PRUNED_TOOL_OUTPUT_VERSIONS,
+    is_inline_prunable_tool_output,
+    is_live_inline_tool_output,
+)
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
     import re
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.llm.messages import Message
@@ -35,11 +40,33 @@ class PrunedToolOutputLookupResult:
 
 @dataclass(slots=True)
 class ToolOutputReader:
-    """Read one scope's disk history and this run's own in-memory folds, never another run's buffer."""
+    """Read one scope's disk history and this attempt's delivered results and folds."""
 
     stored: tuple[ConversationStore, str, HistoryScope] | None
     include_folded: bool
     _run_local: list[Message] = field(default_factory=list, repr=False, compare=False)
+    _live: tuple[Message, ...] = field(default=(), init=False, repr=False, compare=False)
+    _direct_output_ids: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def remember_direct_output(self, message: Message) -> None:
+        """Record provenance without keeping the payload; a rewrite can retain its message ID."""
+        self._direct_output_ids[message.id] = id(message.content)
+
+    @contextmanager
+    def expose_live(self, messages: Iterable[Message]) -> Iterator[None]:
+        """Expose the accepted request's direct results only while dispatching its batch."""
+        if self._direct_output_ids:
+            self._live = tuple(
+                message if text is message.content else replace(message, content=text)
+                for message in messages
+                if not (message.ephemeral or message.from_history)
+                and (text := message.tool_text_for_recall) is not None
+                and self._direct_output_ids.get(message.id) == id(text)
+            )
+        try:
+            yield
+        finally:
+            self._live = ()
 
     def disable_disk_fold_recall(self) -> None:
         """Fence disk folds at an approval boundary without discarding this run's own folds."""
@@ -47,7 +74,9 @@ class ToolOutputReader:
 
     def clear_run_local(self) -> None:
         """Drop the private buffer when the attempt ends, even if its CLI catalog stays alive."""
+        self._live = ()
         self._run_local.clear()
+        self._direct_output_ids.clear()
 
     def remember_folded(self, messages: Iterable[Message]) -> None:
         """Keep just the original inline tool text from a committed fold of this run."""
@@ -97,8 +126,13 @@ class ToolOutputReader:
     ) -> list[Message]:
         seen: set[str] = set()
 
-        def accepts(message: Message, folded: bool) -> bool:
-            if message.id in seen or not is_inline_prunable_tool_output(message, folded=folded) or not matches(message):
+        def accepts(message: Message, folded: bool, *, live: bool = False) -> bool:
+            if message.id in seen:
+                return False
+            eligible = (
+                is_live_inline_tool_output(message) if live else is_inline_prunable_tool_output(message, folded=folded)
+            )
+            if not eligible or not matches(message):
                 return False
             seen.add(message.id)
             return True
@@ -107,10 +141,11 @@ class ToolOutputReader:
             islice(
                 (
                     message
-                    for message in reversed(self._run_local)
+                    for live, source in ((True, self._live), (False, self._run_local))
+                    for message in reversed(source)
                     if (tool_call_id is None or message.tool_call_id == tool_call_id)
                     and (message_id is None or message.id == message_id)
-                    and accepts(message, folded=True)
+                    and accepts(message, folded=True, live=live)
                 ),
                 limit,
             ),

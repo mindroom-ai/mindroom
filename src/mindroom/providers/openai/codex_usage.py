@@ -3,28 +3,102 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import threading
+import time
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import count
 from typing import TYPE_CHECKING, Any, Literal
+from weakref import WeakKeyDictionary
 
 import httpx
 
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, ProviderError
+from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, CodexIncludedUsageExhausted, ProviderError
+from mindroom.usage.limit_store import (
+    finite_float,
+    format_codex_plan,
+    mark_codex_passive_stale,
+    normalize_codex_scope_key,
+    parse_codex_usage_windows,
+    record_codex_windows,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
     from mindroom.llm.provider import AttemptDeadlineError
 
-__all__ = ["fetch_codex_usage", "fetch_usage_json", "require_included_usage"]
+__all__ = [
+    "codex_allowance_scope_key",
+    "fetch_codex_usage",
+    "fetch_usage_json",
+    "invalidate_included_usage",
+    "observe_codex_response_headers",
+    "require_included_usage",
+]
 
 _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _USAGE_TIMEOUT_SECONDS = 10.0
+_ALLOWANCE_CACHE_TTL_SECONDS = 900.0
+_SAFE_REUSE_PERCENT = 90.0
+_MAX_ALLOWANCE_CACHE_ENTRIES = 64
+_RESET_DRIFT_TOLERANCE_SECONDS = 60
+_ORDINARY_ACTIVE_LIMITS = frozenset({"codex", "premium"})
 _UNVERIFIED = "Could not verify Codex included usage. This attempt was not sent."
+_SIGNED_OUT = (
+    "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
+    "This attempt was not sent."
+)
 # Documented personal and fixed-seat Business plans, not a guess based on duration or credit metadata.
 _INCLUDED_PLANS = {"free", "go", "plus", "pro", "prolite", "promax", "team", "business", "self_serve_business_prolite"}
 
 
 type _UsageResult = dict[str, Any] | Literal["not_signed_in", "probe_failed"]
 type _UsageAttempt = _UsageResult | Literal["transient"]
+type _Slot = Literal["primary", "secondary"]
+type _ProbeKey = tuple[str, str | None, str, int]
+type _UsageDecision = tuple[str | None, bool]
+_SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowSnapshot:
+    window_minutes: int
+    reset_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedGrant:
+    plan_type: str
+    expires_at: float
+    expires_wall_at: float
+    windows: dict[_Slot, _WindowSnapshot]
+
+    @property
+    def earliest_reset_at(self) -> int:
+        return min(w.reset_at for w in self.windows.values())
+
+
+@dataclass(slots=True)
+class _ScopeEntry:
+    probe_key: _ProbeKey
+    grant: _CachedGrant | None = None
+
+
+@dataclass(slots=True)
+class _InFlightProbe:
+    task: asyncio.Task[_UsageDecision]
+    waiters: int = 0
+
+
+_LOCK = threading.Lock()
+_SCOPES: OrderedDict[str, _ScopeEntry] = OrderedDict()
+_NEXT_GENERATION = count(1)
+_IN_FLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_ProbeKey, _InFlightProbe]] = WeakKeyDictionary()
 
 
 async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: float | None = None) -> _UsageAttempt:
@@ -88,6 +162,22 @@ def _reset_at(windows: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _usage_window(window: object) -> dict[str, Any] | None:
+    if (
+        not isinstance(window, dict)
+        or any(
+            type(window.get(field)) is not int
+            for field in ("used_percent", "limit_window_seconds", "reset_after_seconds", "reset_at")
+        )
+        or window["used_percent"] < 0
+        or window["limit_window_seconds"] <= 0
+        or window["reset_after_seconds"] < 0
+        or window["reset_at"] < 0
+    ):
+        return None
+    return window
+
+
 def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
     """Read strict decision flags and require evidence of at least one allowance window."""
     if not isinstance(limit, dict):
@@ -96,19 +186,10 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
     if not isinstance(allowed, bool) or not isinstance(reached, bool) or allowed == reached:
         return None
     windows = []
-    for key in ("primary_window", "secondary_window"):
-        window = limit.get(key)
-        if window is None:
+    for slot in _SLOTS:
+        if (raw := limit.get(f"{slot}_window")) is None:
             continue
-        if (
-            not isinstance(window, dict)
-            or any(
-                type(window.get(field)) is not int
-                for field in ("used_percent", "limit_window_seconds", "reset_after_seconds", "reset_at")
-            )
-            or window["used_percent"] < 0
-            or window["limit_window_seconds"] <= 0
-        ):
+        if (window := _usage_window(raw)) is None:
             return None
         windows.append(window)
     if not windows:
@@ -116,43 +197,169 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
     return (True, None) if allowed else (False, _reset_at(windows))
 
 
-def _included_usage_block(payload: object, account_id: str | None) -> str | None:
+def _included_usage_block(payload: object, account_id: str | None) -> _UsageDecision:
+    # The official usage payload does not require an account echo; the login and account header bind the GET.
     if (
         not isinstance(payload, dict)
         or ((account := payload.get("account_id")) is not None and account != account_id)
         or not isinstance(plan := payload.get("plan_type"), str)
         or plan not in _INCLUDED_PLANS
     ):
-        return _UNVERIFIED
+        return _UNVERIFIED, False
+    spend = payload.get("spend_control")
+    denial_type = payload.get("rate_limit_reached_type")
+    if (
+        (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
+        or (denial_type is not None and denial_type != {"type": "rate_limit_reached"})
+        or payload.get("rate_limit_upsell") is not None
+    ):
+        return _UNVERIFIED, False
+    primary = _limit_decision(payload.get("rate_limit"))
     additional = payload.get("additional_rate_limits")
-    if additional is not None and (
-        not isinstance(additional, list)
-        or any(
+    if primary is None or (additional is not None and not isinstance(additional, list)):
+        return _UNVERIFIED, False
+    denied = [] if primary[0] else [primary[1]]
+    for item in additional or ():
+        if (
             not isinstance(item, dict)
             or not isinstance(item.get("limit_name"), str)
             or not isinstance(item.get("metered_feature"), str)
-            for item in additional
-        )
-    ):
-        return _UNVERIFIED
-    denied = []
-    for limit in (payload.get("rate_limit"), *(item.get("rate_limit") for item in additional or ())):
-        if (decision := _limit_decision(limit)) is None:
-            return _UNVERIFIED
+            or (decision := _limit_decision(item.get("rate_limit"))) is None
+        ):
+            return _UNVERIFIED, False
         if not decision[0]:
             denied.append(decision[1])
     if denied:
         reset = denied[0]
         note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
-        return f"Codex included usage is exhausted. This attempt was not sent.{note}"
-    spend = payload.get("spend_control")
-    if (
-        payload.get("rate_limit_reached_type") is not None
-        or payload.get("rate_limit_upsell") is not None
-        or (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
-    ):
-        return _UNVERIFIED
+        return f"Codex included usage is exhausted. This attempt was not sent.{note}", not primary[0]
+    return (_UNVERIFIED if denial_type is not None else None), False
+
+
+def codex_allowance_scope_key(codex_home: str | Path | None, owner: str | None) -> str | None:
+    """Key verified allowance only for an explicit home and managed login owner."""
+    if codex_home is not None and str(codex_home).strip() and owner is not None and (owner := owner.strip()):
+        return normalize_codex_scope_key(codex_home, owner)
     return None
+
+
+def invalidate_included_usage(scope_key: str | None) -> None:
+    """Discard the grant and prevent earlier probes from reinstating it."""
+    if scope_key:
+        with _LOCK:
+            _SCOPES.pop(scope_key, None)
+
+
+def _clear_allowance_cache() -> None:
+    with _LOCK:
+        _SCOPES.clear()
+
+
+def _grant_or_probe_key(
+    scope_key: str,
+    account_id: str | None,
+    token: str,
+    *,
+    force_fresh: bool,
+) -> int | _ProbeKey:
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with _LOCK:
+        if (
+            not force_fresh
+            and (entry := _SCOPES.get(scope_key)) is not None
+            and entry.probe_key[1:3] == (account_id, token_digest)
+        ):
+            _SCOPES.move_to_end(scope_key)
+            if (grant := entry.grant) is None:
+                return entry.probe_key
+            now = time.time()
+            if time.monotonic() < grant.expires_at and now < min(grant.expires_wall_at, grant.earliest_reset_at):
+                return entry.probe_key[3]
+        key = (scope_key, account_id, token_digest, next(_NEXT_GENERATION))
+        _SCOPES[scope_key] = _ScopeEntry(key)
+        _SCOPES.move_to_end(scope_key)
+        if len(_SCOPES) > _MAX_ALLOWANCE_CACHE_ENTRIES:
+            _SCOPES.popitem(last=False)
+        return key
+
+
+def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> None:
+    scope, account_id, _, _ = key
+    readings = {}
+    windows: dict[_Slot, _WindowSnapshot] = {}
+    now = int(time.time())
+    observed_at = datetime.now(UTC)
+    reusable = False
+    plan_type = None
+    if isinstance(payload, dict) and payload.get("account_id") in (None, account_id):
+        readings = parse_codex_usage_windows(payload, now=observed_at)
+        plan_type = payload.get("plan_type")
+        reusable = allowed and payload.get("additional_rate_limits") in (None, [])
+        if isinstance(limit := payload.get("rate_limit"), dict):
+            for slot in _SLOTS:
+                if (raw := limit.get(f"{slot}_window")) is None:
+                    continue
+                window = _usage_window(raw)
+                if window is None or (seconds := finite_float(window["limit_window_seconds"])) is None:
+                    reusable = False
+                    continue
+                used, duration, reset = window["used_percent"], round(seconds / 60), window["reset_at"]
+                reusable &= used < _SAFE_REUSE_PERCENT and window["reset_after_seconds"] > 0 and reset > now
+                windows[slot] = _WindowSnapshot(duration, reset)
+    with _LOCK:
+        if (entry := _SCOPES.get(scope)) is None or entry.probe_key != key:
+            return
+        if readings:
+            record_codex_windows(scope, readings, plan=format_codex_plan(plan_type), now=observed_at)
+        elif payload == "not_signed_in":
+            mark_codex_passive_stale(scope)
+        if not reusable or not windows:
+            _SCOPES.pop(scope)
+            return
+        assert isinstance(plan_type, str)  # Strict admission accepted this plan.
+        entry.grant = _CachedGrant(
+            plan_type,
+            time.monotonic() + _ALLOWANCE_CACHE_TTL_SECONDS,
+            time.time() + _ALLOWANCE_CACHE_TTL_SECONDS,
+            windows,
+        )
+        _SCOPES.move_to_end(scope)
+
+
+async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | None) -> _UsageDecision:
+    headers = _codex_headers(token, account_id)
+    payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
+    if payload == "transient":
+        payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
+    decision = (_SIGNED_OUT, False) if payload == "not_signed_in" else _included_usage_block(payload, account_id)
+    if key is not None:
+        _publish_probe(payload, key, allowed=decision[0] is None)
+    return decision
+
+
+async def _shared_probe(token: str, key: _ProbeKey) -> _UsageDecision:
+    loop = asyncio.get_running_loop()
+    with _LOCK:
+        inflight = _IN_FLIGHT.setdefault(loop, {})
+    if (probe := inflight.get(key)) is None or probe.task.done():
+        probe = inflight[key] = _InFlightProbe(loop.create_task(_probe_allowance(token, key[1], key)))
+
+        def done(task: asyncio.Task[_UsageDecision]) -> None:
+            if inflight.get(key) is probe:
+                inflight.pop(key, None)
+            if not task.cancelled():
+                task.exception()
+
+        probe.task.add_done_callback(done)
+    probe.waiters += 1
+    try:
+        return await asyncio.shield(probe.task)
+    finally:
+        probe.waiters -= 1
+        if probe.waiters == 0 and not probe.task.done():
+            if inflight.get(key) is probe:
+                inflight.pop(key, None)
+            probe.task.cancel()
 
 
 async def require_included_usage(
@@ -161,26 +368,102 @@ async def require_included_usage(
     *,
     provider: str,
     deadline_error: AttemptDeadlineError | None,
-) -> None:
-    """Require fresh allowance for this send, retrying only a transient read failure once."""
-    headers = _codex_headers(token, account_id)
+    scope_key: str | None = None,
+    force_fresh: bool = False,
+) -> int:
+    """Verify allowance for this exact login, reusing only a still-safe verified grant."""
+    key = None
+    if scope_key:
+        admission = _grant_or_probe_key(scope_key, account_id, token, force_fresh=force_fresh)
+        if isinstance(admission, int):
+            return admission
+        key = admission
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
-        payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
-        if payload == "transient":
-            payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
+        message, verified_exhaustion = await (
+            _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
+        )
     except asyncio.CancelledError:
         deadline_error = None  # Leave the slot armed for the deadline owner without swallowing cancellation.
         raise
     finally:
         if deadline_error is not None:
             deadline_error.error = None
-    message = (
-        "Could not verify Codex included usage. Check or reconnect your Codex sign-in in Connections. "
-        "This attempt was not sent."
-        if payload == "not_signed_in"
-        else _included_usage_block(payload, account_id)
-    )
     if message is not None:
+        if verified_exhaustion:
+            raise CodexIncludedUsageExhausted(message, provider=provider)
         raise ProviderError(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
+    return key[3] if key is not None else 0
+
+
+def _header_windows(headers: Mapping[str, object], now: int) -> dict[_Slot, _WindowSnapshot]:
+    windows: dict[_Slot, _WindowSnapshot] = {}
+    for slot in _SLOTS:
+        prefix = f"x-codex-{slot}-"
+        used_key, mins_key = prefix + "used-percent", prefix + "window-minutes"
+        used, mins = finite_float(headers.get(used_key)), finite_float(headers.get(mins_key))
+        reset = finite_float(headers.get(prefix + "reset-at"))
+        after = finite_float(headers.get(prefix + "reset-after-seconds"))
+        if (reset is not None and reset < 0) or (after is not None and after < 0):
+            return {}
+        if mins_key in headers and (mins is None or mins <= 0):
+            if used_key in headers and used != 0:
+                return {}
+            continue
+        if used_key not in headers:
+            continue
+        if used is None or not 0 <= used < _SAFE_REUSE_PERCENT or mins is None or not mins.is_integer():
+            return {}
+        if reset is None or reset <= 0:
+            reset = now + after if after is not None and after > 0 else 0
+        if int(reset) <= now:
+            return {}
+        windows[slot] = _WindowSnapshot(int(mins), int(reset))
+    return windows
+
+
+def observe_codex_response_headers(scope_key: str | None, headers: Mapping[str, object], *, generation: int) -> None:
+    """Use response headers to refine or discard an existing grant, never to authorize a send."""
+    if not scope_key:
+        return
+    lowered = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
+    limit_names = (
+        str(lowered.get(k) or "").strip().lower().replace("_", "-")
+        for k in ("x-codex-active-limit", "x-codex-limit-name")
+    )
+    with _LOCK:
+        entry = _SCOPES.get(scope_key)
+        if entry is None or entry.probe_key[3] != generation or (grant := entry.grant) is None:
+            return
+        if (
+            str(lowered.get("x-codex-rate-limit-reached-type") or "").strip()
+            or any(name and name not in _ORDINARY_ACTIVE_LIMITS for name in limit_names)
+            or ("x-codex-plan-type" in lowered and str(lowered["x-codex-plan-type"]).strip().lower() != grant.plan_type)
+            or any(
+                k.startswith("x-")
+                and k.endswith(("-primary-used-percent", "-secondary-used-percent", "-limit-name"))
+                and k not in {"x-codex-primary-used-percent", "x-codex-secondary-used-percent", "x-codex-limit-name"}
+                for k in lowered
+            )
+        ):
+            _SCOPES.pop(scope_key)
+        elif any(k.startswith(("x-codex-primary-", "x-codex-secondary-")) for k in lowered):
+            now = int(time.time())
+            windows = _header_windows(lowered, now)
+            if (
+                now >= grant.earliest_reset_at
+                or windows.keys() != grant.windows.keys()
+                or any(
+                    w.window_minutes != grant.windows[slot].window_minutes
+                    or abs(w.reset_at - grant.windows[slot].reset_at) > _RESET_DRIFT_TOLERANCE_SECONDS
+                    for slot, w in windows.items()
+                )
+            ):
+                _SCOPES.pop(scope_key)
+            else:
+                updated = {
+                    slot: replace(w, reset_at=min(w.reset_at, grant.windows[slot].reset_at))
+                    for slot, w in windows.items()
+                }
+                entry.grant = replace(grant, windows=updated)

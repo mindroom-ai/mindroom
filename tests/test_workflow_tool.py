@@ -1373,7 +1373,7 @@ _EDITED = "def main(args):\n    return 'edited {}'\n"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loser_stage", ["reopen", "resumable", "take"])
+@pytest.mark.parametrize("loser_stage", ["reopen", "validate", "take"])
 async def test_two_resume_calls_at_once_give_the_run_to_one_job(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1382,7 +1382,7 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
     """Both calls were admitted against the same ended attempt; the loser sees the winner's newer epoch."""
     first = await _failed(stack)
     admitted, loser_ready, launched = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    reopen, resumable, launch = stack.engine.reopen, stack.engine.resumable, stack.engine.launch
+    reopen, validate, launch = stack.engine.reopen, stack.engine._validate_resume, stack.engine.launch
 
     async def held_reopen(*args: Any, **options: Any) -> WorkflowRun:  # noqa: ANN401
         await admitted.wait()
@@ -1394,13 +1394,13 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
             await loser_ready.wait()
         return await reopen(*args, **options)
 
-    async def held_resumable(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
+    async def held_validation(*args: Any, **options: Any) -> frozenset[str]:  # noqa: ANN401
         # Leave preflight alone. In the losing job, pause before its epoch check or before the atomic takeover.
         losing_job = admitted.is_set() and bool(args[2])
-        if losing_job and loser_stage == "resumable":
+        if losing_job and loser_stage == "validate":
             loser_ready.set()
             await launched.wait()
-        checked = await resumable(*args, **options)
+        checked = await validate(*args, **options)
         if losing_job and loser_stage == "take":
             loser_ready.set()
             await launched.wait()
@@ -1413,7 +1413,7 @@ async def test_two_resume_calls_at_once_give_the_run_to_one_job(
         return run
 
     monkeypatch.setattr(stack.engine, "reopen", held_reopen)
-    monkeypatch.setattr(stack.engine, "resumable", held_resumable)
+    monkeypatch.setattr(stack.engine, "_validate_resume", held_validation)
     monkeypatch.setattr(stack.engine, "launch", observe_launch)
     winner, loser = [
         json.loads(

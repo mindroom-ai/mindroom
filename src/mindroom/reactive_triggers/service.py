@@ -89,7 +89,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import HookBindings
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
-    from mindroom.reactive_triggers.store import EventSourceNoticeKey
+    from mindroom.reactive_triggers.store import EventSourceNoticeKey, RetryResult
 
 __all__ = ["ReactiveTriggerService"]
 
@@ -368,9 +368,10 @@ class ReactiveTriggerService:
         for retry in retries:
             retry.cancel()
         tasks_to_await = [*retries, *([reconcile_task] if reconcile_task is not None else [])]
+        # Cancel the drainer before waiting on other tasks, including on config reload.
+        await self._loop.stop()
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
-        await self._loop.stop()
         await self.stop_script_checks()
         self._restored_rooms.clear()
         self._refetch_waits.clear()
@@ -1507,11 +1508,7 @@ class ReactiveTriggerService:
 
             triage_reason = firing.triage_reason
             if firing.status == "pending":
-                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(
-                    firing=firing,
-                    rule=rule,
-                    config=config,
-                )
+                claimed_ok, triage_reason = await self._triage_and_claim_pending_firing(firing=firing, rule=rule)
                 if not claimed_ok:
                     return
                 firing = firing.model_copy(update={"status": "claimed"})
@@ -1542,14 +1539,14 @@ class ReactiveTriggerService:
             )
             # Let the commit and its projection finish together if the drainer is stopped during settlement.
             await run_coroutine_until_complete(self._record_dispatch_result(firing, rule, config, result))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        except Exception as exc:  # Cancellation propagates without settling.
             logger.exception(
                 "Reactive trigger firing processing failed",
                 firing_id=firing.id,
                 trigger_id=firing.trigger_id,
             )
+            if firing.status == "pending" and self._live_reactive_config() is None:
+                return
             reason = f"unexpected_error:{type(exc).__name__}"
             max_attempts = 1 if isinstance(exc, (ValidationError, json.JSONDecodeError)) else 5
             if rule is not None and firing.status in ("claimed", "pending"):
@@ -1599,8 +1596,8 @@ class ReactiveTriggerService:
         reason: str,
         *,
         max_attempts: int = 5,
-    ) -> None:
-        """Defer before claim and project only if the retry commits a terminal failure."""
+    ) -> RetryResult | None:
+        """Defer before claim, project terminal failure, and return the committed disposition."""
         assert self._store is not None
         retry = await self._run_store_update_safe(
             self._store.defer_pending_firing,
@@ -1610,8 +1607,16 @@ class ReactiveTriggerService:
         )
         if retry == "failed":
             self._project_firing_activity(firing, rule, config, "failed")
+        return retry
 
-    async def _check_pending_access(
+    def _live_reactive_config(self) -> Config | None:
+        """Return the live config while reactive triggers remain active and the process is not shutting down."""
+        if self._process_shutting_down:
+            return None
+        config = self.config_provider()
+        return config if config.triggers.is_reactive_active else None
+
+    async def _check_pending_access(  # noqa: PLR0911 - stop before mutating after each awaited access check
         self,
         *,
         firing: FiringRecord,
@@ -1622,8 +1627,7 @@ class ReactiveTriggerService:
         """Return True when policy, rule state, target/source access, and optional claim guards allow proceeding."""
         assert self._store is not None
         store = self._store
-        if not config.triggers.is_reactive_active:
-            await self._skip_firing(firing, rule, config, "reactive_triggers_disabled")
+        if self._live_reactive_config() is None:
             return False
         if not rule.enabled or _is_rule_expired(rule, time.time()):
             await self._skip_firing(firing, rule, config, "disabled_or_expired")
@@ -1639,6 +1643,8 @@ class ReactiveTriggerService:
             memberships=self.memberships,
             room_states=room_states,
         )
+        if self._live_reactive_config() is None:
+            return False
         if target_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1656,9 +1662,10 @@ class ReactiveTriggerService:
                 firing.id,
                 policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
             )
+            if self._live_reactive_config() is None or guard_status == "missing":
+                return False
             if guard_status != "ok":
-                if guard_status != "missing":
-                    await self._skip_firing(firing, rule, config, guard_status)
+                await self._skip_firing(firing, rule, config, guard_status)
                 return False
 
         source_bot = target_bot if isinstance(rule.source, ExternalEventSourceSpec) else self._pick_bot_for_source(rule)
@@ -1672,6 +1679,8 @@ class ReactiveTriggerService:
             known_room_states=room_states,
             event_sources=self.event_sources,
         )
+        if self._live_reactive_config() is None:
+            return False
         if source_rejection is not None:
             await self._apply_pending_rejection(
                 firing,
@@ -1689,19 +1698,23 @@ class ReactiveTriggerService:
         *,
         firing: FiringRecord,
         rule: ReactiveTriggerRecord,
-        config: Config,
     ) -> tuple[bool, str | None]:
         """Validate policy/target/guards/source access, run optional triage, recheck config, and atomically claim."""
         assert self._store is not None
         store = self._store
-        if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=True):
+        if (live_config := self._live_reactive_config()) is None or not await self._check_pending_access(
+            firing=firing,
+            rule=rule,
+            config=live_config,
+            check_claim_guards=True,
+        ):
             return False, None
 
         triage_reason: str | None = None
         if rule.triage is not None:
             with judgment_observation(
                 self._hook_bindings() if self._hook_bindings is not None else None,
-                config,
+                live_config,
                 self.runtime_paths,
                 owner=self,
                 agent_name=rule.target.agent,
@@ -1711,22 +1724,45 @@ class ReactiveTriggerService:
                 outcome = await evaluate_triage(
                     rule,
                     firing.event,
-                    config=config,
+                    config=live_config,
                     runtime_paths=self.runtime_paths,
                 )
+            if (live_config := self._live_reactive_config()) is None:
+                return False, None
             if not outcome.act:
-                await self._run_store_update_safe(store.mark_triaged_no, firing.id, outcome.failure or outcome.reason)
+                failure = outcome.failure
+                if outcome.retryable and failure is not None:
+                    retry = await run_coroutine_until_complete(
+                        self._record_pending_retry(firing, rule, live_config, failure),
+                    )
+                    if retry is not None:
+                        logger.info(
+                            "Reactive trigger triage deferred"
+                            if retry == "retrying"
+                            else "Reactive trigger triage exhausted",
+                            firing_id=firing.id,
+                            trigger_id=firing.trigger_id,
+                            failure=failure,
+                        )
+                else:
+                    await self._run_store_update_safe(store.mark_triaged_no, firing.id, failure or outcome.reason)
                 return False, None
             triage_reason = outcome.reason
-            config = self.config_provider()
-            if not await self._check_pending_access(firing=firing, rule=rule, config=config, check_claim_guards=False):
+            if not await self._check_pending_access(
+                firing=firing,
+                rule=rule,
+                config=live_config,
+                check_claim_guards=False,
+            ):
                 return False, None
 
+        if (live_config := self._live_reactive_config()) is None:
+            return False, None
         claim_status = await asyncio.to_thread(
             store.claim_firing,
             firing.id,
             triage_reason=triage_reason,
-            policy_max_fires_per_hour=config.triggers.max_fires_per_hour,
+            policy_max_fires_per_hour=live_config.triggers.max_fires_per_hour,
         )
         return claim_status == "claimed", triage_reason
 

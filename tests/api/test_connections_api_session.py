@@ -50,7 +50,10 @@ if TYPE_CHECKING:
     from fastapi import Request
     from httpx import Response
 
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.oauth.providers import OAuthProvider
+    from mindroom.usage.codex_connections import CodexReport
     from tests.computer_helpers import ComputerPeer
 
 _TOKEN = "/api/connections/session/token"  # noqa: S105
@@ -127,6 +130,42 @@ async def test_bearer_reads_personal_data_and_updates_mcp_selection(
         finally:
             server.should_exit = True
             await asyncio.wait_for(serving, timeout=10)
+
+
+def test_codex_usage_rechecks_connections_bearer_after_read(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revoking an in-flight Connections bearer suppresses the private usage response."""
+    model = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
+    publish_api_payload(main.app, {**signin["payload"], "models": {"default": model}})
+    client = signin["client"]
+    headers = _bearer(client, binding_homeserver)
+    path = "/api/connections/model-accounts/codex/usage"
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200, response.text
+    [row] = response.json()
+    assert set(row) == {"connection", "reported_tokens_7d", "windows", "limits_observed_at", "incomplete"}
+
+    assert sign_in(client, "openid-secret").status_code == 200
+    state = app_state(main.app)
+    reader, store = state.codex_usage, state.connections_sessions
+    assert reader is not None
+    assert store is not None
+    read, token = reader.read, headers["Authorization"].split()[1]
+
+    async def read_then_revoke(config: Config, paths: RuntimePaths, user_id: str, *, portal: bool) -> CodexReport:
+        report = await read(config, paths, user_id, portal=portal)
+        store.revoke(token)
+        return report
+
+    monkeypatch.setattr(reader, "read", read_then_revoke)
+    response = client.get(path, headers=headers)
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
 
 
 async def _exercise_data_api(client: httpx.AsyncClient, headers: dict[str, str]) -> None:

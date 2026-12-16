@@ -231,6 +231,7 @@ Matrix sync callback
 | `api/connections_session.py` | Connections portal sign-in: exchanges a Matrix OpenID token from MindRoom Chat for a portal session cookie |
 | `api/connections_contacts.py` | Contacts page routes under `/api/connections/contacts`: the signed-in owner's contacts with their own side's rules and tools, and accepting, declining, editing, and removing them without an approval card |
 | `api/connections_model_accounts.py` | Model Accounts routes under `/api/connections/model-accounts`: list, connect, cancel, and disconnect the signed-in user's personal Codex account |
+| `api/client_codex_usage.py` | Authenticated client discovery and private Codex usage, with responder names filtered for the viewer |
 | `api/shared_model_accounts.py` | Admin Dashboard routes under `/api/model-accounts`: list, connect, cancel, and disconnect the shared Codex account |
 | `api/connections_native.py` | Connections portal sign-in from the iOS app: the browser gets a pending cookie, and the app confirms it with its own token before the session starts |
 | `api/connections_session_cookie.py` | Signed, process-local portal session cookies with a fixed one-hour lifetime |
@@ -484,6 +485,10 @@ Matrix sync callback
 | `providers/media_files.py` | Reads the attachment files every wire sends; a file that cannot be read raises `InvalidRequest`, so the media fallback replaces that file with its note |
 | `budgets/pricing.py` | Model tariff lookup, request rates, and lower bounds for aggregate usage |
 | `usage/evidence.py`, `usage/settlement.py` | Interpret live and retained billable evidence and apply settled or current prices |
+| `usage/codex_connections.py` | Owner-scoped Codex accounting and quota read shared by Chat and Connections |
+| `usage/codex_spend.py` | Deduplicates owner-proven Codex attempts and groups estimated API-equivalent spend |
+| `usage/codex_quota.py` | Primary-only checkpoint and display history for a personal Codex login |
+| `usage/provider_usage_scan.py` | Read-only SQLite accounting for provider limits outside the reply process; PostgreSQL uses the startup-pinned parent backend |
 | `budgets/spend.py` | Month-to-date per-requester spend derived from retained usage |
 | `budgets/caps.py` | Per-user monthly caps kept as runtime state under the storage root, written atomically and read lock-free |
 | `budgets/monitor.py` | Month-to-date spend from background usage scans plus each finished reply's cost, the per-user cap store, and the fallback-model decision `turn_model.py` applies |
@@ -517,7 +522,7 @@ Matrix sync callback
 | `history/turn_recorder.py` | `TurnRecorder`: what one turn did, which the turn driver writes, and the interrupted-replay snapshot the driver stores when the turn stops |
 | `history/legacy_stored_tool_calls.py` | Tool-call shapes earlier releases stored, which the conversion to storage v2 stores in the current shape in every message a converted run replays |
 | `history/tool_pruning.py` | Versioned replay-only placeholders and selection rules for large stored tool results |
-| `history/tool_output_lookup.py` | Binds retrieval of visible pruned inline results to the run's stored conversation and scope |
+| `history/tool_output_lookup.py` | Binds inline result recall to the attempt's delivered direct results, its folds, and its stored conversation scope |
 | `history/summary_fork.py` | Cache-warm fork compaction eligibility, prompt construction, and fold-basis verification |
 | `history/warm_frames.py` | Bounded replay-frame memo shared by manual and idle compaction, keyed by store, scope, and session |
 | `history/summary_message.py` | The compaction summary as a user message: its text, its scope or run-local marker, and the marker that replays the scope's summary after a mid-turn compacted prompt |
@@ -703,7 +708,7 @@ Matrix sync callback
 | `custom_tools/todo_template_render.py` | Full-Jinja rendering of workspace todo templates in a short-lived, memory- and CPU-limited child process |
 | `custom_tools/calculator.py` | Native calculator toolkit (`calculate`) with bounded `factorial` and `is_prime` arguments |
 | `custom_tools/sleep.py` | Native sleep toolkit with pauses capped at 300 seconds |
-| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of pruned inline results |
+| `custom_tools/read_tool_output.py` | `read_tool_output`: bounded paging and literal search of current, pruned, and compacted inline results |
 | `thread_export/workspace_sync.py` | Always-on debounced runner that keeps `<workspace>/thread_exports/` current through the live bots' clients and journal principals |
 | `background_tasks.py` | Background task management for non-blocking operations, and `SupervisedLoop`, which restarts a crashed long-running loop with backoff |
 | `desktop/share_publication.py` | Renewable discovery for applied Desktop pairing shares, proven by the authenticated agents themselves; not an authorization source |

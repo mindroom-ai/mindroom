@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
+import signal
+import sys
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
+from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.providers.openai.codex_auth import user_codex_usage_scope
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
+from mindroom.usage import provider_limits
 from mindroom.usage.provider_accounts import discover_accounts
 from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import _usage_sources_signature
-from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow, collect_admin_daily_usage_with_entities
+from mindroom.usage.provider_usage_scan import scan_provider_usage
+from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.sessions import persist_runs
 
@@ -55,7 +62,8 @@ def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets(
 
 
 @pytest.mark.parametrize("same_bucket", [True, False], ids=["same-model-day", "different-models-days"])
-def test_analytics_omit_cache_savings_when_a_priced_dispatch_has_an_unknown_discount(
+@pytest.mark.asyncio
+async def test_analytics_omit_cache_savings_when_a_priced_dispatch_has_an_unknown_discount(
     tmp_path: Path,
     same_bucket: bool,
 ) -> None:
@@ -104,9 +112,10 @@ def test_analytics_omit_cache_savings_when_a_priced_dispatch_has_an_unknown_disc
         )
     persist_runs(storage, ConversationSession(kind="agent", session_id="session", owner_id="agent"), *runs)
 
-    usage = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    key = (paths.config_path, paths.storage_root, _usage_sources_signature(config))
+    usage = await provider_limits._ensure_usage_refresh(config, paths, key, 0, provider_limits._CACHE_EPOCH[0])
     assert attribute_7d_usage([], usage, config, now).cache_savings_usd_7d is None
-    days, _ = usage
+    days, by_entity = usage
     (write_row,) = days[-1].model_breakdown
     assert write_row.cost_usd == pytest.approx(0.25 if same_bucket else 0.24)
     assert write_row.cache_savings_usd is None
@@ -115,9 +124,12 @@ def test_analytics_omit_cache_savings_when_a_priced_dispatch_has_an_unknown_disc
         (read_row,) = days[0].model_breakdown
         assert read_row.cache_savings_usd == pytest.approx(0.09)
         assert not read_row.cache_savings_incomplete
+    # Dataclass equality ignores the internal pricing and completeness fields.
+    assert tuple(map(asdict, by_entity["agent"])) == tuple(map(asdict, days))
 
 
-def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Path) -> None:
     """A retained token total without a billable split is not free usage."""
     now = datetime(2026, 12, 10, tzinfo=UTC)
     pricing = ModelPricing(input=1, output=1, tiers=[ModelPricingTier(above_input_tokens=100_000, input=5, output=5)])
@@ -140,7 +152,7 @@ def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Pa
         ),
     )
 
-    usage = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+    usage = await scan_provider_usage(config=config, runtime_paths=paths, since=0)
     result = attribute_7d_usage([], usage, config, now)
 
     (model,) = result.top_models_7d
@@ -148,7 +160,11 @@ def test_analytics_leave_cost_unknown_for_retained_total_only_usage(tmp_path: Pa
     assert model.cost_usd_7d is None
 
 
-def test_removed_personal_codex_still_prevents_shared_account_attribution(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_removed_personal_codex_still_prevents_shared_account_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Removing an alias cannot charge its retained personal usage to the shared account."""
     now = datetime(2026, 12, 14, tzinfo=UTC)
     pricing = ModelPricing(input=1, output=1)
@@ -163,7 +179,11 @@ def test_removed_personal_codex_still_prevents_shared_account_attribution(tmp_pa
         extra_kwargs={"auth_scope": "user", "connection": "work"},
     )
     before = Config(agents=agent, models={**shared, "work": work})
-    paths = test_runtime_paths(tmp_path)
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "state",
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": "separate session volume"},
+    )
     storage = create_session_storage("agent", before, paths, None)
     scope = user_codex_usage_scope("@human:example.test", "work")
     runs = []
@@ -197,11 +217,24 @@ def test_removed_personal_codex_still_prevents_shared_account_attribution(tmp_pa
         )
     persist_runs(storage, ConversationSession(kind="agent", session_id="retained", owner_id="agent"), *runs)
 
+    spawn_calls: list[str] = []
+    spawn = asyncio.create_subprocess_exec
+    monkeypatch.setenv("FIXTURE_PROVIDER_SECRET", "synthetic-secret")
+
+    async def record_spawn(program: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:  # noqa: ANN401
+        spawn_calls.append(program)
+        assert "FIXTURE_PROVIDER_SECRET" not in kwargs["env"]
+        return await spawn(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
     after = Config(agents=agent, models=shared)
     for config in (before, after):
-        report = collect_admin_daily_usage_with_entities(config=config, runtime_paths=paths)
+        key = (paths.config_path, paths.storage_root, _usage_sources_signature(config))
+        report = await provider_limits._ensure_usage_refresh(config, paths, key, 0, provider_limits._CACHE_EPOCH[0])
         days, _ = report
         assert [day.totals.total_tokens for day in days] == [60_000, 60_000]
+        assert days[0].personal_codex_keys == {("OpenAI Codex", "mixed")}
+        assert not days[1].personal_codex_keys
         for day in days:
             assert set(day.to_dict()) == {"date", "totals", "run_count", "model_breakdown"}
             assert scope not in repr(day.to_dict())
@@ -212,3 +245,54 @@ def test_removed_personal_codex_still_prevents_shared_account_attribution(tmp_pa
         assert result.unattributed_cost_usd_7d == pytest.approx(0.10)
         assert sum(model.tokens_7d for model in result.top_models_7d) == 120_000
         assert sum(model.cost_usd_7d or 0 for model in result.top_models_7d) == pytest.approx(0.12)
+    assert len(spawn_calls) == 2
+
+
+@pytest.mark.parametrize("during_spawn", [True, False], ids=["spawn", "communicate"])
+@pytest.mark.asyncio
+async def test_cancelled_provider_usage_scan_reaps_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    during_spawn: bool,
+) -> None:
+    """Cancelling the actual refresh (not a shielded observer) kills and reaps its leaf child."""
+    arrived = asyncio.Event()
+    finish_spawn = asyncio.Event()
+    spawn = asyncio.create_subprocess_exec
+    children: list[asyncio.subprocess.Process] = []
+
+    async def delayed_child(*_args: str, **kwargs: Any) -> asyncio.subprocess.Process:  # noqa: ANN401
+        child = await spawn(sys.executable, "-IB", "-c", "import signal; signal.pause()", **kwargs)
+        children.append(child)
+        if during_spawn:
+            arrived.set()
+            await finish_spawn.wait()
+        else:
+            communicate = child.communicate
+
+            async def observe_input(payload: bytes | None = None) -> tuple[bytes, bytes]:
+                if payload is not None:
+                    arrived.set()
+                return await communicate(payload)
+
+            monkeypatch.setattr(child, "communicate", observe_input)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_child)
+    task = asyncio.create_task(
+        scan_provider_usage(
+            config=Config(agents={"agent": AgentConfig(display_name="Agent")}),
+            runtime_paths=test_runtime_paths(tmp_path),
+            since=0,
+        ),
+    )
+    try:
+        await asyncio.wait_for(arrived.wait(), timeout=5)
+    finally:
+        task.cancel()
+        finish_spawn.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    (child,) = children
+    assert child.returncode == -signal.SIGKILL

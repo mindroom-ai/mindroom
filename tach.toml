@@ -747,7 +747,6 @@ depends_on = []
 visibility = [
     "mindroom.event_journal",
     "mindroom.interactive",
-    "mindroom.post_response_effects",
 ]
 
 [[modules]]
@@ -2182,7 +2181,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 visibility = [
-    "mindroom.usage.codex_connections",
+    "mindroom.usage.codex_quota",
     "mindroom.usage.provider_limits",
     "mindroom.usage.provider_accounts",
     "mindroom.api.composer",
@@ -3368,12 +3367,14 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.connections_model_accounts"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
     "mindroom.api.connections_api_session",
     "mindroom.providers.openai",
     "mindroom.config.models",
     "mindroom.usage.codex_connections",
+    "mindroom.usage.limit_store",
     "mindroom.requester_identity",
 ]
 
@@ -3597,6 +3598,20 @@ depends_on = [
     "mindroom.plugin_http",
     "mindroom.requester_identity",
 ]
+visibility = ["mindroom.api.client_api", "mindroom.api.client_codex_usage"]
+
+[[modules]]
+path = "mindroom.api.client_codex_usage"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.client_agents",
+    "mindroom.api.config_lifecycle",
+    "mindroom.entity_resolution",
+    "mindroom.plugin_http",
+    "mindroom.requester_identity",
+    "mindroom.usage.codex_connections",
+    "mindroom.usage.codex_spend",
+]
 visibility = ["mindroom.api.client_api"]
 
 [[modules]]
@@ -3608,6 +3623,7 @@ depends_on = [
     "mindroom.api.app_state",
     "mindroom.api.auth",
     "mindroom.api.client_agents",
+    "mindroom.api.client_codex_usage",
     "mindroom.api.composer",
     "mindroom.api.dictation",
     "mindroom.api.github_requests",
@@ -3625,6 +3641,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.usage.codex_connections",
     "mindroom.api.shared_model_accounts",
     "mindroom.api.client_api",
     "mindroom.api.app_state",
@@ -5748,6 +5765,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.agent_loop",
     "mindroom.session_storage.store",
 
     "mindroom.history.context_gauge",
@@ -7105,6 +7123,9 @@ depends_on = ["mindroom.yaml_io"]
 [[modules]]
 path = "mindroom.config.main"
 depends_on = [
+    "mindroom.model_defaults",
+    "mindroom.providers.names",
+    "mindroom.providers.openai.settings",
     "mindroom.providers.identity",
     "mindroom.config.database",
     "mindroom.config.ai_policy",
@@ -11445,7 +11466,6 @@ depends_on = []
 path = "mindroom.post_response_effects"
 depends_on = [
     "mindroom.final_delivery",
-    "mindroom.interactive_models",
     "mindroom.matrix.conversation_reads",
     "mindroom.runtime_protocols",
     "mindroom.thread_summary.automatic",
@@ -11837,6 +11857,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.hooks.execution",
     "mindroom.hooks.ingress",
+    "mindroom.hooks.types",
 ]
 visibility = [
     "mindroom.bot",
@@ -11978,6 +11999,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.agent_loop"
 depends_on = [
+    "mindroom.native_compaction",
     "mindroom.goal_mode",
     "mindroom.tool_system.tool_access",
     "mindroom.llm",
@@ -16750,6 +16772,7 @@ depends_on = [
     "mindroom.budgets.caps",
     "mindroom.budgets.limits",
     "mindroom.budgets.pricing",
+    "mindroom.budgets.run_budget",
     "mindroom.budgets.spend",
     "mindroom.config.models",
     "mindroom.constants",
@@ -16790,14 +16813,37 @@ depends_on = ["mindroom.llm", "mindroom.native_compaction", "mindroom.token_coun
 [[modules]]
 path = "mindroom.usage.codex_connections"
 depends_on = [
-    "mindroom.credentials.manager",
-    "mindroom.providers.names",
+    "mindroom.logging_config",
     "mindroom.providers.openai",
+    "mindroom.requester_identity",
+    "mindroom.usage.codex_quota",
+    "mindroom.usage.codex_spend",
+    "mindroom.usage.provider_usage_scan",
+]
+visibility = ["mindroom.api.client_codex_usage", "mindroom.api.connections_model_accounts", "mindroom.api.main"]
+
+[[modules]]
+path = "mindroom.usage.codex_quota"
+depends_on = [
+    "mindroom.atomic_file",
+    "mindroom.credentials.manager",
+    "mindroom.path_confinement",
+    "mindroom.providers.openai",
+    "mindroom.usage.limit_store",
+]
+visibility = ["mindroom.usage.codex_connections"]
+
+[[modules]]
+path = "mindroom.usage.codex_spend"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.names",
     "mindroom.usage.evidence",
     "mindroom.usage.limit_store",
+    "mindroom.usage.settlement",
     "mindroom.usage.stats_storage",
 ]
-visibility = ["mindroom.api.connections_model_accounts"]
+visibility = ["mindroom.api.client_codex_usage", "mindroom.usage.codex_connections", "mindroom.usage.provider_usage_scan"]
 
 [[modules]]
 path = "mindroom.usage.evidence"
@@ -16901,6 +16947,19 @@ depends_on = [
 visibility = ["mindroom.usage.provider_limits"]
 
 [[modules]]
+path = "mindroom.usage.provider_usage_scan"
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.budgets.pricing",
+    "mindroom.config.models",
+    "mindroom.usage.codex_spend",
+    "mindroom.usage.evidence",
+    "mindroom.usage.stats",
+    "mindroom.usage.stats_storage",
+]
+visibility = ["mindroom.usage.codex_connections", "mindroom.usage.provider_limits"]
+
+[[modules]]
 path = "mindroom.usage.provider_limits"
 depends_on = [
     "mindroom.model_defaults",
@@ -16912,7 +16971,7 @@ depends_on = [
     "mindroom.usage.provider_accounts",
     "mindroom.usage.provider_analytics",
     "mindroom.usage.provider_probes",
-    "mindroom.usage.stats",
+    "mindroom.usage.provider_usage_scan",
     "mindroom.logging_config",
 ]
 

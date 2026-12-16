@@ -38,6 +38,7 @@ from mindroom.dispatch_source import (
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.hooks.ingress import hook_ingress_policy
+from mindroom.hooks.types import EVENT_BOT_READY, split_hook_source
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -368,16 +369,23 @@ def _silent_run_source(
             source["description"] = description[:200]
         thread_id = dispatch.target.source_thread_id
     else:
-        id_key = _VISIBLE_AUTOMATION_ID_KEYS.get(origin.source_kind)
         if (
-            id_key is None
-            or origin.trust is not TurnTrust.TRUSTED_INTERNAL
+            origin.trust is not TurnTrust.TRUSTED_INTERNAL
             or origin.acts_for_requester
             or route_ids
             or source_event_ids != (event.event_id,)
         ):
             return None
-        task_id = content.get(id_key)
+        if origin.intent is TurnIntent.HOOK_DISPATCH:
+            # Only a startup wake qualifies; other hook dispatches can carry real user messages.
+            _, event_name = split_hook_source(dispatch.envelope.hook_source)
+            if event_name != EVENT_BOT_READY:
+                return None
+            task_id = event.event_id
+        elif id_key := _VISIBLE_AUTOMATION_ID_KEYS.get(origin.source_kind):
+            task_id = content.get(id_key)
+        else:
+            return None
         source = {
             "task_id": task_id if isinstance(task_id, str) and task_id.strip() else event.event_id,
             "trigger_event_id": event.event_id,

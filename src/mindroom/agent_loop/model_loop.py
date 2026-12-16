@@ -13,7 +13,7 @@ a team leader's delegation does for a paused member.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -53,6 +53,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
+    PaidOverflowHistory,
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
@@ -67,6 +68,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RUN_LOOP_STOP_DETAIL, RUN_LOOP_STOP_REASON, RunRecord, RunRequirement, joined_texts
 from mindroom.logging_config import get_logger
+from mindroom.native_compaction import native_replay
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE
@@ -388,6 +390,16 @@ class _Progress:
     stopped: bool = False
 
 
+def _delivered_messages(request: ModelRequest, answer: Message, reset_scope: str | None) -> Iterator[Message]:
+    # Fallback and encrypted replay recovery send the full history instead of the checkpoint.
+    if (native := request.native_compaction) is not None and not (
+        request.strip_encrypted_replay or answer.meta.encrypted_replay_reset or answer.meta.fallback_model
+    ):
+        yield from native_replay(request.messages, native.route, reset_scope=reset_scope).messages
+    else:
+        yield from request.messages
+
+
 async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     model: ModelProvider,
     messages: list[Message],
@@ -449,6 +461,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
+    send_history = PaidOverflowHistory()
     continuation: ContinueText | None = None
     refused_routes: set[str] = set()
     completed = False
@@ -462,7 +475,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(decision, EndRun):
                     stop_reason = decision.reason
                     break
-                request = state.request()
+                # Only the reply step may overflow, not the requests hooks build from state.
+                request = replace(state.request(), paid_overflow_history=send_history)
                 requires_input = continuation is not None and continuation.requires_optional_input
                 if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                     request = replace(
@@ -531,6 +545,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 request = request.without_optional_tail()
             if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
                 break
+            # Corrective reissues share send history; an accepted response ends the step.
+            send_history = PaidOverflowHistory()
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
@@ -550,7 +566,15 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 continuation = next_step
                 continue
             # From here the batch is admitted and settles even if interrupted during its work.
-            batch_events = _run_tool_batch(turn, state, progress, hooks, request, nested_host)
+            batch_events = _run_tool_batch(
+                turn,
+                state,
+                progress,
+                hooks,
+                request,
+                nested_host,
+                reset_scope=(tracker.capabilities or model.capabilities).replay_reset_scope,
+            )
             # A batch yields while some of its calls still run, so a consumer that closes the run closes the batch too,
             # which stops those calls before the run stores its record.
             async with closing_async_stream(batch_events):
@@ -803,6 +827,8 @@ async def _run_tool_batch(
     hooks: LoopHooks,
     request: ModelRequest,
     nested_host: NestedToolHost | None,
+    *,
+    reset_scope: str | None,
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
 
@@ -842,10 +868,17 @@ async def _run_tool_batch(
         if isinstance(call, RefusedCall):
             yield ToolCompleted(call.execution.call)
     executed: list[Message] = []
+    reader = state.run.tool_output_reader
+    live = (
+        reader.expose_live(_delivered_messages(request, message, reset_scope))
+        if reader is not None and planned
+        else nullcontext()
+    )
     waves = _dispatch_waves(planned, state, hooks, executed)
-    async with closing_async_stream(waves):
-        async for event in waves:
-            yield event
+    with live:
+        async with closing_async_stream(waves):
+            async for event in waves:
+                yield event
     # Only calls that ran tell whether their tools work, in call order whatever order they finished in.
     _count_batch_failures(
         record,

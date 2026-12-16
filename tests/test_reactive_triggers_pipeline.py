@@ -655,11 +655,12 @@ async def test_evaluate_triage_fails_closed_on_missing_credential_timeout_except
                 input_tokens=None,
                 output_tokens=None,
                 state_bytes=100,
+                retryable=True,
             ),
         ),
     )
     outcome = await evaluate_triage(rule, _room_event(), config=config, runtime_paths=runtime_paths)
-    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout")
+    assert outcome == TriageOutcome(act=False, reason=None, failure="timeout", retryable=True)
 
     # Evaluator raises unexpected exception.
     monkeypatch.setattr(
