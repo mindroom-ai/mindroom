@@ -30,7 +30,7 @@ class AccessState:
         assert (room_id, user_id, viewer_id) == (ROOM, RECORDER, None)
         return self.snapshot
 
-    async def private_assistant(self, room_id: str, owner_user_id: str, /) -> str:
+    async def private_assistant(self, room_id: str, owner_user_id: str, _expected_assistant: str | None, /) -> str:
         """Read the current verified assistant."""
         assert (room_id, owner_user_id) == (ROOM, RECORDER)
         return self.assistant

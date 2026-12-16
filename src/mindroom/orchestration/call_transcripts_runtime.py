@@ -156,7 +156,7 @@ class CallTranscriptsRuntimeCoordinator:
         except (OSError, ValueError):
             raise CallRefusedError(code="unavailable", message="The destination cannot be checked right now.") from None
 
-    async def _private_assistant(self, room_id: str, owner_user_id: str) -> str | None:
+    async def _private_assistant(self, room_id: str, owner_user_id: str, expected_assistant: str | None) -> str | None:
         """Check this exact private room against the current runtime and its elected poster."""
         config = self.config_provider()
         unavailable = CallRefusedError(
@@ -165,13 +165,22 @@ class CallTranscriptsRuntimeCoordinator:
         )
         if not self._ready(room_id):
             raise unavailable
+        bots = self.bots()
+        retained_agent = None
+        if config.personal_rooms is None and expected_assistant is not None:
+            # Disabling onboarding leaves an admitted call's proof with its original elected assistant.
+            elected = room_poster(bots, room_id)
+            if elected is None or (client := _synced_client(elected)) is None or client.user_id != expected_assistant:
+                raise unavailable
+            retained_agent = elected.agent_name
         try:
             verified = await verify_private_personal_destination(
                 config,
                 self.runtime_paths,
-                self.bots(),
+                bots,
                 owner_user_id,
                 room_id,
+                retained_agent=retained_agent,
             )
         except (HTTPException, OSError, ValueError):
             raise unavailable from None

@@ -108,7 +108,7 @@ class _StateRead:
         return state is not None and not state.strict_filtered and now - self.started_at < _STATE_REUSE_SECONDS
 
 
-async def _no_private_assistant(_room_id: str, _owner_user_id: str) -> None:
+async def _no_private_assistant(_room_id: str, _owner_user_id: str, _expected_assistant: str | None) -> None:
     """A room reader without the runtime's discovery check has no verified personal destination."""
 
 
@@ -133,7 +133,7 @@ class CallRoom:
     """
     monotonic: Callable[[], float] = time.monotonic
     """A clock that never jumps, which times how long one read of a room's state is reused."""
-    private_assistant: Callable[[str, str], Awaitable[str | None]] = _no_private_assistant
+    private_assistant: Callable[[str, str, str | None], Awaitable[str | None]] = _no_private_assistant
     has_personal_record: Callable[[str], Awaitable[bool]] = _no_personal_record
     pending_posters: Callable[[str], Iterable[str]] | None = None
     _reads: dict[str, _StateRead] = field(default_factory=dict, init=False, repr=False, compare=False)

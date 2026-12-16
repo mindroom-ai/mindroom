@@ -132,7 +132,13 @@ class FakeRoom:
         self._read()
         return user_id in self.posters if self.readable else None
 
-    async def private_assistant(self, room_id: str, owner_user_id: str) -> str | None:
+    async def private_assistant(
+        self,
+        room_id: str,
+        owner_user_id: str,
+        _expected_assistant: str | None,
+        /,
+    ) -> str | None:
         """Recognize only the intact personal pair; unreadable rooms are not evidence of drift."""
         if not self.readable:
             raise CallRefusedError(code="unavailable", message="Private room unavailable.")

@@ -23,8 +23,14 @@ class ExternalRoomReader(Protocol):
         """Read fresh admission state; None when the room cannot be checked."""
         ...
 
-    def private_assistant(self, room_id: str, owner_user_id: str, /) -> Awaitable[str | None]:
-        """Return the verified assistant's Matrix ID, None for a non-private room, or raise if unavailable."""
+    def private_assistant(
+        self,
+        room_id: str,
+        owner_user_id: str,
+        expected_assistant: str | None,
+        /,
+    ) -> Awaitable[str | None]:
+        """Verify private access; only an admitted call supplies its previously verified assistant."""
         ...
 
 
@@ -74,7 +80,7 @@ class ExternalAccess:
         if evidence.personal or personal_only:
             if personal_only is False:
                 raise CallRefusedError(code="forbidden", message="This destination requires private consent.")
-            assistant = await self._room.private_assistant(room_id, user_id)
+            assistant = await self._room.private_assistant(room_id, user_id, expected_assistant)
             if assistant is None or (expected_assistant is not None and assistant != expected_assistant):
                 raise CallRefusedError(
                     code="forbidden",

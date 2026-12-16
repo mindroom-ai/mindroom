@@ -121,12 +121,14 @@ async def verify_private_personal_destination(
     bots: Mapping[str, AgentBot],
     user_id: str,
     room_id: str,
+    *,
+    retained_agent: str | None = None,
 ) -> str | None:
     """Return this exact room's private assistant, or None for confirmed ineligibility.
 
-    Unavailable evidence raises instead of reporting drift.
+    Only revalidation supplies the pinned, elected assistant as a retained agent. Unavailable evidence raises.
     """
-    destination = await asyncio.to_thread(_personal_room_destination, config, paths, user_id, room_id)
+    destination = await asyncio.to_thread(_personal_room_destination, config, paths, user_id, room_id, retained_agent)
     if destination is None:
         return None
     agent_name, record = destination
@@ -148,22 +150,27 @@ def _personal_room_destination(
     paths: RuntimePaths,
     user_id: str,
     room_id: str,
+    retained_agent: str | None,
 ) -> tuple[str, PersonalRoomRecord] | None:
     settings = config.personal_rooms
-    if settings is None or not valid_matrix_user_id(user_id):
+    agent_name = settings.agent if settings is not None else retained_agent
+    if agent_name is None or not valid_matrix_user_id(user_id):
         return None
-    agent_name = settings.agent
-    if agent_name in config.personal_agents:
+    instance = config.personal_agent_instance(agent_name) if settings is None else None
+    uses_template = agent_name in config.personal_agents
+    roster = read_personal_agent_roster(paths) if settings is None or uses_template else []
+    if settings is None and sum(entry.agent_name == agent_name for entry in roster) != int(instance is not None):
+        return None  # A retained generated agent must still have one matching expanded instance and roster entry.
+    if uses_template or instance is not None:
         # The live roster may have changed since config expansion; both must name this exact owner's instance.
-        matches = [
-            entry
-            for entry in read_personal_agent_roster(paths)
-            if entry.template == agent_name and entry.user_id == user_id
-        ]
+        template = instance.template if instance is not None else agent_name
+        matches = [entry for entry in roster if entry.template == template and entry.user_id == user_id]
         if (
-            len(matches) != 1
+            template not in config.personal_agents
+            or len(matches) != 1
             or matches[0].pending
-            or config.personal_agent_name(agent_name, user_id) != matches[0].agent_name
+            or config.personal_agent_name(template, user_id) != matches[0].agent_name
+            or (instance is not None and matches[0].agent_name != agent_name)
         ):
             return None
         agent_name = matches[0].agent_name

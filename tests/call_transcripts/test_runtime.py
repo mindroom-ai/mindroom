@@ -16,6 +16,12 @@ from mindroom.call_transcripts.service import CallTranscript, CallTranscriptServ
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
 from mindroom.config.main import Config
+from mindroom.config.personal_agents import (
+    PersonalAgentRoster,
+    PersonalAgentRosterEntry,
+    personal_agent_roster_path,
+    read_personal_agent_roster,
+)
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.personal_room_store import (
@@ -679,23 +685,42 @@ def test_the_api_finds_agent_calls_among_the_runtimes_current_bots(
     assert agent_room.call is None
 
 
-def _private_capture(tmp_path: Path) -> tuple[RuntimePaths, Config, MagicMock, list[dict[str, object]]]:
+def _private_capture(
+    tmp_path: Path,
+    *,
+    template: bool = False,
+) -> tuple[RuntimePaths, Config, MagicMock, list[dict[str, object]]]:
     """Configure an existing private assistant DM with its authoritative record and fresh Matrix state."""
     paths = test_runtime_paths(tmp_path)
-    config = validate_config_with_runtime(
-        {
-            "calls": {"transcripts": {"enabled": True}},
-            "models": {"default": {"provider": "openai", "id": "placeholder"}},
-            "rooms": {"lobby": {}},
-            "agents": {"assistant": {"display_name": "Assistant"}},
-            "personal_rooms": {"agent": "assistant", "onboarding_rooms": ["lobby"]},
-        },
-        paths,
-    )
+    data: dict[str, object] = {
+        "calls": {"transcripts": {"enabled": True}},
+        "models": {"default": {"provider": "openai", "id": "placeholder"}},
+        "rooms": {"lobby": {}},
+        "agents": {"assistant": {"display_name": "Assistant"}},
+        "personal_rooms": {"agent": "assistant", "onboarding_rooms": ["lobby"]},
+    }
+    if template:
+        entry = PersonalAgentRosterEntry(
+            template="per_user",
+            user_id=ANN,
+            username="ann",
+            agent_name="assistant",
+            matrix_username=None,
+            user_display_name="Ann",
+            source_room_id=OTHER_ROOM,
+        )
+        roster_path = personal_agent_roster_path(paths)
+        roster_path.parent.mkdir(parents=True, exist_ok=True)
+        roster_path.write_text(PersonalAgentRoster(entries=[entry]).model_dump_json())
+        data["agents"] = {}
+        data["personal_agents"] = {"per_user": {"agent": {"display_name": "Assistant"}}}
+        data["personal_rooms"] = {"agent": "per_user", "onboarding_rooms": ["lobby"]}
+    config = validate_config_with_runtime(data, paths)
     record = PersonalRoomRecord(user_id=ANN, alias="#dm:example.org", source_room_id=OTHER_ROOM, room_id=ROOM)
     write_personal_room(personal_room_record_path(paths, "assistant", ANN), record)
     assistant = "@mindroom_assistant:example.org"
     agent = _router(user_id=assistant)
+    agent.agent_name = "assistant"
     agent.runtime_paths = paths
     agent.client.room_get_visibility.return_value = nio.RoomGetVisibilityResponse(ROOM, "private")
     agent.client.room_send.return_value = nio.RoomSendResponse("$row", ROOM)
@@ -840,6 +865,61 @@ async def test_stopped_private_capture_survives_partial_restart_until_assistant_
         assert delivered.transcript_event_id == "$saved-transcript"
     finally:
         await after.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "drift"),
+    [(False, None), (True, None), (False, "audience"), (True, "roster"), (False, "assignment")],
+    ids=["retained", "retained-template", "guest-invited", "owner-changed", "reassigned"],
+)
+async def test_stopped_private_capture_revalidates_without_onboarding(
+    tmp_path: Path,
+    *,
+    template: bool,
+    drift: str | None,
+) -> None:
+    """Turning off onboarding alone preserves an admitted recording, never a new admission or a changed audience."""
+    paths, config, agent, events = _private_capture(tmp_path, template=template)
+    bots = {"assistant": agent}
+    clock = FakeClock()
+    call_id = await _stop_capture_with_speech(_capture_runtime(paths, config, bots, clock), clock, personal_only=True)
+    if drift == "assignment":
+        assert config.personal_rooms is not None
+        reassigned_settings = config.personal_rooms.model_copy(update={"agent": "other"})
+        config = config.model_copy(update={"personal_rooms": reassigned_settings})
+    else:
+        config = config.model_copy(update={"personal_rooms": None})
+    if drift == "audience":
+        events.append(
+            {
+                "type": "m.room.member",
+                "state_key": "@guest:example.org",
+                "sender": agent.client.user_id,
+                "content": {"membership": "invite"},
+            },
+        )
+    elif drift == "roster":
+        [entry] = read_personal_agent_roster(paths)
+        reassigned = PersonalAgentRoster(entries=[entry.model_copy(update={"user_id": "@another:example.org"})])
+        personal_agent_roster_path(paths).write_text(reassigned.model_dump_json())
+
+    clock.advance(31)
+    agent.client.room_send.return_value = nio.RoomSendResponse("$after-restart", ROOM)
+    runtime = _capture_runtime(paths, config, bots, clock)
+    try:
+        service = runtime.service()
+        assert service is not None
+        if drift is None:
+            with pytest.raises(CallRefusedError, match="no longer your private"):
+                await service.join(ROOM, ANN, source_kind="external", personal_only=True)
+        await _settle_capture(service)
+        stored = CallTranscriptStore(paths.storage_root).call(call_id)
+        assert stored is not None
+        assert stored.privacy_revoked is (drift is not None)
+        assert stored.transcript_event_id == ("$after-restart" if drift is None else None)
+    finally:
+        await runtime.stop()
 
 
 async def _restart_shared_capture(
