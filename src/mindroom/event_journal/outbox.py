@@ -54,8 +54,10 @@ __all__ = [
     "load",
     "materialize_intent",
     "matrix_delivery_payload",
+    "pending_prompt_owners",
     "record_matrix_delivery_device",
     "record_permanent_failure",
+    "record_sent_prompt_event",
     "retire",
     "retire_unattempted_intent",
     "turn_ownership",
@@ -501,6 +503,25 @@ def record_matrix_delivery_device(
     )
 
 
+def record_sent_prompt_event(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    delivery_id: str,
+    stage: DeliveryStage,
+    event_id: str,
+) -> None:
+    """Make a newly sent prompt discoverable without binding or settling the delivery."""
+    transaction.execute(
+        """
+        UPDATE matrix_delivery_outbox SET sent_prompt_event_id = ?
+        WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND edits_event_id IS NULL
+          AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL AND permanent_failure_reason IS NULL
+        """,
+        (event_id, principal_id, delivery_id, stage.value),
+    )
+
+
 def acknowledge(
     transaction: Transaction,
     principal_id: str,
@@ -875,6 +896,41 @@ def unacknowledged(
     return tuple(_recovery_delivery(row) for row in rows)
 
 
+_PROMPT_PAYLOAD_PATTERN = f'%"{INTERACTIVE_PROMPT_KEY}"%'
+# Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
+# room/revision index and walks the room instead of seeking the question ID.
+_PENDING_PROMPT_DELIVERY = """
+    delivery.event_type = 'm.room.message'
+    AND delivery.attempted = 1 AND delivery.retired = 0 AND delivery.acknowledged_event_id IS NULL
+    AND delivery.permanent_failure_reason IS NULL
+    AND (
+        delivery.payload_json LIKE ?
+        OR (delivery.edits_event_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM interactive_questions AS question
+            WHERE question.principal_id = delivery.principal_id
+              AND question.question_event_id = delivery.edits_event_id
+              AND (question.room_id = delivery.room_id) IS TRUE
+        ))
+    )
+"""
+
+
+def pending_prompt_owners(transaction: Transaction, *, target_event_id: str) -> tuple[Row, ...]:
+    """Find up to two candidate owners of pending prompt deliveries with this exact target."""
+    return transaction.fetchall(
+        f"""
+        SELECT DISTINCT delivery.principal_id, delivery.room_id
+        FROM matrix_delivery_outbox AS delivery
+        JOIN room_membership AS membership
+          ON membership.principal_id = delivery.principal_id AND membership.room_id = delivery.room_id
+         AND membership.membership_epoch = delivery.membership_epoch AND membership.departure_fenced = 0
+        WHERE COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ? AND {_PENDING_PROMPT_DELIVERY}
+        LIMIT 2
+        """,  # noqa: S608 - fixed predicate, not input
+        (target_event_id, _PROMPT_PAYLOAD_PATTERN),
+    )
+
+
 def has_attempted_unacknowledged_prompt_delivery(
     transaction: Transaction,
     principal_id: str,
@@ -884,23 +940,27 @@ def has_attempted_unacknowledged_prompt_delivery(
     target_event_id: str | None = None,
     thread_id: str | None | object = _UNSET_THREAD,
     oldest_question_event_id: str | None = None,
+    allow_unbound_create: bool = True,
 ) -> bool:
     """Return whether unresolved delivery could affect a prompt target, thread, or the whole membership."""
     scope = ""
     scope_params: tuple[str, ...] = ()
     if target_event_id is not None:
-        # An unacknowledged create cannot be a different event we already projected.
-        scope = """
-          AND (
-              delivery.edits_event_id = ?
-              OR (delivery.edits_event_id IS NULL AND NOT EXISTS (
+        scope = "AND COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ?"
+        scope_params = (target_event_id,)
+        if allow_unbound_create:
+            # An unbound create cannot be a different event we already projected.
+            scope = """
+            AND (
+              COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ?
+              OR (delivery.edits_event_id IS NULL AND delivery.sent_prompt_event_id IS NULL AND NOT EXISTS (
                   SELECT 1 FROM visible_messages AS vm
                   WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
                     AND vm.logical_event_id = ?
               ))
-          )
-        """
-        scope_params = (target_event_id, target_event_id)
+            )
+            """
+            scope_params += (target_event_id,)
     elif thread_id is not _UNSET_THREAD:
         # Replacements keep the original message's thread. The stored delivery target can differ from that
         # projection (e.g. a hook overrode the original relation), so fall back to it only without a projection.
@@ -916,28 +976,15 @@ def has_attempted_unacknowledged_prompt_delivery(
             # A numeric answer selects the oldest prompt. Its edits and pending creates can still change that choice.
             scope += " AND (delivery.edits_event_id IS NULL OR delivery.edits_event_id = ?)"
             scope_params += (oldest_question_event_id,)
-    # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
-    # room/revision index and walks the room instead of seeking the question ID.
     row = transaction.fetchone(
         f"""
         SELECT 1 AS present FROM matrix_delivery_outbox AS delivery
         WHERE principal_id = ? AND room_id = ? AND membership_epoch = ?
-          AND event_type = 'm.room.message'
-          AND attempted = 1 AND retired = 0 AND acknowledged_event_id IS NULL
-          AND permanent_failure_reason IS NULL
+          AND {_PENDING_PROMPT_DELIVERY}
           {scope}
-          AND (
-              payload_json LIKE ?
-              OR (edits_event_id IS NOT NULL AND EXISTS (
-                  SELECT 1 FROM interactive_questions AS question
-                  WHERE question.principal_id = delivery.principal_id
-                    AND question.question_event_id = delivery.edits_event_id
-                    AND (question.room_id = delivery.room_id) IS TRUE
-              ))
-          )
         LIMIT 1
-        """,  # noqa: S608 - fixed scope clauses, not interpolated input
-        (principal_id, room_id, membership_epoch, *scope_params, f'%"{INTERACTIVE_PROMPT_KEY}"%'),
+        """,  # noqa: S608 - fixed predicate and scope clauses, not input
+        (principal_id, room_id, membership_epoch, _PROMPT_PAYLOAD_PATTERN, *scope_params),
     )
     return row is not None
 

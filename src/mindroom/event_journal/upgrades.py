@@ -102,6 +102,17 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: outbox rows that did not retain new prompt event IDs before acknowledgement.
+# Legacy format: delivery rows name the new event only after projection.
+# Last legacy release: all releases before trusted-plugin answers.
+# Handling: leave the hint NULL; only an exact send or reconciliation result can fill it.
+# Coverage: tests/test_event_journal_store.py::test_upgrade_outbox_for_sent_prompt_event_ids.
+def _upgrade_outbox_sent_prompt_event_id(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("matrix_delivery_outbox")
+    if columns and "sent_prompt_event_id" not in columns:
+        transaction.execute("ALTER TABLE matrix_delivery_outbox ADD COLUMN sent_prompt_event_id TEXT")
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -117,6 +128,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_outbox_sent_prompt_event_id,
 )
 
 

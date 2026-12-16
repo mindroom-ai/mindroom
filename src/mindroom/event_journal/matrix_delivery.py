@@ -724,6 +724,12 @@ class MatrixDeliveryWorker:
         # races this read.
         if claimed.membership_epoch != await self.store.membership_epoch(claimed.room_id):
             return ()
+        if claimed.edits_event_id is None and claimed.has_interactive_prompt:
+            await self.store.record_sent_prompt_event(
+                delivery_id=claimed.delivery_id,
+                stage=claimed.stage,
+                event_id=event_id,
+            )
         return await self.observe_delivered(claimed, event_id)
 
     async def _finish_flush(self, outcome: _FlushOutcome, cancellation: _DeliveryPass) -> str | None:

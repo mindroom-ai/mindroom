@@ -685,6 +685,10 @@ class MatrixDeliveryView(_MembershipEpochView):
         """Return one delivery without claiming it."""
         return await self._read(outbox.load, delivery_id=delivery_id, stage=stage)
 
+    async def record_sent_prompt_event(self, *, delivery_id: str, stage: DeliveryStage, event_id: str) -> None:
+        """Make an unacknowledged prompt create discoverable by its assigned Matrix ID."""
+        await self._write(outbox.record_sent_prompt_event, delivery_id=delivery_id, stage=stage, event_id=event_id)
+
     async def acknowledged_response_outcomes(self, source_event_ids: tuple[str, ...]) -> dict[str, bool]:
         """Return recorded run outcomes only when the source's final answer was confirmed."""
         return await self._read(matrix_delivery_rows.acknowledged_response_outcomes, source_event_ids)

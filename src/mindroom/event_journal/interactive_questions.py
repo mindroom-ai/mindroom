@@ -634,7 +634,7 @@ class PluginAnswerLostError(Exception):
 
 
 def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple[str, str] | None:
-    """Find the owner and room of a visible prompt without consulting its options or consumption."""
+    """Find the owner candidate without checking options, consumption, or claimability."""
     owners = transaction.fetchall(
         """
         SELECT iq.principal_id, iq.room_id FROM interactive_questions AS iq
@@ -646,6 +646,8 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple
         """,
         (question_event_id,),
     )
+    if not owners:
+        owners = outbox.pending_prompt_owners(transaction, target_event_id=question_event_id)
     if len(owners) > 1:
         msg = "Interactive question has ambiguous ownership"
         raise RuntimeError(msg)
@@ -676,7 +678,7 @@ def claim_plugin_answer(
     contact_owner_id: str | None,
 ) -> Literal["not_found", "already_answered"] | InteractiveSelection:
     """Consume the current question and persist a replayable selection in the same transaction."""
-    # Projection, outbox attempts and departure all lock membership first. Keep that order on Postgres.
+    # Acknowledgement, projection and departure lock membership first. Keep that order on Postgres.
     epoch = claim_active_membership_epoch(transaction, principal_id, room_id=room_id)
     if epoch is None:
         msg = "Interactive question room membership has ended"
@@ -689,6 +691,16 @@ def claim_plugin_answer(
         """,
         (principal_id, room_id, question_event_id),
     )
+    if outbox.has_attempted_unacknowledged_prompt_delivery(
+        transaction,
+        principal_id,
+        room_id=room_id,
+        membership_epoch=epoch,
+        target_event_id=question_event_id,
+        allow_unbound_create=False,
+    ):
+        msg = "Matrix prompt delivery projection is pending"
+        raise DeliveryProjectionPendingError(msg, room_id=room_id)
     if visible is None or not visible["content_json"]:
         return "not_found"
     revision = str(visible["revision_event_id"])
@@ -711,15 +723,6 @@ def claim_plugin_answer(
     ):
         msg = "Interactive question belongs to an inactive room membership"
         raise RuntimeError(msg)
-    if outbox.has_attempted_unacknowledged_prompt_delivery(
-        transaction,
-        principal_id,
-        room_id=room_id,
-        membership_epoch=epoch,
-        target_event_id=question_event_id,
-    ):
-        msg = "Matrix prompt delivery projection is pending"
-        raise DeliveryProjectionPendingError(msg, room_id=room_id)
     if row["consumed_by_source_event_id"] is not None:
         return "already_answered"
 
@@ -731,6 +734,7 @@ def claim_plugin_answer(
         "run_requester_id": run_requester_id,
         "contact_owner_id": contact_owner_id,
         "creator_agent": agent_of_principal(principal_id),
+        "prompt_source_event_id": prompt.source_event_id,
     }
     transaction.execute(
         """
@@ -752,7 +756,7 @@ def claim_plugin_answer(
             PENDING_STATE,
         ),
     )
-    _snapshot_selection(transaction, principal_id, source_event_id, revision, selection)
+    # The replay payload lives on the new journal source, which also backs the consumed-by foreign key.
     if not _consume_selection_revision(
         transaction,
         principal_id,

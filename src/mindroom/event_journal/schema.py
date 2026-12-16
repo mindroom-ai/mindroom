@@ -125,6 +125,9 @@ OUTBOX_TABLE = f"""
         -- a device this process is no longer logged in as carries an ID that
         -- would be accepted as new -- and post the answer twice.
         sending_device_id TEXT,
+        -- A new prompt can be visible before the worker projects it. This
+        -- exact send result is only a lookup hint, not acknowledgement.
+        sent_prompt_event_id TEXT,
         acknowledged_event_id TEXT,
         created_at_ns BIGINT NOT NULL,
         -- Rows that write an agent or team reply carry its identity and its
@@ -896,6 +899,13 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS matrix_delivery_outbox_open_membership
     ON matrix_delivery_outbox (principal_id, room_id, membership_epoch)
     WHERE acknowledged_event_id IS NULL AND retired = 0
+    """,
+    """
+    -- SDK callers know the question ID but not the owning principal or room.
+    CREATE INDEX IF NOT EXISTS matrix_delivery_outbox_pending_target
+    ON matrix_delivery_outbox (COALESCE(edits_event_id, sent_prompt_event_id))
+    WHERE acknowledged_event_id IS NULL AND retired = 0 AND attempted = 1
+      AND permanent_failure_reason IS NULL AND event_type = 'm.room.message'
     """,
     """
     -- A continuation holds its paused span's pending sources; each span pauses at most one.

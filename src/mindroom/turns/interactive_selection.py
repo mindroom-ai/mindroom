@@ -18,6 +18,7 @@ from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_
 from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.interactive_models import InteractiveSelection
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
@@ -64,6 +65,8 @@ class InteractiveSelectionDispatch:
 
     selection: InteractiveSelection
     response_target: MessageTarget
+    visible_event_ids: tuple[str, ...] | None = None
+    interactive_prompt_source_event_id: str | None = None
 
 
 def _allow_active_run(_room_id: str) -> bool:
@@ -136,8 +139,13 @@ class InteractiveSelections:
             conversation_target=response_target,
         )
 
-    async def run_plugin_answer(self, room: nio.MatrixRoom, event: JournalEvent) -> None:
-        """Run one already tracked journal source from its immutable selection and requester facts."""
+    async def enqueue_plugin_answer(
+        self,
+        room: nio.MatrixRoom,
+        event: JournalEvent,
+        reserve_ingress: Callable[[nio.MatrixRoom, str], IngressTicket],
+    ) -> None:
+        """Place one journaled choice behind earlier work in the requester's lane."""
         source = event.source
         selection = InteractiveSelection(
             question_event_id=cast("str", source["question_event_id"]),
@@ -157,13 +165,19 @@ class InteractiveSelections:
             acting_requester_id=contact_owner,
             contact_owner_substituted=contact_owner is not None,
         )
-        await self._start_interactive_selection(
-            room,
-            InteractiveSelectionDispatch(selection, self._interactive_selection_target(event.room_id, selection)),
-            facts=facts,
-            source_event_id=event.event_id,
-            journal_owned=True,
-        )
+        ticket = reserve_ingress(room, requester)
+        try:
+            await self.enqueue_interactive_selection(
+                ticket,
+                room,
+                selection=selection,
+                facts=facts,
+                source_event_id=event.event_id,
+                visible_event_ids=(),
+                interactive_prompt_source_event_id=cast("str", source["prompt_source_event_id"]),
+            )
+        finally:
+            ticket.close()
 
     async def _start_interactive_selection(
         self,
@@ -172,7 +186,6 @@ class InteractiveSelections:
         *,
         facts: IngressFacts,
         source_event_id: str,
-        journal_owned: bool = False,
     ) -> None:
         """Transfer one selection response from journal dispatch to runner ownership."""
         response_target = dispatch.response_target
@@ -188,11 +201,10 @@ class InteractiveSelections:
             source_event_id=source_event_id,
             selected_value=dispatch.selection.selected_value,
         )
-        visible_event_ids = () if journal_owned else None
         try:
             reservation = await self.deps.response_runner.lifecycle_coordinator.reserve_response_lifecycle(
                 response_envelope,
-                visible_event_ids=visible_event_ids,
+                visible_event_ids=dispatch.visible_event_ids,
             )
         except BaseException:
             self.deps.retry_dispatch_sources(response_target.room_id, (source_event_id,))
@@ -215,7 +227,8 @@ class InteractiveSelections:
                         facts=facts,
                         source_event_id=source_event_id,
                         response_target=response_target,
-                        visible_event_ids=visible_event_ids,
+                        visible_event_ids=dispatch.visible_event_ids,
+                        interactive_prompt_source_event_id=dispatch.interactive_prompt_source_event_id,
                     )
                 # A reply's terminal delivery settles the selection in its outbox
                 # transaction; a selection no reply took, such as an
@@ -229,9 +242,6 @@ class InteractiveSelections:
             finally:
                 await reservation.release()
 
-        if journal_owned:
-            await run_owned_response()
-            return
         owned_response = run_owned_response()
         try:
             self.deps.response_runner.inbox.track_inbox_response(
@@ -269,6 +279,8 @@ class InteractiveSelections:
         selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
+        visible_event_ids: tuple[str, ...] | None = None,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> None:
         """Queue a selection handoff as a FIFO barrier behind earlier ingress.
 
@@ -285,7 +297,12 @@ class InteractiveSelections:
             ),
             room=room,
             facts=facts,
-            selection=InteractiveSelectionDispatch(selection=selection, response_target=response_target),
+            selection=InteractiveSelectionDispatch(
+                selection=selection,
+                response_target=response_target,
+                visible_event_ids=visible_event_ids,
+                interactive_prompt_source_event_id=interactive_prompt_source_event_id,
+            ),
         )
         ticket.admit(
             requester_coalescing_key(
@@ -321,6 +338,7 @@ class InteractiveSelections:
         source_event_id: str,
         response_target: MessageTarget,
         visible_event_ids: tuple[str, ...] | None = None,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Authorize and execute one selection after its caller transfers claim ownership, and own its settlement."""
         try:
@@ -338,6 +356,7 @@ class InteractiveSelections:
                     source_event_id=source_event_id,
                     response_target=response_target,
                     visible_event_ids=visible_event_ids,
+                    interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                 )
         except BaseException as error:
             if await run_coroutine_until_complete(self.deps.dispatch_source_is_terminal(source_event_id)):
@@ -355,6 +374,7 @@ class InteractiveSelections:
         source_event_id: str,
         response_target: MessageTarget,
         visible_event_ids: tuple[str, ...] | None = None,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
         if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
@@ -376,33 +396,36 @@ class InteractiveSelections:
             else nullcontext()
         )
         async with lease_cm:
-            # This acknowledgement is the placeholder the selection's answer then
-            # edits, which is what its `interactive_span_id` below says, so it
-            # is the turn's initial delivery and not its answer. Staging it that way
-            # also keeps it from settling the journal source: a placeholder
-            # discharges nothing, and a crash before the model finished would
-            # otherwise leave "Thinking..." in the room with
-            # nothing pending to replay.
-            ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
-                selection_handled_turn,
-                target=response_target,
-                # The answered question card already shows the choice, so this is the
-                # Thinking placeholder every reply starts with.
-                response_text=PROGRESS_PLACEHOLDER,
-                delivery_turn_id=source_event_id,
-                # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
-                ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
-                    response_target,
-                    requester_id=facts.run_requester_id,
-                ),
-                turn_restrictions=facts.restrictions,
-            )
-            if not ack_event_id:
-                self.deps.logger.error(
-                    "Failed to send acknowledgment for interactive selection",
-                    source_event_id=source_event_id,
+            # Contact turns run under the room's send guard; they have no visible Thinking placeholder.
+            ack_event_id = interactive_span_id = None
+            if not send_refused(room.room_id):
+                # This acknowledgement is the placeholder the selection's answer then
+                # edits, which is what its `interactive_span_id` below says, so it
+                # is the turn's initial delivery and not its answer. Staging it that way
+                # also keeps it from settling the journal source: a placeholder
+                # discharges nothing, and a crash before the model finished would
+                # otherwise leave "Thinking..." in the room with
+                # nothing pending to replay.
+                ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
+                    selection_handled_turn,
+                    target=response_target,
+                    # The answered question card already shows the choice, so this is the
+                    # Thinking placeholder every reply starts with.
+                    response_text=PROGRESS_PLACEHOLDER,
+                    delivery_turn_id=source_event_id,
+                    # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
+                    ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
+                        response_target,
+                        requester_id=facts.run_requester_id,
+                    ),
+                    turn_restrictions=facts.restrictions,
                 )
-                raise self._interactive_selection_retry_error(source_event_id)
+                if not ack_event_id:
+                    self.deps.logger.error(
+                        "Failed to send acknowledgment for interactive selection",
+                        source_event_id=source_event_id,
+                    )
+                    raise self._interactive_selection_retry_error(source_event_id)
             pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
             try:
                 # The selection has no inbound attachments. Its reply builds those from the final thread history.
@@ -418,6 +441,7 @@ class InteractiveSelections:
                     ),
                     history_boundary_event_id=source_event_id,
                     visible_event_ids=visible_event_ids,
+                    interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                     member_display_names=room_member_display_names(room),
                     existing_event_id=ack_event_id,
                     interactive_span_id=interactive_span_id,
@@ -436,6 +460,8 @@ class InteractiveSelections:
                     ),
                 )
             except Exception as error:
+                if ack_event_id is None:
+                    raise
                 response_event_id = await self._finalize_dispatch_failure(
                     target=response_target,
                     error=error,

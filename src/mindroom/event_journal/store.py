@@ -266,7 +266,7 @@ class EventJournalStore:
         )
 
     async def interactive_question_owner(self, question_event_id: str) -> tuple[str, str] | None:
-        """Find the principal and room holding the current prompt."""
+        """Find the candidate principal and room without deciding whether the prompt is answerable."""
         return await self.backend.read(
             partial(interactive_questions.question_owner, question_event_id=question_event_id),
         )

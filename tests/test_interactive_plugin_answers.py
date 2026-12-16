@@ -9,12 +9,18 @@ from unittest.mock import AsyncMock, Mock
 import nio
 import pytest
 
+from mindroom import response_runner
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.goal_admission import admit_goal
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.orchestration.plugin_actions import bind_plugin_runtime
 from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
@@ -22,13 +28,15 @@ from mindroom.reply_lifecycle import WriteStage
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
+from mindroom.turns.facts import IngressFacts
 from tests.bot_helpers import unique_room_send_responses
 from tests.contacts.test_admission import CAROL, CONTACT_ROOM, _contact, _setup
 from tests.contacts.test_turns import _bot as _contact_bot
 from tests.journal_membership_helpers import admit_room_membership
-from tests.response_runner_helpers import _bot
+from tests.response_runner_helpers import _bot, streamed_answer
+from tests.runtime_fixture_helpers import _make_room_get_event_response
 from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.test_event_journal_store import admit, interactive_edit, projection, reaction_content
+from tests.test_event_journal_store import admit, interactive_edit, interactive_prompt, projection, reaction_content
 from tests.test_generated_agents import CO_OWNER, OWNER
 
 if TYPE_CHECKING:
@@ -36,6 +44,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.reply_turn.request import ResponseRequest
 
 _ROOM = "!room:localhost"
@@ -181,8 +192,9 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
         runner = unwrap_extracted_collaborator(restarted._response_runner)
         generated = AsyncMock(return_value=Unclaimed(UnclaimedReason.DECLINED))
         monkeypatch.setattr(runner, "generate_response", generated)
-        await runner.handoff_runtime_source(source)
-        await runner.handoff_runtime_source(source)
+        await restarted._journal_dispatcher.drain_once()
+        await restarted._journal_dispatcher.drain_once()
+        await restarted._coalescing_gate.drain_all()
         await runner.inbox.wait_for_source_owned_inbox_responses()
         generated.assert_awaited_once()
         request: ResponseRequest = generated.await_args.args[0]
@@ -190,6 +202,7 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
         assert request.response_envelope.origin.transport_sender_id == _REQUESTER
         assert request.history_boundary_event_id == source.event_id
         assert request.visible_event_ids == ()
+        assert request.interactive_prompt_source_event_id == "$turn"
         assert request.response_envelope.target.reply_to_event_id == _QUESTION
         assert "red" in request.prompt
         bound, refusal = await admit_goal(
@@ -209,50 +222,223 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
 
 
 @pytest.mark.asyncio
-async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(tmp_path: Path) -> None:
-    """Never combine a joined read-only alias with the elevated powers of an unjoined canonical user."""
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(tmp_path: Path, encrypted: bool) -> None:
+    """An unjoined admin grants no power; the joined level-0 alias needs permission to send a cleartext reaction."""
     bot = _bot(tmp_path)
     bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE]}
     bot.config.agents[bot.agent_name].access = ResponderAccessConfig(users=[_REQUESTER])
     client = _serve(bot, _ROOM, _BRIDGE)
     await _prompt(bot)
-    levels = {
-        "users": {_REQUESTER: 100, _BRIDGE: 50},
-        "events_default": 100,
-        "events": {"m.room.reaction": 50, "m.room.encrypted": 100},
-    }
-    _set_power(client, _ROOM, levels=levels, encrypted=True)
+    users = {_REQUESTER: 100, _BRIDGE: 0}
+    levels = {"users": users, "events_default": 50, "events": {"m.reaction": 50, "m.room.encrypted": 50}}
+    _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
     with pytest.raises(InteractiveAnswerRefusedError):
         await answer_interactive_question(_QUESTION, 12, acting_user_id=_REQUESTER)
     client.room_send.assert_not_awaited()
-    levels["events"]["m.room.encrypted"] = 50
-    _set_power(client, _ROOM, levels=levels, encrypted=True)
+    levels["events"]["m.reaction"] = 0
+    _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
     answer = await answer_interactive_question(_QUESTION, "blue", acting_user_id=_REQUESTER)
     assert answer.status == "answered"
     assert answer.selected_value == "blue"
-    client.room_send.assert_not_awaited()  # The cached room is still plaintext.
+    if encrypted:
+        client.room_send.assert_not_awaited()  # The cached room is still plaintext.
+    else:
+        _assert_receipt(client, bot.matrix_id.full_id)
     (pending,) = await bot.journal_principal().pending()
     assert pending.sender == _BRIDGE
-    with pytest.raises(InteractiveAnswerRefusedError):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
     assert (await answer_interactive_question(_QUESTION, "2", acting_user_id=_REQUESTER)).status == "already_answered"
 
 
 @pytest.mark.asyncio
-async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path) -> None:
-    """A counterparty's physical identity survives the contact owner's substitution; strangers cannot select."""
+async def test_encrypted_answer_checks_message_and_wrapper_power(tmp_path: Path) -> None:
+    """A user without reaction power also needs the encrypted wrapper to send a message."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    levels = {"events_default": 50, "events": {"m.room.message": 0, "m.room.encrypted": 50}}
+    _set_power(client, _ROOM, levels=levels, encrypted=True)
+    with pytest.raises(InteractiveAnswerRefusedError):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    levels["events"]["m.room.encrypted"] = 0
+    _set_power(client, _ROOM, levels=levels, encrypted=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+
+
+@pytest.mark.asyncio
+async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Path) -> None:
+    """The first prompt can be an unacknowledged edit, but only an authorized user sees that it is pending."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    principal = bot.journal_principal()
+    await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+    await admit(
+        principal,
+        _QUESTION,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        sender=bot.matrix_id.full_id,
+        event_class=EventClass.CONTEXT_ONLY,
+        content={"msgtype": "m.text", "body": "Thinking..."},
+    )
+    edited = interactive_edit(_QUESTION, "Choose a shape", "circle", source_event_id="$turn")
+    cast("dict[str, object]", edited[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$edit",
+        stage=WriteStage.FINAL,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        payload=edited,
+        edits_event_id=_QUESTION,
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
+    client.room_get_state.assert_not_awaited()
+    with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_path: Path) -> None:
+    """A successful send's exact ID is discoverable while its event is still being observed for projection."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    principal = bot.journal_principal()
+    await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+    prompt = interactive_prompt("Pick a shape", "circle", source_event_id="$turn")
+    cast("dict[str, object]", prompt[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+
+    async def observe(_delivery: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
+        assert (
+            await answer_interactive_question(event_id, 1, acting_user_id="@outsider:localhost")
+        ).status == "not_found"
+        assert (await answer_interactive_question("$unrelated", 1, acting_user_id=_REQUESTER)).status == "not_found"
+        client.room_get_state.assert_not_awaited()
+        with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
+            await answer_interactive_question(event_id, 1, acting_user_id=_REQUESTER)
+        client.room_send.assert_not_awaited()
+        return (
+            projection(
+                event_id,
+                room_id=_ROOM,
+                thread_id=_THREAD,
+                sender=bot.matrix_id.full_id,
+                ts=3000,
+                event_class=EventClass.CONTEXT_ONLY,
+                content=prompt,
+            ),
+        )
+
+    worker = MatrixDeliveryWorker(store=principal, send=AsyncMock(return_value=_QUESTION), observe_delivered=observe)
+    assert (
+        await worker.deliver(
+            delivery_id="$turn",
+            stage=WriteStage.FINAL,
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            payload=prompt,
+        )
+        == _QUESTION
+    )
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "membership",
+    [
+        nio.JoinedMembersResponse([nio.RoomMember(_REQUESTER, None, None)], _ROOM),
+        nio.JoinedMembersError("Not in this room", "M_FORBIDDEN", room_id=_ROOM, http_status=403),
+        nio.JoinedMembersError("Unknown room", "M_NOT_FOUND", room_id=_ROOM, http_status=404),
+    ],
+    ids=["roster-without-bot", "forbidden", "room-not-found"],
+)
+async def test_prompt_is_not_found_when_its_bot_has_left(
+    tmp_path: Path,
+    membership: nio.JoinedMembersResponse | nio.JoinedMembersError,
+) -> None:
+    """A stale cache must not expose a question from a room the answering bot has left."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    client.joined_members.return_value = membership
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
+    client.room_get_state.assert_not_awaited()
+    assert not await bot.journal_principal().pending()
+
+
+@pytest.mark.asyncio
+async def test_uncached_room_is_not_found_for_a_running_bot(tmp_path: Path) -> None:
+    """A running bot that no longer syncs the room must not disclose a prior prompt."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    client.rooms = {}
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
+    client.joined_members.assert_not_awaited()
+    bot.running = False
+    with pytest.raises(RuntimeError, match="not running"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+
+
+@pytest.mark.asyncio
+async def test_membership_transport_failure_is_not_reported_as_not_found(tmp_path: Path) -> None:
+    """A failed membership read cannot prove that either party has left."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    client.joined_members.return_value = nio.JoinedMembersError("Offline", "M_UNKNOWN", room_id=_ROOM, http_status=503)
+    with pytest.raises(RuntimeError, match="room membership"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    client.joined_members.side_effect = OSError("Matrix unavailable")
+    with pytest.raises(RuntimeError, match="room membership"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert not await bot.journal_principal().pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a contact party can pick for the owner; replay reaches the runner under the contact send guard."""
     config, paths = _setup(tmp_path)
     _contact(paths)
     bot = _contact_bot(config, paths)
-    config.agents[bot.agent_name].access = ResponderAccessConfig(users=[OWNER, CO_OWNER, CAROL])
-    _serve(bot, CONTACT_ROOM, OWNER, CO_OWNER, CAROL)
+    config.agents[bot.agent_name].access = ResponderAccessConfig(users=[CO_OWNER])
+    client = _serve(bot, CONTACT_ROOM, OWNER, CO_OWNER, CAROL)
     await _prompt(bot, CONTACT_ROOM)
-    with pytest.raises(InteractiveAnswerRefusedError):
+    with pytest.raises(InteractiveAnswerRefusedError, match="contact room"):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=CAROL)
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=OWNER)).status == "answered"
-    (source,) = await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+    principal = bot.journal_principal()
+    (source,) = await principal.pending()
     assert source.sender == OWNER
     assert source.source["contact_owner_id"] == source.source["run_requester_id"] == CO_OWNER
+
+    guarded: list[bool] = []
+
+    async def generate(_request: ResponseRequest) -> Unclaimed:
+        guarded.append(send_refused(CONTACT_ROOM))
+        return Unclaimed(UnclaimedReason.DECLINED)
+
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    generated = AsyncMock(side_effect=generate)
+    monkeypatch.setattr(runner, "generate_response", generated)
+    await runner.handoff_runtime_source(source)
+    await bot._coalescing_gate.drain_all()
+    await runner.inbox.wait_for_source_owned_inbox_responses()
+    generated.assert_awaited_once()
+    request: ResponseRequest = generated.await_args.args[0]
+    assert guarded == [True]
+    assert request.user_id == CO_OWNER
+    assert request.response_envelope.origin.transport_sender_id == OWNER
+    assert request.response_envelope.target.reply_to_event_id == _QUESTION
+    assert request.existing_event_id is None
+    assert "blue" in request.prompt
+    assert not await principal.is_pending(source.event_id)
+    client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -314,7 +500,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
         edits_event_id=_QUESTION,
     )
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
-    with pytest.raises(RuntimeError, match="delivery projection is pending"):
+    with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
     client.room_send.assert_not_awaited()
     await principal.acknowledge_matrix_delivery(
@@ -374,3 +560,107 @@ async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: P
     await admit_room_membership(principal, _ROOM, "leave")
     await admit_room_membership(principal, _ROOM, "join")
     assert not await principal.is_pending(source.event_id)
+
+
+@pytest.mark.asyncio
+async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SDK answer uses the same requester barrier as a native selection."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    room = client.rooms[_ROOM]
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    gate = bot._coalescing_gate
+    dispatched: list[str] = []
+    earlier_dispatched = asyncio.Event()
+
+    async def dispatch(turn: PreparedTurn) -> None:
+        if turn.selection is None:
+            dispatched.append("earlier")
+            earlier_dispatched.set()
+        else:
+            assert await bot._interactive_selections.dispatch_selection_turn(turn)
+
+    async def answer(_request: ResponseRequest) -> Unclaimed:
+        dispatched.append("answer")
+        return Unclaimed(UnclaimedReason.DECLINED)
+
+    monkeypatch.setattr(gate, "_dispatch_turn", dispatch)
+    monkeypatch.setattr(runner, "generate_response", answer)
+    ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, _REQUESTER)
+    target = bot._conversation_resolver.build_message_target(
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        reply_to_event_id="$earlier",
+    )
+    ticket.admit(
+        requester_coalescing_key(_ROOM, target.lifecycle_key.thread_id, _REQUESTER),
+        PendingEvent(
+            room=room,
+            event=PreparedIngress(sender=_REQUESTER, event_id="$earlier", body="Earlier", source={}),
+            facts=IngressFacts(
+                physical_sender=_REQUESTER,
+                physical_sender_is_human=True,
+                source_kind=MESSAGE_SOURCE_KIND,
+                lane_requester_id=_REQUESTER,
+            ),
+            text_debounce_seconds=20.0,
+        ),
+    )
+    await asyncio.sleep(0)
+    assert not earlier_dispatched.is_set()
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    await bot._journal_dispatcher.drain_once()
+    # Do not force-drain the gate: the new barrier itself must release the debounce.
+    async with asyncio.timeout(3):
+        await earlier_dispatched.wait()
+        await gate.drain_all()
+        await runner.inbox.wait_for_source_owned_inbox_responses()
+    assert dispatched == ["earlier", "answer"]
+
+
+@pytest.mark.asyncio
+async def test_question_in_plugin_answer_reply_uses_real_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The follow-up's delivered content projects another answerable prompt on the original Matrix anchor."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    sent: dict[str, dict[str, object]] = {}
+
+    def send(*, room_id: str, content: dict[str, object], **_kwargs: object) -> nio.RoomSendResponse:
+        event_id = f"$out-{len(sent)}"
+        sent[event_id] = content
+        return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
+
+    def observe(_room_id: str, event_id: str) -> nio.RoomGetEventResponse:
+        result = _make_room_get_event_response(event_id, sender=bot.matrix_id.full_id)
+        if event_id in sent:
+            result.event.source["content"] = sent[event_id]
+            result.event.server_timestamp = 3000 + int(event_id.removeprefix("$out-"))
+        return result
+
+    client.room_send.side_effect = send
+    client.room_get_event.side_effect = observe
+    model = AsyncMock(
+        return_value="Choose a shape.\n\n```interactive\n"
+        '{"question":"Pick a shape", "options":[{"label":"Circle","value":"circle"}]}\n```',
+    )
+    monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    await bot._journal_dispatcher.drain_once()
+    await bot._coalescing_gate.drain_all()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await runner.inbox.wait_for_source_owned_inbox_responses()
+    model.assert_awaited_once()
+    delivered = [call.kwargs["content"] for call in client.room_send.await_args_list]
+    (prompt,) = (content for content in delivered if INTERACTIVE_PROMPT_KEY in content)
+    assert prompt[INTERACTIVE_PROMPT_KEY]["source_event_id"] == "$turn"
+    question = prompt["m.relates_to"]["event_id"]
+    assert await bot.orchestrator.event_journal_store().interactive_question_owner(question) == (
+        bot.journal_principal().principal_id,
+        _ROOM,
+    )
+    assert (await answer_interactive_question(question, 1, acting_user_id=_REQUESTER)).selected_value == "circle"

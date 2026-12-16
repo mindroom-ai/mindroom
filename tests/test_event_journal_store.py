@@ -66,6 +66,7 @@ from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationCursor,
     DeliveryAcknowledgement,
+    DeliveryProjectionPendingError,
     DepartureSource,
     EventClass,
     EventKind,
@@ -4132,8 +4133,125 @@ class TestProjectedInteractivePrompts:
         )
 
 
+async def test_upgrade_outbox_for_sent_prompt_event_ids(journal_database: Callable[[], EventJournalStore]) -> None:
+    """A pre-upgrade outbox can be reopened without losing its delivery or inventing a Matrix event ID."""
+    store = journal_database()
+    alice = store.principal("agent@alice")
+    await admit(alice, "$turn", sender=BOB)
+    await alice.enqueue_matrix_delivery(
+        delivery_id="$turn",
+        stage=DeliveryStage.FINAL,
+        room_id=ROOM,
+        thread_id=None,
+        payload=interactive_prompt("Choose?", "yes", source_event_id="$turn"),
+    )
+    assert await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL) is not None
+
+    def remove_hint(transaction: Transaction) -> None:
+        transaction.execute("DROP INDEX matrix_delivery_outbox_pending_target")
+        transaction.execute("ALTER TABLE matrix_delivery_outbox DROP COLUMN sent_prompt_event_id")
+
+    await store.backend.write(remove_hint)
+    await store.close()
+    reopened = journal_database()
+    assert await reopened.interactive_question_owner("$matrix") is None
+    await reopened.principal(alice.principal_id).record_sent_prompt_event(
+        delivery_id="$turn",
+        stage=DeliveryStage.FINAL,
+        event_id="$matrix",
+    )
+    assert await reopened.interactive_question_owner("$matrix") == (alice.principal_id, ROOM)
+
+
 class TestInteractiveQuestionClaims:
     """A journal source owns an immutable replayable selection."""
+
+    async def test_plugin_answer_waits_for_the_first_prompt_edit(
+        self,
+        alice: PrincipalStore,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """A known placeholder is answerable only once its first prompt edit is projected."""
+        await admit(alice, "$turn", sender=BOB, thread_id="$thread")
+        await admit(alice, "$target", sender="alice", thread_id="$thread", event_class=EventClass.CONTEXT_ONLY)
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            room_id=ROOM,
+            thread_id="$thread",
+            payload=interactive_edit("$target", "Choose?", "yes", source_event_id="$turn"),
+            edits_event_id="$target",
+        )
+        answer = partial(
+            alice.claim_plugin_answer,
+            room_id=ROOM,
+            question_event_id="$target",
+            option=1,
+            physical_sender=BOB,
+            run_requester_id=BOB,
+            contact_owner_id=None,
+        )
+        assert await journal_store.interactive_question_owner("$target") is None
+        assert await answer() == "not_found"
+
+        delivery = await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
+        assert delivery is not None
+        assert delivery.payload is not None
+        assert await journal_store.interactive_question_owner("$target") == (alice.principal_id, ROOM)
+        with pytest.raises(DeliveryProjectionPendingError, match="projection is pending"):
+            await answer()
+        assert [event.event_id for event in await alice.pending()] == ["$turn"]
+
+        await alice.acknowledge_matrix_delivery(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            event_id="$first-edit",
+            delivered_projections=(projection("$first-edit", sender="alice", ts=2_000, content=delivery.payload),),
+        )
+        assert await answer() == InteractiveSelection(
+            question_event_id="$target",
+            question_text="Choose?",
+            selection_key="1",
+            selected_label="Yes",
+            selected_value="yes",
+            thread_id="$thread",
+        )
+        original, accepted = await alice.pending()
+        assert original.event_id == "$turn"
+        assert accepted.kind is EventKind.INTERACTIVE_ANSWER
+        assert accepted.source["prompt_source_event_id"] == "$turn"
+        assert await _interactive_selection_rows(journal_store) == []
+        await alice.settle(accepted.event_id)
+        assert await answer() == "already_answered"
+
+    async def test_plugin_answer_does_not_guess_the_event_id_of_a_pending_create(
+        self,
+        alice: PrincipalStore,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """The delivery ID is the source, not the ID of the question on Matrix."""
+        await admit(alice, "$turn", sender=BOB)
+        await alice.enqueue_matrix_delivery(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            room_id=ROOM,
+            thread_id=None,
+            payload=interactive_prompt("Choose?", "yes", source_event_id="$turn"),
+        )
+        assert await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL) is not None
+        for event_id in ("$turn", "$unrelated"):
+            assert await journal_store.interactive_question_owner(event_id) is None
+            assert (
+                await alice.claim_plugin_answer(
+                    room_id=ROOM,
+                    question_event_id=event_id,
+                    option=1,
+                    physical_sender=BOB,
+                    run_requester_id=BOB,
+                    contact_owner_id=None,
+                )
+                == "not_found"
+            )
 
     async def test_a_replacement_question_does_not_overwrite_its_source_owned_selection(
         self,

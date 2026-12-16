@@ -60,13 +60,18 @@ The plugin must authenticate the requester and show these arguments only to them
 A trusted plugin can call `await answer_interactive_question(question_event_id, option, acting_user_id=user_id)` from `mindroom.plugin_api`.
 Pass the question's Matrix event ID and a one-based index, option emoji, or exact option value.
 The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
-MindRoom checks that one of their Matrix identities both belongs to the room and can send an answer, then applies the responding agent's access and contact rules.
+MindRoom checks that one of the person's Matrix identities is joined to the room and can send a reply or reaction there.
+In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.
+In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
 `InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
+An absent question, an acting user with no joined identity, and an owning agent that has left the room all return `"not_found"`.
 Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
 MindRoom queues the normal answer turn in the question's conversation and tries to post a notice; a notice failure does not undo the answer.
-An unauthorized answer raises `InteractiveAnswerRefusedError` without checking the choice or whether the question was already answered.
-Invalid input raises `TypeError` or `ValueError`. No running owner, unavailable Matrix state, or calling from a tool raises `RuntimeError`.
+Contact rooms skip the notice and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
+A joined requester without send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
+Invalid input raises `TypeError` or `ValueError`. An unavailable runtime, agent session, or Matrix state, or calling from a tool, raises `RuntimeError`.
+An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators

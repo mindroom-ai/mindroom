@@ -480,6 +480,7 @@ class ResponseIdentity:
     participating_agent_names: tuple[str, ...] = ()
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
+    interactive_prompt_source_event_id: str | None = None
     # Audit attribution; only a genuinely silent wake also carries it on any visible reply.
     silent_schedule: dict[str, str] | None = None
     _memory_exposures: list[MemoryExposure] = field(default_factory=list, compare=False, hash=False, repr=False)
@@ -2218,7 +2219,10 @@ class DeliveryGateway:
             interactive.build_prompt_content(
                 metadata,
                 creator_agent=self.deps.agent_name,
-                source_event_id=request.identity.response_envelope.source_event_id,
+                source_event_id=(
+                    request.identity.interactive_prompt_source_event_id
+                    or request.identity.response_envelope.source_event_id
+                ),
             )
             if metadata is not None
             else {}

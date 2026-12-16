@@ -1248,9 +1248,10 @@ class AgentBot:
         self._response_runner = ResponseRunner(
             locked=locked_turns,
             prepare_rerun_replay=partial(prepare_rerun_replay, self),
-            run_interactive_answer=lambda event: self._interactive_selections.run_plugin_answer(
+            enqueue_interactive_answer=lambda event: self._interactive_selections.enqueue_plugin_answer(
                 self._room_for_journal_event(event.room_id),
                 event,
+                self._turn_ingress.reserve_prompt_ingress_order,
             ),
             approvals=self._approval_runner,
             inbox=inbox,

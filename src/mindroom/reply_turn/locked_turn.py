@@ -224,7 +224,7 @@ class LockedTurns:
         """Build post-response effect deps bound to one request's room."""
         return self.deps.post_response_effects.build_deps(
             room_id=request.room_id,
-            membership_turn_id=request.response_envelope.source_event_id,
+            membership_turn_id=request.interactive_prompt_source_event_id or request.response_envelope.source_event_id,
             queue_memory_persistence=queue_memory_persistence,
             queue_skill_review=queue_skill_review,
             # A reply that continues runs a restart cut short reports their usage too: undated, so budgets recount.
@@ -839,6 +839,7 @@ class LockedTurns:
                 turn_id=request.turn_id,
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
+                interactive_prompt_source_event_id=request.interactive_prompt_source_event_id,
                 silent_schedule=request.silent_schedule,
                 _memory_exposures=[] if memory_exposures is None else memory_exposures,
             ),

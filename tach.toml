@@ -7839,6 +7839,7 @@ visibility = [
     "mindroom.matrix.client_delivery",
     "mindroom.response_runner",
     "mindroom.turns.ingress",
+    "mindroom.turns.interactive_selection",
     "mindroom.voice.ingress",
     "mindroom.voice.visible_voice_echo",
 ]
@@ -11780,6 +11781,7 @@ depends_on = [
     "mindroom.interactive",
     "mindroom.reply_turn.request",
     "mindroom.matrix.member_display_names",
+    "mindroom.matrix.guarded_rooms",
     "mindroom.coalescing.batch",
     "mindroom.background_tasks",
     "mindroom.dispatch_handoff",

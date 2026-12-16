@@ -520,6 +520,7 @@ class ApprovalContinuationRunner:
                 history_scope=history_scope,
                 scheduled_history_budget=request.scheduled_history_budget,
                 silent_schedule=request.silent_schedule,
+                interactive_prompt_source_event_id=request.interactive_prompt_source_event_id,
                 origin=request.response_envelope.origin,
                 participation_turn=request.participation is not None,
                 memory_prompt=request.prompt,
@@ -1335,6 +1336,7 @@ class ApprovalContinuationRunner:
             turn_id=continuation.turn_id,
             scheduled_history_budget=continuation.scheduled_history_budget,
             silent_schedule=continuation.silent_schedule,
+            interactive_prompt_source_event_id=continuation.interactive_prompt_source_event_id,
             participating_agent_names=continuation.team_member_names or (continuation.entity_name,),
         )
 
@@ -1365,7 +1367,7 @@ class ApprovalContinuationRunner:
         """Build normal post-response dependencies for a continued run."""
         return self.deps.post_response_effects.build_deps(
             room_id=continuation.room_id,
-            membership_turn_id=continuation.source_event_ids[0],
+            membership_turn_id=continuation.interactive_prompt_source_event_id or continuation.source_event_ids[0],
             queue_memory_persistence=self._approval_memory_persistence(
                 continuation,
                 memory_exposures,

@@ -50,16 +50,12 @@ async def answer_interactive_question(
     acting_user_id: str,
 ) -> InteractiveAnswerResult:
     """Claim the current question and queue its normal answer turn as an authorized user."""
-    from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal  # noqa: PLC0415
     from mindroom.requester_identity import canonical_human_requester_id  # noqa: PLC0415
     from mindroom.response_admission import ResponseAdmissionRefusedError  # noqa: PLC0415
 
     assert_not_in_tool_call("answer_interactive_question")
     _validate_answer(question_event_id, option, acting_user_id)
-    runtime = get_plugin_runtime()
-    if runtime is None or not runtime.running:
-        msg = "No live primary runtime for interactive answers"
-        raise RuntimeError(msg)
+    runtime = _require_runtime()
     requester = canonical_human_requester_id(acting_user_id, runtime.config, runtime.runtime_paths)
     if requester is None:
         msg = "Only a human requester can answer an interactive question"
@@ -71,15 +67,14 @@ async def answer_interactive_question(
     if owner is None:
         return InteractiveAnswerResult("not_found")
     principal, room_id = owner
-    bot = runtime.agent_bots.get(agent_of_principal(principal))
-    if bot is None or bot.matrix_id.full_id != matrix_user_of_principal(principal):
-        msg = "The interactive question's owning agent is unavailable"
-        raise RuntimeError(msg)
-    _require_live_client(runtime, bot, room_id)
+    bot = _require_owning_bot(runtime, principal)
+    _require_live_client(runtime, bot)
     try:
         async with bot.new_work_admission_fence():
-            client = _require_live_client(runtime, bot, room_id)
-            physical_sender, contact_owner, encrypted = await _authorize(
+            client = _require_live_client(runtime, bot)
+            if room_id not in client.rooms:
+                return InteractiveAnswerResult("not_found")
+            authorized = await _authorize(
                 runtime,
                 bot,
                 client,
@@ -87,9 +82,12 @@ async def answer_interactive_question(
                 acting_user_id,
                 requester,
             )
-            if _require_live_client(runtime, bot, room_id) is not client:
+            if _require_live_client(runtime, bot) is not client:
                 msg = "The interactive question's owning agent changed sessions"
                 raise RuntimeError(msg)
+            if authorized is None or room_id not in client.rooms:
+                return InteractiveAnswerResult("not_found")
+            physical_sender, contact_owner, encrypted = authorized
             claimed = await bot.journal_principal().claim_plugin_answer(
                 room_id=room_id,
                 question_event_id=question_event_id,
@@ -104,7 +102,8 @@ async def answer_interactive_question(
     except ResponseAdmissionRefusedError as error:
         msg = "The interactive question's owning agent is not admitting new work"
         raise RuntimeError(msg) from error
-    await _send_receipt(client, room_id, physical_sender, claimed, encrypted=encrypted)
+    if contact_owner is None:
+        await _send_receipt(client, room_id, physical_sender, claimed, encrypted=encrypted)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
 
 
@@ -123,7 +122,25 @@ def _validate_answer(question_event_id: str, option: int | str, acting_user_id: 
         raise ValueError(msg)
 
 
-def _require_live_client(runtime: OrchestratorRuntime, bot: AgentBot, room_id: str) -> nio.AsyncClient:
+def _require_runtime() -> OrchestratorRuntime:
+    runtime = get_plugin_runtime()
+    if runtime is None or not runtime.running:
+        msg = "No live primary runtime for interactive answers"
+        raise RuntimeError(msg)
+    return runtime
+
+
+def _require_owning_bot(runtime: OrchestratorRuntime, principal: str) -> AgentBot:
+    from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal  # noqa: PLC0415
+
+    bot = runtime.agent_bots.get(agent_of_principal(principal))
+    if bot is None or bot.matrix_id.full_id != matrix_user_of_principal(principal):
+        msg = "The interactive question's owning agent is unavailable"
+        raise RuntimeError(msg)
+    return bot
+
+
+def _require_live_client(runtime: OrchestratorRuntime, bot: AgentBot) -> nio.AsyncClient:
     client = bot.client
     if (
         runtime is not get_plugin_runtime()
@@ -132,9 +149,8 @@ def _require_live_client(runtime: OrchestratorRuntime, bot: AgentBot, room_id: s
         or not bot.running
         or not bot.accepting_work
         or client is None
-        or room_id not in client.rooms
     ):
-        msg = "The interactive question's owning agent is not running in its room"
+        msg = "The interactive question's owning agent is not running"
         raise RuntimeError(msg)
     return client
 
@@ -146,7 +162,8 @@ async def _authorize(
     room_id: str,
     acting_user_id: str,
     requester: str,
-) -> tuple[str, str | None, bool]:
+) -> tuple[str, str | None, bool] | None:
+    """Authorize an answer without revealing a room one of its parties has left."""
     import aiohttp  # noqa: PLC0415
     import nio  # noqa: PLC0415
 
@@ -159,45 +176,51 @@ async def _authorize(
 
     try:
         response = await read_joined_members(client, room_id)
-        state = await read_room_send_state(client, room_id)
     except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
-        msg = "Unable to verify interactive question room membership or send power"
+        msg = "Unable to verify interactive question room membership"
         raise RuntimeError(msg) from error
+    if (
+        isinstance(response, nio.JoinedMembersError)
+        and response.room_id == room_id
+        and (
+            (response.status_code == "M_FORBIDDEN" and response.http_status in (403, None))
+            or (response.status_code == "M_NOT_FOUND" and response.http_status in (404, None))
+        )
+    ):
+        # /joined_members refuses a bot that is no longer in its room. Other errors cannot establish absence.
+        return None
     if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
         msg = "Unable to verify interactive question room membership"
         raise RuntimeError(msg)
     joined = {member.user_id for member in response.members}
-    if bot.matrix_id.full_id not in joined:
-        msg = "The interactive question's owning agent has left the room"
-        raise RuntimeError(msg)
     config, paths = runtime.config, runtime.runtime_paths
+    eligible = equivalent_requester_ids(requester, config, paths) & joined
+    if bot.matrix_id.full_id not in joined or not eligible:
+        return None
+    try:
+        state = await read_room_send_state(client, room_id)
+    except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
+        msg = "Unable to verify interactive question room send power"
+        raise RuntimeError(msg) from error
     if canonical_human_requester_id(acting_user_id, config, paths) != requester:
         msg = "The interactive answer requester changed while checking access"
         raise InteractiveAnswerRefusedError(msg)
     levels = state.events.get(("m.room.power_levels", ""), {})
     encrypted = ("m.room.encryption", "") in state.events
-    eligible = equivalent_requester_ids(requester, config, paths) & joined
+    # Homeservers see encrypted replies as m.room.encrypted, but reactions remain m.reaction.
     physical_sender = next(
         (
             user
             for user in sorted(eligible)
             if canonical_human_requester_id(user, config, paths) == requester
-            and any(
-                may_send_event(levels, user, kind, creators=state.creators, encrypted=encrypted)
-                for kind in ("m.room.message", "m.room.reaction")
+            and (
+                may_send_event(levels, user, "m.room.message", creators=state.creators, encrypted=encrypted)
+                or may_send_event(levels, user, "m.reaction", creators=state.creators, encrypted=False)
             )
         ),
         None,
     )
-    if physical_sender is None or not is_sender_allowed_for_responder(
-        requester,
-        bot.agent_name,
-        room_id,
-        config,
-        paths,
-        runtime.agent_reply_memberships,
-        require_resolved_membership=True,
-    ):
+    if physical_sender is None:
         msg = "The requester cannot answer interactive prompts in this room"
         raise InteractiveAnswerRefusedError(msg)
     contact = contact_admission(
@@ -210,7 +233,19 @@ async def _authorize(
     if contact is not None and contact.requester_id is None:
         msg = "The requester cannot start a turn in this contact room"
         raise InteractiveAnswerRefusedError(msg)
-    return physical_sender, contact.requester_id if contact is not None else None, encrypted
+    contact_owner = contact.requester_id if contact is not None else None
+    if not is_sender_allowed_for_responder(
+        contact_owner or requester,
+        bot.agent_name,
+        room_id,
+        config,
+        paths,
+        runtime.agent_reply_memberships,
+        require_resolved_membership=True,
+    ):
+        msg = "The requester cannot use the answering agent in this room"
+        raise InteractiveAnswerRefusedError(msg)
+    return physical_sender, contact_owner, encrypted
 
 
 async def _send_receipt(

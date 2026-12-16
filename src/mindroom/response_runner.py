@@ -509,7 +509,7 @@ class ResponseRunner:
         default=None,
         repr=False,
     )
-    run_interactive_answer: Callable[[JournalEvent], Coroutine[Any, Any, None]] | None = field(
+    enqueue_interactive_answer: Callable[[JournalEvent], Coroutine[Any, Any, None]] | None = field(
         default=None,
         repr=False,
     )
@@ -956,7 +956,7 @@ class ResponseRunner:
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
         EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
-        EventKind.INTERACTIVE_ANSWER: lambda self, event: self._run_interactive_answer(event),
+        EventKind.INTERACTIVE_ANSWER: lambda self, event: self._enqueue_interactive_answer(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
@@ -967,8 +967,13 @@ class ResponseRunner:
         """
         if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
+        run = self._RUNTIME_SOURCE_HANDLERS[event.kind]
+        if event.kind is EventKind.INTERACTIVE_ANSWER:
+            # Coalescing owns it first; the selection barrier will hand it to the inbox.
+            await run(self, event)
+            return
         self.inbox.track_inbox_response(
-            self._RUNTIME_SOURCE_HANDLERS[event.kind](self, event),
+            run(self, event),
             name=f"{event.kind}:{event.event_id}",
             room_id=event.room_id,
             source_event_ids=(event.event_id,),
@@ -989,10 +994,10 @@ class ResponseRunner:
         if request is None or isinstance(await self.generate_response(request), Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
 
-    async def _run_interactive_answer(self, event: JournalEvent) -> None:
-        """Replay a claimed plugin answer inside its existing inbox ownership."""
-        assert self.run_interactive_answer is not None
-        await self.run_interactive_answer(event)
+    async def _enqueue_interactive_answer(self, event: JournalEvent) -> None:
+        """Queue a claimed plugin answer in the normal ingress lane."""
+        assert self.enqueue_interactive_answer is not None
+        await self.enqueue_interactive_answer(event)
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
