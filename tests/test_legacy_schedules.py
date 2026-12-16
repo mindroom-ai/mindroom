@@ -39,6 +39,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
+from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import NATIVE_SLOT_ID, SharedScheduleRoom, scheduled_task_runtime, scheduling_bot
 from tests.support.config_reload import orchestrator_runtime_paths
 
@@ -474,6 +475,36 @@ async def test_router_handoff_drains_with_elected_executor(fleet: _ScheduleRoom,
         in executor.client.room_send.await_args.kwargs["content"]["body"]
     )
     steward.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("membership", "paired"), [("leave", False), ("invite", True), ("join", True)])
+@pytest.mark.asyncio
+async def test_sibling_requires_join(fleet: _ScheduleRoom, native_bot: AgentBot, membership: str, paired: bool) -> None:
+    """Configuration retains a room before it admits the owner to run work there."""
+    fleet.seed(execute_at=datetime.now(UTC), new_thread=True, thread_id=None)
+    owner, steward = fleet.bots["general"], fleet.bots["steward"]
+    uid = owner.client.user_id
+    native_bot.config.agents["general"].rooms = [_ROOM]
+    owner.is_room_retained.side_effect = native_bot.is_room_retained
+    assert await owner.is_room_retained(_ROOM)
+    fleet.room._put("m.room.member", uid, {"membership": membership}, steward.client.user_id)
+    if paired:
+        content = fleet.room.task(_OLD)["content"] | {"task_id": _SLOT, "legacy_id": _OLD}
+        fleet.room._put(*schedule_address(_SLOT), content, steward.client.user_id)
+    owner.client.room_send.return_value = nio.RoomSendResponse("$nursery", _ROOM)
+    runtime = fleet.boot()
+    restored = await runtime.restore_room(steward, _ROOM)
+    await asyncio.wait_for(asyncio.gather(*(run for _, run in runtime._runners.values())), timeout=2)
+    if membership != "join":
+        owner.client.room_send.assert_not_awaited()
+        assert (await fleet.read()).task_id == (_SLOT if paired else _OLD)
+        fleet.room._put("m.room.member", uid, {"membership": "join"}, uid)
+        assert await runtime.restore_room(owner, _ROOM) == 1  # After the owner's validated join.
+        await asyncio.wait_for(asyncio.gather(*(run for _, run in runtime._runners.values())), timeout=2)
+    assert restored == int(membership == "join")
+    owner.client.room_send.assert_awaited_once()
+    settled = await fleet.read()
+    assert (settled.task_id, settled.status, settled.owner_id) == (_SLOT, "completed", uid)
 
 
 @pytest.mark.asyncio

@@ -314,7 +314,7 @@ class ScheduledTaskRuntime:
                     candidate = (
                         await self._router_heir(bot, room, current, registry)
                         if handoff
-                        else await self._retained_executor(owner, room_id, bot)
+                        else await self._retained_executor(owner, room, bot)
                     )
                     if candidate is None or not await admitted():
                         return None
@@ -364,7 +364,7 @@ class ScheduledTaskRuntime:
             if owner is not None:
                 if legacy and task.task_id == task_id:
                     return False  # Only adopt_source can start an unclaimed legacy task.
-                if owner != bot.agent_name and (not legacy or await self._retained_executor(owner, room_id) is None):
+                if owner != bot.agent_name and (not legacy or await self._retained_executor(owner, room) is None):
                     return False
                 if (ancient or legacy) and _ancient(task.workflow):
                     await self._fail_ancient(client, room, task)
@@ -432,7 +432,7 @@ class ScheduledTaskRuntime:
         )
         for user_id in legacy_router_task_candidates(room, workflow, agent_ids=preferred):
             owner = registry.current_entity_name_for_user_id(user_id)
-            executor = await self._retained_executor(owner, room.room_id, bot)
+            executor = await self._retained_executor(owner, room, bot)
             if executor is not None:
                 return executor
             if not future:
@@ -446,14 +446,18 @@ class ScheduledTaskRuntime:
     async def _retained_executor(
         self,
         owner: str | None,
-        room_id: str,
+        room: nio.MatrixRoom,
         restorer: AgentBot | None = None,
     ) -> AgentBot | None:
         bot = self.bots().get(owner or "")
         if bot is None or not self._live_executor(bot) or bot in self._fenced:
             return None
-        if bot is not restorer and not await bot.is_room_retained(room_id):
-            return None
+        if bot is not restorer:
+            assert bot.client is not None
+            user_id = bot.client.user_id
+            joined = user_id in room.users and user_id not in room.invited_users
+            if not joined or not await bot.is_room_retained(room.room_id):
+                return None
         return bot if self._live_executor(bot) and bot not in self._fenced else None
 
     async def fail_removed(self, entity_names: set[str]) -> None:
