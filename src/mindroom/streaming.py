@@ -40,6 +40,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
+    is_no_reply_prefix,
     is_standalone_no_reply,
     without_no_report_lines,
 )
@@ -602,7 +603,12 @@ class _StreamingResponse:
 
     def _visible_span(self, span: Segment) -> Segment:
         if self.quiet_progress is not None:
-            span = replace(span, text=without_no_report_lines(span.text))
+            text = span.text
+            previous_lines, _, last_line = text.rpartition("\n")
+            # Hold a token-shaped trailing fragment, but not ordinary narration such as "No".
+            if "_" in last_line and is_no_reply_prefix(last_line):
+                text = previous_lines
+            span = replace(span, text=without_no_report_lines(text))
         # Team snapshots already hold prefixes in each member's and the leader's text.
         return project_answer(
             span,
@@ -1039,9 +1045,6 @@ class _StreamingResponse:
             return True
         if not is_initial_send and not await self._progress_permitted(prepared_delivery, capture_completions):
             return True
-        if self.draft_progress_blocked:
-            _complete_capture_completions(capture_completions)
-            return True
         capture = asyncio.get_running_loop().create_future()
         self._inflight_nonterminal_capture = capture
         self._inflight_nonterminal_capture_state = prepared_delivery.committed_state
@@ -1060,6 +1063,8 @@ class _StreamingResponse:
             if self._inflight_nonterminal_capture is capture:
                 self._inflight_nonterminal_capture = None
                 self._inflight_nonterminal_capture_state = None
+        if send_succeeded is None:
+            return True  # A live hook withheld the edit after preparation, without failing the stream.
         if not send_succeeded:
             self._nonterminal_send_failed(is_initial_send=is_initial_send)
             return False
@@ -1098,9 +1103,9 @@ class _StreamingResponse:
         prepared_delivery: _PreparedStreamingDelivery,
         capture_completions: tuple[asyncio.Future[None], ...],
     ) -> bool:
-        """Ask the reply's records about one progress edit: ``False`` defers it, and a refusal fails the stream."""
+        """Check the reply's records, then recheck live draft privacy after the await."""
         permission = await self.progress_write_ahead(_progress_state(prepared_delivery))
-        if permission is ProgressPermission.SEND:
+        if permission is ProgressPermission.SEND and not self.draft_progress_blocked:
             return True
         _complete_capture_completions(capture_completions)
         if permission is ProgressPermission.REFUSE:
@@ -1424,9 +1429,16 @@ class _StreamingResponse:
         content: dict[str, Any],
         display_text: str,
         progress: ProgressState,
-    ) -> bool:
-        """Send one streaming edit event for the existing message."""
+    ) -> bool | None:
+        """Send one streaming edit, or return ``None`` if a live hook withheld it."""
         assert self.event_id is not None
+        withheld = False
+
+        def write_allowed() -> bool:
+            nonlocal withheld
+            withheld = self.draft_progress_blocked
+            return not withheld
+
         delivered = await edit_message_result(
             client,
             self.room_id,
@@ -1436,7 +1448,10 @@ class _StreamingResponse:
             provenance=self.provenance,
             transient_failure_recoverable=True,
             message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE if self.quiet_progress is not None else "m.room.message",
+            write_allowed=write_allowed if self.withhold_draft is not None else None,
         )
+        if delivered is None and withheld:
+            return None
         if delivered is not None and self.compactions is not None and not progress.placeholder_only:
             await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
         return delivered is not None

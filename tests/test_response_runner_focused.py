@@ -2527,7 +2527,7 @@ async def test_claimed_request_preparation_excludes_early_placeholder_from_refre
     request_preparer = MagicMock(spec=ResponsePayloadPreparer)
     request_preparer.prepare = AsyncMock(side_effect=lambda request: replace(request, payload_preparation=None))
     delivery_gateway = MagicMock(spec=DeliveryGateway)
-    delivery_gateway.send_text = AsyncMock(return_value="$placeholder")
+    delivery_gateway.send_reply_placeholder = AsyncMock(return_value="$placeholder")
     runner = runner_for(
         replace(
             unwrap_extracted_collaborator(bot._response_runner).deps,

@@ -1784,9 +1784,11 @@ class DeliveryGateway:
             return  # A failed read leaves the exact-ACK fallback intact.
         if event is not None and (resolved := await self.deps.outbox.acknowledge_quiet_stop_target(event)) is not None:
             reply_id, effects = resolved
-            await self._run_reply_effects(effects)
-            if self.deps.reply_row_resolved is not None:
-                self.deps.reply_row_resolved(reply_id)
+            try:
+                await self._run_reply_effects(effects)
+            finally:
+                if self.deps.reply_row_resolved is not None:
+                    self.deps.reply_row_resolved(reply_id)
 
     async def stop_reply_by_id(self, reply_id: str, receipt_order: int, *, superseded_by_edit: bool = False) -> None:
         """Stop a running reply; superseding an edit preserves the goal."""
@@ -2368,7 +2370,11 @@ class DeliveryGateway:
                 extra_content=extra_content,
             )
         if handle.reply.redaction_pending:
-            await self.settle_reply_debt(handle.reply_id)
+            try:
+                await self.settle_reply_debt(handle.reply_id)
+            except Exception:
+                # Matrix already acknowledged the final. Recovery can still settle any debt.
+                self.deps.logger.exception("Final reply cleanup failed", reply_id=handle.reply_id)
         prior_event_id = request.existing_event_id if streamed_answer else edited_event_id
         return FinalDeliveryOutcome(
             ending=Completed(),

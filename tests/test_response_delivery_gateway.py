@@ -509,6 +509,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         "proof",
         [
             "verified",
+            "effect-error",
             "wrong-marker",
             "copied-marker",
             "other-bot",
@@ -518,16 +519,17 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             "final-won",
         ],
     )
-    async def test_a_stop_after_a_lost_quiet_create_ack_uses_the_matrix_event(
+    async def test_a_stop_after_a_lost_quiet_create_ack_uses_the_matrix_event(  # noqa: PLR0915
         self,
         tmp_path: Path,
         alice: PrincipalStore,
         proof: str,
     ) -> None:
         """A server-accepted quiet create need not be retried before its exact Stop cancels the span."""
-        effects = AsyncMock()
+        effects = AsyncMock(side_effect=RuntimeError("post-commit effect failed") if proof == "effect-error" else None)
+        resolved = MagicMock()
         gateway = _gateway(tmp_path, alice)
-        gateway = replace(gateway, deps=replace(gateway.deps, reply_effects=effects))
+        gateway = replace(gateway, deps=replace(gateway.deps, reply_effects=effects, reply_row_resolved=resolved))
         client = gateway.deps.runtime.client
         target = MessageTarget.resolve(_ROOM_ID, "$root", "$cause")
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", thread_id="$root") as handle:
@@ -570,13 +572,18 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 return nio.RoomGetEventError("offline") if proof == "unavailable" else observed
 
             client.room_get_event.side_effect = observe
-            assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
+            if proof == "effect-error":
+                with pytest.raises(RuntimeError, match="post-commit effect failed"):
+                    await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
+            else:
+                assert await gateway.stop_reply("$live", 20, room_id=_ROOM_ID, may_wait=True)
             stored = await alice.replies.load(handle.reply_id)
             assert stored is not None
             current = await _turn_row(alice, DeliveryStage.INITIAL, row_id)
-            if proof == "verified":
+            if proof in {"verified", "effect-error"}:
                 assert stored.stop_receipt_order == 20
                 assert current.acknowledged_event_id == "$live"
+                resolved.assert_called_once_with(handle.reply_id)
                 assert any(
                     rl.CancelSpan(handle.span_id, by_stop=True) in args.args[0] for args in effects.await_args_list
                 )
@@ -3030,6 +3037,35 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert retried.recovered == 1
         assert not await alice.unresolved_reply_rows(final.reply_id)
         client.room_send.assert_awaited_once()
+
+    async def test_a_final_ack_stays_completed_if_clearing_quiet_redaction_debt_fails(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """The acknowledged finding succeeds; recovery still owes removal of its quiet reference."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        request = self._final_request("Finding", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", thread_id="$root") as handle:
+            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+            client.room_send.return_value = nio.RoomSendResponse("$live", _ROOM_ID)
+            assert await gateway.send_reply_placeholder(handle, request.target, "Thinking…", notice=True) == "$live"
+            client.room_send.return_value = nio.RoomSendResponse("$finding", _ROOM_ID)
+            with patch.object(DeliveryGateway, "settle_reply_debt", side_effect=RuntimeError("cannot clear debt")):
+                outcome = await gateway.deliver_final(request)
+
+        assert outcome.ending == Completed()
+        assert outcome.event_id == "$finding"
+        final = await _turn_row(alice, DeliveryStage.FINAL)
+        assert final.acknowledged_event_id == "$finding"
+        stored = await alice.replies.load(handle.reply_id)
+        assert stored is not None
+        assert stored.redaction_pending == ("$live",)
+        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        assert (await gateway.recover_deliveries()).complete
+        client.room_redact.assert_awaited_once()
+        assert client.room_send.await_count == 2
 
     async def test_recovery_stays_incomplete_while_redaction_debt_is_busy_or_fails(
         self,

@@ -395,6 +395,9 @@ Remove the includes or migrate the combined configuration by hand before retryin
 
 Smaller changes that need operator action:
 
+- **Silent runs before going back**: stop new silent runs and let the current backend finish recovering their temporary progress references before starting an older backend.
+  An older backend can mistake an unresolved quiet reference for the public reply.
+  If recovery cannot finish, restore a coordinated pre-upgrade backup instead.
 - **Host browser files**: primary-process browser profiles live in each agent's state root, and `<storage>/browser-profiles` is not read; sign in again, then delete that directory.
   Default host browser screenshots, PDFs, and downloads live in `browser/` in each agent's state root, and `upload` does not accept files left in `<storage>/browser`; move any you still need into the agent workspace, then delete it.
 - **Browser egress proxy**: Chromium in the host, headless worker, and Computer browsers and in `crawl4ai` tunnels every connection, plain HTTP included, through the configured egress proxy with HTTP `CONNECT`.

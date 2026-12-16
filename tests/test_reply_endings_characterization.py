@@ -86,7 +86,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics
-from mindroom.matrix.large_messages import fits_one_event
+from mindroom.matrix.large_messages import fits_one_event, prepare_large_message
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
@@ -269,6 +269,8 @@ class _Homeserver:
         return self._live_echo_checkpoints.setdefault(event_id, asyncio.Event())
 
     def _note_live_checkpoint(self, content: dict[str, Any]) -> None:
+        if "m.new_content" not in content:
+            return
         self.live_checkpoint.set()
         if any(entry["tool_name"] == "echo" for entry in _trace_events(content)):
             self.live_echo_checkpoint(content["m.relates_to"]["event_id"]).set()
@@ -301,8 +303,8 @@ class _Homeserver:
             if replacement.get(SILENT_SCHEDULE_RUN_CONTENT_KEY, {}).get("outcome") == "running":
                 key = tx_id or f"anon-{len(self.live_writes)}"
                 event_id = self.live_transactions.setdefault(key, f"$live{len(self.live_transactions)}")
-                self.live_writes[event_id] = content
-                if "m.new_content" in content:
+                if event_id not in self.live_writes:
+                    self.live_writes[event_id] = content
                     self._note_live_checkpoint(content)
                 return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
             return await self._send_audit(room_id, content, tx_id)
@@ -4057,6 +4059,86 @@ async def test_a_running_silent_stream_stops_publishing_when_a_before_hook_is_en
     if not stop:
         assert turn.hooks.payload("before")["text"] == draft
         assert turn.homeserver.bodies == ["Public summary."]
+
+
+async def test_a_quiet_checkpoint_rechecks_hook_privacy_after_matrix_preparation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hook enabled during asynchronous sidecar prep withholds that edit without failing the stream."""
+    draft = "Private text during Matrix preparation."
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        scripts={"default": [answer(draft, chunk=len(draft))]},
+    )
+    turn.hooks.rewrite = "Public summary."
+    entered = asyncio.Event()
+
+    async def prepare(
+        client: nio.AsyncClient,
+        room_id: str,
+        content: dict[str, Any],
+        *,
+        room_encrypted: bool,
+        sidecar_required: bool,
+    ) -> dict[str, Any]:
+        if "m.new_content" in content and draft in _body(content):
+            entered.set()
+            await asyncio.sleep(0)
+            turn.bot.orchestrator.hook_registry_state.registry = _hook_registry(
+                turn.bot.config,
+                turn.bot.runtime_paths,
+                turn.hooks,
+            )
+        return await prepare_large_message(
+            client,
+            room_id,
+            content,
+            room_encrypted=room_encrypted,
+            sidecar_required=sidecar_required,
+        )
+
+    monkeypatch.setattr("mindroom.matrix.client_delivery.prepare_large_message", prepare)
+    with capture_logs() as logs:
+        assert (
+            await turn.runner.generate_response(_silent_schedule(_plain_request(_target(thread_id="$thread"))))
+            == Owned()
+        )
+
+    assert entered.is_set()
+    assert not turn.homeserver.live_checkpoint.is_set()
+    assert not any(log["event"] == "streaming_progress_edit_failed" for log in logs)
+    assert turn.hooks.payload("before")["text"] == draft
+    assert turn.homeserver.bodies == ["Public summary."]
+
+
+async def test_a_split_no_report_marker_does_not_reach_a_quiet_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkpoint preserves narration while holding an incomplete no-report line."""
+    narration = "Checked the inbox."
+    text = f"{narration}\n\nNO_REPLY"
+
+    async def checkpoint() -> None:
+        await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
+
+    steps = [TextDelta(f"{narration}\n\nNO_"), Await(checkpoint), TextDelta("REPLY"), *answer(text)[-2:]]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        scripts={"default": [steps]},
+    )
+    await turn.runner.generate_response(_silent_schedule(_plain_request(_target(thread_id="$thread"))))
+
+    assert any(narration in _body(content) for content in turn.homeserver.live_writes.values())
+    assert all("NO_" not in _body(content) for content in turn.homeserver.live_writes.values())
+    assert not turn.homeserver.bodies
 
 
 async def test_a_run_whose_reply_a_hook_suppressed_still_counts_as_succeeded(

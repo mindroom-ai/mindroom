@@ -49,7 +49,7 @@ A redaction one login observes is applied to the projection, pending journal row
   A redaction of any source observed by the owner deletes the goal and its bindings in the same transaction; the owner's tombstone also prevents a late start.
 - `reply_messages.presentation_json` and `possibly_shown_json` hold what each AI reply shows and what its latest progress edit may have shown: visible text, tool trace, and team presentation state, including what a silent run may have shown in its temporary reference.
   `reply_messages.live_event_id` identifies that reference separately from any public answer; it is used for Stop and redaction, not as a response event.
-  In encrypted rooms only the existing silent-scheduled and suppress-push transport hints are copied outside encryption; the running record does not include the wake body, prompt preview, or audit-only tool trace.
+  In encrypted rooms only the silent-scheduled and suppress-push transport hints and the stream status (`io.mindroom.stream_status`) are copied outside encryption; the running record does not include the wake body, prompt preview, or audit-only tool trace.
   `reply_messages.owed_write_json` can hold reply text and schedule attribution a Matrix write still owes, and `reply_spans.rollback_json` holds the presentation a claimed span restores if it rolls back.
   `reply_tool_calls.entry_json` records every tool call before it runs, with its redacted argument preview and, once it returns, its redacted result preview, whether or not the reply shows tool calls.
   These traces also carry internal tool-call and member-scope identities that Matrix message metadata omits, and a finished reply, its spans, and its tool calls are deleted with handled-turn retention.

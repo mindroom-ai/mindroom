@@ -1215,6 +1215,7 @@ async def edit_message_outcome(
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
     message_type: str = "m.room.message",
+    write_allowed: Callable[[], bool] | None = None,
 ) -> MatrixSendOutcome:
     """Edit an existing Matrix message and return the delivered payload or a typed failure."""
     edit_content = build_edit_event_content(
@@ -1233,6 +1234,7 @@ async def edit_message_outcome(
         message_type=message_type,
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
+        write_allowed=write_allowed,
     )
 
 
@@ -1248,6 +1250,7 @@ async def edit_message_result(
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
     message_type: str = "m.room.message",
+    write_allowed: Callable[[], bool] | None = None,
 ) -> DeliveredMatrixEvent | None:
     """Edit an existing Matrix message and return the prepared delivered payload."""
     outcome = await edit_message_outcome(
@@ -1261,6 +1264,7 @@ async def edit_message_result(
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
         message_type=message_type,
+        write_allowed=write_allowed,
     )
     return outcome if isinstance(outcome, DeliveredMatrixEvent) else None
 
