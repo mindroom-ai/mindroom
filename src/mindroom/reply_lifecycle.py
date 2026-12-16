@@ -1835,8 +1835,8 @@ def _ended_by_restart(reply: Reply, updated: Reply, last: Span, ended: tuple[Spa
     """End a reply whose sources settled while no instance ran its span."""
     if (kept := _kept_answer(reply, last)) is not None:
         return Transition(outcome=Outcome.APPLIED, reply=_restore(updated, last, kept, now_ns), spans=ended)
-    if reply.event_id is None and reply.reply_sequence == 0:
-        # It never wrote anything: a restart note would be a message of its own.
+    if reply.event_id is None and reply.possibly_shown is None:
+        # It never offered a public reply: a restart note would be a message of its own.
         return Transition(outcome=Outcome.APPLIED, reply=_set_state(updated, ReplyState.GONE, now_ns), spans=ended)
     owed = OwedWrite(last.span_id, NoteKind.RESTART)
     return Transition(

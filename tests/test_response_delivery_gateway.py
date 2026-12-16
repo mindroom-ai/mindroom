@@ -78,6 +78,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
@@ -469,12 +470,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             assert reply.possibly_shown is None
             assert reply.stop_receipt_order is None
 
+    @pytest.mark.parametrize("sources_pending", [True, False], ids=["replay", "orphan"])
     async def test_takeover_retires_an_acknowledged_quiet_reference(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
+        *,
+        sources_pending: bool,
     ) -> None:
-        """Restart retires a still-running reference without turning it into a reply."""
+        """Restart retires a running reference without publishing a note, even when replay has no source."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.room_send.return_value = nio.RoomSendResponse("$old-live", _ROOM_ID)
@@ -483,18 +487,24 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
             old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
             assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True) == "$old-live"
+        if not sources_pending:
+            # Settling a source outside its reply does not end the still-current span.
+            assert await alice.settle("$cause") == ()
 
         old.runtime.generation += "-restarted"
-        assert "$cause" in await old.runtime.start()
+        assert ("$cause" in await old.runtime.start()) is sources_pending
         assert (await gateway.recover_deliveries()).complete
-        client.room_send.assert_awaited_once()
         assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
+        assert [call.kwargs["message_type"] for call in client.room_send.await_args_list] == [
+            SILENT_SCHEDULE_RUN_EVENT_TYPE,
+        ]
         reply = await alice.replies.load(old.reply_id)
         assert reply is not None
+        assert reply.state is (rl.ReplyState.ACTIVE if sources_pending else rl.ReplyState.GONE)
         assert reply.event_id is None
         assert reply.live_event_id is None
         assert not reply.redaction_pending
-        assert await alice.is_pending("$cause")
+        assert await alice.is_pending("$cause") is sources_pending
 
     async def test_unresolved_quiet_create_does_not_block_a_finding_after_restart(
         self,

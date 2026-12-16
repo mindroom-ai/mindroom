@@ -2138,7 +2138,7 @@ class ResponseRunner:
                 _reraise_preparation_error(
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
-                    show_on_reply=new_placeholder_event_id is not None
+                    show_on_reply=(new_placeholder_event_id is not None and not request.quiet)
                     or (request.silent_schedule is not None and not request.quiet and request.participation is None)
                     or (
                         handle is not None

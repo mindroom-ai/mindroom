@@ -4392,6 +4392,30 @@ async def test_visible_automation_settles_preparation_failure_on_its_parent(
     assert not await turn.pending()
 
 
+async def test_a_quiet_placeholder_does_not_turn_a_preparation_retry_into_a_public_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An enrichment failure after quiet progress releases the wake for retry without answering it."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": []})
+    request = _auditable_schedule(_plain_request(_target()))
+    error = RuntimeError("Enrichment unavailable")
+    monkeypatch.setattr(turn.runner.deps.request_preparer, "with_system_enrichment", AsyncMock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match="Enrichment unavailable") as caught:
+        await turn.runner.generate_response(request)
+
+    assert caught.value is error
+
+    [live] = turn.homeserver.live_writes
+    assert live in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert turn.homeserver.bodies == []
+    assert await turn.span_outcomes() == [rl.SpanOutcome.RELEASED]
+    reply = await turn.reply()
+    assert (reply.state, reply.event_id, reply.live_event_id) == (rl.ReplyState.ACTIVE, None, None)
+    assert await turn.pending()
+
+
 async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structured_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

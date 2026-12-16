@@ -2243,9 +2243,9 @@ class TestAgentBot(AgentBotTestBase):
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
-        initial, *updates = [
-            send.kwargs for send in bot.client.room_send.await_args_list if send.kwargs["message_type"] != "m.reaction"
-        ]
+        writes = [send.kwargs for send in bot.client.room_send.await_args_list]
+        assert all(write["message_type"] != "m.reaction" for write in writes)
+        initial, *updates = writes
         assert initial["message_type"] == "io.mindroom.scheduled.run"
         content = initial["content"]
         assert content["io.mindroom.silent_scheduled"] is True
