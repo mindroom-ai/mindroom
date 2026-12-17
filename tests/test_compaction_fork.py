@@ -120,13 +120,14 @@ from tests.history_helpers import (
     _completed_run,
     _make_config,
     _session,
+    folds_of,
     stamp_request_identity,
     summary_rows_of,
 )
 from tests.providers.anthropic_family_support import isolated_provider_environment, provider_for, sse_reply
 from tests.providers.gemini_ollama_support import build_adapter as build_gemini_adapter
 from tests.providers.gemini_ollama_support import runtime_paths_for
-from tests.providers.golden_support import httpx2_transport, pipeline_provider, sse_response, streamed_reply
+from tests.providers.golden_support import Wire, httpx2_transport, pipeline_provider, sse_response, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, write_cli_logins
 from tests.support.sessions import delete_runs, seed_session
 from tests.support.turn_mocks import install_model_providers
@@ -1503,14 +1504,17 @@ async def _run_mid_turn(
     sid: str,
     *,
     scoped: bool,
-    xml_calls: SummaryCalls,
+    xml_calls: SummaryCalls | None = None,
+    summary_provider: ModelProvider | None = None,
+    transient: tuple[Message, ...] = (),
     tools: list[Any] | None = None,
     media: MediaInputs | None = None,
 ) -> RunRecord:
     config, paths, store = env
     storage = store if scoped else None
-    mp.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
-    _install_default(mp, model)
+    if xml_calls is not None:
+        mp.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
+    _install_default(mp, model, **({"other": summary_provider} if summary_provider is not None else {}))
     session = (storage.load_session(sid) if storage else None) or new_scope_session(
         session_id=sid,
         scope=TEST_AGENT_SCOPE,
@@ -1527,7 +1531,7 @@ async def _run_mid_turn(
         if scoped
         else []
     )
-    turn = TurnMessages(prompt=_msg("user", "Do the work"))
+    turn = TurnMessages(prompt=_msg("user", "Do the work"), transient=transient)
     run_store = RunStorage(store=storage, session=session, scope=TEST_AGENT_SCOPE) if storage else None
     replay = configured_replay_plan(history_settings=settings, estimated_tokens=0) if scoped else None
     hook = mid_turn_compaction_hook(
@@ -1644,6 +1648,88 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
         is_compaction_summary(m) and "Run-local forked summary" in str(m.content)
         for m in local_model.requests[2].messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped_recall", [True, False], ids=["scoped-recall", "ordinary-turn"])
+async def test_cold_mid_turn_fold_uses_portable_history_on_wire_and_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    scoped_recall: bool,
+) -> None:
+    env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500, model="other")
+    wire = Wire(_responses_sse(1, "## Goal\nCold summary", input_tokens=1_000))
+    context = (
+        (
+            Message(
+                role="user",
+                content="SCOPED_EVIDENCE_SENTINEL",
+                ephemeral=True,
+                is_turn_context=True,
+                meta=MessageMeta(recall_scopes=(("knowledge_graph", "authorized-scope"),)),
+            ),
+        )
+        if scoped_recall
+        else ()
+    )
+    steps = calls(
+        {**tool_call("_probe_tool", "call_fold"), "thought_signature": "SIGNATURE_SENTINEL"},
+        content="Visible call text.",
+        metrics=usage(1_800, 20),
+    )
+    invocation = steps[-1]
+    assert isinstance(invocation, TurnCompleted)
+    assistant = replace(
+        invocation.message,
+        reasoning_content="REASONING_SENTINEL",
+        redacted_reasoning_content="REDACTED_SENTINEL",
+        provider_data={"opaque": "PROVIDER_SENTINEL"},
+        meta=MessageMeta(native_compaction={"route": "CHECKPOINT_SENTINEL"}),
+    )
+    steps[-1] = replace(invocation, message=assistant)
+    model = ScriptedModel([steps, answer("All finished", metrics=usage(400, 10))])
+    with isolated_provider_environment():
+        summary_provider = openai_family_adapter(
+            {"provider": "openai", "id": "other-model", "api": "responses", "extra_kwargs": {"api_key": "test-key"}},
+            tmp_path,
+            wire.respond,
+        )
+        record = await _run_mid_turn(
+            monkeypatch,
+            env,
+            model,
+            "fold-private",
+            scoped=True,
+            summary_provider=summary_provider,
+            transient=context,
+        )
+
+    assert record.content == "Visible call text.\n\nAll finished"
+    assert len(wire.requests) == 1
+    xml = str(wire.body()["input"])
+    [fold] = folds_of(env[2], TEST_AGENT_SCOPE.key, "fold-private")
+    folded_call, folded_result = fold.messages
+    assert folded_call["id"] == assistant.id
+    assert folded_call["tool_calls"][0]["id"] == folded_result["tool_call_id"] == "call_fold"
+    assert "<new_conversation>" in xml
+    assert "call_fold" in xml
+    assert "Visible call text." in xml
+    assert TOOL_RESULT[:80] in xml
+    assert folded_result["content"] == TOOL_RESULT
+    assert folded_call["metrics"]["input_tokens"] == 1_800
+    assert folded_call["metrics"]["output_tokens"] == 20
+    markers = ("SIGNATURE", "REASONING", "REDACTED", "PROVIDER", "CHECKPOINT")
+    assert {
+        "xml": [key for key in markers if f"{key}_SENTINEL" in xml],
+        "rows": [key for key in markers if f"{key}_SENTINEL" in str(fold.messages)],
+    } == ({"xml": [], "rows": []} if scoped_recall else {"xml": ["SIGNATURE"], "rows": list(markers)})
+    assert "SCOPED_EVIDENCE_SENTINEL" not in xml
+    if scoped_recall:
+        [original] = [message for message in model.requests[0].messages if message.meta.recall_scopes]
+        [retained] = [message for message in model.requests[1].messages if message.meta.recall_scopes]
+        assert original is retained
+    assert assistant.reasoning_content == "REASONING_SENTINEL"
 
 
 @pytest.mark.asyncio

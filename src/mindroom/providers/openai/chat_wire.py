@@ -361,7 +361,9 @@ def requires_chat_reasoning(wire: ChatWire, body: Mapping[str, Any]) -> bool:
         return False
     thinking = body.get("thinking")
     mode = thinking.get("type") if isinstance(thinking, Mapping) else None
-    return mode == "enabled" if wire.route == "deepseek" else mode != "disabled"
+    if wire.route == "deepseek":
+        return mode == "enabled"
+    return mode != "disabled" and body.get("reasoning_effort") != "none"
 
 
 def _quoted_chat_history(message: Message) -> Message:

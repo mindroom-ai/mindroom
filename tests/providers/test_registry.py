@@ -38,7 +38,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, MISSING_API_KEY, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, stored_tool_call
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
@@ -1173,6 +1173,58 @@ async def test_claude_off_sends_disabled_thinking_without_an_effort(runtime_path
 
     assert _sends(wire.body(), {"thinking": {"type": "disabled"}}), wire.body()
     assert "output_config" not in wire.body()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reference", "body_override", "effort", "roles"),
+    [
+        ("target", None, "high", ["user", "user", "user"]),
+        ("target@off", None, "none", ["user", "assistant", "tool"]),
+        ("target", "none", "none", ["user", "assistant", "tool"]),
+        ("target@off", "high", "high", ["user", "user", "user"]),
+    ],
+)
+async def test_kimi_strict_replay_honors_effective_reasoning_effort(
+    reference: str,
+    body_override: str | None,
+    effort: str,
+    roles: list[str],
+    runtime_paths: RuntimePaths,
+    wire: Wire,
+    tmp_path: Path,
+) -> None:
+    extra: dict[str, Any] = {"kimi_home": write_cli_logins(tmp_path)["<kimi_home>"]}
+    if body_override is not None:
+        extra["extra_body"] = {"reasoning_effort": body_override}
+    config = Config(
+        models={
+            "target": ModelConfig(
+                provider="kimi",
+                id="k3",
+                reasoning={"levels": ["off", "high"], "default": "high"},
+                extra_kwargs=extra,
+            ),
+        },
+    )
+    request = ModelRequest(
+        messages=[
+            _user(),
+            Message(role="assistant", tool_calls=[stored_tool_call("call_1", "probe", "{}")]),
+            Message(role="tool", tool_call_id="call_1", content="Visible result."),
+        ],
+        tools=(ToolSpec(name="probe", description=None, parameters={"type": "object"}, strict=None),),
+    )
+    wire.replies.append(httpx.Response(400, json=_BAD_REQUEST))
+    with pytest.raises(ProviderError):
+        await complete(build_model_provider(config, runtime_paths, reference), request)
+    body = wire.body()
+    assert (body["model"], body["reasoning_effort"]) == ("k3", effort)
+    messages = body["messages"]
+    assert [message["role"] for message in messages] == roles
+    if effort == "none":
+        assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"] == "call_1"
+        assert "reasoning_content" not in messages[1]
 
 
 @pytest.mark.asyncio
