@@ -1932,9 +1932,35 @@ class _MultiAgentOrchestrator:
 
     async def audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Return the refs to mask, including any whose sync gaps could not be repaired."""
+        masked, _ = await self._audit_redactions(refs)
+        return masked
+
+    async def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[], Awaitable[bool]]) -> bool:
+        """Allow exact approval evidence to establish visibility despite an exhausted history gap."""
+        journal = self._open_journal
+        masked, truncated_only = await self._audit_redactions((ref,))
+        if ref not in masked:
+            return True
+        if journal is None or ref not in truncated_only or not await prove_card():
+            return False
+        _, repairable, redacted = await journal.store.audit_redactions_snapshot((ref[0],), (ref,))
+        joined = self._joined_audit_bots(ref[0])
+        return not (repairable or redacted) and bool(joined) and all(bot.first_sync_complete for bot in joined)
+
+    def _joined_audit_bots(self, room_id: str) -> list[AgentBot]:
+        return [
+            bot
+            for bot in self.agent_bots.values()
+            if bot.running and bot.client is not None and room_id in bot.client.rooms
+        ]
+
+    async def _audit_redactions(
+        self,
+        refs: Sequence[tuple[str, str]],
+    ) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
         journal = self._open_journal
         if journal is None:
-            return set(refs)
+            return set(refs), set()
 
         async def repair(room_id: str, bot: AgentBot) -> None:
             client = bot.client
@@ -1947,9 +1973,8 @@ class _MultiAgentOrchestrator:
 
         uncovered: set[str] = set()
         candidates: dict[str, dict[str, AgentBot]] = {}
-        bots = self.agent_bots.values()
         for room_id in dict.fromkeys(room for room, _ in refs):
-            joined = [bot for bot in bots if bot.running and bot.client is not None and room_id in bot.client.rooms]
+            joined = self._joined_audit_bots(room_id)
             if not joined or any(not bot.first_sync_complete for bot in joined):
                 uncovered.add(room_id)
             else:
@@ -1967,12 +1992,15 @@ class _MultiAgentOrchestrator:
             )
             for batch in batched(repairs, 16, strict=False):
                 await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
-        snapshot_unfinished, redacted = await journal.store.audit_redactions_snapshot(
+        snapshot_unfinished, repairable, redacted = await journal.store.audit_redactions_snapshot(
             list(candidates),
             [ref for ref in refs if ref[0] not in uncovered],
         )
-        uncovered.update(snapshot_unfinished)
-        return redacted | {ref for ref in refs if ref[0] in uncovered}
+        truncated_only = snapshot_unfinished - repairable - uncovered
+        return (
+            redacted | {ref for ref in refs if ref[0] in uncovered | snapshot_unfinished},
+            {ref for ref in refs if ref[0] in truncated_only and ref not in redacted},
+        )
 
     def embedded_runtime(self) -> EmbeddedRuntime:
         """Return what this runtime lends the dashboard API it serves."""

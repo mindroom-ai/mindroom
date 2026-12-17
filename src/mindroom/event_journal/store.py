@@ -27,6 +27,7 @@ from . import (
 )
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
+from .history_recovery import HistoryRecoveryState
 from .identity import agent_of_principal
 from .models import (
     IngestionConsumer,
@@ -300,27 +301,35 @@ class EventJournalStore:
 
     async def redacted_event_ids(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Look up a page's Matrix event references across journal principals in one short read."""
-        _, redacted = await self.audit_redactions_snapshot((), refs)
+        _, _, redacted = await self.audit_redactions_snapshot((), refs)
         return redacted
 
     async def audit_redactions_snapshot(
         self,
         room_ids: Sequence[str],
         refs: Sequence[tuple[str, str]],
-    ) -> tuple[set[str], set[tuple[str, str]]]:
-        """Read unfinished history recovery and redacted event references from the same snapshot."""
+    ) -> tuple[set[str], set[str], set[tuple[str, str]]]:
+        """Read rooms with unfinished recovery, rooms still repairable, and known redactions together."""
         if not room_ids and not refs:
-            return set(), set()
-        rooms = tuple(room_ids)
+            return set(), set(), set()
+        room_placeholders = ", ".join("?" for _ in room_ids)
         pairs = ", ".join("(?, ?)" for _ in refs)
         params = tuple(part for ref in refs for part in ref)
 
-        def read(transaction: Transaction) -> tuple[set[str], set[tuple[str, str]]]:
-            unfinished = (
-                set(journal.unfinished_room_history_recovery_principals(transaction, rooms)) if rooms else set()
+        def read(transaction: Transaction) -> tuple[set[str], set[str], set[tuple[str, str]]]:
+            recovery = (
+                transaction.fetchall(
+                    f"""SELECT DISTINCT room_id, state FROM room_history_recovery
+                WHERE room_id IN ({room_placeholders}) AND state IN (?, ?)""",  # noqa: S608 - only placeholders vary
+                    (*room_ids, HistoryRecoveryState.REPAIRABLE.value, HistoryRecoveryState.TRUNCATED.value),
+                )
+                if room_ids
+                else ()
             )
+            unfinished = {str(row["room_id"]) for row in recovery}
+            repairable = {str(row["room_id"]) for row in recovery if row["state"] == HistoryRecoveryState.REPAIRABLE}
             if not pairs:
-                return unfinished, set()
+                return unfinished, repairable, set()
             redacted = {
                 (str(row["room_id"]), str(row["event_id"]))
                 for row in transaction.fetchall(
@@ -333,7 +342,7 @@ class EventJournalStore:
                     params,
                 )
             }
-            return unfinished, redacted
+            return unfinished, repairable, redacted
 
         return await self.backend.read(read)
 

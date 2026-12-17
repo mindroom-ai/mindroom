@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from mindroom.approval.manager import ApprovalManager
     from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.runtime_protocols import OrchestratorRuntime
 
@@ -96,6 +97,19 @@ class _ApprovalSession:
         msg = "Could not read the stored approval card"
         raise RuntimeError(msg)
 
+    async def argument_delivery(self, card: ApprovalCardView) -> MatrixDelivery | None:
+        try:
+            delivery = await self.require_live().load_matrix_delivery(
+                delivery_id=card.delivery_id,
+                stage=WriteStage.INITIAL,
+            )
+        except _CARD_DECODE_ERRORS:
+            delivery = None
+        self.require_live()
+        if delivery is None or delivery.room_id != card.room_id or delivery.retired or delivery.permanently_failed:
+            return None
+        return delivery
+
     def requester_id(self, acting_user_id: str) -> str:
         from mindroom.requester_identity import resolve_human_requester_alias  # noqa: PLC0415 - keep plugin_api slim
 
@@ -109,11 +123,10 @@ class _ApprovalSession:
             raise RuntimeError(_SENDER_UNAVAILABLE)
         return client, room
 
-    def requester_is_joined(self, requester_id: str, members: set[str]) -> bool:
+    def requester_ids(self, requester_id: str) -> set[str]:
         from mindroom.requester_identity import equivalent_requester_ids  # noqa: PLC0415 - keep plugin_api slim
 
-        requester_ids = equivalent_requester_ids(requester_id, self.runtime.config, self.runtime.runtime_paths)
-        return not requester_ids.isdisjoint(members)
+        return equivalent_requester_ids(requester_id, self.runtime.config, self.runtime.runtime_paths)
 
 
 async def decide_tool_approval(  # noqa: C901 - validate access, then classify the outcome
@@ -154,7 +167,7 @@ async def decide_tool_approval(  # noqa: C901 - validate access, then classify t
         raise ToolApprovalDecisionRefusedError(msg)
     client, room = session.sender_room(card)
     members = await _joined_members(client, card.room_id)
-    if not session.requester_is_joined(requester_id, members):
+    if session.requester_ids(requester_id).isdisjoint(members):
         raise ToolApprovalDecisionRefusedError(_REQUESTER_CANNOT_DECIDE)
 
     async def require_live_runtime() -> None:
@@ -211,16 +224,10 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
 
     session = _ApprovalSession.bound("read")
     card = await session.request_card(approval_id)
-    if card is None or session.requester_id(acting_user_id) != card.approver_user_id:
+    requester_id = session.requester_id(acting_user_id)
+    if card is None or requester_id != card.approver_user_id:
         return None
     assert card.card_event_id is not None
-    event_ref = (card.room_id, card.card_event_id)
-
-    async def card_is_redacted() -> bool:
-        redacted = await session.runtime.audit_redactions((event_ref,))
-        session.require_live()
-        return event_ref in redacted
-
     responder = card.authorization_responder
     if responder is None or not card.current or not card.approvable:
         return None
@@ -229,7 +236,28 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     def pending() -> bool:
         return not _card_is_done(card) and not session.manager.has_active_in_memory_approval_card(event_id)
 
-    if not pending() or await card_is_redacted():
+    if not pending():
+        return None
+    delivery = await session.argument_delivery(card)
+    if delivery is None or (payload := delivery.payload) is None or payload.get("approval_id") != approval_id:
+        return None
+    evidence = approval_argument_evidence(payload)
+    requester_ids = session.requester_ids(requester_id)
+
+    async def prove_truncated() -> bool:
+        cards = session.require_live()
+        return delivery.acknowledged_event_id == event_id and await session.manager.transport.prove_pending_card(
+            delivery,
+            card.sender_principal_id or cards.principal_id,
+            requester_ids,
+        )
+
+    async def card_visible() -> bool:
+        visible = await session.runtime.approval_card_visible((card.room_id, event_id), prove_truncated)
+        session.require_live()
+        return visible
+
+    if evidence is None or not await card_visible():
         return None
     client, _room = session.sender_room(card)
 
@@ -241,7 +269,8 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
         return (
             requester == card.approver_user_id
             and (responder == ROUTER_AGENT_NAME or responder in config.agents or responder in config.teams)
-            and session.requester_is_joined(requester, members)
+            and session.requester_ids(requester) == requester_ids
+            and not requester_ids.isdisjoint(members)
             and is_sender_allowed_for_responder(
                 requester,
                 responder,
@@ -260,29 +289,14 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
 
     async def still_visible(members: set[str]) -> bool:
         # The journal and the sender can change while awaiting membership or argument evidence.
-        if await card_is_redacted() or await session.request_card(approval_id) != card or not pending():
+        if not await card_visible() or await session.request_card(approval_id) != card or not pending():
             return False
         current_client, _ = session.sender_room(card)
         if current_client is not client:
             raise RuntimeError(_SENDER_UNAVAILABLE)
         return arguments_allowed(members)
 
-    try:
-        delivery = await session.require_live().load_matrix_delivery(delivery_id=approval_id, stage=WriteStage.INITIAL)
-    except _CARD_DECODE_ERRORS:
-        delivery = None
-    session.require_live()
-    if (
-        delivery is None
-        or delivery.payload is None
-        or delivery.room_id != card.room_id
-        or delivery.payload.get("approval_id") != approval_id
-        or delivery.retired
-        or delivery.permanently_failed
-    ):
-        return None
-    evidence = approval_argument_evidence(delivery.payload)
-    if evidence is None or not await still_visible(members):
+    if not await still_visible(members):
         return None
     if isinstance(evidence, dict):
         return deepcopy(evidence)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping
 
     import nio
 
@@ -130,8 +130,8 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         """Return the one event-journal store every bot of this runtime borrows."""
         ...
 
-    def audit_redactions(self, refs: Sequence[tuple[str, str]]) -> Awaitable[set[tuple[str, str]]]:
-        """Return references to mask because they are redacted or their history is incomplete."""
+    def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[], Awaitable[bool]]) -> Awaitable[bool]:
+        """Check for redactions, requiring exact card proof when only exhausted history gaps remain."""
         ...
 
     def observe_room_activity(self, room_id: str) -> None:
