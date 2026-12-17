@@ -676,6 +676,19 @@ async def _stream_continuation_turn(
     )
 
 
+def _check_resume_thread_placement(
+    persisted: RunRecord,
+    tool_context: ToolRuntimeContext,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> None:
+    """Check both the dispatch context and the config used to rebuild tools before any resume effects."""
+    persisted.check_thread_worker_key(tool_context.resolve_worker_target().thread_worker_key)
+    if config is not tool_context.config:
+        live_context = replace(tool_context, config=config, runtime_paths=runtime_paths)
+        persisted.check_thread_worker_key(live_context.resolve_worker_target().thread_worker_key)
+
+
 @dataclass(frozen=True)
 class AgentApprovalExecution:
     """Rebuild and continue one persisted paused agent run."""
@@ -744,8 +757,7 @@ class AgentApprovalExecution:
         ):
             msg = f"Paused run {continuation.run_id!r} is no longer available"
             raise RuntimeError(msg)
-        # Even a paused parent that first needs to resume a delegated child must still belong to this route.
-        persisted.check_thread_worker_key(tool_context.resolve_worker_target().thread_worker_key)
+        _check_resume_thread_placement(persisted, tool_context, config, self.runtime_paths)
         knowledge = (
             await self.knowledge_access.resolve_for_agent_async(
                 continuation.entity_name,

@@ -386,18 +386,7 @@ class ToolRuntimeContext:
                 "Team and router dispatches have no single agent execution scope."
             )
             raise ValueError(msg)
-        # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        execution = resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        )
-        if self._background_worker:
-            return execution.worker_target
-        return execution.tool_worker_target(self.config, self.runtime_paths)
+        return _tool_worker_target(self)
 
     # Preserve the established ToolRuntimeContext API for plugins.
     resolve_worker_target = worker_target
@@ -469,15 +458,7 @@ class DetachedToolRuntime:
 
     def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the live tool routing target independently of a durable row."""
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        execution = resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        )
-        return execution.tool_worker_target(self.config, self.runtime_paths)
+        return _tool_worker_target(self)
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
@@ -501,6 +482,21 @@ def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManage
     if isinstance(context, DetachedToolRuntime):
         return detached_authority_scope(context.authority, context.execution_identity)
     return tool_runtime_context(context)
+
+
+def _tool_worker_target(context: ToolExecutionContext) -> ResolvedWorkerTarget:
+    # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
+    from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
+    execution = resolve_agent_execution(
+        context.agent_name,
+        context.config,
+        context.runtime_paths,
+        execution_identity=context.execution_identity,
+    )
+    if isinstance(context, ToolRuntimeContext) and context._background_worker:
+        return execution.worker_target
+    return execution.tool_worker_target(context.config, context.runtime_paths)
 
 
 def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:

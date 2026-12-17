@@ -636,6 +636,7 @@ async def _call_job(
             decision.approved
             and decision.human_approved
             and (live := context.current_config) is not context.config
+            and context.agent_name in live.agents
             and context.worker_target().thread_worker_key
             != replace(context, config=live).worker_target().thread_worker_key
         ):

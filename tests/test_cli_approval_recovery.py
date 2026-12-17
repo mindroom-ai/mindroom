@@ -2300,11 +2300,11 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("change_placement", [False, True], ids=["same-route", "changed-route"])
+@pytest.mark.parametrize("placement_change", ["unchanged", "turn-context", "live-config"])
 async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    change_placement: bool,
+    placement_change: Literal["unchanged", "turn-context", "live-config"],
 ) -> None:
     """Recover the paused switch attempt's own compacted prefix without repeating the source's folded wake."""
     registry = TurnToolRegistry()
@@ -2557,34 +2557,38 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         orchestrator=SimpleNamespace(config=runtime.config, agent_cli_registry=TurnToolRegistry(), budgets=None),
     )
     restarted = _approval_execution(tmp_path / "second", runtime, monkeypatch, None)
-    if change_placement:
+
+    async def resume(context: ToolRuntimeContext) -> CompletedApprovalRun | PausedAttempt:
+        return await restarted.continue_run(
+            gen2,
+            paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
+            tool_context=context,
+            tool_trace_collector=[],
+            quiet=False,
+            progress=None,
+            system_enrichment_items=request.system_enrichment_items,
+        )
+
+    if placement_change != "unchanged":
         saved = store.get_run(second.run_id)
         assert isinstance(saved, RunRecord)
-        live = runtime.config.model_copy(deep=True)
-        live.agents["helper"].thread_workers = False
+        changed = runtime.config.model_copy(deep=True)
+        changed.agents["helper"].thread_workers = False
+        context = runtime
+        if placement_change == "live-config":
+            restarted = replace(restarted, config=lambda: changed)
+        else:
+            context = replace(runtime, config=changed)
+        resume_owner = AsyncMock(wraps=approval_execution.resume_owner_run)
+        monkeypatch.setattr(approval_execution, "resume_owner_run", resume_owner)
         requests = len(alternate.requests)
         with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
-            await restarted.continue_run(
-                gen2,
-                paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
-                tool_context=replace(runtime, config=live),
-                tool_trace_collector=[],
-                quiet=False,
-                progress=None,
-                system_enrichment_items=request.system_enrichment_items,
-            )
+            await resume(context)
+        resume_owner.assert_not_awaited()
         assert len(alternate.requests) == requests
         assert store.get_run(second.run_id) == saved
         return
-    result = await restarted.continue_run(
-        gen2,
-        paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
-        tool_context=runtime,
-        tool_trace_collector=[],
-        quiet=False,
-        progress=None,
-        system_enrichment_items=request.system_enrichment_items,
-    )
+    result = await resume(runtime)
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     _, _, recovered = alternate.requests

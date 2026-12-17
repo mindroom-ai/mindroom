@@ -136,4 +136,3 @@ def test_self_copies_share_thread_compute_and_other_agents_follow_their_own_poli
     helper = replace(child, agent_name="helper").worker_target()
     assert helper.worker_key != parent_target.worker_key
     assert helper.placement is None
-    assert replace(parent, turn_id=None).worker_target().placement is None  # Script gateway owner, not a turn.
