@@ -4,8 +4,8 @@ import { useSwipeBack } from "@/hooks/useSwipeBack";
 import {
   AutomaticRecallSelect,
   MemoryBackendSelect,
-  recallForWriter,
 } from "@/components/MemoryBackendSelect";
+import { recallForWriter } from "@/lib/memoryRecall";
 import { ParsedInput } from "@/components/shared/ParsedInput";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

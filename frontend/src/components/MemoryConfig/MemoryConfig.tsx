@@ -9,7 +9,6 @@ import {
   AutomaticRecallSelect,
   MemoryBackendSelect,
   describeRecall,
-  recallForWriter,
 } from "@/components/MemoryBackendSelect";
 import { EditorPanel } from "@/components/shared/EditorPanel";
 import { FieldGroup } from "@/components/shared/FieldGroup";
@@ -323,7 +322,6 @@ export function MemoryConfig() {
               updateMemoryConfig({
                 ...(config?.memory ?? memory),
                 backend,
-                recall: recallForWriter(memory.recall, backend),
               })
             }
           />

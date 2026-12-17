@@ -19,6 +19,7 @@ import {
   setPathValue,
   type ConfigPath,
 } from "@/lib/configSchema";
+import { recallForWriter } from "@/lib/memoryRecall";
 import * as configService from "@/services/configService";
 import {
   isConfigConflictDiagnostic,
@@ -1653,11 +1654,64 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   updateMemoryConfig: (memoryConfig) => {
     set((state) => {
       if (!state.config) return state;
-      const nextConfig = { ...state.config, memory: memoryConfig };
-      return {
-        config: nextConfig,
-        ...markDraftDirty(state, [["memory"]]),
-      };
+      let config = { ...state.config, memory: memoryConfig };
+      const touchedPaths: ConfigDiagnosticPath[] = [["memory"]];
+      const writer = memoryConfig?.backend ?? "mem0";
+      let agents = state.agents;
+      if (writer !== (state.config.memory?.backend ?? "mem0")) {
+        const recall = recallForWriter(memoryConfig?.recall, writer);
+        if (recall !== memoryConfig?.recall) {
+          config = setPathValue(config, ["memory", "recall"], recall);
+        }
+        agents = agents.map((agent) => {
+          if (agent.memory_backend != null) return agent;
+          const recall = recallForWriter(agent.memory_recall, writer);
+          if (recall === agent.memory_recall) return agent;
+          touchedPaths.push(["agents", agent.id, "memory_recall"]);
+          return withEdits(agent, { memory_recall: recall });
+        });
+
+        function reconcilePersonalRecall(
+          entry: Record<string, unknown>,
+          backend: unknown,
+          path: ConfigPath,
+        ) {
+          if (backend != null || !Array.isArray(entry.memory_recall)) return;
+          const recall = recallForWriter(entry.memory_recall, writer);
+          if (recall === entry.memory_recall) return;
+          config = setPathValue(config, path, recall);
+          touchedPaths.push([...path]);
+        }
+
+        for (const [name, template] of Object.entries(
+          config.personal_agents ?? {},
+        )) {
+          if (!isPlainObject(template) || !isPlainObject(template.agent))
+            continue;
+          const backend = template.agent.memory_backend;
+          reconcilePersonalRecall(template.agent, backend, [
+            "personal_agents",
+            name,
+            "agent",
+            "memory_recall",
+          ]);
+          if (!isPlainObject(template.users)) continue;
+          for (const [user, override] of Object.entries(template.users)) {
+            if (!isPlainObject(override)) continue;
+            // An authored null skips the template's writer just like an explicit selector does.
+            const writerOverride =
+              "memory_backend" in override ? override.memory_backend : backend;
+            reconcilePersonalRecall(override, writerOverride, [
+              "personal_agents",
+              name,
+              "users",
+              user,
+              "memory_recall",
+            ]);
+          }
+        }
+      }
+      return { config, agents, ...markDraftDirty(state, touchedPaths) };
     });
   },
 

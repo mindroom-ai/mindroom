@@ -4226,6 +4226,8 @@ When omitted, MindRoom recalls from the writer as usual; `none` has no ordinary 
 An explicit list includes the selected built-in writer if there is one, cannot read from another memory backend, and cannot repeat sources or be used with a plugin writer.
 Use `backend: none` with `recall: [knowledge_graph]` to recall the graph without writable memory, or select a writer and recall from both as shown below.
 In the dashboard, use **Memory Writer** and **Automatic Recall** to make these choices independently.
+Switching to a plugin writer removes unsupported explicit recall lists for that writer, including on agents and personal-agent settings that inherit it.
+Switching back does not restore those lists.
 Every agent that recalls from the graph must also have [`knowledge_graph: true`](https://docs.mindroom.chat/knowledge-graph/#enable-it), directly or through agent defaults, and the graph needs a configured model.
 
 ```yaml
@@ -4244,6 +4246,7 @@ Use a [private agent](https://docs.mindroom.chat/configuration/agents/#private-i
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
 It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
+Plugin hooks that gate tool calls or can transform tool results can also block implicit graph reads, even if the hooks are intended for unrelated tools.
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
 The whole pool sent with graph facts, including any writer matches, is omitted from completed session history and compaction summaries.
 When a turn uses graph recall, MindRoom keeps independent human statements as conversation evidence, including trusted voice transcripts and authenticated handoffs of a person's messages.

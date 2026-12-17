@@ -8,6 +8,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { builtInWriter } from "@/lib/memoryRecall";
 import type { MemoryBackend, MemoryReader } from "@/types/config";
 
 type Props = {
@@ -134,44 +135,25 @@ export function MemoryBackendSelect({
   );
 }
 
-function builtInWriter(writer: MemoryBackend) {
-  return writer === "file" || writer === "mem0" ? writer : undefined;
-}
-
-export function recallForWriter(
-  recall: MemoryReader[] | null | undefined,
-  writer: MemoryBackend,
-): MemoryReader[] | null | undefined {
-  if (recall == null) return recall;
-  if (writer.startsWith("plugin:")) return undefined;
-  const next = builtInWriter(writer);
-  if (!recall.some((reader) => reader !== "knowledge_graph")) {
-    return next ? [next, ...recall] : recall;
-  }
-  return recall.flatMap((reader) =>
-    reader === "knowledge_graph" ? [reader] : next ? [next] : [],
-  );
-}
+const RECALL_LABELS: Record<MemoryReader, string> = {
+  file: "File",
+  mem0: "Mem0",
+  knowledge_graph: "Knowledge Graph",
+};
 
 export function describeRecall(
   writer: MemoryBackend,
   recall?: MemoryReader[] | null,
 ) {
   if (recall != null) {
-    const labels = {
-      file: "File",
-      mem0: "Mem0",
-      knowledge_graph: "Knowledge Graph",
-    };
-    return recall.map((reader) => labels[reader]).join(" + ") || "None";
+    return recall.map((reader) => RECALL_LABELS[reader]).join(" + ") || "None";
   }
-  return writer === "file"
-    ? "File"
-    : writer === "mem0"
-      ? "Mem0"
-      : writer === "none"
-        ? "None"
-        : "Writer plugin";
+  const builtIn = builtInWriter(writer);
+  return builtIn
+    ? RECALL_LABELS[builtIn]
+    : writer === "none"
+      ? "None"
+      : "Writer plugin";
 }
 
 export function AutomaticRecallSelect({
