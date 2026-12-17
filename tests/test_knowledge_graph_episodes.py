@@ -110,6 +110,8 @@ def _render(
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig = SETTINGS,
     thread_kind: _ThreadKind = "conversation",
+    *,
+    first_run_offset: int = 0,
 ) -> list[RenderedEpisode]:
     return render_episodes(
         _logged(runs),
@@ -119,6 +121,7 @@ def _render(
         settings=settings,
         names=NAMES,
         display_names=newest_display_names(_logged(runs)),
+        first_run_offset=first_run_offset,
     )
 
 
@@ -819,15 +822,19 @@ def test_a_split_run_resumes_without_loss_after_the_cap_changes() -> None:
     """Progress counts the run's results covered, so pieces cut at a new size resume where the old ones stopped."""
     run = _run("r1", tools=[_tool(f"fetch_{index}", "x" * 340 + f" result {index}") for index in range(8)])
 
-    def pieces(cap: int) -> list[RenderedEpisode]:
+    def pieces(cap: int, *, offset: int = 0) -> list[RenderedEpisode]:
         return _render(
             [run],
             "tool_results",
             KnowledgeGraphIngestConfig(max_episode_chars=cap, max_tool_result_chars=400),
+            first_run_offset=offset,
         )
 
     first = pieces(1000)[0]
-    resumed = [piece for piece in pieces(2000) if piece.progress > first.progress]
+    _, offset = first.progress
+    assert 0 < offset < 8
+    resumed = pieces(2000, offset=offset)
 
-    covered = first.episode.body + "".join(piece.episode.body for piece in resumed)
-    assert all(f"result {index}" in covered for index in range(8))
+    covered = [line.rsplit(" result ", 1)[1] for piece in [first, *resumed] for line in piece.episode.body.splitlines()]
+    assert covered == [str(index) for index in range(8)]
+    assert resumed[-1].progress == (1, RUN_DONE)

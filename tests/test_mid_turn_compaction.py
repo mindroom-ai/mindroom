@@ -1266,6 +1266,7 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
     assert "Use short prose." in text
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
     assert 'event_id="$wake"' in text
+    assert prompt.meta == MessageMeta(synthetic_prompt=True)
     assert not any(is_consumable_runtime_event(message) for message in retry.messages)
     assert all("A message after the wake." not in message.get_content_string() for message in retry.messages)
     assert result.completed is not None
@@ -1273,6 +1274,7 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
     store = create_session_storage("test_agent", config, paths, ctx.execution_identity)
     stored = store.get_run(result.completed.run_id)
     assert stored is not None
+    assert any("EMPTY RESPONSE RETRY" in message.get_content_string() for message in stored.messages)
     assert all("EMPTY RESPONSE RETRY" not in line.unredacted for line in utterances(stored))
 
 

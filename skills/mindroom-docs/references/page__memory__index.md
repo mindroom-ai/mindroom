@@ -48,14 +48,14 @@ With `none`, the agent gets no memories in its prompt, stores none after its tur
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
-Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
+Ordinary memory matches retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted. [Automatic recall that includes graph facts](#automatic-graph-recall) is an exception.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Automatic Graph Recall
 
 Use `knowledge_graph` for graph recall with no writable memory, `file+knowledge_graph` to keep writable Markdown memory, or `mem0+knowledge_graph` to keep writable vector memory.
 An agent override replaces the whole selection; plugins cannot be combined with graph recall.
-The agent must also enable [`knowledge_graph`](https://docs.mindroom.chat/knowledge-graph/#enable-it) and the graph needs a configured model.
+Every agent using a graph recall selector must also have [`knowledge_graph: true`](https://docs.mindroom.chat/knowledge-graph/#enable-it), either set on the agent or inherited from agent defaults. Setting `memory.backend` globally does not enable graphs for those agents. The graph also needs a configured model.
 
 ```yaml
 knowledge_graph:
@@ -72,8 +72,11 @@ Use a [private agent](https://docs.mindroom.chat/configuration/agents/#private-i
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
 It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
-If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph; later turns do not replay the raw evidence.
+If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
+The whole pool sent with graph facts, including any writer matches, is not replayed in later turns or included in compaction summaries.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
+
+**Downgrading:** Do not run an older MindRoom version that lacks automatic graph recall on session data that used it. Paused recall context and turns not yet ingested rely on the new readers. Restore a matching pre-opt-in backup of your config and state together instead.
 
 ## Memory Scopes
 
@@ -88,7 +91,7 @@ Each team fact is kept once: a team fact one member changes or deletes with the 
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
 A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-A configured team picks one backend from the members' effective backends, including inherited values:
+A configured team picks one backend from its members' effective writers, including inherited values. Graph recall does not change that writer: `file+knowledge_graph` projects to `file`, `mem0+knowledge_graph` to `mem0`, and `knowledge_graph` to `none`.
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
@@ -110,7 +113,7 @@ The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_I
 
 `memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](https://docs.mindroom.chat/knowledge/#embedder-configuration).
 Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](https://docs.mindroom.chat/knowledge/#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+Config load rejects `vertex_ai` if the default or any effective agent writer is Mem0, or if agents mix `file` and no writer (including graph-only agents), since a team mixing those writers uses Mem0.
 Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |

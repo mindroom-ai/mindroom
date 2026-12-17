@@ -235,6 +235,35 @@ async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
     graph_search.assert_awaited_once()
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["same-scope", "live-private"])
+@pytest.mark.asyncio
+async def test_fresh_recall_requires_the_pinned_and_live_graph_scopes_to_agree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    private: bool,
+) -> None:
+    """An in-flight shared turn cannot send old graph facts after the agent becomes private."""
+    paths = make_runtime_paths(tmp_path)
+    pinned = composed_graph_config("knowledge_graph")
+    live = composed_graph_config("knowledge_graph", private=private)
+    persist_entity_accounts(pinned, paths)
+    identity = matrix_identity()
+    ctx = replace(_turn(paths), execution_identity=identity)
+    assert (graph_scope("mind", pinned, paths, identity) != graph_scope("mind", live, paths, identity)) is private
+    context = replace(turn_tool_context(pinned, paths, identity), config_provider=lambda: live)
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    with tool_runtime_context(context):
+        result = await ai_response(ctx, paths, pinned)
+
+    assert result.completed is not None, result.text
+    (request,) = model.requests
+    assert any(GRAPH_TEXT in message.get_content_string() for message in request.messages) is not private
+    assert graph_search.await_count == int(not private)
+
+
 @pytest.mark.asyncio
 async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
     tmp_path: Path,

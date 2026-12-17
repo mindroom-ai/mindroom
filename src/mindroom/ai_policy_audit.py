@@ -491,7 +491,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     if uses_mem0:
         yield _Site("memory.llm", "memory", mem0_llm)
     yield from _scoped_mem0_sites(config, embedder, mem0_llm)
-    composed = dict.fromkeys(name for name in config.agents if recalls_knowledge_graph(config, name))
+    composed = [name for name in config.agents if recalls_knowledge_graph(config, name)]
     for name in composed:
         if _has_zone(config, name) and memory_backend(config, name) != "mem0":
             yield _Site(f"{_agent_site(name)}.memory.embedder", "embedding", embedder, owner=name)
@@ -502,10 +502,10 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     composed_rerank = [name for name in composed if memory_reranker(config, name) is not None]
     if (rerank := config.reranker) and (
         composed_rerank
+        # Explicit knowledge search can rerank the semantic file overlay independently of pooled recall.
         or any(
             memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic"
             for name in config.agents
-            if name not in composed
         )
         or any(base.mode == "semantic" for base in config.knowledge_bases.values())
         or any(policy.private_agent_knowledge_enabled for policy in config.get_agent_policies().values())

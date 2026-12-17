@@ -96,7 +96,6 @@ from mindroom.config.resolution import (
     resolve_agent,
     resolve_scope,
     team_memory_backend,
-    team_uses_mem0,
     uses_knowledge_graph,
 )
 from mindroom.config.resolution import cheap_model as agent_cheap_model
@@ -723,16 +722,11 @@ class Config(BaseModel):
         if self.memory.embedder.provider != "vertex_ai":
             return self
         agents = [*self.agents.values(), *(template.agent for template in self.personal_agents.values())]
-        selections = {agent.memory_backend or self.memory.backend for agent in agents}
-        backends = {memory_writer(selection) for selection in selections}
-        mixed_team = backends >= {"file", "none"}
-        if mixed_team and any(map(selection_recalls_graph, selections)):
-            # A graph-only agent has no writer, but only an actual mixed team would fall back to Mem0.
-            mixed_team = any(team_uses_mem0(self, name) for name in self.teams)
-        if memory_backend(self, None) == "mem0" or "mem0" in backends or mixed_team:
+        backends = {memory_writer(agent.memory_backend or self.memory.backend) for agent in agents}
+        if memory_backend(self, None) == "mem0" or "mem0" in backends or backends >= {"file", "none"}:
             msg = (
-                "the vertex_ai embedder does not serve the mem0 memory backend; set memory.backend and every "
-                "agent's memory_backend to file, or all of them to none"
+                "the vertex_ai embedder does not serve the mem0 memory backend; do not use Mem0 as a default "
+                "or agent writer, or mix file agents with writerless agents (including graph-only agents)"
             )
             raise ValueError(msg)
         return self

@@ -15,6 +15,7 @@ from mindroom.knowledge_graph.read import render_fact, search_graph_facts
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.logging_config import get_logger
 from mindroom.prompt_templates import render_prompt_template
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 from .file_backend import RECALL_DEADLINE_SECONDS, RECALL_SEARCH_LIMIT, RECALL_SELECTION
 
@@ -42,6 +43,13 @@ async def graph_recall_candidates(
         with agent_ai_policy_scope(config, agent_name):
             async with asyncio.timeout(RECALL_DEADLINE_SECONDS):
                 scope = graph_scope(agent_name, config, runtime_paths, identity)
+                live = live_runtime_config()
+                if (
+                    live is not None
+                    and live is not config
+                    and scope.graph_name != graph_scope(agent_name, live, runtime_paths, identity).graph_name
+                ):
+                    return [], "", None
                 facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT, current_only=True)
     except AIPolicyError:
         # AI policy already reported the denial; the writer can still recall what it is allowed to read.

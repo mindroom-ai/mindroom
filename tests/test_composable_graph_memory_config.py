@@ -72,8 +72,8 @@ def test_unexpanded_personal_overrides_cannot_disable_a_required_graph() -> None
 
 
 @pytest.mark.parametrize("team", [False, True])
-def test_graph_only_and_file_can_share_a_vertex_embedder_except_in_a_mixed_team(team: bool) -> None:
-    """Neither agent needs Mem0; only a mixed team falls back to that incompatible writer."""
+def test_vertex_rejects_file_and_graph_only_writers_even_without_a_configured_team(team: bool) -> None:
+    """Any roster mixing file with a writerless graph would fall back to incompatible Mem0."""
     data = {
         "memory": {"backend": "file+knowledge_graph", "embedder": {"provider": "vertex_ai"}},
         "knowledge_graph": {"model": "default"},
@@ -88,13 +88,15 @@ def test_graph_only_and_file_can_share_a_vertex_embedder_except_in_a_mixed_team(
         },
         "teams": {"pair": {"display_name": "Pair", "role": "Research", "agents": ["mind", "reader"]}} if team else {},
     }
-    if team:
-        with pytest.raises(ValidationError, match="does not serve the mem0 memory backend"):
-            Config.model_validate(data)
-    else:
-        config = Config.model_validate(data)
-        assert memory_backend(config, "reader") == "none"
-        assert memory_backend(config, "mind") == "file"
+    with pytest.raises(ValidationError, match="does not serve the mem0 memory backend"):
+        Config.model_validate(data)
+
+
+@pytest.mark.parametrize("selector", ["knowledge_graph", "file+knowledge_graph"])
+def test_vertex_accepts_a_single_projected_graph_writer(selector: str) -> None:
+    """Opting in to a graph is compatible with Vertex when no writer combination can select Mem0."""
+    config = composed_graph_config(selector, memory={"backend": selector, "embedder": {"provider": "vertex_ai"}})
+    assert config.memory.embedder.provider == "vertex_ai"
 
 
 def test_personal_selection_expands_and_keeps_the_authored_override(tmp_path: Path) -> None:
