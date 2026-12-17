@@ -11,6 +11,7 @@ import pytest
 
 from mindroom import response_runner
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
@@ -25,16 +26,18 @@ from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.orchestration.plugin_actions import bind_plugin_runtime
 from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
-from mindroom.reply_lifecycle import WriteStage
+from mindroom.reply_lifecycle import ReplyState, WriteStage
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.response_sources import Unclaimed, UnclaimedReason
+from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
 from mindroom.turns.facts import IngressFacts
+from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import unique_room_send_responses
 from tests.contacts.test_admission import CAROL, CONTACT_ROOM, _contact, _setup
 from tests.contacts.test_turns import _bot as _contact_bot
 from tests.journal_membership_helpers import admit_room_membership
+from tests.reply_span_helpers import paused_for_approval
 from tests.response_runner_helpers import _bot, streamed_answer
 from tests.runtime_fixture_helpers import _make_room_get_event_response
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -994,3 +997,140 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
     await _assert_scrubbed_answer(bot, source.event_id)
     model.assert_not_awaited()
     client.room_send.assert_not_awaited()
+
+
+async def _record_interrupted_plugin_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
+    """Persist what a crashed selection left: its pending source and confirmed placeholder with an open span."""
+    await _project_sdk_prompt(bot, edited=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    principal = bot.journal_principal()
+    (source,) = await principal.pending()
+    selection = await principal.stored_selection(source.event_id)
+    assert selection is not None
+    selections = bot._interactive_selections
+    response_target = selections._interactive_selection_target(_ROOM, selection)
+    record = selections._selection_turn_record(
+        selection,
+        facts=IngressFacts(
+            physical_sender=_REQUESTER,
+            physical_sender_is_human=True,
+            source_kind=MESSAGE_SOURCE_KIND,
+            lane_requester_id=_REQUESTER,
+        ),
+        source_event_id=source.event_id,
+        response_target=response_target,
+    )
+    placeholder, span_id = await bot._visible_responses.deliver_selection_acknowledgement(
+        record,
+        target=response_target,
+        response_text="Thinking...",
+        delivery_turn_id=source.event_id,
+        ai_run_content={},
+    )
+    assert placeholder is not None
+    assert span_id is not None
+    assert client.room_send.await_args.kwargs["content"]["body"] == "Thinking..."
+    ack = await principal.load_matrix_delivery(delivery_id=source.event_id, stage=WriteStage.INITIAL)
+    assert ack is not None
+    assert ack.acknowledged_event_id == placeholder
+    await bot._reply_runtime.claim(
+        sources=ResponseSources(
+            pending_event_ids=(source.event_id,),
+            logical_source_event_ids=(source.event_id,),
+            discovery_event_ids=(_QUESTION,),
+        ),
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        existing_event_id=placeholder,
+        interactive_span_id=span_id,
+    )
+    reply = await principal.replies.for_event(placeholder)
+    assert reply is not None
+    assert (reply.state, reply.current_span_id) == (ReplyState.ACTIVE, span_id)
+    return source.event_id, placeholder, reply.reply_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """A takeover before sync must not strand an acknowledged Thinking reply when sync deletes its prompt."""
+    path = tmp_path / "answers.sqlite3"
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        bot = _bot(tmp_path, journal_store=store)
+        client = _serve(bot, _ROOM, _REQUESTER)
+        source_event_id, placeholder, reply_id = await _record_interrupted_plugin_reply(bot, client)
+    finally:
+        await store.close()
+
+    reopened = EventJournalStore.open_sqlite(path)
+    try:
+        restarted = _bot(tmp_path, journal_store=reopened)
+        client = _serve(restarted, _ROOM, _REQUESTER)
+        client.room_redact.return_value = nio.RoomRedactResponse(event_id="$remove-placeholder", room_id=_ROOM)
+        await restarted._take_over_replies()
+        principal = restarted.journal_principal()
+        waiting = await principal.replies.load(reply_id)
+        assert waiting is not None
+        assert (waiting.state, waiting.current_span_id) == (ReplyState.ACTIVE, None)
+        assert await principal.is_pending(source_event_id)
+
+        await _redact_sdk_prompt(restarted, target)
+        await _assert_scrubbed_answer(restarted, source_event_id)
+        ended = await principal.replies.load(reply_id)
+        assert ended is not None
+        assert (ended.state, ended.redaction_pending) == (ReplyState.GONE, (placeholder,))
+        assert await restarted._reply_runtime.deletions_ended() == (reply_id,)
+        restarted._replies_ended((reply_id,))
+        assert await wait_for_background_tasks(timeout=5, owner=restarted._runtime_view)
+        client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
+        cleaned = await principal.replies.load(reply_id)
+        assert cleaned is not None
+        assert cleaned.redaction_pending == ()
+        assert await restarted._reply_runtime.deletions_ended() == ()
+
+        model = AsyncMock(return_value="deleted prompt should not run")
+        monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+        await restarted._journal_dispatcher.drain_once()
+        await restarted._coalescing_gate.drain_all()
+        await restarted._response_runner.inbox.wait_for_source_owned_inbox_responses()
+        model.assert_not_awaited()
+        client.room_send.assert_not_awaited()
+        assert await principal.pending() == ()
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path: Path) -> None:
+    """Taking over an approval-held reply does not give prompt redaction ownership of its source."""
+    bot = _bot(tmp_path)
+    _serve(bot, _ROOM, _REQUESTER)
+    await _project_sdk_prompt(bot, edited=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    principal = bot.journal_principal()
+    (source,) = await principal.pending()
+    continuation = await paused_for_approval(
+        principal,
+        approval_continuation(
+            entity_name=bot.agent_name,
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            sources=ResponseSources(
+                pending_event_ids=(source.event_id,),
+                logical_source_event_ids=(source.event_id,),
+                discovery_event_ids=(_QUESTION,),
+            ),
+        ),
+    )
+    assert continuation is not None
+    await bot._take_over_replies()
+    await _redact_sdk_prompt(bot, "$revision")
+    assert await principal.stored_selection(source.event_id) is None
+    assert await principal.is_pending(source.event_id)
+    assert await principal.approvals.approval_continuation(continuation.approval_id) is not None
+    assert await bot._reply_runtime.deletions_ended() == ()

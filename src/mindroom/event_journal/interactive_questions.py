@@ -692,8 +692,10 @@ def _plugin_prompt_source(
     stored = json.loads(str(row["question_json"]))
     if "source_event_id" in stored:
         source = storable_matrix_id(stored["source_event_id"])
-    # LEGACY_COMPAT: before plugin answers, projections stored the anchor only in the visible body.
-    # Old unresolved sidecar rows already passed projection's membership check; use their logical question as anchor.
+    # LEGACY_COMPAT: Interactive question projections without a source anchor.
+    # Legacy format: question_json omits source_event_id, which was stored only in the visible body.
+    # Last legacy release: all releases before trusted-plugin answers; the new format includes source_event_id.
+    # Handling: read the visible body's anchor or use the logical question for an unresolved but validated sidecar.
     # Coverage: tests/test_interactive_plugin_answers.py::test_answer_of_legacy_projected_prompt.
     elif visible["content_json"] is None:
         return str(row["question_event_id"])

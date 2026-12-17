@@ -1139,10 +1139,9 @@ def _settle_redacted_plugin_answers(
     event_id: str,
 ) -> None:
     """Retire synthetic answers before projection cascades remove the revision binding."""
-    transaction.execute(
+    rows = transaction.fetchall(
         f"""
-        UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SELECT event_id FROM journal_events
         WHERE principal_id = ? AND room_id = ? AND state = ? AND kind = ?
           AND EXISTS (
               SELECT 1 FROM interactive_selections AS selected
@@ -1155,9 +1154,18 @@ def _settle_redacted_plugin_answers(
               WHERE held_source.principal_id = journal_events.principal_id
                 AND held_source.event_id = journal_events.event_id
           )
+        ORDER BY event_id/*bytes*/
         """,  # noqa: S608 - the held-source join is fixed SQL
-        (SETTLED_STATE, principal_id, room_id, PENDING_STATE, EventKind.INTERACTIVE_ANSWER.value, event_id, event_id),
+        (principal_id, room_id, PENDING_STATE, EventKind.INTERACTIVE_ANSWER.value, event_id, event_id),
     )
+    if rows:
+        ended = settle_turn_sources(transaction, principal_id, tuple(str(row["event_id"]) for row in rows))
+        for reply_id in ended:
+            reply_messages.record_deletion_ending(
+                transaction,
+                principal_id,
+                reply_messages.DeletionEnding(reply_id, None),
+            )
 
 
 def _principals_of_agent(transaction: Transaction, agent_name: str, *, room_id: str) -> tuple[str, ...]:
