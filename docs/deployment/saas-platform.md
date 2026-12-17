@@ -293,8 +293,10 @@ Each subscription has at most one instance, so a concurrent second provision req
 
 After all replicas of the old backend are gone, inventory every live OpenRouter key for an unpaid instance, including keys for customer-stopped instances and instances on lifecycle hold.
 Apply the new key policy in place to every key in that inventory, not just keys previously capped by hand.
-Use lifecycle reconciliation for entitled instances whose deployed tier already matches their plan.
-For a key that reconciliation will not cap in place, update only its limit and reset schedule on the existing key, keeping any lifecycle hold and disabled flag intact.
+Before changing a key, recheck its binding to the instance and confirm the instance's current subscription binding and eligibility.
+Use lifecycle reconciliation only for a confirmed limit-only change on an already entitled, running or customer-stopped instance whose deployed tier matches its subscription, with no lifecycle hold, lifecycle error, or pending account deletion.
+Never run lifecycle reconciliation on a held instance during this rollout.
+For held keys and other keys that reconciliation cannot safely cap in place, update only the limit and reset schedule on the existing key and leave any lifecycle hold and the disabled flag unchanged.
 Do not start, restart, or reprovision customer instances for this rollout.
 
 Compare the recorded limit and reset schedule with OpenRouter for any keys changed directly, including on instances that have since paid or checked out again.
