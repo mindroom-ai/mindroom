@@ -1166,7 +1166,12 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     ("show_tool_calls", "source_kind", "shown"),
-    [(True, "message", True), (False, "message", False), (True, SILENT_SCHEDULE_SOURCE_KIND, False)],
+    [
+        (True, "message", True),
+        (False, "message", False),
+        (True, SILENT_SCHEDULE_SOURCE_KIND, True),
+        (False, SILENT_SCHEDULE_SOURCE_KIND, False),
+    ],
 )
 async def test_a_resumed_run_s_calls_tell_their_hooks_whether_the_reply_it_continues_shows_them(
     tmp_path: Path,

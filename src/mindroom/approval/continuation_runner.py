@@ -106,6 +106,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    collapsed_reply_content,
 )
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
@@ -479,6 +480,7 @@ class ApprovalContinuationRunner:
                 else None,
                 target=target,
                 stream_status=stream_status,
+                silent=request.response_envelope.origin.silent,
             )
             response_event_id = shown.response_event_id
             if response_event_id is None:
@@ -589,9 +591,11 @@ class ApprovalContinuationRunner:
         *,
         runtime_model_name: str | None,
         handle: SpanHandle,
+        silent: bool,
     ) -> dict[str, Any]:
         """Build pause write metadata with stream status, provisional run progress, and compaction entries."""
         extra_content: dict[str, Any] = {STREAM_STATUS_KEY: stream_status}
+        extra_content.update(collapsed_reply_content(silent and stream_status == STREAM_STATUS_PENDING))
         if runtime_model_name is not None:
             model = model_payload(self.deps.runtime.config, runtime_model_name)
             handle.reply_model = model
@@ -612,6 +616,7 @@ class ApprovalContinuationRunner:
         hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None,
         target: MessageTarget,
         stream_status: str,
+        silent: bool,
     ) -> _ShownPause:
         """Show a pause before its continuation exists, or prepare the reply row that shows it."""
         handle = current_span()
@@ -632,6 +637,7 @@ class ApprovalContinuationRunner:
                         stream_status,
                         runtime_model_name=paused.runtime_model_name,
                         handle=handle,
+                        silent=silent,
                     ),
                     tool_trace=list(display.trace) or None,
                     reply_write=initial_write(
@@ -657,6 +663,7 @@ class ApprovalContinuationRunner:
         display: _PauseDisplay,
         stream_status: str,
         in_place: bool,
+        silent: bool,
     ) -> tuple[ApprovalContinuation | None, bool]:
         """Advance the continuation and pause the span's reply with the pause row, in one transaction.
 
@@ -676,6 +683,7 @@ class ApprovalContinuationRunner:
                 display=display,
                 in_place=in_place,
                 stream_status=stream_status,
+                silent=silent,
             )
         except ReplyWriteRefusedError:
             # A Stop committed while the pause was prepared; neither was written.
@@ -767,6 +775,7 @@ class ApprovalContinuationRunner:
             display=display,
             in_place=in_place,
             stream_status=stream_status,
+            silent=continuation.origin.silent,
         )
         return shown_now or await self.deps.approval_store.approval_continuation(continuation.approval_id) is not None
 
@@ -780,6 +789,7 @@ class ApprovalContinuationRunner:
         display: _PauseDisplay,
         in_place: bool,
         stream_status: str,
+        silent: bool,
     ) -> bool:
         """Edit the paused reply with its pause row, recorded with the continuation ``hold`` creates or advances.
 
@@ -789,6 +799,7 @@ class ApprovalContinuationRunner:
             stream_status,
             runtime_model_name=hold.runtime_model_name,
             handle=handle,
+            silent=silent,
         )
         shown = handle.with_live_ai_run(display.canonical)
         frozen_display = None if display.frozen_display is None else handle.with_live_ai_run(display.frozen_display)
@@ -883,6 +894,7 @@ class ApprovalContinuationRunner:
             display=display,
             stream_status=stream_status,
             in_place=in_place,
+            silent=current.origin.silent,
         )
         if publishing is None:
             msg = "Could not persist the chained approval pause"
@@ -1065,7 +1077,7 @@ class ApprovalContinuationRunner:
                         tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
+                    progress=progress,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                     run_succeeded=True,
                 ),

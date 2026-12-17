@@ -1033,7 +1033,6 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
     """_run_locked_turn publishes before placeholder, shares lease with typing, and clears cleanly."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
-    assert not req.quiet
     seen: list[object] = []
 
     async def send_placeholder(*_a: object, **_kw: object) -> str:
@@ -1102,8 +1101,8 @@ async def test_response_runner_active_run_from_placeholder_through_finalization(
 
 
 @pytest.mark.asyncio
-async def test_response_runner_active_run_gates_non_visible_and_unapproved_participation(tmp_path: Path) -> None:
-    """Empty, refused, silent, contact, and unapproved participation turns skip early active-run publication."""
+async def test_active_run_publishes_for_silent_wakes_but_not_contacts_or_unapproved_turns(tmp_path: Path) -> None:
+    """Silent automation publishes without typing; private, refused and unapproved turns do not publish."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     req = _plain_request(_target(thread_id="$root"))
     silent_req = replace(
@@ -1114,8 +1113,6 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
         ),
     )
     contact_req = replace(req, contact=cast("Any", (SimpleNamespace(status="active"), "a")))
-    assert silent_req.quiet
-    assert contact_req.quiet
 
     with (
         patch.object(
@@ -1127,9 +1124,8 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
     ):
         await runner._run_locked_turn(replace(req, prompt="   "), team=None, participation=None)
         await runner._run_locked_turn(req, team=None, participation=None)
-    for gated in (silent_req, contact_req):
-        with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, gated):
-            await runner._run_locked_turn(gated, team=None, participation=None)
+    with patch.object(runner, "_runs_nothing", return_value=None), _patch_turn_prep(runner, contact_req):
+        await runner._run_locked_turn(contact_req, team=None, participation=None)
     assert client.puts == []
 
     part_req = replace(req, participation=ParticipationConfig())
@@ -1176,6 +1172,17 @@ async def test_response_runner_active_run_gates_non_visible_and_unapproved_parti
 
     with _patch_turn_prep(runner, part_req, _generate_and_settle=generate_participation):
         await runner._run_locked_turn(part_req, team=None, participation=gate)
+    await _wait_workers_done(publisher)
+    assert _threads_of(client.puts[-1]) == []
+
+    before = len(client.puts)
+
+    async def check_silent_run(_turn: object) -> None:
+        await _wait_for_puts(client, before + 1)
+        assert _threads_of(client.puts[-1]) == ["$root"]
+
+    with _patch_turn_prep(runner, silent_req, _generate_and_settle=check_silent_run):
+        assert await runner._run_locked_turn(silent_req, team=None, participation=None) == Owned()
     await _wait_workers_done(publisher)
     assert _threads_of(client.puts[-1]) == []
 

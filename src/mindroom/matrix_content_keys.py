@@ -70,6 +70,7 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
@@ -154,6 +155,13 @@ def without_no_report_tail(text: str, *, partial: bool = False, prose: str | Non
     lines = text.splitlines(keepends=True)
     index = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() and matches(lines[i]))
     return "".join((*lines[:index], *lines[index + 1 :])).rstrip()
+
+
+def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
+    """Mark a live silent reply as a conversational notice without sending push notifications."""
+    if not silent:
+        return {}
+    return {"msgtype": "m.notice", START_COLLAPSED_KEY: True, SUPPRESS_PUSH_KEY: True, CONVERSATION_CONTENT_KEY: True}
 
 
 START_COLLAPSED_KEY = "io.mindroom.start_collapsed"

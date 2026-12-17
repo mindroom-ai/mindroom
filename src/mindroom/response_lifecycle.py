@@ -86,6 +86,7 @@ __all__ = [
     "ResponseLifecycleCoordinator",
     "ResponseLifecycleDeps",
     "answer_suppression",
+    "response_draft",
     "response_lifecycle_reservation_context",
 ]
 
@@ -987,6 +988,23 @@ class ResponseLifecycleCoordinator:
                         logger.exception("Response-finished callback failed", **target.log_context)
 
 
+def response_draft(
+    *,
+    identity: ResponseIdentity,
+    response_text: str,
+    tool_trace: list[ToolTraceEntry] | None,
+    extra_content: dict[str, Any] | None,
+) -> ResponseDraft:
+    """Prepare a response for hook execution or no-report classification without sharing mutable data."""
+    return ResponseDraft(
+        response_text=response_text,
+        response_kind=identity.response_kind,
+        tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
+        extra_content=deepcopy(extra_content) if extra_content is not None else None,
+        envelope=identity.response_envelope,
+    )
+
+
 @dataclass
 class ResponseHookService:
     """Own response hook execution around final delivery."""
@@ -1011,12 +1029,11 @@ class ResponseHookService:
         extra_content: dict[str, Any] | None,
     ) -> ResponseDraft:
         """Return a whole answer as the ``message:before_response`` hooks leave it; raises what a hook raises."""
-        draft = ResponseDraft(
+        draft = response_draft(
+            identity=identity,
             response_text=response_text,
-            response_kind=identity.response_kind,
-            tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
-            extra_content=deepcopy(extra_content) if extra_content is not None else None,
-            envelope=identity.response_envelope,
+            tool_trace=tool_trace,
+            extra_content=extra_content,
         )
         if not self.has_before_response:
             return draft

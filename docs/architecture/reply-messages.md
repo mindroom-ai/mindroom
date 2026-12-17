@@ -46,7 +46,8 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 ### Writes and restarts
 
-- A silent turn's ordinary live reply carries Boolean `io.mindroom.start_collapsed: true` and `io.mindroom.suppress_push: true` in its pending and streaming message content, not on finished messages, wake events, or live frames.
+- A silent turn's pending and streaming replies are ordinary `m.notice` messages carrying Boolean `io.mindroom.start_collapsed: true`, `io.mindroom.suppress_push: true`, and `io.mindroom.conversation: true`.
+  The conversation marker lets compact clients list a room-level notice, and these progress markers are not added to finished messages, wake events, or live frames.
   The collapse hint is presentation, not access control.
 
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.

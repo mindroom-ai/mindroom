@@ -85,7 +85,8 @@ Only provisional progress gives way to a collapsed audit.
 A reply that already showed findings keeps them across restarts or [tool approval](https://docs.mindroom.chat/tool-approval/) and finishes in place.
 An approval with no findings also finishes in place.
 
-[Explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) use the same progress while their reply starts collapsed in MindRoom Chat, and use their own no-report rule.
+Outside contact rooms, [explicitly silent wakes](https://docs.mindroom.chat/scheduling/#silent-delivery) use the same progress while their reply starts collapsed in MindRoom Chat.
+Silent wakes have their own no-report rule.
 See [Silent Delivery](https://docs.mindroom.chat/scheduling/#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence

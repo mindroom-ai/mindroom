@@ -19,13 +19,19 @@ Agent workers and sandbox runners do not receive the control state path.
 ## Silent Wakes
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
-A silent wake posts no chat message and shows no typing or streaming progress.
-As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
-The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
-Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-A visible reactive or direct trigger (including a callback) posts its wake in the conversation. See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
+The wake itself is hidden and sends no typing indicator.
+Outside contact rooms, its reply starts collapsed in MindRoom Chat while the agent works.
+Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
+As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run has nothing to report if its final response is blank or has `NO_REPLY` in any case alone on its last non-blank line.
+If the reply has shown no finding or approval, the provisional reply is removed and the run leaves a room-readable audit instead, except in contact rooms.
+Findings, failures, and approvals stay visible on the same reply, and messages sent explicitly by tools still post normally.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation.
+See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
-`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default.
+Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread.
+The wake itself does not reopen an existing thread; a visible report or approval can reopen it.
+A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
 ## Draft-only delivery
 

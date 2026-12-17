@@ -605,9 +605,9 @@ class _StreamingResponse:
         candidate = self._presentation.final_candidate
         has_base = bool(self.base_presentation.segments)
         if self.hold_no_reply == "line-prefix" and self._failed_reply is None:
-            # Silent checks apply their whole-answer rule and hooks to the raw terminal draft, not its live projection.
+            # Classify the raw terminal draft independently of the live projection and its hook scope.
             text = candidate.content if isinstance(candidate, StructuredStreamChunk) else span.text or candidate
-            return TerminalStreamAnswer(text or "")
+            return TerminalStreamAnswer(text or "", "streamed")
         visible_check = self.hold_no_reply and self._failed_reply is None
         hold_prefix = visible_check and not self.replaces_text
         _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply="prefix" if hold_prefix else None)

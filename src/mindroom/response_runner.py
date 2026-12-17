@@ -70,6 +70,7 @@ from mindroom.matrix_content_keys import (
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    collapsed_reply_content,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
@@ -888,7 +889,6 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        handle.start_collapsed = request.response_envelope.origin.silent
         handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
@@ -1645,7 +1645,10 @@ class ResponseRunner:
             return None
         handle = current_span()
         assert handle is not None, "a placeholder is its reply's create"
-        extra_content: dict[str, Any] = {STREAM_STATUS_KEY: STREAM_STATUS_PENDING}
+        extra_content: dict[str, Any] = {
+            STREAM_STATUS_KEY: STREAM_STATUS_PENDING,
+            **collapsed_reply_content(request.response_envelope.origin.silent),
+        }
         if request.unattended:
             extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
