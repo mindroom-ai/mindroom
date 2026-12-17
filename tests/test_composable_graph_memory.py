@@ -12,6 +12,7 @@ import pytest
 from mindroom.ai import ai_response
 from mindroom.ai_policy import require_embedder_allowed
 from mindroom.config.main import Config
+from mindroom.knowledge_graph.read import render_fact
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.memory.functions import add_agent_memory, search_agent_memories
 from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
@@ -106,9 +107,10 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     [
         ("Use lookup.", "Use lookup.", False),
         ("Use {{memory_lines}}.", "Use {memory_lines}.", False),
+        (render_fact(replace(FACT, fact=f"[knowledge graph] {GRAPH_TEXT}", invalid_at=None)), GRAPH_TEXT, False),
         ("Use:\n{memory_lines}", "Use:", True),
     ],
-    ids=["omitted", "escaped", "interpolated"],
+    ids=["omitted", "escaped", "identical-literal", "interpolated"],
 )
 @pytest.mark.asyncio
 async def test_recall_exposure_requires_rendered_evidence(
@@ -135,7 +137,8 @@ async def test_recall_exposure_requires_rendered_evidence(
     graph_search.assert_awaited_once()
     (request,) = model.requests
     assert any(rendered in m.get_content_string() for m in request.messages)
-    assert any(GRAPH_TEXT in m.get_content_string() for m in request.messages) is exposed
+    assert any(GRAPH_TEXT in m.get_content_string() for m in request.messages) is (exposed or GRAPH_TEXT in template)
+    assert any(m.meta.recall_scopes for m in request.messages) is exposed
     assert ctx.session_id is not None
     store = create_session_storage("mind", config, paths, ctx.execution_identity)
     runs = store.logged_runs(ctx.session_id)

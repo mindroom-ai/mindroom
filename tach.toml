@@ -12655,7 +12655,7 @@ depends_on = [
 ]
 
 [[interfaces]]
-expose = ["resolve_memory_backend"]
+expose = ["PooledRecallSearch", "resolve_memory_backend"]
 from = ["mindroom.memory._backend"]
 
 # Public seam for compaction summary calls, completion errors, and retry policy.

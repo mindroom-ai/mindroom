@@ -12,7 +12,7 @@ from mindroom.graph_recall_policy import GRAPH_RECALL
 from mindroom.knowledge.retrieval import Candidate, o200k_tokens, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.messages import without_scoped_recall
-from mindroom.prompt_templates import render_prompt_template
+from mindroom.prompt_templates import prompt_template_field_names, render_prompt_template
 from mindroom.workspaces import runs_in_sandbox_runner
 
 from .contracts import RecallBatch, RecallContext
@@ -160,11 +160,12 @@ async def render_pooled_recall(
     if any(not batch.still_allowed() for batch in ordered if batch.source in exposed):
         return "", frozenset(), ()
     lines = "\n".join(f"- {hit.text}" for hit in selected)
+    template = config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE")
     rendered = render_prompt_template(
-        config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
+        template,
         context_type="scoped" if not exposed.isdisjoint(scopes) else label,
         memory_lines=lines,
     )
-    if lines not in rendered:
+    if "memory_lines" not in prompt_template_field_names(template):
         return rendered, frozenset(), ()
     return rendered, exposed, tuple((source, scope) for source, scope in scopes.items() if source in exposed)

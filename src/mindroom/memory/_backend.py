@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from mindroom.memory.config import create_memory_instance
 
@@ -15,9 +15,18 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
 
-    from .contracts import MemoryProvider
+    from .contracts import MemoryCallContext, MemoryProvider
+    from .shared import MemorySearchOutcome
 
-__all__ = ["resolve_memory_backend"]
+__all__ = ["PooledRecallSearch", "resolve_memory_backend"]
+
+
+@runtime_checkable
+class PooledRecallSearch(Protocol):
+    """Internal opt-in for a built-in writer that can supply native ranks to host selection."""
+
+    async def search_recall_candidates(self, ctx: MemoryCallContext, query: str, *, limit: int) -> MemorySearchOutcome:
+        """Return candidates without provider-side selection or reranking."""
 
 
 def resolve_memory_backend(

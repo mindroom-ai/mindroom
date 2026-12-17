@@ -910,6 +910,10 @@ class FileMemoryBackend:
         logger.info("File memory added", agent=ctx.agent_name)
         return MemoryAddResult("created")
 
+    async def search_recall_candidates(self, ctx: MemoryCallContext, query: str, *, limit: int) -> MemorySearchOutcome:
+        """Supply the host's pooled recall with native ranking, before selection and reranking."""
+        return await self.search(ctx, query, limit=limit, candidates_only=True)
+
     @timed("system_prompt_assembly.memory_search.file_backend")
     async def search(
         self,

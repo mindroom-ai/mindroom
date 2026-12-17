@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import (
     AIPolicyError,
@@ -25,7 +25,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
 
-from ._backend import resolve_memory_backend
+from ._backend import PooledRecallSearch, resolve_memory_backend
 from ._policy import caller_memory_backend
 from .contracts import (
     MemoryAddResult,
@@ -36,7 +36,7 @@ from .contracts import (
     RecallBatch,
 )
 from .entrypoint_snapshots import stable_entrypoint_preamble
-from .file_backend import RECALL_SEARCH_LIMIT, FileMemoryBackend, append_agent_daily_file_memory
+from .file_backend import RECALL_SEARCH_LIMIT, append_agent_daily_file_memory
 from .prompting import build_memory_messages, format_memories_as_context
 from .recall import render_pooled_recall
 from .shared import MemoryNotFoundError, MemorySearchOutcome
@@ -329,9 +329,8 @@ async def _search(
 ) -> MemorySearchOutcome:
     assert ctx.agent_name is not None
     with agent_ai_policy_scope(ctx.config, ctx.agent_name):
-        if pool and ctx.backend == "file":
-            # Only the native file adapter suppresses its own reranker when a host pool selects the hits.
-            return await cast("FileMemoryBackend", backend).search(ctx, query, limit=limit, candidates_only=True)
+        if pool and isinstance(backend, PooledRecallSearch):
+            return await backend.search_recall_candidates(ctx, query, limit=limit)
         return await backend.search(ctx, query, limit=limit, editable=editable, recall=recall)
 
 
