@@ -436,35 +436,41 @@ class BudgetMonitor:
             # Startup, a config change, or a reply of unknown cost asks for a scan; otherwise the schedule is due.
             requested = self._wake.is_set()
             self._wake.clear()
-            last_scan_started = time.monotonic()
-            await self._scan(requested=requested)
-            last_scan_seconds = time.monotonic() - last_scan_started
+            timing = await self._scan(requested=requested)
+            if timing is not None:
+                last_scan_started, last_scan_seconds = timing
 
     def _scan_due(self, last_scan_started: float | None) -> bool:
-        """Return whether no scan ran yet, none of this month completed, or reconciliation is due."""
+        """Return whether no scan was attempted yet, none of this month completed, or reconciliation is due."""
         return (
             last_scan_started is None
             or self._current_snapshot() is None
             or time.monotonic() - last_scan_started >= self.reconcile_seconds
         )
 
-    async def _scan(self, *, requested: bool) -> None:
+    async def _scan(self, *, requested: bool) -> tuple[float, float] | None:
+        """Refresh spend and return start and duration for spacing, or None if budgets are off."""
         config = self.config_provider()
         if config is None or config.budgets is None:
-            return
+            return None
         # The scan covers the replies recorded until now. A reply that finishes while it runs stays counted until the
         # next scan, though the scan may already have read its usage; that counts it twice for a while, which only
         # brings the fallback forward by about one reply.
         for user_id, cost_usd in self._costs_since_scan.items():
             self._costs_before_scan[user_id] = self._costs_before_scan.get(user_id, 0.0) + cost_usd
         self._costs_since_scan = {}
+        fallback_started = time.monotonic()
         try:
             fingerprint = _scan_fingerprint(config, self.runtime_paths)
-            snapshot, scan_seconds = await asyncio.to_thread(self._collect, config, self.clock())
+            snapshot, (scan_started, scan_seconds) = await asyncio.to_thread(self._collect, config, self.clock())
         except Exception:
-            # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
             logger.warning("budget_scan_failed", exc_info=True)
-            return
+            # No worker timing: enforce only the minimum interval.
+            return fallback_started, 0.0
+        if isinstance(snapshot, Exception):
+            # Usage storage is external state; keep enforcing the last good scan and the replies since it started.
+            logger.warning("budget_scan_failed", exc_info=snapshot)
+            return scan_started, scan_seconds
         self._snapshot, self._snapshot_fingerprint = snapshot, fingerprint
         self._costs_before_scan = {}
         logger.info(
@@ -474,9 +480,16 @@ class BudgetMonitor:
             scanned_sources=snapshot.scanned_sources,
             unavailable_sources=snapshot.unavailable_sources,
         )
+        return scan_started, scan_seconds
 
-    def _collect(self, config: Config, now: datetime) -> tuple[SpendSnapshot, float]:
-        # Timed in the worker thread, so waiting for a free worker or for the loop to resume is not counted.
+    def _collect(self, config: Config, now: datetime) -> tuple[SpendSnapshot | Exception, tuple[float, float]]:
+        result: SpendSnapshot | Exception
+        # Spacing and logging both use worker timing; waiting for a worker or for the loop to resume isn't scan work.
         started = time.monotonic()
-        snapshot = collect_monthly_spend(config, self.runtime_paths, now, model_prices(config))
-        return snapshot, time.monotonic() - started
+        try:
+            result = collect_monthly_spend(config, self.runtime_paths, now, model_prices(config))
+        except Exception as exc:
+            result = exc
+        finally:
+            scan_seconds = time.monotonic() - started
+        return result, (started, scan_seconds)
