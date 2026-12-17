@@ -43,6 +43,7 @@ pytestmark = pytest.mark.asyncio
 _MAC = PinnedMatrixDevice(ALICE, "HELPER", "helper-key")
 _JPEG = b"\xff\xd8\xff" + b"private-sentinel" * 3000 + b"\xff\xd9"
 _CLICK = {"action": "click", "x": 100, "y": 120}
+_BUSY = {"ok": False, "error": "busy"}
 
 
 _SHARE = ScreenShare("!call:example.org", ALICE, "CHAT", "8cb9e89d-da5a-48cc-bf64-7838631332c5", "TR_sid")
@@ -135,16 +136,21 @@ def link(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Link]:
         pair.host.bridge.close()
 
 
-async def _interrupt_click(link: _Link, monkeypatch: pytest.MonkeyPatch, image: Observation) -> None:
+async def _interrupt_click(link: _Link, monkeypatch: pytest.MonkeyPatch, image: Observation) -> Mock:
     shown = asyncio.Event()
     link.host.approve(monkeypatch, shown)
     task = asyncio.create_task(link.agent.act(image, _CLICK))
     await asyncio.wait_for(shown.wait(), 2)
+    replies = Mock(wraps=link.helper._send)
+    monkeypatch.setattr(link.helper, "_send", replies)
+    link.agent._transmit({"id": "same-gen", "command": {"action": "observe"}})
+    replies.assert_any_call({"id": "same-gen", "result": _BUSY})
     link.agent.interrupt()
     assert (await asyncio.wait_for(task, 1))["error"] == "interrupted"
     link.host.dismiss.assert_called_once()
     link.host.click.assert_not_called()
     assert not link.agent.fresh(image)
+    return replies
 
 
 async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,13 +181,15 @@ def _watch_observation_arrival(link: _Link, monkeypatch: pytest.MonkeyPatch) -> 
     return arrived
 
 
-@pytest.mark.parametrize("end", ["resume", "interrupt", "revoke", "stop"])
+@pytest.mark.parametrize("end", ["resume", "timeout", "interrupt", "revoke", "stop"])
 async def test_observe_while_interrupted_dispatch_cleans_up(
     link: _Link,
     monkeypatch: pytest.MonkeyPatch,
     end: str,
 ) -> None:
     """A fresh observation may wait, but never outlive its turn or authorization."""
+    if end == "timeout":
+        monkeypatch.setattr(live_helper, "_OBSERVATION_WAIT_SECONDS", 0.05)
     await asyncio.wait_for(link.helper.open(), 2)
     image = await link.agent.observe()
     assert image
@@ -196,39 +204,39 @@ async def test_observe_while_interrupted_dispatch_cleans_up(
         return result
 
     monkeypatch.setattr(link.helper._live, "_dispatch", hold_cleanup)
-    replies = Mock(wraps=link.helper._send)
-    monkeypatch.setattr(link.helper, "_send", replies)
     try:
-        await _interrupt_click(link, monkeypatch, image)
+        replies = await _interrupt_click(link, monkeypatch, image)
         await asyncio.wait_for(cleaning.wait(), 1)
         work = link.helper._work
         assert work is not None
         # Neither a mutation nor a second observation may enter the waiting slot.
-        busy = {"ok": False, "error": "busy"}
         link.agent._transmit({"id": "mutation", "command": {**_CLICK, "state_id": image.state_id}})
-        replies.assert_any_call({"id": "mutation", "result": busy})
+        replies.assert_any_call({"id": "mutation", "result": _BUSY})
         arrived = _watch_observation_arrival(link, monkeypatch)
         observing = asyncio.create_task(link.agent.observe())
         request = await asyncio.wait_for(arrived, 1)
-        assert not work.done()
-        early = [args[0].get("result") for args, _ in replies.call_args_list if args[0].get("id") == request]
+        assert not any(call.args[0].get("id") == request for call in replies.call_args_list)
         link.agent._transmit({"id": "concurrent", "command": {"action": "observe"}})
-        replies.assert_any_call({"id": "concurrent", "result": busy})
-        if end != "resume":
-            assert not early
-            cancel = {
+        replies.assert_any_call({"id": "concurrent", "result": _BUSY})
+        if end == "timeout":
+            assert await asyncio.wait_for(observing, 1) is None
+            assert not work.done()
+            replies.assert_any_call({"id": request, "result": _BUSY})
+            assert not link.agent.closed
+            assert not link.helper.closed
+        elif end != "resume":
+            {
                 "interrupt": link.agent.interrupt,
                 "revoke": link.host.bridge.revoke_local_control,
                 "stop": link.helper.close,
-            }
-            cancel[end]()
+            }[end]()
     finally:
         release.set()
     await asyncio.wait_for(work, 1)
-    fresh = await asyncio.wait_for(observing, 1)
+    fresh = await link.agent.observe() if end == "timeout" else await asyncio.wait_for(observing, 1)
     link.host.click.assert_not_called()
-    if end == "resume":
-        assert fresh is not None, f"Fresh observation's replies before cleanup: {early}"
+    if end in ("resume", "timeout"):
+        assert fresh is not None
         assert fresh.state_id != image.state_id
         assert fresh.jpeg == _JPEG
         assert link.agent.fresh(fresh)

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ["LiveHelper"]
 _DENIED = "Live desktop negotiation failed."
-_OBSERVATION_WAIT_SECONDS = 3.0  # The agent's request timeout still applies end to end.
+_OBSERVATION_WAIT_SECONDS = 2.0  # Leave headroom for pairing and transport within the agent's 3s request timeout.
 
 
 class LiveHelper:
@@ -68,7 +68,7 @@ class LiveHelper:
         self._monitor: asyncio.Task[None] | None = None
         self._work: asyncio.Task[None] | None = None
         self._work_generation = 0
-        self._waiting_observation: tuple[str, int, float] | None = None
+        self._waiting_observation: tuple[str, int, asyncio.TimerHandle] | None = None
         self._challenge: tuple[str, float] | None = None
         self._until = time.monotonic() + 10
         self.closed = False
@@ -174,7 +174,7 @@ class LiveHelper:
                     self._send({"ready": True})
                     self._ready.set()
             elif body == {"cancel": True}:
-                self._waiting_observation = None
+                self._clear_waiting_observation()
                 self._live.interrupt()
             elif body == {"close": True}:
                 self.close()
@@ -199,22 +199,52 @@ class LiveHelper:
             and self._waiting_observation is None
             and command == {"action": "observe"}
         ):
-            self._waiting_observation = request, generation, time.monotonic() + _OBSERVATION_WAIT_SECONDS
+            timer = asyncio.get_running_loop().call_later(
+                _OBSERVATION_WAIT_SECONDS,
+                self._expire_waiting_observation,
+                request,
+                generation,
+            )
+            self._waiting_observation = request, generation, timer
         else:
             self._send({"id": request, "result": {"ok": False, "error": "busy"}})
 
+    def _clear_waiting_observation(self) -> tuple[str, int] | None:
+        waiting, self._waiting_observation = self._waiting_observation, None
+        if waiting is None:
+            return None
+        request, generation, timer = waiting
+        timer.cancel()
+        return request, generation
+
+    def _expire_waiting_observation(self, request: str, generation: int) -> None:
+        waiting = self._waiting_observation
+        if waiting is None or waiting[:2] != (request, generation):
+            return
+        self._waiting_observation = None
+        if generation != self._live.generation:
+            return
+        if not self._live.valid():
+            self.close()
+            return
+        try:
+            self._send({"id": request, "result": {"ok": False, "error": "busy"}})
+        except Exception:
+            self.close()
+
     async def _run(self, request: str, command: dict[str, object], generation: int) -> None:
-        while True:
-            await self._reply(request, command, generation)
-            # execute() has released serialization, including any input worker's cleanup.
-            waiting, self._waiting_observation = self._waiting_observation, None
-            if waiting is None:
-                return
-            request, generation, deadline = waiting
-            if time.monotonic() >= deadline:
-                return
-            self._work_generation = generation
-            command = {"action": "observe"}
+        try:
+            while True:
+                await self._reply(request, command, generation)
+                # execute() has released serialization, including any input worker's cleanup.
+                waiting = self._clear_waiting_observation()
+                if waiting is None:
+                    return
+                request, generation = waiting
+                self._work_generation = generation
+                command = {"action": "observe"}
+        finally:
+            self._clear_waiting_observation()
 
     async def _reply(self, request: str, command: dict[str, object], generation: int) -> None:
         try:
@@ -241,7 +271,7 @@ class LiveHelper:
         if self.closed:
             return
         self.closed = True
-        self._waiting_observation = None
+        self._clear_waiting_observation()
         self._bridge.live_answer = None
         self._answered.set()
         self._ready.set()
