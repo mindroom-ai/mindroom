@@ -414,7 +414,7 @@ async def test_a_secret_card_asked_through_the_cli_names_the_call_line_the_reply
         show_tool_calls=True,
     )
     handle = MagicMock(spec=SpanHandle)
-    handle.reply = MagicMock(event_id="$response:example.test")
+    handle.reply = MagicMock(public_event_id="$response:example.test")
     handle.stopped.return_value = False
 
     def cards() -> list[dict[str, object]]:

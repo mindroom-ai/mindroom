@@ -990,7 +990,7 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
     config, response_hooks = _response_hook_service(tmp_path, registry)
     principal = journal_store.principal("code@alice")
     gateway = _gateway(config, response_hooks, principal)
-    edit = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {}))
+    edit = AsyncMock(return_value=DeliveredMatrixEvent("$thinking", {}))
     object.__setattr__(gateway, "_edit_content", edit)
 
     async with _code_span(principal, placeholder_event_id="$thinking"):

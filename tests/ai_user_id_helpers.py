@@ -314,7 +314,12 @@ def _build_response_runner(
             ),
         ),
     )
-    _set_gateway_method(delivery_gateway, "_edit_content", AsyncMock(return_value=DeliveredMatrixEvent("$edit", {})))
+    # A durable edit reports its bound parent, not the Matrix replacement event.
+    _set_gateway_method(
+        delivery_gateway,
+        "_edit_content",
+        AsyncMock(side_effect=lambda request, _room_id, _content: DeliveredMatrixEvent(request.event_id, {})),
+    )
     # A reply's placeholder is its record's first row; the homeserver names it ``$thinking``.
     bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$thinking", room_id="!test:localhost"))
     if not isinstance(bot.client.rooms, dict):

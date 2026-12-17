@@ -908,6 +908,7 @@ async def test_private_agent_response_runner_builds_execution_identity_from_requ
 
     assert fate == Owned()
     assert answering_event(effects) == "$thinking"
+    assert coordinator.deps.delivery_gateway._edit_content.await_args.args[0].event_id == "$thinking"
     assert build_calls[0]["user_id"] == "@owner:localhost"
     execution_identity = mock_ai_response.await_args.args[0].execution_identity
     assert execution_identity.agent_name == "general"

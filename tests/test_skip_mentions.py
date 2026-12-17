@@ -511,7 +511,7 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
     parsed = MagicMock()
     parsed.formatted_text = "formatted response"
     parsed.interactive_metadata = None
-    send = AsyncMock(return_value=DeliveredMatrixEvent("$response", {}))
+    send = AsyncMock(return_value=DeliveredMatrixEvent(existing_event_id or "$response", {}))
 
     with (
         patch.object(DeliveryGateway, gateway_helper, new=send),
@@ -537,5 +537,7 @@ async def test_delivery_gateway_deliver_final_routes_through_the_gateway_helper(
 
     send.assert_awaited_once()
     assert send.await_args.args[2]["body"] == "formatted response"
+    if existing_event_id is not None:
+        assert send.await_args.args[0].event_id == existing_event_id
     assert result.event_id == expected_event_id
     assert result.delivery_kind == expected_delivery_kind

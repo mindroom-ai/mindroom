@@ -1847,6 +1847,7 @@ async def test_generate_team_response_helper_merges_raw_prompt_into_model_prompt
 
     assert resolution == Owned()
     assert answering_event(effects) == "$thinking"
+    assert coordinator.deps.delivery_gateway._edit_content.await_args.args[0].event_id == "$thinking"
     _spec, ctx = team_stream.call_args.args
     message = ctx.prompt
     assert "What is in the image?" in message

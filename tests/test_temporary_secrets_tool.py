@@ -436,7 +436,7 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
         return (await ask()).content
 
     handle = MagicMock(spec=SpanHandle)
-    handle.reply = MagicMock(event_id=reply_event_id)
+    handle.reply = MagicMock(public_event_id=reply_event_id)
     token = _current_slot.set(SpanSlot(handle=handle) if in_reply else None)
     try:
         with tool_runtime_context(context):
