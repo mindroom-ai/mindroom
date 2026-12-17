@@ -710,9 +710,15 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   expect(row("work").queryByText(/Some usage reports/)).not.toBeInTheDocument();
   expect(row("personal").queryByRole("progressbar")).not.toBeInTheDocument();
   expect(usageReads()).toHaveLength(1);
+  personalWindows = [reading];
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
   );
+  const personalMeter = row("personal").getByRole("progressbar", {
+    name: "5-hour window",
+  });
+  expect(personalMeter).toHaveValue(74.5);
+  expect(personalMeter).toBeVisible();
   rows.personal = {
     ...rows.personal,
     connected: true,
@@ -722,10 +728,11 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   };
   await advance(2500);
   expect(row("personal").getByText("Connected")).toBeVisible();
-  expect(row("personal").queryByText(/5-hour window/)).not.toBeInTheDocument();
+  expect(
+    row("personal").queryByRole("progressbar", { name: "5-hour window" }),
+  ).not.toBeInTheDocument();
   expect(usageReads()).toHaveLength(2);
   // Refresh usage reads the new report without needing a status request.
-  personalWindows = [reading];
   await click("Show usage");
   const percent = new Intl.NumberFormat(undefined, {
     style: "percent",
