@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import { useRouter } from 'next/navigation'
@@ -135,7 +136,8 @@ it('uses a separate challenge for password recovery and retains the email and co
   render(<AuthWrapper redirectTo={continuation} />)
   await fillCredentials()
   act(() => widget().callback('sign-in-token'))
-  fireEvent.click(screen.getByRole('button', { name: 'Forgot your password?' }))
+  await userEvent.setup().click(screen.getByRole('button', { name: 'Forgot your password?' }))
+  expect(screen.getByLabelText('Email address')).toHaveFocus()
   expect(screen.getByLabelText('Email address')).toHaveValue(email)
   expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Send reset link' })).toBeDisabled()

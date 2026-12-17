@@ -39,6 +39,7 @@ export function HostedAuthForm({ auth, view, redirectTo, siteKey }: {
   const [recovering, setRecovering] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null)
+  const emailInput = useRef<HTMLInputElement>(null)
   const pending = useRef(false)
   const token = useRef<string | null>(null)
   const generation = useRef(0)
@@ -113,6 +114,7 @@ export function HostedAuthForm({ auth, view, redirectTo, siteKey }: {
     renewChallenge()
     setFeedback(null)
     setRecovering(!recovering)
+    if (!recovering) emailInput.current?.focus()
   }
 
   return (
@@ -144,7 +146,7 @@ export function HostedAuthForm({ auth, view, redirectTo, siteKey }: {
         {mode !== 'update_password' && (
           <div>
             <label className={labelClass} htmlFor="email">Email address</label>
-            <input className={inputClass} id="email" name="email" type="email" autoComplete="email" required
+            <input ref={emailInput} className={inputClass} id="email" name="email" type="email" autoComplete="email" required
               placeholder="Your email address" />
           </div>
         )}
