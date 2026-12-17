@@ -5268,7 +5268,7 @@ def _thread_route(
     )
     config = Config(agents={"code": agent}, models={})
     execution = resolve_agent_execution("code", config, runtime_paths, identity)
-    target = execution.tool_worker_target(config, runtime_paths, in_turn=True)
+    target = execution.tool_worker_target(config, runtime_paths)
     manager = _SpecRecordingWorkerManager()
     route, _handle = sandbox_proxy_module.worker_route(
         runtime_paths=runtime_paths,

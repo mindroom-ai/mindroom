@@ -205,10 +205,12 @@ class ToolRuntimeContext:
     tool_calls_shown: bool = False
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
+    # Reply turn identity, and in a delegated child the turn that delegated it. Voice dispatches need no reply turn ID.
     turn_id: str | None = None
     parent_turn_id: str | None = None
     _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Background gateways keep the normal worker even when their durable owner belongs to a thread.
+    _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -393,8 +395,9 @@ class ToolRuntimeContext:
             self.runtime_paths,
             execution_identity=self.execution_identity,
         )
-        # Background script gateways rebuild the owner's identity without a turn ID.
-        return execution.tool_worker_target(self.config, self.runtime_paths, in_turn=self.turn_id is not None)
+        if self._background_worker:
+            return execution.worker_target
+        return execution.tool_worker_target(self.config, self.runtime_paths)
 
     # Preserve the established ToolRuntimeContext API for plugins.
     resolve_worker_target = worker_target
@@ -474,7 +477,7 @@ class DetachedToolRuntime:
             self.runtime_paths,
             execution_identity=self.execution_identity,
         )
-        return execution.tool_worker_target(self.config, self.runtime_paths, in_turn=False)
+        return execution.tool_worker_target(self.config, self.runtime_paths)
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
@@ -614,7 +617,7 @@ class ToolRuntimeSupport:
         *,
         correlation_id: str | None = None,
     ) -> ToolRuntimeContext | None:
-        """Rebuild live context without inferring missing durable owner authority."""
+        """Rebuild context for a background operation without inferring missing durable owner authority."""
         if not identity.room_id or not identity.session_id or not identity.requester_id:
             msg = "Tool execution identity requires a room, session, and requester."
             raise ValueError(msg)
@@ -625,12 +628,13 @@ class ToolRuntimeSupport:
             reply_to_event_id=None,
             session_id=identity.session_id,
         )
-        return self.build_context(
+        context = self.build_context(
             target,
             user_id=identity.requester_id,
             agent_name=identity.agent_name,
             correlation_id=correlation_id,
         )
+        return replace(context, _background_worker=True) if context is not None else None
 
     def build_turn_context(
         self,

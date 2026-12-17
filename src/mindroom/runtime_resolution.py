@@ -61,11 +61,11 @@ class ResolvedAgentExecution:
     policy: ResolvedAgentPolicy
     worker_target: ResolvedWorkerTarget
 
-    def tool_worker_target(self, config: Config, paths: RuntimePaths, *, in_turn: bool) -> ResolvedWorkerTarget:
+    def tool_worker_target(self, config: Config, paths: RuntimePaths) -> ResolvedWorkerTarget:
         """Place actual turn tools without changing the agent's normal state or room-level controls."""
         identity = self.execution_identity
         placement = placement_for_session(identity.session_id) if identity is not None else None
-        if placement is None and in_turn and config.agents[self.agent_name].thread_workers:
+        if placement is None and config.agents[self.agent_name].thread_workers:
             thread = ThreadWorkerPlacement.from_identity(identity)
             if thread is not None and worker_backend_kind(paths).dedicated:
                 return replace(self.worker_target, placement=thread)
@@ -215,7 +215,7 @@ def resolve_agent_runtime(
     execution_identity: ToolExecutionIdentity | None,
     *,
     create: bool = False,
-    for_turn: bool = False,
+    for_tools: bool = False,
 ) -> ResolvedAgentRuntime:
     """Resolve one agent's canonical runtime roots for the current execution scope."""
     resolved_storage = resolve_agent_storage(
@@ -259,9 +259,9 @@ def resolve_agent_runtime(
             protected_paths=protected_knowledge_paths,
         )
     runtime = resolved_storage.with_workspace(workspace)
-    if not for_turn:
+    if not for_tools:
         return runtime
-    target = resolved_execution.tool_worker_target(config, runtime_paths, in_turn=True)
+    target = resolved_execution.tool_worker_target(config, runtime_paths)
     return replace(runtime, execution=replace(resolved_execution, worker_target=target))
 
 
