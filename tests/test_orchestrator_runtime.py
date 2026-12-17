@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import nio
@@ -68,6 +68,8 @@ from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_BOT_READY
+from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
+from mindroom.knowledge_graph.store import GraphitiStore, knowledge_graph_store
 from mindroom.matrix import client_session
 from mindroom.matrix.client_session import PermanentMatrixStartupError
 from mindroom.matrix.invited_rooms_store import invited_rooms_path
@@ -7056,6 +7058,61 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
         await _run_orchestrator_start_until_ready(orchestrator, wait_for_startup_maintenance=True)
 
     assert events == ["wait_for_first_syncs", "startup_maintenance_start"]
+
+
+@pytest.mark.asyncio
+async def test_startup_binds_lazy_graph_reads_before_admission_and_recovery(tmp_path: Path) -> None:
+    """A first reply can recall the graph while room setup is blocked, without starting ingestion."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"general": AgentConfig(display_name="General", knowledge_graph=True)},
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            knowledge_graph={"model": "default"},
+        ),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    bot = _startable_bot("general")
+    install_bots(orchestrator, {"general": bot})
+    rooms_blocked, replayed = asyncio.Event(), asyncio.Event()
+    published, recovered = Mock(), Mock()
+    publish = orchestrator.config_reload.startup_published
+
+    def record_publication(published_config: Config) -> None:
+        published(knowledge_graph_store())
+        publish(published_config)
+
+    async def block_room_setup(_bots: list[AgentBot]) -> None:
+        rooms_blocked.set()
+        await asyncio.Future()
+
+    async def record_recovery() -> None:
+        recovered(knowledge_graph_store())
+        replayed.set()
+
+    bot.recover_pending_turn_journal_events.side_effect = record_recovery
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator.config_reload, "startup_published", side_effect=record_publication),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", side_effect=block_room_setup),
+        patch.object(KnowledgeGraphIngestionWorker, "run", new_callable=AsyncMock) as ingest,
+        patch.object(GraphitiStore, "_run", new_callable=AsyncMock) as open_graph,
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(rooms_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(replayed.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert orchestrator._runtime_ready_event.is_set()
+            store = knowledge_graph_store()
+            assert isinstance(store, GraphitiStore)
+            published.assert_called_once_with(store)
+            recovered.assert_called_once_with(store)
+            ingest.assert_not_called()
+            open_graph.assert_not_called()
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)
+    assert knowledge_graph_store() is None
 
 
 @pytest.mark.asyncio

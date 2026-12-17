@@ -1530,6 +1530,8 @@ class _MultiAgentOrchestrator:
                     check_embedder_health(self.config, self.runtime_paths, reason="startup"),
                     name="embedder_startup_health_check",
                 )
+                # Replies can read before detached startup maintenance starts graph ingestion.
+                self._knowledge_graph.bind_store(self.config)
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)

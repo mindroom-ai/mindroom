@@ -48,10 +48,18 @@ async def test_runtime_runs_while_an_agent_enables_the_graph(tmp_path: Path) -> 
         redacted_event_ids=_no_redactions,
     )
     try:
-        await runtime.sync(config)
-        store = knowledge_graph_store()
+        store = runtime.bind_store(config)
         assert store is not None
+        assert knowledge_graph_store() is store
+        assert runtime.bind_store(config) is store
+        assert runtime._loop is None
+
         await runtime.sync(config)
+        assert knowledge_graph_store() is store
+        loop = runtime._loop
+        assert loop is not None
+        await runtime.sync(config)
+        assert runtime._loop is loop
         assert knowledge_graph_store() is store
 
         config = _config(enabled=False)

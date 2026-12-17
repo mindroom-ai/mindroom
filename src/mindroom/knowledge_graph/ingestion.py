@@ -424,7 +424,7 @@ class KnowledgeGraphIngestionWorker:
         for kind in _EPISODE_KINDS:
             seq, lines = entry["markers"][kind]
             marker = (seq, lines)
-            # A run whose pieces are partly done is rendered again, and its done pieces are skipped below.
+            # Keep a partially covered run; rendering skips its covered source items before making new pieces.
             new_turns = [turn for turn in kept if (turn.seq, RUN_DONE) > marker]
             # Rendering redacts every tool result of the backlog, which must not stall the event loop.
             episodes = await asyncio.to_thread(
@@ -436,8 +436,9 @@ class KnowledgeGraphIngestionWorker:
                 settings=settings,
                 names=names,
                 display_names=display_names,
+                first_run_offset=lines if new_turns and new_turns[0].seq == seq else 0,
             )
-            for rendered in (episode for episode in episodes if episode.progress > marker):
+            for rendered in episodes:
                 if self.config_provider() is not config:
                     return clean if added else None
                 usage = UsageTarget(

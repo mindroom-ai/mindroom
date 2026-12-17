@@ -31,22 +31,33 @@ class KnowledgeGraphRuntime:
     _store: GraphitiStore | None = field(default=None, init=False)
     _loop: SupervisedLoop | None = field(default=None, init=False)
 
-    async def sync(self, config: Config) -> None:
-        """Start the store and worker once an agent enables the graph, and stop them once none does."""
+    def bind_store(self, config: Config) -> GraphitiStore | None:
+        """Make the lazy store available to live turns without starting ingestion."""
         if not config.knowledge_graph_agents():
+            return None
+        if self._store is None:
+            self._store = GraphitiStore(
+                lambda: self.config_provider() or config,
+                self.runtime_paths,
+                asyncio.get_running_loop(),
+            )
+            set_knowledge_graph_store(self._store)
+        return self._store
+
+    async def sync(self, config: Config) -> None:
+        """Start ingestion once an agent enables the graph, and stop it and the store once none does."""
+        store = self.bind_store(config)
+        if store is None:
             await self.stop()
             return
         if self._loop is not None:
             return
-        store = GraphitiStore(lambda: self.config_provider() or config, self.runtime_paths, asyncio.get_running_loop())
         worker = KnowledgeGraphIngestionWorker(
             runtime_paths=self.runtime_paths,
             config_provider=self.config_provider,
             store=store,
             redacted_event_ids=self.redacted_event_ids,
         )
-        self._store = store
-        set_knowledge_graph_store(store)
         self._loop = SupervisedLoop("knowledge_graph_ingestion", worker.run)
         self._loop.start()
 

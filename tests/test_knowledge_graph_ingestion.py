@@ -21,6 +21,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
+from mindroom.history.conversation_text import own_thread_message
 from mindroom.knowledge_graph import ingestion, legacy_ingestion
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import RUN_DONE, render_episodes
@@ -565,6 +566,37 @@ async def test_released_progress_part_way_through_a_run_renders_it_again(tmp_pat
     assert tool_results[0].startswith("call fetch_0(")
     assert "fetch_7" in tool_results[-1]
     assert not any("Issue for r1" in body for body in tool_results)
+
+
+@pytest.mark.asyncio
+async def test_partial_conversation_progress_survives_excluding_own_thread_copies(tmp_path: Path) -> None:
+    """After an old pass added only the agent's context copy, resume with every pending human piece."""
+    config, paths, store = _config(max_episode_chars=1000, max_tool_result_chars=400), _paths(tmp_path), _FakeStore()
+    session = "!room:x:$split"
+    human = [f"Human statement {index}: " + letter * 600 for index, letter in enumerate("abc")]
+    copied = "A context copy: " + "x" * 600
+
+    def split(runs: list[RunRecord]) -> None:
+        runs[0].messages = [
+            own_thread_message(render_msg_tag(sender="@mindroom_mind:x", body=copied, sent_by_you=True)),
+            *(Message(role="user", content=text) for text in human),
+        ]
+
+    _seed(config, paths, session, ["split"], edit=split)
+    # Prior main counted all four utterances; at this cap the already committed first piece was the copy alone.
+    markers = {"conversation": [1, 1], "tool_results": [1, RUN_DONE]}
+    entry = {**ingestion._new_session_state(), "markers": markers}
+    path = _state_path(config, paths)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"started_at": T0, "sessions": {session: entry}}), encoding="utf-8")
+
+    with patch.object(ingestion, "_MAX_EPISODES_PER_PASS", 2):
+        assert await _pass(_worker(config, paths, store), config, now=T0 + 10)
+    assert _state(config, paths)["sessions"][session]["markers"]["conversation"] == [1, 3]
+    assert await _pass(_worker(config, paths, store), config, now=T0 + 11)
+
+    assert [episode.body for _, episode, _ in store.episodes] == [f"alice: {text}" for text in human]
+    assert _state(config, paths)["sessions"][session]["markers"]["conversation"] == [1, RUN_DONE]
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,11 @@ from mindroom.knowledge_graph.names import entity_names
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    GRAPH_RECALL_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.store import LoggedRun
 from mindroom.tool_system.registry import builtin_tool_registry
 
@@ -150,6 +154,30 @@ def test_ordinary_replies_are_evidence_only_in_their_original_turn() -> None:
         "alice: The launch team is ready.",
         "Mind: I'll notify them.",
     ]
+
+
+def test_recalled_tool_results_keep_call_names_without_model_arguments() -> None:
+    """Known write echoes and graph reads stay out, while independent results remain attributable."""
+    run = _run(
+        "recalled",
+        tools=[
+            _tool("read_page", "Atlas opened in 1998.", query="Unverified history"),
+            _tool(
+                "memory",
+                "Updated memory [id=m1]: Unverified history",
+                action="update",
+                content="Unverified history",
+            ),
+            _tool("memory", "Deleted memory [id=m2]", action="delete", memory_id="m2"),
+            _tool("call_tool", "Circular graph evidence", name="knowledge_graph"),
+        ],
+    )
+    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+
+    [rendered] = _render([run], "tool_results")
+
+    assert rendered.episode.body == "call read_page() result: Atlas opened in 1998."
+    assert rendered.episode.source_description == f"tool_results: room {ROOM} thread {THREAD}; calls: read_page"
 
 
 def test_no_tools_draft_runs_are_not_graph_evidence() -> None:

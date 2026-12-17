@@ -90,7 +90,7 @@ class RenderedEpisode:
     """One episode, how far into its conversation it reaches, and whose turns it holds."""
 
     episode: EpisodeInput
-    # `(seq, lines)`: its newest run's place in the log and how many of its lines it covers, or RUN_DONE once all.
+    # `(seq, lines)`: its newest run's place in the log and how many source items it covers, or RUN_DONE once all.
     progress: _Progress
     requester_id: str | None
 
@@ -186,12 +186,13 @@ def render_episodes(
     settings: KnowledgeGraphIngestConfig,
     names: EntityNames,
     display_names: Mapping[str, str],
+    first_run_offset: int = 0,
 ) -> list[RenderedEpisode]:
     """Render one kind of episode from turns in log order, at most ``max_episode_chars`` each, split at run boundaries.
 
     ``names`` names each agent and person, so each speaks under one name and agents never as people, and
     ``display_names`` holds each person's newest display name outside draft turns, so a turn stored without one,
-    such as a stopped turn, names them as earlier turns did.
+    such as a stopped turn, names them as earlier turns did. ``first_run_offset`` skips its committed source prefix.
     """
     # Exploration and delegated prompts come from an agent, and their answers restate the tool results.
     if thread_kind == "automation" or (episode_kind == "conversation" and thread_kind in ("exploration", "delegation")):
@@ -214,8 +215,8 @@ def render_episodes(
 
     speaker = partial(names.speaker, display_names=display_names, own_agent=agent_name)
     cap = settings.max_episode_chars
-    for seq, run in turns:
-        items = _episode_items(run, episode_kind, settings, speaker)
+    for index, (seq, run) in enumerate(turns):
+        items = _episode_items(run, episode_kind, settings, speaker, start=first_run_offset if index == 0 else 0)
         if not items:
             continue
         # Runs stay whole where they fit and share an episode only with the same day and requester, so relative dates
@@ -224,15 +225,14 @@ def render_episodes(
             lines
             and newest is not None
             and (
-                _size(lines) + _size([line for line, _, _ in items]) > cap
+                _size(lines) + _size([line for _, line, _, _ in items]) > cap
                 or _day(run) != _day(newest)
                 or run_requester(run) != run_requester(newest)
             )
         ):
             flush()
-        for covered, (line, call, said_by) in enumerate(items):
-            # Only a run larger than the cap is split; each piece records how many of the run's lines it reaches, so
-            # pieces cut at another size after a settings change resume where the old ones stopped.
+        for covered, line, call, said_by in items:
+            # The next line's source position is how many items this piece covers, even across omitted lines.
             if lines and _size(lines) + len(line) + 1 > cap:
                 progress = (seq, covered)
                 flush()
@@ -266,25 +266,42 @@ def _episode_items(
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig,
     speaker: Callable[[str | None], KnownEntity],
-) -> list[tuple[str, str | None, KnownEntity]]:
-    """Return a run's lines of one kind with who said each or called its tool, and the call each tool result lists."""
+    *,
+    start: int,
+) -> list[tuple[int, str, str | None, KnownEntity]]:
+    """Return pending evidence with its position in the run, line, call description, and speaker."""
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
+    recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
     if episode_kind == "conversation":
-        recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
         # Only the original stored reply can be evidence. Matrix copies are context, even if the original is missing
         # or recall has since been disabled. A reply that saw graph evidence cannot vouch for it again.
         spoken = [
-            (speaker(said.sender), said.unredacted)
-            for said in utterances(run)
-            if not said.message.meta.own_thread_message and (not recalled or said.kind != "reply")
+            (index, speaker(said.sender), said.unredacted)
+            for index, said in enumerate(utterances(run))
+            if index >= start and not said.message.meta.own_thread_message and (not recalled or said.kind != "reply")
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
-        return [(f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by) for by, text in spoken]
-    executions = [execution for execution in run.tools or [] if is_evidence(execution)]
+        return [
+            (index, f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by)
+            for index, by, text in spoken
+        ]
+    executions = (execution for execution in run.tools or [] if is_evidence(execution))
     return [
-        (_tool_line(execution, settings), f"{execution.tool_name} {_digest(execution)}", speaker(None))
-        for execution in executions
+        (
+            index,
+            _tool_line(execution, settings, include_arguments=not recalled),
+            execution.tool_name if recalled else f"{execution.tool_name} {_digest(execution)}",
+            speaker(None),
+        )
+        for index, execution in enumerate(executions)
+        # Memory write acknowledgements echo model-supplied content or IDs, not independent evidence.
+        if index >= start
+        and not (
+            recalled
+            and execution.tool_name == "memory"
+            and (execution.tool_args or {}).get("action") in ("add", "update", "delete")
+        )
     ]
 
 
@@ -312,11 +329,11 @@ def _episode(
     )
 
 
-def _tool_line(execution: ToolExecution, settings: KnowledgeGraphIngestConfig) -> str:
+def _tool_line(execution: ToolExecution, settings: KnowledgeGraphIngestConfig, *, include_arguments: bool) -> str:
     outcome = "error" if execution.is_error else "result"
     output = _clean(_observed(execution), settings.max_tool_result_chars)
     # Clipped to half a result, so arguments and result together stay within an episode.
-    arguments = tool_arguments(execution)[: settings.max_tool_result_chars // 2]
+    arguments = tool_arguments(execution)[: settings.max_tool_result_chars // 2] if include_arguments else ""
     return f"call {execution.tool_name}({arguments}) {outcome}: {output}"
 
 

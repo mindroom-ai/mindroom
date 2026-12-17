@@ -8,15 +8,10 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from pydantic import ValidationError
 
 from mindroom.ai import ai_response
 from mindroom.ai_policy import require_embedder_allowed
 from mindroom.config.main import Config
-from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
-from mindroom.config.resolution import memory_backend, team_memory_backend
-from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.config.worker_projection import worker_config_data
 from mindroom.knowledge_graph.episodes import render_episodes
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.scope import graph_scope
@@ -33,6 +28,7 @@ from tests.delegation_helpers import approval_calls_for, approval_executor, resp
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
+from tests.support.composable_graph_memory import composed_graph_config
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.test_knowledge_graph_tool import FACT, FACT_ID, _Store
 from tests.test_memory_file_backend import _semantic_index
@@ -46,26 +42,9 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import LoggedRun
 
-_MODELS = {"default": {"provider": "openai", "id": "test-model"}}
 _GRAPH_TEXT = "The Atlas observatory is operational."
 _FILE_TEXT = "The Atlas observatory requires a checklist."
 _QUERY = "Atlas observatory"
-
-
-def _config(selector: object, *, private: bool = False, **extra: object) -> Config:
-    agent = {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory"]}
-    if private:
-        agent["private"] = {"per": "user"}
-    return Config.model_validate(
-        {
-            "models": _MODELS,
-            "defaults": {"tools": []},
-            "agents": {"mind": agent},
-            "knowledge_graph": {"model": "default"},
-            "memory": {"backend": selector},
-            **extra,
-        },
-    )
 
 
 def _turn(paths: RuntimePaths, who: str = "alice") -> ResponseTurnContext:
@@ -84,121 +63,6 @@ def graph_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
     set_knowledge_graph_store(None)
 
 
-@pytest.mark.parametrize(
-    ("selector", "writer"),
-    [
-        ("knowledge_graph", "none"),
-        ("file+knowledge_graph", "file"),
-        ("mem0+knowledge_graph", "mem0"),
-    ],
-)
-def test_composed_selector_round_trips_and_only_writer_reaches_worker_and_team(selector: str, writer: str) -> None:
-    """Raw config retains opt-in; CRUD, team memory and worker config retain only the writer."""
-    config = _config(selector)
-    assert Config.model_validate(config.authored_model_dump()).memory.backend == selector
-    assert memory_backend(config, "mind") == team_memory_backend(config, ["mind"]) == writer
-    assert memory_backend(config, None) == writer
-    assert worker_config_data(config.runtime_model_dump())["memory"] == {"backend": writer}
-
-
-@pytest.mark.parametrize(
-    "selector",
-    [[], ["file", "knowledge_graph"], "file+file", "file+mem0", "none+knowledge_graph", "plugin:notes+knowledge_graph"],
-)
-def test_invalid_combinations_are_not_selectors(selector: object) -> None:
-    """Only the three canonical graph selectors are valid; there can never be an ambiguous writer."""
-    with pytest.raises(ValidationError, match="backend"):
-        _config(selector)
-
-
-def test_explicit_graph_opt_out_is_not_reenabled_by_memory_choice() -> None:
-    """An override that needs a graph must not silently undo an authored false."""
-    with pytest.raises(ValidationError, match="needs knowledge_graph: true"):
-        _config("file+knowledge_graph", agents={"mind": {"display_name": "Mind", "knowledge_graph": False}})
-
-
-def test_unexpanded_personal_overrides_cannot_disable_a_required_graph() -> None:
-    """Validate effective personal overrides before a requester provisions a generated agent."""
-    with pytest.raises(ValidationError, match=r"personal_agents\.pet.*needs knowledge_graph: true"):
-        _config(
-            "file",
-            personal_agents={
-                "pet": {
-                    "agent": {"display_name": "Pet", "knowledge_graph": True},
-                    "users": {
-                        "@alice:example.test": {"memory_backend": "file+knowledge_graph", "knowledge_graph": False},
-                    },
-                },
-            },
-        )
-
-
-@pytest.mark.parametrize("team", [False, True])
-def test_graph_only_and_file_can_share_a_vertex_embedder_except_in_a_mixed_team(team: bool) -> None:
-    """Neither agent needs Mem0; only a mixed team falls back to that incompatible writer."""
-    data = {
-        "memory": {"backend": "file+knowledge_graph", "embedder": {"provider": "vertex_ai"}},
-        "knowledge_graph": {"model": "default"},
-        "models": _MODELS,
-        "defaults": {"knowledge_graph": True},
-        "agents": {
-            "mind": {"display_name": "Mind"},
-            "reader": {
-                "display_name": "Reader",
-                "memory_backend": "knowledge_graph",
-            },
-        },
-        "teams": {"pair": {"display_name": "Pair", "role": "Research", "agents": ["mind", "reader"]}} if team else {},
-    }
-    if team:
-        with pytest.raises(ValidationError, match="does not serve the mem0 memory backend"):
-            Config.model_validate(data)
-    else:
-        config = Config.model_validate(data)
-        assert memory_backend(config, "reader") == "none"
-        assert memory_backend(config, "mind") == "file"
-
-
-def test_personal_selection_expands_and_keeps_the_authored_override(tmp_path: Path) -> None:
-    """A user's composition replaces the template's writer; only that writer is projected."""
-    user = "@alice:example.test"
-    paths = make_runtime_paths(tmp_path)
-    roster = PersonalAgentRoster(
-        entries=[
-            PersonalAgentRosterEntry(
-                template="pet",
-                user_id=user,
-                username="alice",
-                agent_name="pet_alice",
-                matrix_username=None,
-                user_display_name="Alice",
-                source_room_id="!welcome:example.test",
-            ),
-        ],
-    )
-    config = validate_config_with_runtime(
-        {
-            "models": _MODELS,
-            "memory": {"backend": "mem0"},
-            "knowledge_graph": {"model": "default"},
-            "personal_agents": {
-                "pet": {
-                    "agent": {"display_name": "Pet", "knowledge_graph": True},
-                    "users": {user: {"memory_backend": "file+knowledge_graph"}},
-                },
-            },
-        },
-        paths,
-        roster=roster,
-    )
-    assert config.agents["pet_alice"].memory_backend == "file+knowledge_graph"
-    assert (
-        config.authored_model_dump()["personal_agents"]["pet"]["users"][user]["memory_backend"]
-        == "file+knowledge_graph"
-    )
-    assert worker_config_data(config.runtime_model_dump())["agents"]["pet_alice"]["memory_backend"] == "file"
-
-
 @pytest.mark.asyncio
 async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_after_reload(
     tmp_path: Path,
@@ -208,7 +72,7 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     """Both sources reach the first request; after reload only writer memory is recalled, not graph history."""
     paths = make_runtime_paths(tmp_path)
     delete_rule = {"match": "knowledge_graph", "arguments": {"action": "delete_fact"}, "action": "require_approval"}
-    config = _config("file+knowledge_graph", private=True, tool_approval={"rules": [delete_rule]})
+    config = composed_graph_config("file+knowledge_graph", private=True, tool_approval={"rules": [delete_rule]})
     persist_entity_accounts(config, paths)
     ctx = replace(_turn(paths), supports_native_tool_approval=True)
     await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=ctx.execution_identity)
@@ -248,6 +112,48 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert [row["memory"] for row in writer.results] == [_FILE_TEXT]
 
 
+@pytest.mark.asyncio
+async def test_recalled_turn_keeps_independent_tool_results_but_not_arguments_or_write_echoes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """The real memory tool's write acknowledgement repeats a recalled fact; a calculation is still evidence."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "file+knowledge_graph",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
+    )
+    ctx = _turn(paths)
+    persist_entity_accounts(config, paths)
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("memory", "save", action="add", content=_GRAPH_TEXT),
+                tool_call("calculate", "sum", action="add", a=2, b=3),
+            ),
+            answer("Done."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await ai_response(ctx, paths, config)
+    assert result.completed is not None, result.text
+    graph_search.assert_awaited_once()
+    assert ctx.session_id is not None
+    turns = create_session_storage("mind", config, paths, ctx.execution_identity).logged_runs(ctx.session_id)
+    assert any(
+        tool.result and tool.result.startswith(f"Memorized: {_GRAPH_TEXT}")
+        for turn in turns
+        for tool in turn.run.tools or []
+        if tool.tool_name == "memory"
+    )
+    evidence = _episode_text(config, turns, "tool_results")
+    assert _GRAPH_TEXT not in evidence
+    assert "call calculate() result: " in evidence
+    assert '"result": 5.0' in evidence
+
+
 @pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
 @pytest.mark.asyncio
 async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
@@ -259,7 +165,7 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     """An unrelated approval resumes the selected pool, not a new search or an old graph after revocation."""
     paths = make_runtime_paths(tmp_path)
     rule = {"match": "calculate", "action": "require_approval"}
-    config = _config(
+    config = composed_graph_config(
         "file+knowledge_graph",
         agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
         tool_approval={"rules": [rule]},
@@ -352,7 +258,10 @@ async def test_implicit_read_requires_an_unrestricted_standard_graph_search(
         "approval_index": {"match": "search_knowledge_base"},
     }
     rules = [{**approvals[restriction], "action": "require_approval"}] if restriction in approvals else []
-    config = _config("none" if restriction == "legacy" else "knowledge_graph", tool_approval={"rules": rules})
+    config = composed_graph_config(
+        "none" if restriction == "legacy" else "knowledge_graph",
+        tool_approval={"rules": rules},
+    )
     paths = make_runtime_paths(tmp_path)
     persist_entity_accounts(config, paths)
     ctx = replace(_turn(paths), supports_native_tool_approval=True)
@@ -378,7 +287,7 @@ async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
     graph_search: AsyncMock,
 ) -> None:
     """A capability restriction disables implicit recall, not thread history or an allowed tool call."""
-    config = _config("knowledge_graph", background_tool_jobs={"enabled": False})
+    config = composed_graph_config("knowledge_graph", background_tool_jobs={"enabled": False})
     paths = make_runtime_paths(tmp_path)
     persist_entity_accounts(config, paths)
     requester = "@alice:example.test"
@@ -431,7 +340,7 @@ async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
 ) -> None:
     """A slow graph doesn't take down file recall; cancelling the actual turn still cancels the read."""
     paths = make_runtime_paths(tmp_path)
-    config = _config("file+knowledge_graph")
+    config = composed_graph_config("file+knowledge_graph")
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
     reading = asyncio.Event()
 
@@ -458,7 +367,7 @@ async def test_graph_only_needs_a_private_identity_and_never_writes_memory(
     graph_search: AsyncMock,
 ) -> None:
     """An unresolved private caller does not fall back; a resolved caller reads without a writer."""
-    config = _config("knowledge_graph", private=True)
+    config = composed_graph_config("knowledge_graph", private=True)
     paths = make_runtime_paths(tmp_path)
     unresolved = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
     assert _GRAPH_TEXT not in unresolved.ephemeral_recall
@@ -479,7 +388,7 @@ async def test_mem0_composition_reads_and_writes_only_its_resolved_provider(
     graph_search: AsyncMock,
 ) -> None:
     """The real Mem0 adapter searches and writes Mem0, and only prompt assembly searches the graph."""
-    config = _config("mem0+knowledge_graph")
+    config = composed_graph_config("mem0+knowledge_graph")
     paths = make_runtime_paths(tmp_path)
     mem0 = Mock(search=AsyncMock(return_value={"results": [{"id": "rec-1", "memory": _FILE_TEXT}]}), add=AsyncMock())
     monkeypatch.setattr("mindroom.memory._backend.create_memory_instance", AsyncMock(return_value=mem0))
@@ -503,7 +412,7 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
     rerank: bool,
 ) -> None:
     """Duplicate evidence keeps its graph provenance, candidates are pooled once, and the fallback is source-fair."""
-    config = _config(
+    config = composed_graph_config(
         "file+knowledge_graph",
         memory={
             "backend": "file+knowledge_graph",
@@ -540,7 +449,7 @@ async def test_graph_embedding_denial_keeps_keyword_memory_and_reports_policy(
 ) -> None:
     """A graph embedder denied by AI policy cannot supply evidence; the local writer remains usable."""
     paths = make_runtime_paths(tmp_path)
-    config = _config("file+knowledge_graph", ai_policy={"default": "any", "purposes": {"embedding": []}})
+    config = composed_graph_config("file+knowledge_graph", ai_policy={"default": "any", "purposes": {"embedding": []}})
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
 
     def require_policy(*_args: object, **_kwargs: object) -> object:

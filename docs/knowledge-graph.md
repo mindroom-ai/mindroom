@@ -60,7 +60,8 @@ Replies and voice calls already running when you raise the generation keep readi
 
 - Finished turns of the agent's Matrix conversations: what people said, the agent's original stored answers, and independent tool calls and results.
   The agent's own posts replayed as thread context don't count as evidence, even if the original turn is unavailable.
-  Answers that saw [automatic graph recall](memory.md#automatic-graph-recall) are excluded so a repeated fact does not gain a new source.
+  For turns that saw [automatic graph recall](memory.md#automatic-graph-recall), the graph keeps what people said and independent tool results, but not the agent's answers, tool arguments, or `memory` write acknowledgements that echo them.
+  The tool names remain in the source description for results that are kept, so you can see which calls supplied those results.
 - From [`exploration`](scheduling.md#exploration) threads, tasks another agent delegated to it, and an automation's turn inside an ordinary conversation, only the tool calls and their results, never the agent's own summary.
 
 Not added: threads started by other automations such as `dreaming`, graph lookups and edits, including those through a shell, the graph facts that `search_knowledge_base` returns, knowledge searches through a shell, the `reasoning` tool's thoughts, answers from subagents, workflows, and Claude Code, results collected from background jobs, conversations through the OpenAI-compatible API, team conversations, and context that hooks attach to messages, such as location.
