@@ -6,12 +6,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.matrix.event_types import (
     MINDROOM_ACCOUNTS_EVENT_TYPE,
     MINDROOM_SERVER_EVENT_TYPE,
     ROUTER_BINDING_EVENT_TYPE,
 )
+from mindroom.requester_identity import INTERNAL_USER_ENTITY_NAME
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
+from tests.scheduling_helpers import persist_schedule_writer
 from tests.thread_tag_recovery_helpers import HUMAN, RESOLVED, ROOT, ThreadTagRoom, metadata
 
 if TYPE_CHECKING:
@@ -22,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
 
 CUSTOM = "@helper_elsewhere:localhost"
+INTERNAL = "@mindroom_user:localhost"
 
 
 @pytest.mark.asyncio
@@ -74,6 +78,63 @@ async def test_own_persisted_roster_and_router_do_not_prevent_upgrade(native_bot
     await room.recover("inline")
 
     assert room.content(ROOT) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("membership", "persisted", "eligible"),
+    [("join", INTERNAL, True), ("invite", INTERNAL, True), ("join", None, False), ("invite", CUSTOM, False)],
+)
+async def test_internal_membership_requires_exact_persisted_account(
+    native_bot: AgentBot,
+    membership: str,
+    persisted: str | None,
+    eligible: bool,
+) -> None:
+    """The persisted internal user can still be present after its config is removed."""
+    room = ThreadTagRoom(native_bot)
+    assert native_bot.config.mindroom_user is None
+    if persisted is not None:
+        persist_schedule_writer(native_bot.runtime_paths, persisted, entity_name=INTERNAL_USER_ENTITY_NAME)
+    legacy = {"tags": {"resolved": metadata()}}
+    room.tag(ROOT, legacy)
+    room._put("m.room.member", INTERNAL, {"membership": membership}, HUMAN)
+
+    await room.recover("inline")
+
+    assert room.content(ROOT) == ({} if eligible else legacy)
+    assert room.matrix_client.room_put_state.await_count == (2 if eligible else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_type", "key", "content"),
+    [
+        (ROUTER_BINDING_EVENT_TYPE, "", {"user_id": INTERNAL}),
+        (MINDROOM_ACCOUNTS_EVENT_TYPE, INTERNAL, {"accounts": [INTERNAL]}),
+        (MINDROOM_SERVER_EVENT_TYPE, INTERNAL, {"role": "Helper"}),
+    ],
+)
+async def test_internal_membership_exemption_does_not_cover_service_claims(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
+    key: str,
+    content: dict[str, Any],
+) -> None:
+    """The human-capable account can only be exempt for membership, not service claims."""
+    room = ThreadTagRoom(native_bot)
+    monkeypatch.setattr(native_bot.config, "mindroom_user", MindRoomUserConfig())
+    persist_schedule_writer(native_bot.runtime_paths, INTERNAL, entity_name=INTERNAL_USER_ENTITY_NAME)
+    legacy = {"tags": {"resolved": metadata()}}
+    room.tag(ROOT, legacy)
+    room._put("m.room.member", INTERNAL, {"membership": "join"}, HUMAN)
+    room._put(event_type, key, content, INTERNAL)
+
+    await room.recover("inline")
+
+    assert room.content(ROOT) == legacy
+    room.matrix_client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -24,7 +24,7 @@ from mindroom.matrix.event_types import (
     ROUTER_BINDING_EVENT_TYPE,
 )
 from mindroom.matrix.history_visibility import RoomHistoryState
-from mindroom.matrix.identity import try_parse_historical_matrix_user_id
+from mindroom.matrix.identity import managed_account_key, managed_account_user_id, try_parse_historical_matrix_user_id
 from mindroom.matrix.room_power import (
     create_content_room_version,
     privileged_creators,
@@ -36,9 +36,10 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.requester_identity import (
+    INTERNAL_USER_ENTITY_NAME,
     is_historical_managed_entity_id,
     is_persisted_managed_entity_id,
-    mindroom_user_id,
+    runtime_matrix_domain,
 )
 from mindroom.thread_snooze import SNOOZE_STALE_AFTER
 from mindroom.thread_tags import (
@@ -203,6 +204,11 @@ def _same_event(current: Mapping[str, Any] | None, expected: Mapping[str, Any] |
 
 def _local_audience(state: nio.RoomGetStateResponse, writer: str, config: Config, paths: RuntimePaths) -> bool:
     # These wire conventions only veto a write; none prove an account is managed.
+    internal = managed_account_user_id(
+        managed_account_key(INTERNAL_USER_ENTITY_NAME),
+        runtime_matrix_domain(paths),
+        paths,
+    )
     hints: list[object] = []
     for event in state.events:
         kind, key, content = event.get("type"), event.get("state_key"), event.get("content")
@@ -211,7 +217,8 @@ def _local_audience(state: nio.RoomGetStateResponse, writer: str, config: Config
         if kind == "m.room.member" and content.get("membership") in ("join", "invite"):
             if _server(key) != _server(writer):
                 return False
-            if has_agent_username(key):
+            # Membership can outlive config; service claims from this account still veto.
+            if key != internal and has_agent_username(key):
                 hints.append(key)
         elif kind == ROUTER_BINDING_EVENT_TYPE and not key:
             hints.append(content.get("user_id"))
@@ -221,10 +228,8 @@ def _local_audience(state: nio.RoomGetStateResponse, writer: str, config: Config
                 hints.append(content.get("owner_user_id"))
                 if isinstance(accounts := content.get("accounts"), list):
                     hints.extend(accounts)
-    internal = mindroom_user_id(config, paths)
     return not any(
         isinstance(hint, str)
-        and hint != internal
         and try_parse_historical_matrix_user_id(hint) is not None
         and not is_historical_managed_entity_id(hint, config, paths)
         for hint in hints
