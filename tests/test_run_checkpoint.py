@@ -887,6 +887,35 @@ def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = (
 
 
 @pytest.mark.asyncio
+async def test_recovering_checkpoint_preserves_graph_prefix_invalidation(tmp_path: Path) -> None:
+    """A pre-dispatch checkpoint drops raw recall but records that the following signature cannot replay."""
+    config = _config(tmp_path)
+    store = _store(config)
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    run = _stored_attempt("crashed", RunStatus.cancelled)
+    prompt, call, _ = run.messages
+    thinking = {"type": "thinking", "thinking": "Read it.", "signature": "signature-recalled"}
+    recall = Message(
+        role="user",
+        content="Recalled facts",
+        ephemeral=True,
+        meta=MessageMeta(graph_recall_scope="graph"),
+    )
+    run.messages = [prompt, recall, replace(call, provider_data={CLAUDE_BLOCKS_KEY: [thinking]})]
+    await save_run_checkpoint(store, session, run)
+
+    assert _recover(config) == [run.run_id]
+    recovered = _only_run(config)
+    asked, batch, result = recovered.messages
+    assert asked.content == prompt.content
+    assert batch.tool_calls == call.tool_calls
+    assert result.role == "tool"
+    assert result.content == INTERRUPTED_CALL_RESULT
+    assert batch.provider_data == {CLAUDE_BLOCKS_KEY: [thinking]}
+    assert batch.meta.replay_prefix_invalidated
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("second_attempt_stored", [True, False], ids=["second attempt stored", "second attempt lost"])
 @pytest.mark.parametrize("natively", [True, False], ids=["recovered again", "past the recovery limit"])
 async def test_redacting_a_reply_removes_the_recovered_attempt_a_compaction_folded(

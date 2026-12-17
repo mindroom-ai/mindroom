@@ -18,7 +18,7 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, without_graph_recall
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
@@ -77,7 +77,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     until recovery finishes it. The run and the session state its tools ran with commit together, without its usage.
     """
     run.status = RunStatus.cancelled
-    run.messages = [message.for_history() for message in run.messages if not message.ephemeral]
+    run.messages = [message.for_history() for message in without_graph_recall(run.messages) if not message.ephemeral]
     return await write_with_session_state(
         store,
         session,

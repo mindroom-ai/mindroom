@@ -569,14 +569,23 @@ def test_prepare_fork_request_happy_path_preserves_prefix_and_pins_hold(tmp_path
     assert "Do NOT copy or project standing system-prompt rules" in prompt_text
 
 
-def test_warm_fork_excludes_ephemeral_messages() -> None:
+@pytest.mark.parametrize("graph_scope", [None, "graph"])
+def test_warm_fork_excludes_ephemeral_messages(graph_scope: str | None) -> None:
     _, fork = _warm_fork()
-    goal = Message(role="user", content="turn-only goal", ephemeral=True)
-    live = replace(fork.request, messages=(*fork.request.messages, goal))
+    context = Message(
+        role="user",
+        content="Turn-only context",
+        ephemeral=True,
+        meta=MessageMeta(graph_recall_scope=graph_scope),
+    )
+    *prefix, assistant = fork.request.messages
+    assert assistant.role == "assistant"
+    live = replace(fork.request, messages=(*prefix, context, assistant))
     request, reason = _gate(replace(fork, request=live, mid_turn=True))
     assert reason is None
     assert request is not None
-    assert request.messages[:-1] == fork.request.messages
+    retained = replace(assistant, meta=replace(assistant.meta, replay_prefix_invalidated=graph_scope is not None))
+    assert request.messages[:-1] == (*prefix, retained)
 
 
 def test_prepare_fork_request_gates() -> None:

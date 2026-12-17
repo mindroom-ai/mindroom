@@ -512,4 +512,5 @@ __all__ = [
     "tool_result_view",
     "wake_prompt_event",
     "with_joined_system",
+    "without_graph_recall",
 ]
