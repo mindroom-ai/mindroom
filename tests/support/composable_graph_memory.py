@@ -67,7 +67,7 @@ def matrix_identity() -> ToolExecutionIdentity:
     )
 
 
-def episode_text(config: Config, turns: list[LoggedRun], kind: EpisodeKind) -> str:
+def episode_text(config: Config, turns: list[LoggedRun], kind: EpisodeKind, *, agent_name: str = "mind") -> str:
     """Render the graph evidence from actual saved runs."""
     return "\n".join(
         item.episode.body
@@ -75,7 +75,7 @@ def episode_text(config: Config, turns: list[LoggedRun], kind: EpisodeKind) -> s
             turns,
             thread_kind="conversation",
             episode_kind=kind,
-            agent_name="mind",
+            agent_name=agent_name,
             settings=config.knowledge_graph.ingest,
             names=entity_names(config, {}),
             display_names={},

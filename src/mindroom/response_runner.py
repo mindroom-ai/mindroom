@@ -134,6 +134,7 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
+    GRAPH_RECALL_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
@@ -1432,6 +1433,7 @@ class ResponseRunner:
                 runtime.tool_context.target.session_id,
             ),
             active_model_name=runtime.active_model_name,
+            recovered_graph_recall=request.recovered_graph_recall,
             active_event_ids=frozenset(active_event_ids),
             participation=runtime.participation,
             model_prompt=runtime.model_prompt,
@@ -1551,6 +1553,10 @@ class ResponseRunner:
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
                     recovered_model_calls=turn.model_calls,
+                    recovered_graph_recall=any(
+                        (turn.ran.get(run_id) or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+                        for run_id in turn.attempts
+                    ),
                 )
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
 

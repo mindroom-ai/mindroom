@@ -389,6 +389,7 @@ class ResponseTurnContext:
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
     recovered_model_calls: int = 0
+    recovered_graph_recall: bool = False
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -1421,7 +1422,8 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
-        graph_recall_exposed=any(
+        graph_recall_exposed=ctx.recovered_graph_recall
+        or any(
             (record.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
             for record in (predecessor, resume.attempt.record if resume.attempt is not None else None)
             if record is not None
