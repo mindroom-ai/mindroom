@@ -669,8 +669,9 @@ Tokens must therefore be non-secret references, never memory text, credentials, 
 ### Message objects
 
 In `message:after_response`, `ctx.result.response_event_id` is the original visible message and `revision_event_id` is the actual Matrix event that delivered this revision, even when the final streamed reply was sent as an edit.
-When the delivered revision carries a question, `ctx.result.interactive_prompt` has its `question_text`, read-only `options` and `option_labels` keyed by choice, and optional `recommended_key`; both mappings include the one-based numeric keys.
-Pass both event IDs when [answering from a plugin](plugins.md#answering-interactive-questions).
+When the delivered revision carries a question, `ctx.result.interactive_prompt` has its `question_text`, read-only `options` and `option_labels` mappings, and an optional `recommended_key`.
+Both mappings contain one-based numeric string keys such as `"1"` and emoji aliases for the same choices.
+Render one button per numeric string key, and pass its corresponding integer (for example, `1`, not `"1"`) and both event IDs when [answering from a plugin](plugins.md#answering-interactive-questions).
 
 ```python
 MessageEnvelope(
