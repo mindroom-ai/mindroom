@@ -15,10 +15,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from mindroom.ai_policy import retained_destination
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts import access
 from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
+from mindroom.call_transcripts.hints import participant_prompt
+from mindroom.call_transcripts.ogg_opus import InvalidOggOpusError, OggOpusTooLongError, ogg_opus_seconds
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.logging_config import get_logger
 from mindroom.voice.wav import WavError, wav_seconds
@@ -26,7 +29,9 @@ from mindroom.voice.wav import WavError, wav_seconds
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
+    from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.store import CallSource, CallTranscriptStore, RowEdit, SpeakerRole, StoredCall
+    from mindroom.config.main import Config
 
 __all__ = [
     "MAX_SPEECH_BYTES",
@@ -204,6 +209,10 @@ class _RoomReader(Protocol):
 class _CallRoom(_RoomReader, ExternalRoomReader, Protocol):
     """MindRoom's side of the rooms calls are in: each is read through its steward and posted to through its poster."""
 
+    async def membership_with_hints(self, room_id: str, user_id: str) -> tuple[bool | None, NameLookup | None]:
+        """Check joined membership and optionally return a verified display-name lookup from that read."""
+        ...
+
     def poster_joined(self, room_id: str) -> bool | None:
         """Return whether an account that posts call messages is joined to the room, None while not ready."""
         ...
@@ -344,8 +353,18 @@ class AgentCallRoom:
 class _Transcriber(Protocol):
     """Speech-to-text for one stretch of a call, recording the usage it causes."""
 
-    async def transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
-        """Return what was said in the WAV ``audio``, None when it could not be transcribed."""
+    async def transcribe(
+        self,
+        audio: bytes,
+        *,
+        config: Config,
+        call_id: str,
+        user_id: str,
+        seconds: float,
+        mime_type: str = "audio/wav",
+        prompt: str | None = None,
+    ) -> str | None:
+        """Return what was said in ``audio``, None when it could not be transcribed."""
         ...
 
 
@@ -371,6 +390,7 @@ class CallTranscriptService:
         transcriber: _Transcriber,
         notes: _NotesWriter,
         *,
+        config_provider: Callable[[], Config],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
@@ -378,6 +398,7 @@ class CallTranscriptService:
         self._external = ExternalAccess(room, fresh=self._fresh, revoke=self._revoke_external)
         self._transcriber = transcriber
         self._notes = notes
+        self._config_provider = config_provider
         self._clock = clock
         self._started_at = clock()
         """When this MindRoom began serving calls, for native restart grace."""
@@ -390,6 +411,10 @@ class CallTranscriptService:
         self._settling: dict[str, asyncio.Task[None]] = {}
         """Each call's one task making its Matrix writes, by call, so no call's writes wait for another's."""
         self._written_notes: dict[str, str] = {}
+
+    def accepts_ogg_opus(self) -> bool:
+        """Whether the operator has enabled Ogg/Opus for the currently configured STT endpoint."""
+        return self._config_provider().calls.transcripts.ogg_opus_uploads
 
     async def destination(self, room_id: str, user_id: str) -> bool:
         """Verify one explicit recording destination without admitting a call; return whether it is personal."""
@@ -421,7 +446,7 @@ class CallTranscriptService:
         async with self._room_lock(room_id):
             now = self._clock()
             live = await asyncio.to_thread(self._store.live_call, room_id)
-            present = frozenset() if live is None else await self._present(live, now)
+            present = {} if live is None else await self._present(live, now)
             if live is not None and not present:
                 # Its last app dropped out, so it ended then, though no check has noticed yet: this join starts another.
                 self._settle(await self._end(live), now)
@@ -485,7 +510,7 @@ class CallTranscriptService:
 
     async def pause(self, call_id: str, user_id: str, *, paused: bool) -> Call:
         """Pause or resume transcription for everyone in the call; only someone in the call can do either."""
-        call = await self._call_for(call_id, user_id)
+        call, _ = await self._call_for(call_id, user_id)
         async with self._room_lock(call.room_id):
             call = await self._fresh(call_id)
             if call.ended_at is not None:
@@ -512,19 +537,41 @@ class CallTranscriptService:
         A stretch said before its call ended is still taken for the 30 seconds after the end; one said while
         transcription was paused never is.
         """
-        call = await self._call_for(call_id, user_id)
+        # Keep the upload's opt-ins and STT settings together across awaits.
+        config = self._config_provider()
+        settings = config.calls.transcripts
+        call, name_for = await self._call_for(
+            call_id,
+            user_id,
+            include_names=settings.participant_name_hints,
+        )
         if speaker_role == "remote" and call.source_kind != "external":
             raise CallRefusedError(code="invalid", message="Remote speech is only accepted on external calls.")
-        seconds = _speech_seconds(audio)
+        seconds, mime_type = _speech_format(audio, allow_ogg=settings.ogg_opus_uploads)
         async with self._room_lock(call.room_id):
             call = await self._fresh(call_id)
             now = self._clock()
             # A stretch has ended by the time it arrives, and none of the call's was said before the call began.
             said_at = max(call.started_at, min(started_at, now - seconds))
-            await self._admit(call, user_id, said_at=said_at, seconds=seconds, now=now)
+            present = await self._admit(call, user_id, said_at=said_at, seconds=seconds, now=now)
+            prompt = None
+            if name_for is not None:
+                # Restart grace keeps a call recoverable without making expired check-ins eligible for disclosure.
+                active = frozenset(
+                    user for user, checked_in_at in present.items() if now - checked_in_at <= _PRESENCE_SECONDS
+                )
+                prompt = participant_prompt(user_id, active, name_for)
             self._speaking.append(call.id)
         try:
-            text = await self._transcribe(audio, call_id=call.id, user_id=user_id, seconds=seconds)
+            text = await self._transcribe(
+                audio,
+                config=config,
+                call_id=call.id,
+                user_id=user_id,
+                seconds=seconds,
+                mime_type=mime_type,
+                prompt=prompt,
+            )
             if text == "":
                 # Speech-to-text heard no words: nothing is missing from the transcript, so there is no gap either.
                 return None
@@ -559,7 +606,7 @@ class CallTranscriptService:
 
     async def reserve_upload(self, call_id: str, user_id: str) -> _UploadSlot:
         """Check call access and bound concurrent form reads before accepting any audio bytes."""
-        call = await self._call_for(call_id, user_id)
+        call, _ = await self._call_for(call_id, user_id)
         now = self._clock()
         await self._require_in_call(call, user_id, now)
         slots = self._uploading.setdefault(user_id, [])
@@ -769,39 +816,49 @@ class CallTranscriptService:
         presence = await asyncio.to_thread(self._store.presence, call.id)
         return max([call.started_at, *(app.present_at for app in presence.values())])
 
-    async def _present(self, call: StoredCall, now: float) -> frozenset[str]:
-        """Return whose apps are in the call now: checked in within the last 60 seconds and not left since.
+    async def _present(self, call: StoredCall, now: float) -> dict[str, float]:
+        """Return check-in times for apps in the call: checked in within 60 seconds and not left since.
 
         Native apps get a full minute after service startup; external calls keep their persisted deadline.
         """
         presence = await asyncio.to_thread(self._store.presence, call.id)
         native_grace = call.source_kind == "native" and now - self._started_at <= _PRESENCE_SECONDS
-        return frozenset(
-            user_id
+        return {
+            user_id: app.present_at
             for user_id, app in presence.items()
             if not app.left and (native_grace or now - app.present_at <= _PRESENCE_SECONDS)
-        )
+        }
 
-    async def _admit(self, call: StoredCall, user_id: str, *, said_at: float, seconds: float, now: float) -> None:
+    async def _admit(
+        self,
+        call: StoredCall,
+        user_id: str,
+        *,
+        said_at: float,
+        seconds: float,
+        now: float,
+    ) -> dict[str, float]:
         """Refuse a stretch the call does not take; otherwise count it against the person's limits.
 
-        Runs under the room's lock.
+        Runs under the room's lock. Return the live check-ins observed at admission (empty for ended calls).
         """
-        await self._require_in_call(call, user_id, now, said_at=said_at)
+        present = await self._require_in_call(call, user_id, now, said_at=said_at)
         if call.ended_at is None and call.paused_since is not None:
             raise CallRefusedError(code="paused", message="Transcription is paused.")
         if call.ended_at is not None and said_at >= call.ended_at:
             raise CallRefusedError(code="forbidden", message="That was said after the call ended.")
-        # From when the device says it began to when it arrived: a device clock running behind cannot move a stretch
-        # said during a pause to before it.
+        # The external recorder owns both capture and pause; transport delay is not speech.
+        # Native participants can have clocks behind the person who paused the call.
+        audio_end = said_at + seconds
         if await asyncio.to_thread(
             self._store.overlaps_pause,
             call.id,
             start=said_at,
-            end=max(now, said_at + seconds),
+            end=audio_end if call.source_kind == "external" else max(now, audio_end),
         ):
             raise CallRefusedError(code="paused", message="That was said while transcription was paused.")
         self._count_speech(user_id, now)
+        return present
 
     async def _require_in_call(
         self,
@@ -810,21 +867,24 @@ class CallTranscriptService:
         now: float,
         *,
         said_at: float | None = None,
-    ) -> None:
+    ) -> dict[str, float]:
         """Take speech from someone whose app is in the live call, or was in the ended call, for 30 seconds after its end.
 
         From someone who left the ended call before it ended, only a stretch ``said_at`` before they left. The
         transcript message is begun no sooner, so a retry of its post sends just what the first attempt did.
         """
         if call.ended_at is None:
-            if user_id not in await self._present(call, now):
+            present = await self._present(call, now)
+            if user_id not in present:
                 raise CallRefusedError(code="forbidden", message=_NOT_IN_CALL)
-        elif call.transcript_done_at is not None or now >= call.ended_at + _TRANSCRIPT_DELAY_SECONDS:
+            return present
+        if call.transcript_done_at is not None or now >= call.ended_at + _TRANSCRIPT_DELAY_SECONDS:
             raise CallRefusedError(code="forbidden", message=access.TOO_LATE)
-        elif (app := (await asyncio.to_thread(self._store.presence, call.id)).get(user_id)) is None:
+        if (app := (await asyncio.to_thread(self._store.presence, call.id)).get(user_id)) is None:
             raise CallRefusedError(code="forbidden", message="You were not in this call.")
-        elif said_at is not None and app.left and said_at >= app.present_at:
+        if said_at is not None and app.left and said_at >= app.present_at:
             raise CallRefusedError(code="forbidden", message="That was said after you left the call.")
+        return {}
 
     def _count_speech(self, user_id: str, now: float) -> None:
         """Refuse a person's stretch past their 240 a minute; otherwise count it."""
@@ -839,11 +899,34 @@ class CallTranscriptService:
             )
         recent.append(now)
 
-    async def _transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
+    async def _transcribe(
+        self,
+        audio: bytes,
+        *,
+        config: Config,
+        call_id: str,
+        user_id: str,
+        seconds: float,
+        mime_type: str,
+        prompt: str | None = None,
+    ) -> str | None:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT_SECONDS):
-                return await self._transcriber.transcribe(audio, call_id=call_id, user_id=user_id, seconds=seconds)
+                # The route stays pinned, but the STT policy check must use permissions in force at send time.
+                if (live := self._config_provider()) is not config:
+                    stt = retained_destination(config.voice.stt, live.voice.stt)
+                    voice = config.voice.model_copy(update={"stt": stt})
+                    config = config.model_copy(update={"ai_policy": live.ai_policy, "voice": voice})
+                return await self._transcriber.transcribe(
+                    audio,
+                    config=config,
+                    call_id=call_id,
+                    user_id=user_id,
+                    seconds=seconds,
+                    mime_type=mime_type,
+                    prompt=prompt,
+                )
         except TimeoutError:
             logger.warning("call_transcript_transcription_timed_out", call_id=call_id, seconds=seconds)
             return None
@@ -1082,11 +1165,24 @@ class CallTranscriptService:
         async with self._room_lock(call.room_id):
             await self._finish(call, given_up="external-destination-changed", revoke_privacy=True)
 
-    async def _call_for(self, call_id: str, user_id: str) -> StoredCall:
+    async def _call_for(
+        self,
+        call_id: str,
+        user_id: str,
+        *,
+        include_names: bool = False,
+    ) -> tuple[StoredCall, NameLookup | None]:
         """Return the authorized call, taking the destination only from the call itself."""
         call = await self._fresh(call_id)
+        name_for = None
         if call.source_kind == "native":
-            await self._require_member(call.room_id, user_id, access.NO_SUCH_CALL, call=call)
+            name_for = await self._require_member(
+                call.room_id,
+                user_id,
+                access.NO_SUCH_CALL,
+                call=call,
+                include_names=include_names and call.ended_at is None,
+            )
         elif user_id == call.owner_user_id:
             call = await self._external.require(call)
             await self._check_in(call, user_id)
@@ -1095,7 +1191,7 @@ class CallTranscriptService:
                 raise CallRefusedError(code="not-found", message=access.NO_SUCH_CALL)
             await self._require_member(call.room_id, user_id, access.NO_SUCH_CALL)
             raise CallRefusedError(code="forbidden", message=_NOT_IN_CALL)
-        return call
+        return call, name_for
 
     async def _fresh(self, call_id: str) -> StoredCall:
         call = await asyncio.to_thread(self._store.call, call_id)
@@ -1110,7 +1206,8 @@ class CallTranscriptService:
         not_found: str,
         *,
         call: StoredCall | None = None,
-    ) -> None:
+        include_names: bool = False,
+    ) -> NameLookup | None:
         """Refuse someone not joined to the room (``not-found``), or anyone while the room cannot be checked.
 
         Someone whose app is in the live ``call`` is checked in first, so a room that cannot be read for a while, as
@@ -1118,10 +1215,18 @@ class CallTranscriptService:
         longer joined to it leaves the call.
         """
         in_call = call is not None and await self._check_in(call, user_id)
-        if not await _is_room_member(self._room, room_id, user_id):
+        name_for = None
+        if include_names:
+            joined, name_for = await self._room.membership_with_hints(room_id, user_id)
+            if joined is None:
+                raise CallRefusedError(code="unavailable", message=access.UNREADABLE)
+        else:
+            joined = await _is_room_member(self._room, room_id, user_id)
+        if not joined:
             if call is not None and in_call:
                 await self._leave(call, user_id)
             raise CallRefusedError(code="not-found", message=not_found)
+        return name_for
 
     async def _check_in(self, call: StoredCall, user_id: str) -> bool:
         """Record a check-in from someone whose app is in the live call; return whether it is."""
@@ -1160,17 +1265,25 @@ async def _is_room_member(room: _RoomReader, room_id: str, user_id: str) -> bool
     return member
 
 
-def _speech_seconds(audio: bytes) -> float:
-    """Return a stretch's length from its WAV header, refusing audio that is too big, too long or not 16-bit mono."""
+def _speech_format(audio: bytes, *, allow_ogg: bool) -> tuple[float, str]:
+    """Validate the bytes and return their playable duration and canonical MIME, ignoring multipart claims."""
     if len(audio) > MAX_SPEECH_BYTES:
         raise CallRefusedError(code="too-large", message=f"The audio is larger than {MAX_SPEECH_BYTES:,} bytes.")
+    too_long = f"The audio is longer than {_MAX_SPEECH_SECONDS:g} seconds."
     try:
+        if audio.startswith(b"OggS"):
+            seconds = ogg_opus_seconds(audio)
+            if not allow_ogg:
+                raise CallRefusedError(code="unsupported-audio", message="Ogg/Opus uploads are disabled. Send WAV.")
+            return seconds, "audio/ogg"
         seconds = wav_seconds(audio)
-    except WavError as error:
+    except OggOpusTooLongError as error:
+        raise CallRefusedError(code="too-large", message=too_long) from error
+    except (WavError, InvalidOggOpusError) as error:
         raise CallRefusedError(code="invalid", message=str(error)) from error
     if seconds > _MAX_SPEECH_SECONDS:
-        raise CallRefusedError(code="too-large", message=f"The audio is longer than {_MAX_SPEECH_SECONDS:g} seconds.")
-    return seconds
+        raise CallRefusedError(code="too-large", message=too_long)
+    return seconds, "audio/wav"
 
 
 def _past_a_day(call: StoredCall, now: float) -> bool:

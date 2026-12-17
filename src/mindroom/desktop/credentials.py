@@ -265,6 +265,12 @@ def has_paired_desktop_computer(runtime_paths: RuntimePaths, agent_name: str, re
     return bool(_paired_computers(runtime_paths, agent_name, requester_id))
 
 
+def single_paired_desktop(runtime_paths: RuntimePaths, agent_name: str, requester_id: str) -> DesktopComputer | None:
+    """Return a single established requester/agent pairing; never a static, ambiguous or legacy pin."""
+    rows = _paired_computers(runtime_paths, agent_name, requester_id)
+    return rows[0] if len(rows) == 1 and rows[0].summary.paired_at_ms > 0 else None
+
+
 def has_desktop_pairing(
     runtime_paths: RuntimePaths,
     agent_name: str,
@@ -302,4 +308,5 @@ __all__ = [
     "load_desktop_credentials",
     "mutate_desktop_computer",
     "pair_desktop_computer",
+    "single_paired_desktop",
 ]

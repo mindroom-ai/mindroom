@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.llm.events import ReportedCall
+    from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.request_context import RequestAttribution
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls
@@ -396,6 +397,7 @@ class ResponseTurnContext:
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     runtime_context_messages: tuple[Message, ...] = ()
+    live_vision: LiveVision | None = field(default=None, repr=False, compare=False)
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()
     allow_no_report_response: bool = False
     background_tool_jobs: bool = False

@@ -7,7 +7,9 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from nio import AuthenticatedToDeviceEvent
@@ -32,6 +34,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     import nio
+
+
+# One sticky latch per logical MatrixRTC call, inherited even by queued and nested tool tasks. The
+# caller may stop sharing, but a delegation must never regain the unrestricted Olm route.
+screen_call: ContextVar[asyncio.Event | None] = ContextVar("screen_call", default=None)
 
 
 class DesktopRequestError(RuntimeError):
@@ -318,6 +325,10 @@ class DesktopResponseRouter:
         timeout_seconds: float,
     ) -> DesktopResponse:
         """Send one command and wait for its exact pinned response."""
+        fence = screen_call.get()
+        if fence and fence.is_set():
+            msg = "Ordinary desktop requests are disabled in a screen-sharing call. No command sent."
+            raise DesktopRequestError(msg)
         try:
             command = DesktopCommand.from_content(command.to_content())
         except DesktopProtocolError as exc:
@@ -350,17 +361,11 @@ class DesktopResponseRouter:
             try:
                 async with asyncio.timeout(timeout_seconds):
                     async with send_lock:
-                        client = self._client_ref()
-                        if client is None:
-                            msg = "Desktop Matrix client closed before the request could be sent."
-                            raise DesktopRequestError(msg)
-                        await send_encrypted_to_device(
-                            client,
-                            target,
-                            event_type=DESKTOP_COMMAND_EVENT_TYPE,
-                            content=command.to_content(),
-                        )
+                        await self._send_command(target, command, fence)
                     response = await future
+                    if fence and fence.is_set():
+                        msg = "Screen sharing started before the desktop reply. Check the computer; do not retry."
+                        raise DesktopRequestError(msg, request_id=command.request_id)
                     self._learn_capabilities(target, command, response)
                     return response
             except TimeoutError as exc:
@@ -376,6 +381,27 @@ class DesktopResponseRouter:
             self._pending.pop(command.request_id, None)
             if not any(entry.target == target for entry in self._pending.values()):
                 self._send_locks.pop(target, None)
+
+    async def _send_command(
+        self,
+        target: PinnedMatrixDevice,
+        command: DesktopCommand,
+        fence: asyncio.Event | None,
+    ) -> None:
+        client = self._client_ref()
+        if client is None:
+            msg = "Desktop Matrix client closed before the request could be sent."
+            raise DesktopRequestError(msg)
+        # Also guard a call that started sharing during lock contention or an Olm retry.
+        send = send_encrypted_to_device
+        if fence:
+            send = partial(send, authorize=lambda: not fence.is_set())
+        await send(
+            client,
+            target,
+            event_type=DESKTOP_COMMAND_EVENT_TYPE,
+            content=command.to_content(),
+        )
 
     def on_to_device_event(self, event: nio.ToDeviceEvent) -> None:
         """Resolve a waiter only for a valid response from its exact pinned device."""
@@ -439,4 +465,5 @@ __all__ = [
     "DesktopResponseRouter",
     "DeviceCapabilities",
     "desktop_response_router",
+    "screen_call",
 ]

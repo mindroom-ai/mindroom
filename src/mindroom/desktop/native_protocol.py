@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeGuard, cast
 from uuid import UUID
 
 if TYPE_CHECKING:
@@ -23,7 +24,12 @@ _MAX_NATIVE_OUTPUT_BYTES = 262_144
 _NATIVE_ACTIONS = frozenset(
     {
         "status",
+        "set_excluded_windows",
+        "overlay_event",
         "dashboard_configuration",
+        "live_desktop_open",
+        "live_desktop_packet",
+        "live_desktop_close",
         "upsert_controller",
         "remove_controller",
         "set_allowed_apps",
@@ -117,13 +123,7 @@ def parse_native_request(line: bytes) -> NativeRequest:
     if not isinstance(raw, dict):
         raise NativeProtocolError("invalid_request", "Native desktop request must be a JSON object.")
     payload = cast("dict[str, object]", raw)
-    request_id = payload.get("request_id")
-    if not isinstance(request_id, str):
-        raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.")
-    try:
-        UUID(request_id)
-    except ValueError as exc:
-        raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.") from exc
+    request_id = _parse_request_id(payload)
     version = payload.get("v")
     if type(version) is not int or version not in _REQUEST_VERSIONS:
         raise NativeProtocolError(
@@ -140,9 +140,68 @@ def parse_native_request(line: bytes) -> NativeRequest:
         message = "Native desktop action is unsupported."
     elif not isinstance(parameters, dict):
         message = "Native desktop parameters must be a JSON object."
+    elif action in {"set_excluded_windows", "overlay_event"} and (
+        version != NATIVE_PROTOCOL_VERSION or not _valid_overlay_rpc(action, parameters)
+    ):
+        message = "Invalid native desktop overlay request."
     else:
         return NativeRequest(request_id, action, cast("dict[str, object]", parameters), version)
     raise NativeProtocolError("invalid_request", message, request_id=request_id, response_version=version)
+
+
+def _parse_request_id(payload: dict[str, object]) -> str:
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str):
+        raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.")
+    try:
+        UUID(request_id)
+    except ValueError as exc:
+        raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.") from exc
+    return request_id
+
+
+def _valid_window_ids(ids: object) -> TypeGuard[list[int]]:
+    return (
+        isinstance(ids, list)
+        and len(ids) <= 32
+        and all(type(w) is int and 0 < w <= 0xFFFFFFFF for w in ids)
+        and len(ids) == len(set(ids))
+    )
+
+
+def _valid_overlay_rpc(action: str, parameters: dict[str, object]) -> bool:
+    if action == "set_excluded_windows":
+        windows = parameters.get("window_ids")
+        interactive = parameters.get("interactive_window_ids", windows)
+        return (
+            parameters.keys() <= {"window_ids", "overlay_available", "interactive_window_ids"}
+            and isinstance(parameters.get("overlay_available"), bool)
+            and _valid_window_ids(windows)
+            and _valid_window_ids(interactive)
+            and set(interactive) <= set(windows)
+        )
+    account = parameters.get("account_key")
+    event = parameters.get("event")
+    if (
+        parameters.keys() != {"account_key", "event"}
+        or not isinstance(account, str)
+        or not re.fullmatch("[0-9a-f]{64}", account)
+        or not isinstance(event, dict)
+    ):
+        return False
+    match event:
+        case {"type": "annotation_shown", "id": str(group)} if len(event) == 2:
+            return re.fullmatch("[0-9a-f]{32}", group) is not None
+        case {"type": "annotation_dismissed", "id": str(group), "reason": "user" | "expired" | "failed"}:
+            return len(event) == 3 and re.fullmatch("[0-9a-f]{32}", group) is not None
+        case {"type": "confirm_result", "requestId": str(token), "decision": "approve" | "cancel" | "timeout"}:
+            return (
+                len(event) == 3
+                and re.fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", token)
+                is not None
+            )
+        case _:
+            return False
 
 
 def encode_native_message(payload: Mapping[str, object]) -> bytes:

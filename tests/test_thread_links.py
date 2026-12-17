@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import ANY
 
 import pytest
 
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.custom_tools.thread_link_access import LinkAccess
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -18,6 +20,8 @@ from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
 if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
+
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
 
@@ -72,6 +76,138 @@ async def test_links_room_v3_event_ids(server: ThreadLinksMatrix) -> None:
     await server.message(notes, root)
     assert (await server.tool("link", room_id=notes, thread_id=root))["changed"]
     assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": root}]
+
+
+async def test_same_room_list_skips_remote_discovery(server: ThreadLinksMatrix, mocker: MockerFixture) -> None:
+    """A same-room counterpart needs only the focus room's marker page."""
+    work, _ = server.rooms
+    await server.message(work, "$planning")
+    await server.message(work, "$same-room")
+    assert (await server.tool("link", thread_id="$same-room"))["changed"]
+    discovery = mocker.spy(LinkAccess, "discovery_rooms")
+    scans = mocker.spy(LinkAccess, "recent_markers")
+
+    assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$same-room"}]
+    discovery.assert_not_called()
+    scans.assert_awaited_once_with(ANY, work)
+
+
+@pytest.mark.parametrize("visible", [True, False], ids=["visible", "invisible"])
+async def test_focus_unlink_skips_all_discovery(
+    server: ThreadLinksMatrix,
+    mocker: MockerFixture,
+    visible: bool,
+) -> None:
+    """Even an older unlink by another sender cancels the focus marker before discovery."""
+    work, notes = server.rooms
+    server.rooms[work].history_visibility = "joined"
+    state = room_state_from_room(server.rooms[work])
+    next(event for event in state.events if event.get("state_key") == server.context.requester_id)[
+        "origin_server_ts"
+    ] = 50
+    server.state_overrides[work] = state
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    first, second = server.fixture["manualHalves"]
+    await server.ingest(first)
+    await server.ingest(second)
+    unlink = server.fixture["unlink"]
+    await server.ingest(
+        {
+            **unlink,
+            "room_id": work,
+            "origin_server_ts": 200 if visible else 20,
+            "content": {**unlink["content"], "m.relates_to": first["content"]["m.relates_to"]},
+        },
+    )
+    discovery = mocker.spy(LinkAccess, "discovery_rooms")
+    scans = mocker.spy(LinkAccess, "recent_markers")
+
+    assert (await server.tool())["links"] == []
+    discovery.assert_not_called()
+    scans.assert_not_called()
+
+
+@pytest.mark.parametrize("local_scan", ["no-match", "same-room-match", "timeout", "error"])
+async def test_unresolved_links_scan_remote_rooms_after_local_scan(
+    server: ThreadLinksMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+    local_scan: str,
+) -> None:
+    """An unresolved ID still triggers remote discovery, even if the local page failed."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    for event in server.fixture["manualHalves"]:
+        await server.ingest(event)
+    expected = [{"room_id": notes, "thread_id": "$notes"}]
+    if local_scan == "same-room-match":
+        await server.message(work, "$same-room")
+        assert (await server.tool("link", thread_id="$same-room"))["changed"]
+        expected.append({"room_id": work, "thread_id": "$same-room"})
+
+    calls: list[str] = []
+    scan = LinkAccess.recent_markers
+    discover = LinkAccess.discovery_rooms
+
+    async def recent_markers(access: LinkAccess, room_id: str) -> list[dict[str, object]]:
+        calls.append(room_id)
+        if room_id == work and local_scan == "timeout":
+            raise TimeoutError
+        if room_id == work and local_scan == "error":
+            msg = "Local marker read failed"
+            raise OSError(msg)
+        return await scan(access, room_id)
+
+    async def discovery_rooms(access: LinkAccess, *, limit: int) -> list[str]:
+        calls.append("discover")
+        return await discover(access, limit=limit)
+
+    monkeypatch.setattr(LinkAccess, "recent_markers", recent_markers)
+    monkeypatch.setattr(LinkAccess, "discovery_rooms", discovery_rooms)
+    assert (await server.tool())["links"] == expected
+    assert calls == [work, "discover", notes]
+
+
+async def test_discovery_invalidation_survives_peer_verification(server: ThreadLinksMatrix) -> None:
+    """A second candidate ID cannot resurrect a three-endpoint ID on the same peer."""
+    work, notes = server.rooms
+    third = "!third:example.org"
+    server.add_room(third)
+    for room, root in ((work, "$planning"), (notes, "$notes"), (third, "$third"), (work, "$same-room")):
+        await server.message(room, root)
+    first, second = server.fixture["manualHalves"]
+    for half in (first, second):
+        await server.ingest(half)
+    await server.ingest(
+        {
+            **second,
+            "room_id": third,
+            "event_id": "$third-half",
+            "content": {**second["content"], "m.relates_to": {"rel_type": "m.reference", "event_id": "$third"}},
+        },
+    )
+
+    # The second ID nominates the notes peer, but its unlink is only seen in the relation read.
+    other_id = "a" * 64
+    for half in (first, second, server.fixture["unlink"]):
+        event_id = f"{half['event_id']}-other-id"
+        await server.ingest({**half, "event_id": event_id, "content": {**half["content"], "id": other_id}})
+        if half["content"]["op"] == "unlink":
+            server.hidden_history_events.add(event_id)
+
+    # Reusing the invalidated ID under a different sender must not invalidate that sender's link.
+    sender = "@another:example.org"
+    await server.ingest({**first, "sender": sender, "event_id": "$other-sender-focus"})
+    await server.ingest(
+        {
+            **first,
+            "sender": sender,
+            "event_id": "$other-sender-peer",
+            "content": {**first["content"], "m.relates_to": {"rel_type": "m.reference", "event_id": "$same-room"}},
+        },
+    )
+    assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$same-room"}]
 
 
 @pytest.mark.parametrize(

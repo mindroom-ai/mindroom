@@ -688,6 +688,9 @@ async def _start_agent_run(
         on_usage_updated=on_usage_updated,
         on_login_fallback=on_login_fallback,
     )
+    vision = run_context.turn.live_vision
+    if vision is not None and prepared.runtime_model_name == run_context.turn.active_model_name:
+        hooks = replace(hooks, live_vision=vision)
     minimal = build.surface.mode == "minimal"
     cli = not turn_disallows_tools() and (minimal or build.surface.cli_shell)
     if cli and minimal:
@@ -1253,6 +1256,9 @@ async def _prepare_agent_run_context(
         ctx,
         prompt=continuation.active_prompt,
         runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
+        live_vision=ctx.live_vision
+        if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
+        else None,
         prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,

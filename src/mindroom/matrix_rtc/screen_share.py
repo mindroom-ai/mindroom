@@ -1,0 +1,276 @@
+"""Bind a single delegated turn to an authenticated, still-live MatrixRTC publication."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+from mindroom.llm.media import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+__all__ = [
+    "SCREEN_SHARE_EVENT",
+    "ScreenConsent",
+    "ScreenShare",
+    "current_screen_image",
+    "current_screen_turn",
+    "parse_screen_share",
+]
+
+SCREEN_SHARE_EVENT = "io.mindroom.screen_share.v1"
+_MAX_BYTES = 256 * 1024
+_CONTROL_MAX_AGE_MS = 3000
+_VISION_MAX_AGE_MS = 5000
+
+
+def _now_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenShare:
+    """Identifiers, never authority: must also match the active call, consent and track."""
+
+    room_id: str
+    user_id: str
+    device_id: str
+    share_id: str
+    track_sid: str
+
+    @property
+    def identity(self) -> str:
+        """The exact LiveKit participant, constructed only from authenticated fields."""
+        return f"{self.user_id}:{self.device_id}"
+
+
+def parse_screen_share(content: object, sender: str, device_id: str) -> tuple[ScreenShare, bool] | None:
+    """Parse only the narrow v1 event carried by the caller's authenticated device."""
+    if not isinstance(content, dict) or content.keys() != {
+        "v",
+        "room_id",
+        "device_id",
+        "share_id",
+        "track_sid",
+        "active",
+    }:
+        return None
+    room, share, sid = content["room_id"], content["share_id"], content["track_sid"]
+    if (
+        type(content["v"]) is not int
+        or content["v"] != 1
+        or not isinstance(content["active"], bool)
+        or content["device_id"] != device_id
+        or not isinstance(room, str)
+        or not room
+        or not isinstance(share, str)
+        or not isinstance(sid, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid)
+    ):
+        return None
+    try:
+        if str(UUID(share)) != share:
+            return None
+    except ValueError:
+        return None
+    return ScreenShare(room, sender, device_id, share, sid), content["active"]
+
+
+@dataclass(slots=True)
+class _Turn:
+    consent: ScreenConsent
+    share: ScreenShare
+    captured: int
+    image: Image | None = field(repr=False)
+
+    def current(self) -> bool:
+        return (
+            self.image is not None
+            and 0 <= _now_ms() - self.captured <= _VISION_MAX_AGE_MS
+            and self.consent.current(_VISION_MAX_AGE_MS) is self.share
+        )
+
+
+_TURN: ContextVar[_Turn | None] = ContextVar("call_screen_turn", default=None)
+
+
+def current_screen_turn() -> ScreenShare | None:
+    """Return only the fresh binding of this delegation, never a subsequent publication."""
+    turn = _TURN.get()
+    return turn.share if turn and turn.current() and turn.consent.current() is turn.share else None
+
+
+def current_screen_image(room_id: str, requester_id: str) -> Image | None:
+    """Provide the original in-memory image only inside the corresponding caller's turn."""
+    turn = _TURN.get()
+    if turn and (room_id, requester_id) == (turn.share.room_id, turn.share.user_id) and turn.current():
+        return turn.image
+    return None
+
+
+class ScreenConsent:
+    """Main-process half of a call's screen channel. Never cache pixels between delegations."""
+
+    def __init__(self, send: Callable[[dict[str, Any]], None]) -> None:
+        self._send = send
+        self._ack: Callable[[bool], None] | None = None
+        self._confirmed = False
+        self._share: ScreenShare | None = None
+        self._allowed: Callable[[], bool] | None = None
+        self._captured = 0
+        self._expiry: asyncio.TimerHandle | None = None
+        self._turn: _Turn | None = None
+        self._listener: Callable[[ScreenShare | None], None] | None = None
+
+    @property
+    def listener(self) -> Callable[[ScreenShare | None], None] | None:
+        """The current offer waiter or active control session."""
+        return self._listener
+
+    @listener.setter
+    def listener(self, callback: Callable[[ScreenShare | None], None] | None) -> None:
+        self._listener = callback
+        if callback and self._expiry is None and self.current() is not None:
+            self._arm_expiry()
+
+    def _arm_expiry(self) -> None:
+        # The sample owns the deadline, even when the offer waiter hands off to live control.
+        remaining = self._captured + _CONTROL_MAX_AGE_MS + 1 - _now_ms()
+        loop = asyncio.get_running_loop()
+        self._expiry = loop.call_later(remaining / 1000, self._expire, self._share, self._captured)
+
+    def _expire(self, share: ScreenShare | None, captured: int) -> None:
+        if self._share is share and self._captured == captured and self.listener:
+            self.listener(None)
+
+    def update(
+        self,
+        share: ScreenShare,
+        *,
+        active: bool,
+        allowed: Callable[[], bool],
+        ack: Callable[[bool], None] | None = None,
+        available: Callable[[], bool | None] = lambda: True,
+    ) -> bool:
+        """Apply an authenticated, replay-checked update. Only a pending Start needs a retry."""
+        if not allowed():
+            return False
+        if not active:
+            if share == self._share:
+                self.clear()
+            return True
+        ready = available()
+        if ready is None:
+            return False
+        self.clear()
+        if not ready:
+            if ack:
+                ack(False)
+            return True
+        self._share, self._ack = share, ack
+        self._allowed = lambda: allowed() and available() is True
+        self._send(
+            {"type": "SetScreen", "identity": share.identity, "share_id": share.share_id, "track_sid": share.track_sid},
+        )
+        return True
+
+    def clear(self) -> None:
+        """Drop authority synchronously before asking the child to stop the reader."""
+        if self._share is None:
+            return
+        self._share = self._allowed = None
+        self._confirmed = False
+        self._captured = 0
+        self.discard_turn()
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+        self._send({"type": "ClearScreen"})
+        if self._ack is not None:
+            self._ack(False)
+            self._ack = None
+        if self.listener:
+            self.listener(None)
+
+    def discard_turn(self) -> None:
+        """Supersede the current image without revoking the publication or interrupting speech."""
+        if self._turn is not None:
+            self._turn.image = None
+
+    def current(self, max_age_ms: int = _CONTROL_MAX_AGE_MS) -> ScreenShare | None:
+        """Recheck participant and media freshness, including when timers are delayed."""
+        if self._allowed and not self._allowed():
+            self.clear()
+        if self._captured and 0 <= _now_ms() - self._captured <= max_age_ms:
+            return self._share
+        return None
+
+    def sample(self, share_id: str, captured: int) -> None:
+        """Receive a pixel-free heartbeat or terminal loss from the exact subscribed track."""
+        if self._share is None or self._share.share_id != share_id:
+            return
+        age = _now_ms() - captured
+        if not captured or not 0 <= age <= _VISION_MAX_AGE_MS:
+            self.clear()
+            return
+        if captured <= self._captured:
+            return
+        self._captured = captured
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+        current = self.current()
+        if current is not None and self._ack is not None and not self._confirmed:
+            self._confirmed = True
+            self._ack(True)
+        if self.listener and self._share is not None:
+            if current is not None:
+                self._arm_expiry()
+            self.listener(current)
+
+    def _decode(self, data: object) -> _Turn | None:
+        share = self.current(_VISION_MAX_AGE_MS)
+        if share is None or not isinstance(data, dict):
+            return None
+        encoded = data.get("data_base64")
+        if (
+            data.get("share_id") != share.share_id
+            or data.get("track_sid") != share.track_sid
+            or data.get("mime_type") != "image/jpeg"
+            or type(data.get("capture_ts_ms")) is not int
+            or data["capture_ts_ms"] != self._captured
+            or any(type(data.get(k)) is not int or not 0 < data[k] <= 1280 for k in ("width", "height"))
+            or not isinstance(encoded, str)
+            or len(encoded) > 4 * ((_MAX_BYTES + 2) // 3)
+        ):
+            return None
+        try:
+            jpeg = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return None
+        if len(jpeg) > _MAX_BYTES or not jpeg.startswith(b"\xff\xd8\xff") or not jpeg.endswith(b"\xff\xd9"):
+            return None
+        return _Turn(self, share, self._captured, Image(content=jpeg, mime_type="image/jpeg"))
+
+    @contextmanager
+    def turn(self, data: object) -> Iterator[ScreenShare | None]:
+        """Invalidate even task-local copies when the serialized delegation exits."""
+        turn = self._decode(data) if self._turn is None else None
+        if turn is not None:
+            self._turn = turn
+        token = _TURN.set(turn)
+        try:
+            yield turn.share if turn else None
+        finally:
+            if turn is not None:
+                turn.image = None
+                self._turn = None
+            _TURN.reset(token)

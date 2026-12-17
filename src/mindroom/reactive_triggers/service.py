@@ -71,7 +71,9 @@ from mindroom.requester_identity import (
 )
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
+    THREAD_TAG_ORIGINAL_TS,
     THREAD_TAGS_EVENT_TYPE,
+    is_valid_thread_tag_original_ts,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
@@ -187,6 +189,7 @@ class _ThreadTagObservation:
     state_event_id: str | None = None
     actor: str | None = None
     claims_no_tools: bool = False
+    claims_import: bool = False
 
 
 def _extract_thread_tag_observation(source: Mapping[str, object]) -> _ThreadTagObservation | None:
@@ -209,7 +212,25 @@ def _extract_thread_tag_observation(source: Mapping[str, object]) -> _ThreadTagO
         and isinstance(content, Mapping)
         and extract_derived_turn_restrictions(content).no_tools
     )
-    return _ThreadTagObservation(thread_root_id, tag, tag_present, state_event_id, actor, claims_no_tools)
+    # LEGACY_COMPAT: Only bridge republications preserve the legacy server clock in flat tag content.
+    # Legacy format and last legacy release: see legacy_thread_tags.py.
+    # Handling: Sync and recovery checkpoint an authenticated republication without firing an addition.
+    # Coverage: tests/test_reactive_triggers_service.py::test_tag_import_checkpoints_without_replaying_and_rearms.
+    stamp = content.get(THREAD_TAG_ORIGINAL_TS) if isinstance(content, Mapping) else None
+    claims_import = (
+        tag_present
+        and state_event_id is not None
+        and is_valid_thread_tag_original_ts(stamp, source.get("origin_server_ts"))
+    )
+    return _ThreadTagObservation(
+        thread_root_id,
+        tag,
+        tag_present,
+        state_event_id,
+        actor,
+        claims_no_tools,
+        claims_import,
+    )
 
 
 def _snapshot_thread_tags(events: Sequence[object]) -> dict[tuple[str, str], _ThreadTagObservation]:
@@ -326,6 +347,12 @@ class ReactiveTriggerService:
     def store(self) -> ReactiveTriggerStore | None:
         """Return the backing reactive trigger store when running in primary control state."""
         return self._store
+
+    async def watched_thread_tags(self, room_id: str) -> set[tuple[str, str]]:
+        """Return protected pairs for legacy conversion, regardless of delivery config."""
+        if self._store is None:
+            return set()
+        return await asyncio.to_thread(self._store.watched_thread_tags, room_id, now=time.time())
 
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
@@ -792,8 +819,15 @@ class ReactiveTriggerService:
         ):
             return False
 
+        actor = observed.actor
+        authenticated_import = (
+            observed.claims_import
+            and actor is not None
+            and is_historical_managed_entity_id(actor, config, self.runtime_paths)
+        )
         matches_transition = (
-            allow_enqueue
+            not authenticated_import
+            and allow_enqueue
             and checkpoint is not None
             and checkpoint.tag_present != tag_present
             and (
@@ -802,7 +836,7 @@ class ReactiveTriggerService:
             )
         )
         event: TriggerEvent | None = None
-        if matches_transition and (actor := observed.actor) is not None:
+        if matches_transition and actor is not None:
             thread_root_id, tag = observed.thread_root_id, observed.tag
             persisted_bot = is_historical_managed_entity_id(actor, config, self.runtime_paths)
             event = TriggerEvent(

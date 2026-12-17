@@ -1062,6 +1062,10 @@ class ReplyStore(PrincipalRows):
         """Return the recorded tool calls of these spans, in the order they started."""
         return await self._read(reply_spans.tool_calls, span_ids)
 
+    async def tool_calls_by_span(self, span_ids: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+        """Return calls keyed by their span, preserving the order within each span."""
+        return await self._read(reply_spans.tool_calls_by_span, span_ids)
+
     async def write_generation(self, generation: str) -> None:
         """Make one bot instance the owner of this principal's replies."""
         await self._write(reply_messages.write_generation, generation=generation)

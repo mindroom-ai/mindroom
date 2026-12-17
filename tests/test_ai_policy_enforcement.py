@@ -868,8 +868,8 @@ async def test_stt_and_call_transcripts_refuse_before_credentials_or_audio(
         voice_handler.resolve_stt_connection(config, runtime_paths)
     with pytest.raises(AIPolicyError, match=r"voice\.stt.*speech"):
         await voice_handler.transcribe_speech(b"audio", config, runtime_paths)
-    transcriber = SpeechTranscriber(lambda: config, runtime_paths)
-    assert await transcriber.transcribe(b"audio", call_id="call", user_id="user", seconds=1) is None
+    transcriber = SpeechTranscriber(runtime_paths)
+    assert await transcriber.transcribe(b"audio", config=config, call_id="call", user_id="user", seconds=1) is None
     with capture_logs() as logs:
         assert await voice_handler._process_transcription("raw transcript", config, runtime_paths) == "raw transcript"
     assert [(row["destination"], row["purpose"]) for row in logs if row["event"] == "ai_policy_blocked"] == [

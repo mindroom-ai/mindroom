@@ -19,6 +19,12 @@ __all__ = ["collect_thread_links"]
 _ROOM_LIMIT = 8
 _RESULT_LIMIT = 40
 
+_LinkKey = tuple[str, str]
+
+
+def _link_key(record: LinkRecord) -> _LinkKey:
+    return record.sender, record.marker.id
+
 
 async def collect_thread_links(
     access: LinkAccess,
@@ -27,7 +33,7 @@ async def collect_thread_links(
     *,
     result_page: int,
 ) -> tuple[list[dict[str, str]], int | None]:
-    """Scan recent markers in one bounded room window, or check two roots directly."""
+    """Discover links locally first, or check two known roots directly."""
     peers: list[Endpoint] = []
     with suppress(TimeoutError):
         async with asyncio.timeout(20):
@@ -35,10 +41,20 @@ async def collect_thread_links(
             if raw_count is None:
                 return [], None
             if other is None:
-                if not any(record.visible and record.marker.op == "link" for record in local):
+                # A focus tombstone cancels the ID regardless of sender or visibility.
+                canceled = {record.marker.id for record in local if record.marker.op == "unlink"}
+                keys = {
+                    _link_key(record)
+                    for record in local
+                    if record.visible and record.marker.op == "link" and record.marker.id not in canceled
+                }
+                if not keys:
                     return [], None
-                rooms = await access.discovery_rooms(limit=_ROOM_LIMIT)
-                candidates = await _discover(access, focus, local, [focus.room_id, *rooms])
+                candidates, invalidated = await _discover(access, focus, local, keys)
+                # A read of just two roots must not resurrect a key seen at three endpoints.
+                local = {
+                    record for record in local if record.marker.op != "link" or _link_key(record) not in invalidated
+                }
             else:
                 candidates = [other]
             for peer in candidates:
@@ -60,13 +76,31 @@ async def _discover(
     access: LinkAccess,
     focus: Endpoint,
     local: set[LinkRecord],
-    rooms: list[str],
-) -> list[Endpoint]:
-    async def scan(room_id: str) -> set[LinkRecord]:
+    keys: set[_LinkKey],
+) -> tuple[list[Endpoint], set[_LinkKey]]:
+    async def scan(room_id: str, *, budget: float) -> set[LinkRecord]:
         with suppress(*LINK_READ_ERRORS, TimeoutError):
-            async with asyncio.timeout(2):
+            async with asyncio.timeout(budget):
                 return {record for record in await room_markers(access, room_id) if record.endpoint != focus}
         return set()
 
-    candidates = local.union(*await asyncio.gather(*(scan(room_id) for room_id in rooms)))
-    return sorted({b if a == focus else a for _, a, b in marker_pairs(candidates) if focus in (a, b)})
+    endpoints = {key: {focus} for key in keys}
+
+    def observe(records: set[LinkRecord]) -> None:
+        for record in records:
+            if record.marker.op == "link" and (key := _link_key(record)) in endpoints:
+                endpoints[key].add(record.endpoint)
+
+    discovered = await scan(focus.room_id, budget=5)
+    observe(discovered)
+    # Other rooms cannot unlink a local pair. Look farther only for keys with no
+    # distinct endpoint yet, while honoring ambiguous keys in all evidence we do see.
+    if any(len(seen) == 1 for seen in endpoints.values()):
+        rooms = await access.discovery_rooms(limit=_ROOM_LIMIT)
+        for records in await asyncio.gather(*(scan(room_id, budget=2) for room_id in rooms)):
+            observe(records)
+            discovered.update(records)
+
+    invalidated = {key for key, seen in endpoints.items() if len(seen) > 2}
+    candidates = {b if a == focus else a for _, a, b in marker_pairs(local | discovered) if focus in (a, b)}
+    return sorted(candidates), invalidated

@@ -30,6 +30,7 @@ type RefusalCode = Literal[
     "too-many-requests",
     "unavailable",
     "too-large",
+    "unsupported-audio",
 ]
 
 
