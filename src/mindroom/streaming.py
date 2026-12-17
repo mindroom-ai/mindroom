@@ -32,7 +32,6 @@ from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
-    QUIET_PROGRESS_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
@@ -40,9 +39,9 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
-    SUPPRESS_PUSH_KEY,
     is_standalone_no_reply,
-    quiet_progress_text,
+    stamp_quiet_progress,
+    without_no_report_lines,
 )
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
@@ -599,7 +598,7 @@ class _StreamingResponse:
 
     def _visible_span(self, span: Segment) -> Segment:
         if self.quiet_progress:
-            span = replace(span, text=quiet_progress_text(span.text))
+            span = replace(span, text=without_no_report_lines(span.text, hold_fragment=True))
         # Team snapshots already project each slot before its label is rendered.
         return project_answer(
             span,
@@ -1219,8 +1218,7 @@ class _StreamingResponse:
         if self.event_id is not None and not self.live_active and (reasoning := self._reasoning_content()) is not None:
             extra_content[REASONING_CONTENT_KEY] = reasoning
         if self.quiet_progress:
-            extra_content.update(msgtype="m.notice")
-            extra_content[QUIET_PROGRESS_KEY] = extra_content[SUPPRESS_PUSH_KEY] = True
+            stamp_quiet_progress(extra_content)
         return extra_content
 
     def _reasoning_content(self) -> dict[str, Any] | None:

@@ -260,7 +260,7 @@ def current_span() -> SpanHandle | None:
 def current_reply_event_id() -> str | None:
     """Return the event the current span's reply shows, if any."""
     handle = current_span()
-    return None if handle is None or handle.quiet_progress else handle.reply.event_id
+    return None if handle is None else handle.reply.public_event_id
 
 
 def current_span_stopped() -> bool:
@@ -1179,7 +1179,7 @@ def interrupted_end(
             return _NotedEnd(rl.ReplyState.FAILED, note_segment(kind))
         detail = "" if ending.detail is None else redact_sensitive_text(ending.detail)
         return _NotedEnd(rl.ReplyState.FAILED, note_segment(NoteKind.ERROR, format_error_note(detail)))
-    if reply.event_id is None or (ending.source == "sync_restart" and reply.quiet_progress):
+    if reply.public_event_id is None:
         return None
     note = note_segment(_interruption_note(ending.source))
     return _NotedEnd(rl.ReplyState.FAILED if delivery_started else rl.ReplyState.ACTIVE, note)

@@ -2846,13 +2846,45 @@ async def test_a_silent_dispatch_error_keeps_only_real_attribution_when_the_owed
     assert (await turn.reply()).owed_write is None
 
 
-async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team: bool = False) -> None:
+async def _approve_cli_echo() -> None:
+    """Ask the running turn's CLI approval handler to authorize a hidden call."""
+    handler = require_tool_runtime_context().cli_approval_handler
+    assert handler is not None
+    inner = ToolExecution(
+        tool_call_id="inner",
+        tool_name="read_document",
+        requires_confirmation=True,
+        approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
+    )
+    presentation = CollectedStreamPresentation(show_tool_calls=True)
+    presentation.start_tool(inner.call, origin=ToolCallOrigin("call-1", "echo"))
+    [decided] = await handler(
+        PausedAttempt(
+            session_id=_target().session_id,
+            run_id="inner-run",
+            requirements=(RunRequirement(inner),),
+            toolkit_owners={("general", "read_document"): "echo"},
+            response_text=presentation.final_text(),
+            tool_trace=tuple(presentation.tool_trace),
+            cli_call={"kind": "agent_cli", "call_id": "inner", "parent_bash_call_id": "call-1"},
+        ),
+    )
+    assert decided.tool_execution.confirmed is True
+
+
+async def _respond_auto_approved(
+    turn: _Turn,
+    request: ResponseRequest,
+    *,
+    team: bool = False,
+    tool_name: str = "echo",
+) -> None:
     """Answer ``request``, whose ``echo`` call pauses for an approval the policy grants at once, so the reply resumes.
 
     A ``team`` answer is the collaborate team's of both members. It returns once the bot's background work is done, so
     assertions see the ended approval.
     """
-    _require_echo_approval(turn)
+    _require_echo_approval(turn, tool_name=tool_name)
     try:
         with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
             fate = await (_team_reply(turn, request) if team else turn.runner.generate_response(request))
@@ -2862,13 +2894,24 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         await shutdown_approval_runtime()
 
 
+@pytest.mark.parametrize("in_place", [False, True], ids=["resume", "in-place"])
 async def test_silent_approved_tool_keeps_the_public_pause_while_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     blocked_echo: tuple[asyncio.Event, asyncio.Event],
+    *,
+    in_place: bool,
 ) -> None:
     """An approved silent run keeps Working without streaming unchecked drafts into the pause."""
     running, release = blocked_echo
+    if in_place:
+        blocked = _EchoTools.echo
+
+        async def echo(self: _EchoTools, text: str) -> str:
+            await _approve_cli_echo()
+            return await blocked(self, text)
+
+        monkeypatch.setattr(_EchoTools, "echo", echo)
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2876,11 +2919,12 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
         before_response=False,
         track_tools_shown=True,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "approved-call", text="sample")), answer("A finding.")]},
+        scripts={"default": [calls(tool_call("echo", "call-1", text="sample")), answer("A finding.")]},
     )
 
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
-    async with _blocked_response(_respond_auto_approved(turn, request), running, release):
+    approved = _respond_auto_approved(turn, request, tool_name="read_document" if in_place else "echo")
+    async with _blocked_response(approved, running, release):
         reply = await turn.reply()
         assert reply.event_id is not None
         assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
@@ -2905,6 +2949,11 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
     _, final = turn.homeserver.writes
     assert final["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
     assert _body(final).endswith("A finding.")
+    if in_place:
+        [after] = [entry for name, entry in turn.hooks.fired if name == "after"]
+        assert (after["event_id"], after["delivery_kind"]) == (reply.event_id, "edited")
+        runs = stored_runs(turn.bot.config, turn.bot.runtime_paths, request.response_envelope.target.session_id)
+        assert (runs[-1].metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == reply.event_id
     turn.bot.client.room_redact.assert_awaited_once_with(_ROOM, quiet, reason="Reply removed")
 
 
@@ -3345,29 +3394,7 @@ async def test_visible_automation_no_reply_after_restarting_an_approved_run(
     in_place = case == "in-place"
 
     async def echo(self: _EchoTools, text: str) -> str:
-        """Ask the running turn's CLI approval handler to authorize a hidden call."""
-        handler = require_tool_runtime_context().cli_approval_handler
-        assert handler is not None
-        inner = ToolExecution(
-            tool_call_id="inner",
-            tool_name="read_document",
-            requires_confirmation=True,
-            approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
-        )
-        presentation = CollectedStreamPresentation(show_tool_calls=True)
-        presentation.start_tool(inner.call, origin=ToolCallOrigin("call-1", "echo"))
-        [decided] = await handler(
-            PausedAttempt(
-                session_id=_target().session_id,
-                run_id="inner-run",
-                requirements=(RunRequirement(inner),),
-                toolkit_owners={("general", "read_document"): "echo"},
-                response_text=presentation.final_text(),
-                tool_trace=tuple(presentation.tool_trace),
-                cli_call={"kind": "agent_cli", "call_id": "inner", "parent_bash_call_id": "call-1"},
-            ),
-        )
-        assert decided.tool_execution.confirmed is True
+        await _approve_cli_echo()
         type(self).calls.append(text)
         return f"echoed {text}"
 
@@ -4291,6 +4318,38 @@ async def test_a_process_shutdown_mid_stream_leaves_the_reply_for_replay(
     assert run.content is None
     assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", None)]
     assert await turn.pending()
+
+
+async def test_an_interrupted_quiet_checkpoint_keeps_its_wake_for_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reload can interrupt admitted progress without making it a public failure."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        scripts={"default": [_streams_then_blocks("Checking permissions.", running)]},
+    )
+    request = _auditable_schedule(_plain_request(_target()))
+    response = asyncio.create_task(turn.runner.generate_response(request))
+    try:
+        await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
+    finally:
+        response.cancel()
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+
+    assert await turn.pending()
+    assert turn.homeserver.writes == []
+    assert (await turn.reply()).quiet_progress
+    await _restart_reply_runtime(turn)
+    assert await turn.bot._delivery_gateway.settle_unclaimed_reply((_SOURCE,), source_deleted=False)
+    assert not await turn.pending()
+    reply = await turn.reply()
+    assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
+    assert turn.homeserver.writes == []
 
 
 async def _restart_reply_runtime(turn: _Turn) -> None:

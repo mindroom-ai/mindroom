@@ -237,6 +237,10 @@ class Span:
         """Return whether the span's outcome is written."""
         return self.outcome is not None
 
+    def initial_or_final_delivery_id(self, *, quiet_progress: bool) -> str:
+        """Keep an attempted quiet create separate from the public write during a retry or approval."""
+        return f"{self.delivery_id}:quiet:{self.span_id}" if quiet_progress else self.delivery_id
+
 
 @dataclass(frozen=True, slots=True)
 class OwedWrite:
@@ -295,6 +299,11 @@ class Reply:
     def quiet_progress(self) -> bool:
         """Whether the reply has offered a quiet parent, not yet a public answer or pause."""
         return is_quiet_placeholder(placeholder_only=self.placeholder_only, possibly_shown=self.possibly_shown)
+
+    @property
+    def public_event_id(self) -> str | None:
+        """Return the bound answer or pause, never the transient notice."""
+        return self.event_id if self.event_id is not None and not self.quiet_progress else None
 
     @property
     def terminal(self) -> bool:
@@ -566,9 +575,10 @@ def _cancelled(reply: Reply, span_id: str, now_ns: int) -> Reply:
     )
 
 
-def _gone(reply: Reply, now_ns: int) -> Reply:
-    """End a reply gone, redacting the message it showed after its Stop button."""
-    return _with_redactions(_set_state(_stop_applied(reply), ReplyState.GONE, now_ns), reply.event_id)
+def _gone(reply: Reply, now_ns: int, *, detach: bool = False) -> Reply:
+    """End a reply gone; retire transient progress without leaving it linked as an answer."""
+    gone = _with_redactions(_set_state(_stop_applied(reply), ReplyState.GONE, now_ns), reply.event_id)
+    return replace(gone, event_id=None) if detach or reply.quiet_progress else gone
 
 
 def _restore(reply: Reply, span: Span, rollback: Rollback, now_ns: int) -> Reply:
@@ -974,8 +984,8 @@ def write_acknowledged(
     """Apply Matrix's acknowledgement of one durable row."""
     updated = reply
     if write.creates_event:
-        if write.quiet_progress and not reply.quiet_progress:
-            # The public row already detached this notice, even before its Matrix event was known.
+        if write.quiet_progress and (reply.state is ReplyState.GONE or not reply.quiet_progress):
+            # A retired notice never binds the reply, even before a public event is known.
             retired = _with_redactions(reply, event_id if membership_current else None)
             return Transition(outcome=Outcome.APPLIED, reply=_touch(retired, now_ns))
         if reply.event_id is not None and reply.event_id != event_id:
@@ -1241,11 +1251,9 @@ def suppress(
     effects = _settle_sources(reply, span)
     ended = (_end(span, outcome),)
     if retire_progress or reply.event_id is None or reply.placeholder_only:
-        gone = _gone(updated, now_ns)
-        # The automation's provisional parent was not a report. Queue both redactions but don't link its event.
         return Transition(
             outcome=Outcome.APPLIED,
-            reply=replace(gone, event_id=None) if retire_progress else gone,
+            reply=_gone(updated, now_ns, detach=retire_progress),
             spans=ended,
             effects=effects,
         )
@@ -1620,7 +1628,7 @@ def sources_settled_without_reply(reply: Reply, span: Span, *, now_ns: int) -> T
     updated = _clear_current(reply, span.span_id)
     if not span.ended:
         spans = (_end(span, SpanOutcome.SUPPRESSED),)
-    if reply.event_id is None or (reply.placeholder_only and reply.confirmed):
+    if reply.public_event_id is None or (reply.placeholder_only and reply.confirmed):
         return Transition(outcome=Outcome.APPLIED, reply=_gone(updated, now_ns), spans=spans, effects=effects)
     if reply.unapplied_stop:
         # A Stop recorded before the sources settled decides how the reply ends.
@@ -1798,7 +1806,7 @@ def owner_lost(reply: Reply, last: Span, facts: OwnerLostFacts, *, now_ns: int) 
     if reply.quiet_progress:
         return Transition(
             outcome=Outcome.APPLIED,
-            reply=replace(_gone(updated, now_ns), event_id=None),
+            reply=_gone(updated, now_ns),
             spans=tuple(spans),
         )
     return _ended_by_restart(reply, updated, last, tuple(spans), now_ns)

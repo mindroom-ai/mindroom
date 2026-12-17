@@ -256,10 +256,9 @@ def _reply_body(
 
 def _with_note(shown: Presentation, note: Segment) -> Presentation:
     """Return what a reply shows with one note: below its content, or instead of content Matrix refused."""
-    if note.note is NoteKind.DELIVERY_FAILED:
-        # Matrix refused this content for good, so the note cannot carry it.
-        return with_trailing_note(replace(shown, segments=()), note)
-    return with_trailing_note(shown, note)
+    # A public note carries neither a quiet draft nor content Matrix refused for good.
+    segments = () if shown.quiet_progress or note.note is NoteKind.DELIVERY_FAILED else shown.segments
+    return with_trailing_note(replace(shown, segments=segments, quiet_progress=False), note)
 
 
 def _is_model_switch(saved_model: object, live_model: Mapping[str, str]) -> bool:
@@ -1041,9 +1040,10 @@ class DeliveryGateway:
 
     async def _frozen_reply_payload(self, write: ReplyWrite) -> Mapping[str, object] | None:
         """Recognize the same reused rows as the transactional reply decision."""
-        if write.shown.quiet_progress or write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
-            return None  # Neither sequenced edits nor quiet drafts use the public INITIAL/FINAL slots.
-        row = await self._frozen_delivery(write.span.delivery_id, write.stage)
+        if write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
+            return None
+        delivery_id = write.span.initial_or_final_delivery_id(quiet_progress=write.shown.quiet_progress)
+        row = await self._frozen_delivery(delivery_id, write.stage)
         if row is None or row.reply_id is None:
             return None
         if write.create is not None:
@@ -1160,16 +1160,14 @@ class DeliveryGateway:
             else PreparedReplyRow(response_intent=intent, result=result)
         )
 
-    def _reply_write_content(self, write: ReplyWrite, content: dict[str, Any]) -> dict[str, Any]:
+    def _stamp_reply_write(self, write: ReplyWrite, content: dict[str, Any]) -> None:
         """Stamp quiet creates and retain real schedule attribution on public answers."""
         handle = write.handle
         schedule = handle.silent_schedule if handle is not None else write.silent_schedule
         if write.stage is DeliveryStage.INITIAL and write.shown.quiet_progress:
-            content.update(msgtype="m.notice")
-            content[content_keys.QUIET_PROGRESS_KEY] = content[content_keys.SUPPRESS_PUSH_KEY] = True
+            content_keys.stamp_quiet_progress(content)
         elif schedule is not None and not write.placeholder_only:
             content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
-        return content
 
     async def _deliver_reply_write(  # noqa: C901, PLR0912
         self,
@@ -1189,7 +1187,7 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
-        content = self._reply_write_content(write, content)
+        self._stamp_reply_write(write, content)
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1253,10 +1251,11 @@ class DeliveryGateway:
             reply = await self.deps.outbox.replies.load(write.reply_id)
             if reply is not None and write.handle is not None:
                 write.handle.note_reply(reply)
-        if write.shown.quiet_progress and (reply is None or reply.event_id is None):
-            # A retired progress parent cannot become a stream target via a late acknowledgement.
+        bound = None if reply is None else reply.event_id
+        if write.shown.quiet_progress and (reply is None or not reply.quiet_progress or bound is None):
+            # A late quiet acknowledgement cannot adopt a public or retired parent as its stream target.
             return None
-        event_id = delivery.event_id if reply is None or reply.event_id is None else reply.event_id
+        event_id = delivery.event_id if bound is None else bound
         assert delivery.enqueue is not None
         assert delivery.enqueue.delivery_id is not None
         assert delivery.enqueue.stage is not None
@@ -1371,7 +1370,7 @@ class DeliveryGateway:
             # A Stop committed before this span ended; its note is the cancellation.
             stopped = stopped or reply.unapplied_stop
             row_state, row_note = (ReplyState.CANCELLED, note_segment(NoteKind.CANCELLED)) if stopped else (state, note)
-            shown = _with_note(replace(_shown_before(reply, handle), quiet_progress=False), row_note)
+            shown = _with_note(_shown_before(reply, handle), row_note)
             # An interruption's note keeps its sources pending, yet shows as a failure.
             rendered = render(shown, state=ReplyState.FAILED if row_state is ReplyState.ACTIVE else row_state)
             row_error_info = (
@@ -1390,7 +1389,7 @@ class DeliveryGateway:
 
         sent = await self._send_note(compose)
         reply, rendered, delivered = sent.row.reply, sent.row.rendered, sent.event_id
-        prior_event_id = None if reply.quiet_progress else reply.event_id
+        prior_event_id = reply.public_event_id
         # A transition that wrote no row, such as a restore, may still leave a button or a note owed.
         await self.settle_reply_debt(handle.reply_id)
         return FinalDeliveryOutcome(
@@ -1414,17 +1413,7 @@ class DeliveryGateway:
         """
         while isinstance(row := await compose(), _NoteRow):
             try:
-                event_id = await self._deliver_rendered_reply_write(
-                    row.write,
-                    row.target,
-                    row.rendered,
-                    event_id=None if row.reply.quiet_progress else row.reply.event_id,
-                    model=row.model,
-                    error_info=row.error_info,
-                    provisional=row.provisional,
-                    resolved_in_turn=row.resolved_in_turn,
-                    failed_deliveries=failed_deliveries,
-                )
+                event_id = await self._deliver_rendered_reply_write(row, failed_deliveries=failed_deliveries)
             except _ReplySendDeferredError as deferred:
                 return _SentNote(row, event_id=None, refused=False, deferred=deferred.reason)
             except ReplyWriteRefusedError as refused:
@@ -1437,15 +1426,8 @@ class DeliveryGateway:
 
     async def _deliver_rendered_reply_write(
         self,
-        write: ReplyWrite,
-        target: MessageTarget,
-        rendered: RenderedReply,
+        row: _NoteRow,
         *,
-        event_id: str | None,
-        model: Mapping[str, str] | None = None,
-        error_info: Mapping[str, Any] | None = None,
-        provisional: Mapping[str, Any] | None = None,
-        resolved_in_turn: bool = False,
         failed_deliveries: _FailedDeliveries | None = None,
     ) -> str | None:
         """Send one rendered reply row as an edit of the reply's event, or as its create.
@@ -1453,37 +1435,38 @@ class DeliveryGateway:
         Raises ``ReplyWriteRefusedError`` when the reply's rule writes no row. A running span's note keeps listing
         the compactions its answer ran, a running one included, which the client shows as interrupted.
         """
+        write, rendered = row.write, row.rendered
         handle_model = write.handle.reply_model if write.handle is not None else None
-        resolved_model = handle_model if handle_model is not None else model
+        resolved_model = handle_model if handle_model is not None else row.model
         resolved_provisional = _resolve_provisional_ai_run(
             write.handle,
             live_model=handle_model,
             fallback_model=resolved_model,
             shown_ai_run=write.shown.ai_run,
-            provisional=provisional,
+            provisional=row.provisional,
         )
         extra_content: dict[str, Any] = {
             content_keys.STREAM_STATUS_KEY: rendered.stream_status,
             **build_terminal_note_ai_run_metadata_content(
                 rendered.stream_status,
                 model=None if resolved_provisional is not None and "model" in resolved_provisional else resolved_model,
-                error_info=error_info if rendered.stream_status == "error" else None,
+                error_info=row.error_info if rendered.stream_status == "error" else None,
                 provisional=resolved_provisional,
             ),
         }
-        if resolved_in_turn:
+        if row.resolved_in_turn:
             extra_content[content_keys.RESOLVED_IN_TURN_KEY] = True
         compactions = write.handle.compactions.content() if write.handle is not None else None
         if compactions is not None:
             extra_content[content_keys.COMPACTIONS_CONTENT_KEY] = compactions
         delivered = await self._send_reply_write(
             write,
-            target,
+            row.target,
             text=rendered.body,
             provenance=TurnOutput(write.shown.turn_restrictions),
             tool_trace=list(rendered.tool_trace) or None,
             extra_content=extra_content,
-            event_id=event_id,
+            event_id=row.reply.public_event_id,
             failed_deliveries=failed_deliveries,
         )
         return delivered.event_id if delivered is not None else None
@@ -1863,7 +1846,7 @@ class DeliveryGateway:
                 note = restart_note(config_change=replaced_for_config_change(span.bot_generation))
             else:
                 note = note_segment(owed.note, owed.text)
-            shown = _with_note(replace(_shown_before(reply, None), quiet_progress=False), note)
+            shown = _with_note(_shown_before(reply, None), note)
             final = await self.deps.outbox.load_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
             write = owed_note_write(reply, span, shown, span_has_final=final is not None)
             target = MessageTarget.resolve(room_id=reply.room_id, thread_id=reply.thread_id, reply_to_event_id=None)
@@ -2062,8 +2045,9 @@ class DeliveryGateway:
 
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
-            self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"])
+            event_id = request.event_id if request.reply_write is None else outcome.event_id
+            self.deps.logger.info("Edited message", event_id=event_id, **target.log_context)
+            return _DeliveredText(event_id, content["body"])
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -2222,22 +2206,21 @@ class DeliveryGateway:
         if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
             await stream.record_live_presentation()
 
-    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911, PLR0912
+    async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
         """Prepare the answer, then write a single terminal row for its reply."""
         stream = request.stream_completion
         silent = request.identity.response_envelope.origin.silent
-        edited_event_id = (stream.event_id if stream is not None else None) or request.existing_event_id
+        handle = current_span()
+        if handle is None or handle.exited:
+            return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
+        # The stream can still remember a quiet parent that an in-place approval already retired.
+        edited_event_id = handle.reply.public_event_id
         if (
             edited_event_id is None
             and request.allow_new_terminal_message is not None
             and not request.allow_new_terminal_message()
         ):
             return FinalDeliveryOutcome(ending=Failed(FailureCause.NOTHING_TO_SHOW))
-        handle = current_span()
-        if handle is None or handle.exited:
-            return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
-        if handle.quiet_progress:
-            edited_event_id = None
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
@@ -2338,9 +2321,7 @@ class DeliveryGateway:
                 # Once recorded, only the outbox retries the frozen payload with the same transaction ID.
                 return FinalDeliveryOutcome(ending=Owed())
             visible = stream is not None and not silent and stream.acknowledged_visible_state == "visible_body"
-            preserved_event = (
-                edited_event_id if not handle.quiet_progress and (stream is None or silent or visible) else None
-            )
+            preserved_event = edited_event_id if stream is None or silent or visible else None
             return FinalDeliveryOutcome(
                 ending=Failed(FailureCause.DELIVERY_FAILED),
                 event_id=preserved_event,
@@ -2459,18 +2440,13 @@ class DeliveryGateway:
             runtime_paths=self.deps.runtime_paths,
             run_succeeded=request.run_succeeded is True,
         )
-        if (
+        silent = request.identity.response_envelope.origin.silent
+        keep_reply = (
             suppression_reason is Suppression.SILENT_NO_REPORT
-            and handle.reply.event_id is not None
-            and (
-                not handle.can_retire_progress()
-                or (request.identity.response_envelope.origin.silent and not handle.quiet_progress)
-            )
-        ):
-            # Finish existing silent replies, approvals, and shown answers in place without the no-report token.
-            shown = content_keys.without_no_report_lines(draft.response_text)
-            draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
-        elif suppression_reason is not None:
+            and handle.reply.public_event_id is not None
+            and (silent or not handle.can_retire_progress())
+        )
+        if suppression_reason is not None and not keep_reply:
             return await self._suppress_final(
                 request,
                 handle,
@@ -2479,8 +2455,11 @@ class DeliveryGateway:
                 snapshot=snapshot,
             )
 
-        if request.identity.response_envelope.origin.silent:
-            draft.response_text = content_keys.without_no_report_lines(draft.response_text).lstrip("\n")
+        if silent or keep_reply:
+            shown = content_keys.without_no_report_lines(draft.response_text)
+            if silent:
+                shown = shown.lstrip("\n")
+            draft.response_text = shown or (note_segment(NoteKind.NOTHING_TO_SHOW).text if keep_reply else "")
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
         canonical = handle.presentation(interactive_response.formatted_text, tuple(draft.tool_trace or ()))
         body, trace = _reply_body(interactive_response.formatted_text, draft.tool_trace, canonical)
@@ -2808,6 +2787,13 @@ class DeliveryGateway:
         ):
             extra_content[content_keys.SUPPRESS_PUSH_KEY] = True
 
+    def withhold_silent_draft(self, handle: SpanHandle | None, *, silent: bool) -> bool:
+        """Recheck the live hook policy and whether approval has already made the reply public."""
+        return silent and (
+            (handle is not None and handle.reply.public_event_id is not None)
+            or self.deps.response_hooks.requires_whole_silent_reply(silent=True)
+        )
+
     async def _deliver_stream(
         self,
         request: StreamingDeliveryRequest,
@@ -2829,12 +2815,6 @@ class DeliveryGateway:
         provenance = self._reply_provenance(request.identity, handle)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
         quiet = request.identity.response_envelope.origin.silent
-
-        def withhold_draft() -> bool:
-            # In-place approval can make the parent public while this publisher is still running.
-            return (handle.reply.event_id is not None and not handle.quiet_progress) or (
-                self.deps.response_hooks.requires_whole_silent_reply(silent=True)
-            )
 
         async def initial_send(
             _client: nio.AsyncClient,
@@ -2870,7 +2850,7 @@ class DeliveryGateway:
             show_tool_calls=handle.base.show_tool_calls,
             hold_no_reply=request.identity.silent_schedule is not None,
             quiet_progress=quiet,
-            withhold_draft=withhold_draft if quiet else None,
+            withhold_draft=partial(self.withhold_silent_draft, handle, silent=True) if quiet else None,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.

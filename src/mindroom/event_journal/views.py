@@ -322,6 +322,7 @@ class ConversationReadView(_HydrationMarkerView):
         row_limit: int,
         summary_tail: int,
         summary_key: str,
+        quiet_senders: Collection[str] = (),
     ) -> tuple[reads.ThreadActivity, ...]:
         """Return the threads of a room with messages in a window, each with its title sources, in one snapshot."""
         return await self._read(
@@ -334,6 +335,7 @@ class ConversationReadView(_HydrationMarkerView):
             row_limit=row_limit,
             summary_tail=summary_tail,
             summary_key=summary_key,
+            quiet_senders=quiet_senders,
         )
 
     async def latest_visible_event_id(self, *, room_id: str, thread_id: str) -> str | None:

@@ -8,6 +8,7 @@ from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import Any
 
 __all__ = [
     "CALL_CONTENT_KEY",
@@ -75,7 +76,7 @@ __all__ = [
     "is_quiet_progress",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
-    "quiet_progress_text",
+    "stamp_quiet_progress",
     "without_no_report_lines",
 ]
 
@@ -151,11 +152,6 @@ def without_no_report_lines(text: str, *, hold_fragment: bool = False) -> str:
     return "\n".join(line for line in lines if not is_standalone_no_reply(line)).rstrip()
 
 
-def quiet_progress_text(text: str) -> str:
-    """Hide no-report lines and hold an unfinished token-shaped trailing line."""
-    return without_no_report_lines(text, hold_fragment=True)
-
-
 QUIET_PROGRESS_KEY = "io.mindroom.quiet_progress"
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
 STREAM_STATUS_PENDING = "pending"
@@ -171,6 +167,12 @@ NONTERMINAL_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_ST
 UNFINISHED_REPLY_STATUSES = frozenset(
     {STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING, STREAM_STATUS_APPROVAL_PENDING},
 )
+
+
+def stamp_quiet_progress(content: dict[str, Any]) -> None:
+    """Mark a pending or streaming message as a quiet progress notice."""
+    content["msgtype"] = "m.notice"
+    content[QUIET_PROGRESS_KEY] = content[SUPPRESS_PUSH_KEY] = True
 
 
 def is_quiet_progress(content: Mapping[str, object]) -> bool:

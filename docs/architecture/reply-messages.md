@@ -48,10 +48,10 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
 - Silent progress uses an ordinary notice and streaming edits, with live quiet markers and no public Stop control.
-  Its checkpoints are drafts, not retained answer segments: a replay reuses the parent without quoting the drafts.
+  Its checkpoints are drafts, not retained answer segments: a replay reuses the parent without quoting the drafts, and interruption alone never publishes a note.
   Its first finding, error, or visible approval uses a new event so quiet notice receipts and polling cursors do not swallow a public result.
   The first public write detaches the notice and records its redaction debt in the same transaction; further writes to the public reply remain in place.
-  If the reply is suppressed, the ordinary retirement rule removes the parent; a late acknowledgement cannot rebind it.
+  If there is no report or no longer a source to replay, the ordinary retirement rule removes the parent; a late acknowledgement cannot rebind it.
 - No progress edit is written ahead once a Stop is committed, so only an edit already in flight may land before the Stop's note; what live frames already showed is still recorded, for that note to keep.
 - A span's rows, and the Matrix transaction IDs derived from them, are named by every message of the turn it answers, not by its newest message, because a retry can answer a coalesced turn's messages one by one and a one-message turn must never resolve to the rows the coalesced turn wrote (4).
   Naming every reply's rows by the reply was rejected because it renames every reply's rows for this one path, and renaming only the later reply's rows depends on the earlier reply's records still being kept.

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
+from mindroom.matrix_content_keys import QUIET_PROGRESS_KEY, is_quiet_progress
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
 from mindroom.tool_system.events import tool_markers_in_text
@@ -29,6 +30,8 @@ from .models import (
 from .projection import decode_content
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from .backend import Row, Transaction
 
 __all__ = [
@@ -337,9 +340,12 @@ _ROOM_ACTIVITY_SUMMARY_LIMIT = 5
 # the key also matches any character, so a caller checks the key it decodes.
 _SUMMARY_ROW = "CASE WHEN octet_length(content_json) > ? THEN 0 WHEN content_json LIKE ? THEN 1 ELSE 0 END"
 
-# The newest messages of a window, in any thread or none, without their content.
+# Count from one bounded window, without loading bodies other than possible quiet notices.
+# The writer fits quiet checkpoints to the Matrix wire limit; never search larger sidecar text.
 _ROOM_ACTIVITY_ROWS_SQL = f"""
-    SELECT logical_event_id, thread_id, sender, created_ts, {_SUMMARY_ROW} AS is_summary
+    SELECT logical_event_id, thread_id, sender, created_ts, {_SUMMARY_ROW} AS is_summary,
+           CASE WHEN octet_length(content_json) > ? THEN NULL
+                WHEN content_json LIKE ? THEN content_json END AS quiet_candidate
     FROM visible_messages
     WHERE principal_id = ? AND room_id = ? AND created_ts > ? AND created_ts <= ?
     ORDER BY created_ts DESC, logical_event_id DESC
@@ -437,6 +443,7 @@ def room_thread_activity(
     row_limit: int,
     summary_tail: int,
     summary_key: str,
+    quiet_senders: Collection[str] = (),
 ) -> tuple[ThreadActivity, ...]:
     """Return the threads of a room with messages stamped after ``since_ts`` up to ``until_ts``, most recent first.
 
@@ -445,10 +452,11 @@ def room_thread_activity(
     its oldest messages go uncounted. Room-level messages, ``exclude_thread_id``,
     and summary notices, the messages of at most ``_ROOM_ACTIVITY_SUMMARY_BYTES``
     whose content names ``summary_key``, are left out, and at most
-    ``thread_limit`` threads are returned. For each, the root, at most
+    ``thread_limit`` threads are returned. Quiet notices from trusted senders
+    are not activity. For each thread, the root, at most
     ``_ROOM_ACTIVITY_TITLE_BYTES``, and the ``_ROOM_ACTIVITY_SUMMARY_LIMIT`` most
     recently revised summary notices among its newest ``summary_tail`` messages
-    are loaded with their content; no other message's content is.
+    are loaded with their content, as are only inline quiet candidates for classification.
     """
     if min(thread_limit, row_limit, summary_tail) <= 0:
         msg = "A room activity read requires positive limits"
@@ -457,7 +465,7 @@ def room_thread_activity(
     recent: dict[str, list[_RecentMessage]] = {}
     for row in transaction.fetchall(
         _ROOM_ACTIVITY_ROWS_SQL,
-        (*summary, principal_id, room_id, since_ts, until_ts, row_limit),
+        (*summary, 64 * 1024, f'%"{QUIET_PROGRESS_KEY}":true%', principal_id, room_id, since_ts, until_ts, row_limit),
     ):
         thread_id = decode_thread_id(str(row["thread_id"]))
         if (
@@ -466,6 +474,9 @@ def room_thread_activity(
             or thread_id == exclude_thread_id
             or (thread_id not in recent and len(recent) == thread_limit)
         ):
+            continue
+        candidate = row["quiet_candidate"]
+        if candidate is not None and row["sender"] in quiet_senders and is_quiet_progress(decode_content(candidate)):
             continue
         recent.setdefault(thread_id, []).append(
             _RecentMessage(row["logical_event_id"], row["sender"], int(row["created_ts"])),

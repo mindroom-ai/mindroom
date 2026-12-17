@@ -136,6 +136,7 @@ async def _room_activity_note(
         row_limit=_ROW_LIMIT,
         summary_tail=_SUMMARY_TAIL,
         summary_key=THREAD_SUMMARY_CONTENT_KEY,
+        quiet_senders=trusted_sender_ids,
     )
     if not activity:
         return None

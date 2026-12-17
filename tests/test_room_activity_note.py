@@ -150,6 +150,27 @@ async def test_lists_at_most_max_threads_newest_first(principal: PrincipalStore)
 
 
 @pytest.mark.asyncio
+async def test_quiet_progress_does_not_count_as_activity(principal: PrincipalStore) -> None:
+    """A draft must not say the agent replied there or displace a real reply in the note."""
+    quiet = {
+        "msgtype": "m.notice",
+        "body": "Checking...",
+        "io.mindroom.stream_status": "streaming",
+        "io.mindroom.quiet_progress": True,
+        "io.mindroom.suppress_push": True,
+    }
+    await admit(principal, "$public", ts=_ago(10), sender=DANIEL, thread_id="$work")
+    await admit(principal, "$lookalike", ts=_ago(9), sender=MAX, thread_id="$work", content=quiet)
+    await admit(principal, "$draft", ts=_ago(1), sender=AGENT, thread_id="$drafts", content=quiet)
+    await admit(principal, "$another-draft", ts=_ago(3), sender=AGENT, thread_id="$work", content=quiet)
+
+    note = await _note(principal, _history((AGENT, 30)), RoomActivityConfig(enabled=True, max_threads=1))
+
+    assert note is not None
+    assert note.splitlines()[1] == "- (thread $work): Max, Daniel; 2 new messages, last 9 min ago"
+
+
+@pytest.mark.asyncio
 async def test_a_first_reply_looks_back_one_window(principal: PrincipalStore) -> None:
     """With no earlier reply here, the note covers the window, and nothing older."""
     await _busy_room(principal)

@@ -378,6 +378,7 @@ class ConversationReader:
         row_limit: int,
         summary_tail: int,
         summary_key: str,
+        quiet_senders: Collection[str] = (),
     ) -> tuple[ThreadActivity, ...]:
         """Return the room's threads with messages in a window, most recent first, from the projection alone.
 
@@ -392,6 +393,7 @@ class ConversationReader:
             row_limit=row_limit,
             summary_tail=summary_tail,
             summary_key=summary_key,
+            quiet_senders=quiet_senders,
         )
 
     async def read_strict(

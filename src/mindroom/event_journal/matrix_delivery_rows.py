@@ -484,10 +484,6 @@ def acknowledge_delivery(
     )
 
 
-def _initial_or_final_delivery_id(span: rl.Span, *, quiet_progress: bool) -> str:
-    return f"{span.delivery_id}:quiet:{span.span_id}" if quiet_progress else span.delivery_id
-
-
 def _decide_reply_row(
     transaction: Transaction,
     principal_id: str,
@@ -606,7 +602,7 @@ def enqueue_reply_row(
             reply_row=facts,
         )
     else:
-        delivery_id = _initial_or_final_delivery_id(span, quiet_progress=request.quiet_progress)
+        delivery_id = span.initial_or_final_delivery_id(quiet_progress=request.quiet_progress)
         transaction_id = enqueue_delivery(
             transaction,
             principal_id,
@@ -659,7 +655,7 @@ def _span_row(
     stored = outbox.load(
         transaction,
         principal_id,
-        delivery_id=_initial_or_final_delivery_id(span, quiet_progress=quiet_progress),
+        delivery_id=span.initial_or_final_delivery_id(quiet_progress=quiet_progress),
         stage=stage,
     )
     if stored is None or stored.reply_id != reply.reply_id:

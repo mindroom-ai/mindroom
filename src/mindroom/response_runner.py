@@ -2370,13 +2370,8 @@ class ResponseRunner:
         if (
             turn.collect_only
             or not request.progress_allowed
-            or (
-                request.response_envelope.origin.silent
-                and (active := current_span()) is not None
-                and active.reply.event_id is not None
-                and not active.quiet_progress
-            )
-            or self.deps.delivery_gateway.deps.response_hooks.requires_whole_silent_reply(
+            or self.deps.delivery_gateway.withhold_silent_draft(
+                current_span(),
                 silent=request.response_envelope.origin.silent,
             )
         ):
@@ -2873,7 +2868,7 @@ class ResponseRunner:
                 tool_calls_shown=show_tool_calls and not request.quiet,
                 _memory_exposures=[],
                 # Contacts and silent schedules can send through tools without a final reply.
-                _matrix_reply_available=request.contact is None and not request.quiet,
+                _matrix_reply_available=not request.quiet,
             ),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,

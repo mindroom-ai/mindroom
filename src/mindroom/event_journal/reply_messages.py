@@ -233,18 +233,17 @@ def event_ids_of_spans(
 
 
 def open_event_id(transaction: Transaction, principal_id: str, room_id: str, thread_id: str | None) -> str | None:
-    """Return the bound event of the newest unfinished reply in one conversation."""
-    row = transaction.fetchone(
+    """Return the newest unfinished public reply that the Stop tool can address."""
+    rows = transaction.fetchall(
         """
-        SELECT event_id FROM reply_messages
+        SELECT event_id, placeholder_only, possibly_shown_json FROM reply_messages
         WHERE principal_id = ? AND room_id = ? AND thread_id IS NOT DISTINCT FROM ?
           AND event_id IS NOT NULL AND state IN (?, ?)
         ORDER BY created_at_ns DESC, reply_id DESC
-        LIMIT 1
         """,
         (principal_id, room_id, thread_id, ReplyState.ACTIVE.value, ReplyState.PAUSED.value),
     )
-    return None if row is None else str(row["event_id"])
+    return next((str(row["event_id"]) for row in rows if not _quiet_row(row)), None)
 
 
 def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
@@ -564,12 +563,13 @@ def has_unresolved_create(transaction: Transaction, principal_id: str, room_id: 
         """,
         (principal_id, room_id),
     )
-    return any(
-        not is_quiet_placeholder(
-            placeholder_only=bool(row["placeholder_only"]),
-            possibly_shown=row["possibly_shown_json"],
-        )
-        for row in rows
+    return any(not _quiet_row(row) for row in rows)
+
+
+def _quiet_row(row: Row) -> bool:
+    return is_quiet_placeholder(
+        placeholder_only=bool(row["placeholder_only"]),
+        possibly_shown=row["possibly_shown_json"],
     )
 
 

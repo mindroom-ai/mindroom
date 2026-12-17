@@ -507,13 +507,12 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             sender_is_managed=lambda user: user == _AGENT_USER_ID,
         ) == ((thread_id, "$result", 90) if thread_id and case != "resolved-thread" else None)
 
-    @pytest.mark.parametrize("sources_pending", [True, False], ids=["replay", "orphan"])
+    @pytest.mark.parametrize("resume", ["replay", "orphan", "dropped", "superseded"])
     async def test_takeover_keeps_quiet_parent_only_if_the_source_can_replay(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
-        *,
-        sources_pending: bool,
+        resume: str,
     ) -> None:
         """Quiet progress never accepts Stop; takeover preserves it only for replay."""
         gateway = _gateway(tmp_path, alice)
@@ -536,22 +535,53 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             await reject_stop()
             assert old.reply.placeholder_only
             assert old.reply.stop_receipt_order is None
-        if not sources_pending:
+            if resume in {"dropped", "superseded"}:
+                draft = replace(old.base, quiet_progress=True)
+                assert await old.runtime.write_ahead(old, draft) is ProgressPermission.SEND
+                assert not old.reply.confirmed
+        if resume == "orphan":
             assert await alice.settle("$cause") == ()
 
         old.runtime.generation += "-restarted"
-        assert ("$cause" in await old.runtime.start()) is sources_pending
+        assert ("$cause" in await old.runtime.start()) is (resume != "orphan")
+        if resume == "dropped":
+            assert await gateway.settle_unclaimed_reply(("$cause",), source_deleted=False)
+        elif resume == "superseded":
+            assert await gateway.supersede_replay(("$cause",)) is True
         assert (await gateway.recover_deliveries()).complete
         client.room_send.assert_awaited_once()
         reply = await alice.replies.load(old.reply_id)
         assert reply is not None
-        if sources_pending:
+        assert await alice.is_pending("$cause") is (resume == "replay")
+        if resume == "replay":
             assert (reply.state, reply.event_id) == (rl.ReplyState.ACTIVE, "$parent")
             client.room_redact.assert_not_awaited()
         else:
             assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
             assert [call.args[1] for call in client.room_redact.await_args_list] == ["$parent"]
         assert not reply.redaction_pending
+
+    @pytest.mark.parametrize("has_public", [False, True], ids=["quiet-only", "older-public"])
+    async def test_stop_lookup_skips_the_quiet_parent(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        *,
+        has_public: bool,
+    ) -> None:
+        """Only a public reply can be the address of a Stop reaction."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.return_value = nio.RoomSendResponse("$quiet", _ROOM_ID)
+        if has_public:
+            async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$old", placeholder_event_id="$public"):
+                pass
+        target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$silent") as handle:
+            assert (
+                await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True) == "$quiet"
+            )
+            assert await alice.replies.open_event_id(_ROOM_ID, None) == ("$public" if has_public else None)
 
     async def test_late_ack_redacts_instead_of_rebinding_a_retired_quiet_parent(
         self,
@@ -578,6 +608,31 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         reply = await alice.replies.load(handle.reply_id)
         assert reply is not None
         assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
+
+    async def test_quiet_initial_retry_uses_its_frozen_row(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """A quiet create that may have landed needs no readmission to retry."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.side_effect = [
+            nio.RoomSendError("lost response", status_code="M_UNKNOWN"),
+            nio.RoomSendResponse("$quiet", _ROOM_ID),
+        ]
+        target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
+        with patch.object(
+            type(gateway), "_capture_response_intent", autospec=True, side_effect=type(gateway)._capture_response_intent
+        ) as capture:
+            async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as handle:
+                first = await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True)
+                retry = await gateway.send_reply_placeholder(handle, target, "Retry draft", notice=True, quiet=True)
+            assert first is None and retry == "$quiet"
+            capture.assert_awaited_once()
+        first, retry = [call.kwargs for call in client.room_send.await_args_list]
+        assert first["tx_id"] == retry["tx_id"]
+        assert first["content"] == retry["content"]
 
     async def test_a_late_quiet_ack_and_transient_redaction_do_not_take_the_public_binding(
         self,
