@@ -181,6 +181,21 @@ def _watch_observation_arrival(link: _Link, monkeypatch: pytest.MonkeyPatch) -> 
     return arrived
 
 
+def _pause_dispatch(link: _Link, monkeypatch: pytest.MonkeyPatch, action: str) -> tuple[asyncio.Event, asyncio.Event]:
+    paused, resume = asyncio.Event(), asyncio.Event()
+    dispatch = link.helper._live._dispatch
+
+    async def hold_dispatch(command: dict[str, object], generation: int) -> dict[str, object]:
+        result = await dispatch(command, generation)
+        if command.get("action") == action:
+            paused.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(link.helper._live, "_dispatch", hold_dispatch)
+    return paused, resume
+
+
 @pytest.mark.parametrize("end", ["resume", "timeout", "interrupt", "revoke", "stop"])
 async def test_observe_while_interrupted_dispatch_cleans_up(
     link: _Link,
@@ -189,21 +204,11 @@ async def test_observe_while_interrupted_dispatch_cleans_up(
 ) -> None:
     """A fresh observation may wait, but never outlive its turn or authorization."""
     if end == "timeout":
-        monkeypatch.setattr(live_helper, "_OBSERVATION_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(live_helper, "_OBSERVATION_REPLY_SECONDS", 0.05)
     await asyncio.wait_for(link.helper.open(), 2)
     image = await link.agent.observe()
     assert image
-    cleaning, release = asyncio.Event(), asyncio.Event()
-    dispatch = link.helper._live._dispatch
-
-    async def hold_cleanup(command: dict[str, object], generation: int) -> dict[str, object]:
-        result = await dispatch(command, generation)
-        if command.get("action") == "click":
-            cleaning.set()
-            await release.wait()
-        return result
-
-    monkeypatch.setattr(link.helper._live, "_dispatch", hold_cleanup)
+    cleaning, release = _pause_dispatch(link, monkeypatch, "click")
     try:
         replies = await _interrupt_click(link, monkeypatch, image)
         await asyncio.wait_for(cleaning.wait(), 1)
@@ -244,6 +249,43 @@ async def test_observe_while_interrupted_dispatch_cleans_up(
         assert fresh is None
         assert link.agent.closed == (end != "interrupt")
         link.host.ax.get_app_state.assert_called_once()
+
+
+async def test_reserved_observation_expires_during_capture(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cleanup can finish within the budget without giving the capture a new reply deadline."""
+    monkeypatch.setattr(live_helper, "_OBSERVATION_REPLY_SECONDS", 0.25)
+    await asyncio.wait_for(link.helper.open(), 2)
+    image = await link.agent.observe()
+    assert image
+    cleaning, finish_cleanup = _pause_dispatch(link, monkeypatch, "click")
+    capturing, finish_capture = _pause_dispatch(link, monkeypatch, "observe")
+    try:
+        replies = await _interrupt_click(link, monkeypatch, image)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        work = link.helper._work
+        assert work is not None
+        arrived = _watch_observation_arrival(link, monkeypatch)
+        observing = asyncio.create_task(link.agent.observe())
+        request = await asyncio.wait_for(arrived, 1)
+        finish_cleanup.set()
+        await asyncio.wait_for(capturing.wait(), 1)
+        assert await asyncio.wait_for(observing, 1) is None
+        assert not link.agent.closed
+        assert not link.helper.closed
+        assert not work.done()
+        link.agent._transmit({"id": "still-capturing", "command": {"action": "observe"}})
+        replies.assert_any_call({"id": "still-capturing", "result": _BUSY})
+    finally:
+        finish_cleanup.set()
+        finish_capture.set()
+    await asyncio.wait_for(work, 1)
+    # No late result or JPEG chunks may follow the single busy response.
+    assert [call.args[0] for call in replies.call_args_list if call.args[0].get("id") == request] == [
+        {"id": request, "result": _BUSY},
+    ]
+    fresh = await link.agent.observe()
+    assert fresh is not None
+    assert fresh.jpeg == _JPEG
 
 
 @pytest.mark.parametrize("loss", ["replay", "roster", "pin", "grant", "escape", "stop"])
