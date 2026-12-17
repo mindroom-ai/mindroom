@@ -6492,6 +6492,7 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.skills",
     "mindroom.tool_system.tool_calls",
     "mindroom.turn_restrictions",

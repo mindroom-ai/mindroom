@@ -224,7 +224,7 @@ async def test_automatic_recall_finds_current_fact_below_the_historical_cutoff(
 
     with (
         patch.object(_HashEmbedder, "aembed", return_value=vectors),
-        patch.object(store_module, "_runtime_store", store),
+        patch.object(store_module, "_runtime_store", lambda: store),
         patch.object(store_module, "datetime", create=True) as clock,
     ):
         clock.now.return_value = MAR

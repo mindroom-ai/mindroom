@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
+from contextlib import suppress
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -12,16 +15,19 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.ai import ai_response
 from mindroom.history.run_checkpoint import save_run_checkpoint
+from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.history.storage import new_scope_session
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.media_inputs import MediaInputs
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.request import PreparedResponseRuntime
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
 from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, tool_call
 from tests.response_runner_helpers import _bot, _plain_request, _target
 from tests.support.composable_graph_memory import GRAPH_TEXT, episode_text
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
@@ -30,6 +36,45 @@ from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.ai import AIStreamChunk
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.message_target import MessageTarget
+    from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.response_runner import ResponseRunner
+    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+
+def _agent_context(
+    runner: ResponseRunner,
+    request: ResponseRequest,
+    target: MessageTarget,
+    run_id: str,
+) -> tuple[ResponseTurnContext, ToolRuntimeContext]:
+    """Run a real agent turn with the same request handoff as a Matrix reply."""
+    runtime = PreparedResponseRuntime(
+        media_inputs=MediaInputs(),
+        model_prompt=request.model_prompt or request.prompt,
+        active_model_name="default",
+        show_tool_calls=False,
+        tool_context=runner.deps.tool_runtime.build_turn_context(
+            target,
+            user_id=request.user_id,
+            turn_id=request.turn_id,
+        ),
+    )
+    ctx = runner._agent_turn_context(
+        request,
+        runtime=runtime,
+        run_id=run_id,
+        active_event_ids=set(request.sources.logical_source_event_ids),
+        knowledge=None,
+        transient_enrichment_items=(),
+        compaction_lifecycle=None,
+    )
+    return ctx, runtime.tool_context
 
 
 @pytest.mark.asyncio
@@ -103,29 +148,10 @@ async def test_restart_recovery_seeds_only_the_attempts_of_the_resumed_turn(
     saved = storage.get_run(checkpoint.run_id)
     assert saved is not None
     assert saved.status is (RunStatus.completed if restarts else RunStatus.cancelled)
-    runtime = PreparedResponseRuntime(
-        media_inputs=MediaInputs(),
-        model_prompt=request.model_prompt or request.prompt,
-        active_model_name="default",
-        show_tool_calls=False,
-        tool_context=runner.deps.tool_runtime.build_turn_context(
-            target,
-            user_id=request.user_id,
-            turn_id=request.turn_id,
-        ),
-    )
-    ctx = runner._agent_turn_context(
-        request,
-        runtime=runtime,
-        run_id="after-restart",
-        active_event_ids=set(request.sources.logical_source_event_ids),
-        knowledge=None,
-        transient_enrichment_items=(),
-        compaction_lifecycle=None,
-    )
+    ctx, tool_context = _agent_context(runner, request, target, "after-restart")
     model = ScriptedModel([answer(GRAPH_TEXT)])
     install_model_providers(monkeypatch, {"default": model})
-    with tool_runtime_context(runtime.tool_context):
+    with tool_runtime_context(tool_context):
         result = await ai_response(ctx, bot.runtime_paths, config)
 
     assert result.completed is not None, result.text
@@ -141,3 +167,109 @@ async def test_restart_recovery_seeds_only_the_attempts_of_the_resumed_turn(
     assert (finished.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is (True if restarts else None), evidence
     assert prompt in evidence
     assert (GRAPH_TEXT in evidence) is not bool(restarts)
+
+
+async def _snapshot_first_prose(
+    ctx: ResponseTurnContext,
+    tool_context: ToolRuntimeContext,
+    config: Config,
+    paths: RuntimePaths,
+    destination: Path,
+) -> str:
+    """Capture only what is durable while the first request has shown text but has not settled."""
+    displayed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def show(chunk: AIStreamChunk) -> None:
+        if isinstance(chunk, TextDelta) and GRAPH_TEXT in chunk.text and not displayed.done():
+            displayed.set_result(chunk.text)
+
+    with tool_runtime_context(tool_context):
+        running = asyncio.create_task(ai_response(ctx, paths, config, on_update=show))
+    try:
+        text = await asyncio.wait_for(displayed, timeout=8)
+        shutil.copytree(paths.storage_root, destination, dirs_exist_ok=True)
+    finally:
+        running.cancel()
+        with suppress(asyncio.CancelledError):
+            await running
+
+    return text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exposed", [True, False], ids=["recalled", "not-recalled"])
+async def test_restart_after_first_streamed_prose_carries_exposure_without_recovering_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    *,
+    exposed: bool,
+) -> None:
+    """Copy storage mid-first request, before cancellation can save anything or a tool can run."""
+    live = _bot(tmp_path / "live")
+    restarted = _bot(tmp_path / "restarted")
+    for bot in (live, restarted):
+        bot.config.memory.backend = "knowledge_graph"
+        bot.config.knowledge_graph.model = "default"
+        bot.config.agents["general"].knowledge_graph = True
+    graph_search.side_effect = [graph_search.return_value if exposed else [], []]
+    model = ScriptedModel([[TextDelta(GRAPH_TEXT), Await(asyncio.Event().wait)], answer(GRAPH_TEXT)])
+    install_model_providers(monkeypatch, {"default": model})
+    target = _target(reply_to_event_id="$source")
+    prompt = "What happened to our new dome?"
+    request = replace(_plain_request(target, source_event_id="$source"), prompt=prompt)
+    live_runner = unwrap_extracted_collaborator(live._response_runner)
+    ctx, tool_context = _agent_context(live_runner, request, target, "first-request")
+    text = await _snapshot_first_prose(
+        ctx,
+        tool_context,
+        live.config,
+        live.runtime_paths,
+        restarted.runtime_paths.storage_root,
+    )
+
+    runner = unwrap_extracted_collaborator(restarted._response_runner)
+    storage = runner.deps.state_writer.create_storage(None)
+    checkpoint = storage.get_run("first-request")
+    handle = SimpleNamespace(
+        span=SimpleNamespace(kind=rl.SpanKind.REPLAY),
+        stopped_work=lambda: (Segment("answer", text),),
+        runtime=SimpleNamespace(
+            interrupted_tool_calls=AsyncMock(return_value=()),
+            restart_interruptions=AsyncMock(return_value=1),
+        ),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr("mindroom.response_runner.current_span", lambda: handle)
+        replay = await runner._with_interrupted_attempt(
+            request,
+            session_id=target.session_id,
+            history_scope=runner.deps.state_writer.history_scope(),
+            execution_identity=None,
+        )
+    ctx, tool_context = _agent_context(runner, replay, target, "replayed-request")
+    with tool_runtime_context(tool_context):
+        result = await ai_response(ctx, restarted.runtime_paths, restarted.config)
+    assert result.completed is not None, result.text
+
+    first, resumed = model.requests
+    assert any(message.meta.graph_recall_scope is not None for message in first.messages) is exposed
+    assert all(message.meta.graph_recall_scope is None for message in resumed.messages)
+    assert any(message.role == "user" and GRAPH_TEXT in message.get_content_string() for message in resumed.messages)
+    assert all(message.role != "assistant" for message in resumed.messages)
+    [finished] = [row for row in storage.logged_runs(target.session_id) if row.run.run_id == "replayed-request"]
+    evidence = episode_text(restarted.config, [finished], "conversation", agent_name="general")
+    assert (finished.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is (True if exposed else None), evidence
+    assert prompt in evidence
+    assert (GRAPH_TEXT in evidence) is not exposed
+    if exposed:
+        assert checkpoint is not None
+        assert checkpoint.status is RunStatus.cancelled
+        assert (checkpoint.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+        assert not checkpoint.tools
+        assert all(GRAPH_TEXT not in message.get_content_string() for message in checkpoint.messages)
+        saved = storage.get_run(checkpoint.run_id)
+        assert saved is not None
+        assert not is_model_history_visible_run(saved)
+    else:
+        assert checkpoint is None

@@ -23,7 +23,7 @@ from mindroom.knowledge_graph.store import (
     _FactSource,
     _GraphEntity,
     _MergedEntities,
-    set_knowledge_graph_store,
+    bind_knowledge_graph_store,
 )
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -134,9 +134,9 @@ class _Store:
 def store() -> Iterator[_Store]:
     """Register a fake store as the runtime's graph store."""
     fake = _Store()
-    set_knowledge_graph_store(fake)
+    bind_knowledge_graph_store(lambda: fake)
     yield fake
-    set_knowledge_graph_store(None)
+    bind_knowledge_graph_store(None)
 
 
 def _config(*, enabled: bool = True, private: bool = False, edits: bool = False) -> Config:

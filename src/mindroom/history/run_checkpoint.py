@@ -24,6 +24,7 @@ from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
+    GRAPH_RECALL_RUN_METADATA_KEY,
     LEGACY_COST_ID,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
@@ -93,7 +94,8 @@ def checkpoint_hooks(
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
     each further request, so it holds settled usage, accepted prose and tool results, including a subagent's answer
-    the run paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
+    the run paused for. A graph-exposed first request also needs a row: displayed prose can outlive the process.
+    A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
     each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
@@ -114,6 +116,7 @@ def checkpoint_hooks(
     async def before_request(state: LoopState) -> RequestDecision:
         if (
             state.request_index > 0
+            or (state.record.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
             or state.record.tools
             or (state.record.content or "").strip()
             or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)

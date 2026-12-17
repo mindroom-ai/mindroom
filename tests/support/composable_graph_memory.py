@@ -11,7 +11,7 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.knowledge_graph.episodes import render_episodes
 from mindroom.knowledge_graph.names import entity_names
-from mindroom.knowledge_graph.store import set_knowledge_graph_store
+from mindroom.knowledge_graph.store import bind_knowledge_graph_store
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.test_knowledge_graph_tool import FACT, _Store
@@ -48,9 +48,10 @@ def graph_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
     """Return a current fact from the graph service boundary."""
     search = AsyncMock(return_value=[replace(FACT, fact=GRAPH_TEXT, invalid_at=None)])
     monkeypatch.setattr(_Store, "search_facts", search)
-    set_knowledge_graph_store(_Store())
+    store = _Store()
+    bind_knowledge_graph_store(lambda: store)
     yield search
-    set_knowledge_graph_store(None)
+    bind_knowledge_graph_store(None)
 
 
 def matrix_identity() -> ToolExecutionIdentity:

@@ -126,6 +126,7 @@ from mindroom.tool_system.plugins import (
     release_plugins,
     validate_memory_plugins,
 )
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
@@ -535,6 +536,7 @@ class _MultiAgentOrchestrator:
         self._knowledge_graph = KnowledgeGraphRuntime(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
+            request_config_provider=live_runtime_config,
             redacted_event_ids=self.redacted_event_ids,
         )
         self._todo_poke_runtime = TodoPokeRuntimeCoordinator(
@@ -1476,6 +1478,8 @@ class _MultiAgentOrchestrator:
             await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
+        # Bind the lazy graph before bots can read; startup maintenance still owns ingestion.
+        self._knowledge_graph.bind_store(self.config)
         set_runtime_starting("Starting Matrix bot accounts")
         phase_started = log_startup_phase_started("start_bots")
         start_results = await (
@@ -1530,8 +1534,6 @@ class _MultiAgentOrchestrator:
                     check_embedder_health(self.config, self.runtime_paths, reason="startup"),
                     name="embedder_startup_health_check",
                 )
-                # Replies can read before detached startup maintenance starts graph ingestion.
-                self._knowledge_graph.bind_store(self.config)
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)

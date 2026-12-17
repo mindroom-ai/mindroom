@@ -61,6 +61,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
+from mindroom.custom_tools.knowledge_graph import KnowledgeGraphTools
 from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
@@ -132,7 +133,7 @@ from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
-from tests.api.conftest import publish_api_config
+from tests.api.conftest import api_snapshot, publish_api_config, request_for, save_edited_config
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -258,6 +259,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
+
+    from fastapi import FastAPI
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.http_receiver import MatrixHttpTarget
@@ -7067,10 +7070,52 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
     assert events == ["wait_for_first_syncs", "startup_maintenance_start"]
 
 
+async def _save_graph_enabled(app: FastAPI, *, enabled: bool) -> None:
+    def edit(payload: dict[str, Any]) -> None:
+        payload["agents"]["mind"]["knowledge_graph"] = enabled
+        payload["memory"]["backend"] = "knowledge_graph" if enabled else "none"
+
+    await asyncio.to_thread(save_edited_config, request_for(app), edit)
+
+
+async def _disable_graph_and_check_retained_tool(app: FastAPI, paths: RuntimePaths) -> None:
+    enabled = api_snapshot(app).runtime_config
+    assert enabled is not None
+    stale_tool = KnowledgeGraphTools("mind", enabled, paths, None)
+    await _save_graph_enabled(app, enabled=False)
+    assert await stale_tool.knowledge_graph(action="search", query="Atlas") == "The knowledge graph is not running."
+
+
+async def _complete_with_graph(
+    app: FastAPI,
+    base_url: str,
+    runtime: _MultiAgentOrchestrator,
+    read: AsyncMock,
+    *,
+    enable_on_save: bool,
+) -> None:
+    query = {"model": "mind", "messages": [{"role": "user", "content": "What about Atlas?"}]}
+    async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
+        if enable_on_save:
+            disabled = await client.post("/v1/chat/completions", json=query)
+            assert disabled.status_code == 200, disabled.text
+            read.assert_not_awaited()
+            # Reconciliation while OFF must not remove the binding needed by a later dashboard save.
+            await runtime._knowledge_graph.sync(runtime.config)
+            # The actual dashboard commit publishes while the orchestrator still serves the OFF config.
+            await _save_graph_enabled(app, enabled=True)
+            assert not runtime.config.knowledge_graph_agents()
+        response = await client.post("/v1/chat/completions", json=query)
+    assert response.status_code == 200, response.text
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enable_on_save", [False, True], ids=["startup", "dashboard-off-to-on"])
 async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_on_save: bool,
 ) -> None:
     """The first detached completion can read the lazy graph while Matrix and ingestion have not started."""
     paths = resolve_runtime_paths(
@@ -7078,12 +7123,13 @@ async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
         storage_path=tmp_path / "data",
         process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"},
     )
-    config = bind_runtime_paths(composed_graph_config("knowledge_graph"), paths)
+    config = bind_runtime_paths(composed_graph_config("none" if enable_on_save else "knowledge_graph"), paths)
+    config.agents["mind"].knowledge_graph = not enable_on_save
     persist_entity_accounts(config, paths)
     app = openai_compat_app(paths)
     publish_api_config(app, config)
     monkeypatch.setattr(api_main, "app", app)
-    model = ScriptedModel([answer("Done.")])
+    model = ScriptedModel([answer("Done.")] * (2 if enable_on_save else 1))
     install_model_providers(monkeypatch, {"default": model})
     runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=True)
     matrix_blocked, shutdown = asyncio.Event(), asyncio.Event()
@@ -7106,16 +7152,14 @@ async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
             await _await_until(lambda: runtime.matrix_http_target is not None)
             address = get_api_server_address()
             assert address is not None
-            async with httpx.AsyncClient(base_url=address.base_url, trust_env=False) as client:
-                response = await client.post(
-                    "/v1/chat/completions",
-                    json={"model": "mind", "messages": [{"role": "user", "content": "What about Atlas?"}]},
-                )
-            assert response.status_code == 200, response.text
-            (request,) = model.requests
+            await _complete_with_graph(app, address.base_url, runtime, read, enable_on_save=enable_on_save)
+            request = model.requests[-1]
             assert any(FACT.fact in message.get_content_string() for message in request.messages)
             read.assert_awaited_once()
             assert read.await_args.kwargs == {"current_only": True}
+            if enable_on_save:
+                await _disable_graph_and_check_retained_tool(app, paths)
+                read.assert_awaited_once()
             assert not runtime._runtime_ready_event.is_set()
             ingest.assert_not_called()
         finally:

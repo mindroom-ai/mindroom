@@ -59,10 +59,10 @@ __all__ = [
     "GraphStore",
     "GraphitiStore",
     "StaleGraphScopeError",
+    "bind_knowledge_graph_store",
     "knowledge_graph_failure",
     "knowledge_graph_store",
     "record_knowledge_graph_failure",
-    "set_knowledge_graph_store",
 ]
 
 type EpisodeKind = Literal["conversation", "tool_results"]
@@ -205,18 +205,18 @@ class GraphStore(Protocol):
 
 _SHOWN_SOURCES = 3
 _failure: str | None = None
-_runtime_store: GraphStore | None = None
+_runtime_store: Callable[[], GraphStore | None] | None = None
 
 
 def knowledge_graph_store() -> GraphStore | None:
     """Return the running runtime's graph store, or None while no agent enables the graph."""
-    return _runtime_store
+    return _runtime_store() if _runtime_store is not None else None
 
 
-def set_knowledge_graph_store(store: GraphStore | None) -> None:
-    """Register the runtime's one graph store, or clear it with None."""
+def bind_knowledge_graph_store(provider: Callable[[], GraphStore | None] | None) -> None:
+    """Register the runtime's live graph binding, or clear it on shutdown."""
     global _runtime_store
-    _runtime_store = store
+    _runtime_store = provider
 
 
 def knowledge_graph_failure() -> str | None:

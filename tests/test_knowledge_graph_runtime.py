@@ -1,4 +1,4 @@
-"""The knowledge graph runs exactly while some agent enables it."""
+"""The knowledge graph ingests only while some agent enables it."""
 
 from __future__ import annotations
 
@@ -40,16 +40,18 @@ def _config(*, enabled: bool) -> Config:
 
 @pytest.mark.asyncio
 async def test_runtime_runs_while_an_agent_enables_the_graph(tmp_path: Path) -> None:
-    """Enabling starts the store and worker once; disabling stops both and unregisters the store."""
-    config = _config(enabled=True)
+    """Publishing ON enables use before ingestion; OFF closes resources but keeps the inert binding."""
+    config = _config(enabled=False)
     runtime = KnowledgeGraphRuntime(
         runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
         config_provider=lambda: config,
+        request_config_provider=lambda: None,
         redacted_event_ids=_no_redactions,
     )
     try:
         store = runtime.bind_store(config)
-        assert store is not None
+        assert knowledge_graph_store() is None
+        config = _config(enabled=True)
         assert knowledge_graph_store() is store
         assert runtime.bind_store(config) is store
         assert runtime._loop is None
@@ -62,11 +64,19 @@ async def test_runtime_runs_while_an_agent_enables_the_graph(tmp_path: Path) -> 
         assert runtime._loop is loop
         assert knowledge_graph_store() is store
 
+        record_knowledge_graph_failure("earlier failure")
         config = _config(enabled=False)
-        await runtime.sync(config)
         assert knowledge_graph_store() is None
+        with patch.object(store, "close", wraps=store.close) as close:
+            await runtime.sync(config)
+            close.assert_awaited_once()
+        assert runtime._loop is None
+        assert knowledge_graph_failure() is None
+        config = _config(enabled=True)
+        assert knowledge_graph_store() is store
     finally:
         await runtime.stop()
+    assert knowledge_graph_store() is None
 
 
 class _HangingStore(_FakeStore):
@@ -89,6 +99,7 @@ async def test_stop_cancels_a_pass_in_progress_and_clears_health(tmp_path: Path)
     runtime = KnowledgeGraphRuntime(
         runtime_paths=paths,
         config_provider=lambda: config,
+        request_config_provider=lambda: None,
         redacted_event_ids=_no_redactions,
     )
     with patch.object(runtime_module, "GraphitiStore", return_value=store):

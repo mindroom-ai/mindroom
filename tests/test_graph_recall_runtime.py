@@ -13,7 +13,7 @@ from mindroom.ai import ai_response
 from mindroom.ai_policy_audit import audit_ai_policy
 from mindroom.config.main import Config
 from mindroom.history.run_checkpoint import link_response_event
-from mindroom.knowledge_graph.store import set_knowledge_graph_store
+from mindroom.knowledge_graph.store import bind_knowledge_graph_store
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -39,9 +39,10 @@ def graph_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
     """Return one current fact at the graph read boundary."""
     search = AsyncMock(return_value=[replace(FACT, fact=_FACT, invalid_at=None)])
     monkeypatch.setattr(_Store, "search_facts", search)
-    set_knowledge_graph_store(_Store())
+    store = _Store()
+    bind_knowledge_graph_store(lambda: store)
     yield search
-    set_knowledge_graph_store(None)
+    bind_knowledge_graph_store(None)
 
 
 @pytest.mark.asyncio
