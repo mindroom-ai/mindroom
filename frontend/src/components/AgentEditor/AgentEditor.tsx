@@ -1,7 +1,11 @@
 import { Fragment, useEffect, useState, useMemo, type ReactNode } from "react";
 import { useConfigStore } from "@/store/configStore";
 import { useSwipeBack } from "@/hooks/useSwipeBack";
-import { AutomaticRecallSelect, MemoryBackendSelect, recallForWriter } from "@/components/MemoryBackendSelect";
+import {
+  AutomaticRecallSelect,
+  MemoryBackendSelect,
+  recallForWriter,
+} from "@/components/MemoryBackendSelect";
 import { ParsedInput } from "@/components/shared/ParsedInput";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -578,16 +582,25 @@ export function AgentEditor() {
         value={selectedAgent.memory_backend}
         inheritFrom={globalMemoryBackend}
         onValidationChange={setMemoryBackendInvalid}
-        onChange={(backend) => updateAgent(selectedAgent.id, {
-          memory_backend: backend,
-          memory_recall: recallForWriter(selectedAgent.memory_recall, backend ?? globalMemoryBackend),
-        })}
+        onChange={(backend) =>
+          updateAgent(selectedAgent.id, {
+            memory_backend: backend,
+            memory_recall: recallForWriter(
+              selectedAgent.memory_recall,
+              backend ?? globalMemoryBackend,
+            ),
+          })
+        }
       />
       <AutomaticRecallSelect
         id="memory_recall"
         writer={selectedAgent.memory_backend ?? globalMemoryBackend}
         value={selectedAgent.memory_recall}
-        inheritFrom={selectedAgent.memory_backend == null ? config?.memory?.recall ?? null : undefined}
+        inheritFrom={
+          selectedAgent.memory_backend == null
+            ? (config?.memory?.recall ?? null)
+            : undefined
+        }
         onChange={(recall) => handleFieldChange("memory_recall", recall)}
       />
 

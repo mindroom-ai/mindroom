@@ -243,32 +243,58 @@ describe("MemoryConfig", () => {
     const { useConfigStore: store } = await vi.importActual<
       typeof import("@/store/configStore")
     >("@/store/configStore");
-    const agents = { researcher: { display_name: "Researcher", role: "Research", knowledge_graph: true } };
+    const agents = {
+      researcher: {
+        display_name: "Researcher",
+        role: "Research",
+        knowledge_graph: true,
+      },
+    };
     const config = {
       agents,
       models: {},
       router: { model: "default" },
       memory: { ...mockConfig.memory!, backend: "file" as const },
     };
-    store.setState({ ...store.getInitialState(), config, committedGeneration: 1 });
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      committedGeneration: 1,
+    });
     (useConfigStore as any).mockImplementation(() => store());
     const editor = render(<MemoryConfig />);
     fireEvent.click(screen.getByLabelText("Automatic Recall"));
-    fireEvent.click(screen.getByRole("option", { name: "Include Knowledge Graph" }));
+    fireEvent.click(
+      screen.getByRole("option", { name: "Include Knowledge Graph" }),
+    );
     vi.mocked(fetch).mockResolvedValueOnce(new Response());
     fireEvent.click(screen.getByRole("button", { name: /Save/i }));
     await waitFor(() => expect(store.getState().isDirty).toBe(false));
     const saved = store.getState().loadedConfig!;
-    expect(saved).toMatchObject({ agents, memory: { backend: "file", recall: ["file", "knowledge_graph"] } });
+    expect(saved).toMatchObject({
+      agents,
+      memory: { backend: "file", recall: ["file", "knowledge_graph"] },
+    });
     editor.unmount();
     store.setState({ config: saved });
     render(<MemoryConfig />);
     expect(screen.getByLabelText(/Memory Writer/)).toHaveTextContent("File");
-    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent("Include Knowledge Graph");
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent(
+      "Include Knowledge Graph",
+    );
     fireEvent.click(screen.getByLabelText(/Memory Writer/));
     fireEvent.click(screen.getByRole("option", { name: "No writer" }));
-    expect(store.getState().config?.memory).toMatchObject({ backend: "none", recall: ["knowledge_graph"] });
+    expect(store.getState().config?.memory).toMatchObject({
+      backend: "none",
+      recall: ["knowledge_graph"],
+    });
     expect(screen.getByText("Sources: Knowledge Graph")).toBeVisible();
+    expect(
+      screen.getByText(/Knowledge Graph.*even without a memory writer/),
+    ).toBeVisible();
+    expect(screen.getByLabelText(/Embedding Model/)).toHaveValue(
+      mockConfig.memory!.embedder.config.model,
+    );
   });
 
   it("keeps incomplete and invalid names local until corrected or replaced", () => {
@@ -613,11 +639,18 @@ describe("MemoryConfig", () => {
     expect(input).toHaveDisplayValue("300");
   });
 
-  it.each([{ recall: undefined }, { recall: ["file", "knowledge_graph"] as const }])(
+  it.each([
+    { recall: undefined },
+    { recall: ["file", "knowledge_graph"] as const },
+  ])(
     "enables auto flush and entrypoint search for the File writer with recall %j",
     async ({ recall }) => {
       mockStore({
-        memory: { backend: "file", recall: recall && [...recall], embedder: mockConfig.memory!.embedder },
+        memory: {
+          backend: "file",
+          recall: recall && [...recall],
+          embedder: mockConfig.memory!.embedder,
+        },
       });
       render(<MemoryConfig />);
 

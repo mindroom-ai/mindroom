@@ -134,7 +134,6 @@ export function MemoryBackendSelect({
   );
 }
 
-
 function builtInWriter(writer: MemoryBackend) {
   return writer === "file" || writer === "mem0" ? writer : undefined;
 }
@@ -149,7 +148,9 @@ export function recallForWriter(
   if (!recall.some((reader) => reader !== "knowledge_graph")) {
     return next ? [next, ...recall] : recall;
   }
-  return recall.flatMap((reader) => reader === "knowledge_graph" ? [reader] : next ? [next] : []);
+  return recall.flatMap((reader) =>
+    reader === "knowledge_graph" ? [reader] : next ? [next] : [],
+  );
 }
 
 export function describeRecall(
@@ -157,10 +158,20 @@ export function describeRecall(
   recall?: MemoryReader[] | null,
 ) {
   if (recall != null) {
-    const labels = { file: "File", mem0: "Mem0", knowledge_graph: "Knowledge Graph" };
+    const labels = {
+      file: "File",
+      mem0: "Mem0",
+      knowledge_graph: "Knowledge Graph",
+    };
     return recall.map((reader) => labels[reader]).join(" + ") || "None";
   }
-  return writer === "file" ? "File" : writer === "mem0" ? "Mem0" : writer === "none" ? "None" : "Writer plugin";
+  return writer === "file"
+    ? "File"
+    : writer === "mem0"
+      ? "Mem0"
+      : writer === "none"
+        ? "None"
+        : "Writer plugin";
 }
 
 export function AutomaticRecallSelect({
@@ -181,33 +192,56 @@ export function AutomaticRecallSelect({
   const writerOnly = builtInWriter(writer);
   const writerSources: MemoryReader[] = writerOnly ? [writerOnly] : [];
   const plugin = writer.startsWith("plugin:");
-  const selected = value == null ? "default" : value.includes("knowledge_graph") ? "graph" : "writer";
+  const selected =
+    value == null
+      ? "default"
+      : value.includes("knowledge_graph")
+        ? "graph"
+        : "writer";
 
   return (
     <FieldGroup
       label="Automatic Recall"
       htmlFor={id}
-      helperText={plugin ? "The writer plugin manages its own recall." : "Graph recall requires Knowledge Graph to be enabled for the agent."}
+      helperText={
+        plugin
+          ? "The writer plugin manages its own recall."
+          : "Graph recall requires Knowledge Graph to be enabled for the agent."
+      }
     >
       <Select
         value={plugin ? "default" : selected}
         disabled={plugin}
-        onValueChange={(next) => onChange(next === "graph" ? [...writerSources, "knowledge_graph"] : next === "writer" ? writerSources : undefined)}
+        onValueChange={(next) =>
+          onChange(
+            next === "graph"
+              ? [...writerSources, "knowledge_graph"]
+              : next === "writer"
+                ? writerSources
+                : undefined,
+          )
+        }
       >
         <SelectTrigger id={id} className="transition-colors hover:border-ring">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="default">
-            {canInherit ? `Inherit global (${describeRecall(writer, inheritFrom)})` : `Writer default (${describeRecall(writer)})`}
+            {canInherit
+              ? `Inherit global (${describeRecall(writer, inheritFrom)})`
+              : `Writer default (${describeRecall(writer)})`}
           </SelectItem>
           {(canInherit || selected === "writer") && (
-            <SelectItem value="writer">{writerOnly ? "Writer only" : "No automatic recall"}</SelectItem>
+            <SelectItem value="writer">
+              {writerOnly ? "Writer only" : "No automatic recall"}
+            </SelectItem>
           )}
           <SelectItem value="graph">Include Knowledge Graph</SelectItem>
         </SelectContent>
       </Select>
-      <p className="text-xs text-muted-foreground">Sources: {describeRecall(writer, effective)}</p>
+      <p className="text-xs text-muted-foreground">
+        Sources: {describeRecall(writer, effective)}
+      </p>
     </FieldGroup>
   );
 }

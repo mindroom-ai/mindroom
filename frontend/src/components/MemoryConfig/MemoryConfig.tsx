@@ -5,7 +5,12 @@ import type {
   Config as MindRoomConfig,
   MemorySearchMode,
 } from "@/types/config";
-import { AutomaticRecallSelect, MemoryBackendSelect, describeRecall, recallForWriter } from "@/components/MemoryBackendSelect";
+import {
+  AutomaticRecallSelect,
+  MemoryBackendSelect,
+  describeRecall,
+  recallForWriter,
+} from "@/components/MemoryBackendSelect";
 import { EditorPanel } from "@/components/shared/EditorPanel";
 import { FieldGroup } from "@/components/shared/FieldGroup";
 import { ParsedInput } from "@/components/shared/ParsedInput";
@@ -327,7 +332,9 @@ export function MemoryConfig() {
             id="memory-recall"
             writer={memory.backend ?? "mem0"}
             value={memory.recall}
-            onChange={(recall) => updateMemoryConfig({ ...(config?.memory ?? memory), recall })}
+            onChange={(recall) =>
+              updateMemoryConfig({ ...(config?.memory ?? memory), recall })
+            }
           />
 
           <FieldGroup
@@ -358,7 +365,7 @@ export function MemoryConfig() {
 
           <FieldGroup
             label="Embedding Model"
-            helperText="The model used to generate embeddings for memory storage"
+            helperText="Used by semantic memory and the Knowledge Graph. The Knowledge Graph uses it even without a memory writer."
             required
             htmlFor="model"
           >
@@ -741,7 +748,9 @@ export function MemoryConfig() {
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Automatic recall:</span>
-              <span className="text-foreground">{describeRecall(memory.backend ?? "mem0", memory.recall)}</span>
+              <span className="text-foreground">
+                {describeRecall(memory.backend ?? "mem0", memory.recall)}
+              </span>
             </div>
             {memory.embedder.config.credentials_service && (
               <div className="flex justify-between">

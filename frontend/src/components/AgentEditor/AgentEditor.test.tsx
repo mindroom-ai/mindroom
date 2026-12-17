@@ -1609,15 +1609,30 @@ describe("AgentEditor", () => {
   it("shows inherited graph recall until an agent overrides the writer", async () => {
     const { store } = await loadRealStore(
       { ...mockAgentConfig, knowledge_graph: true },
-      { memory: { ...mockConfig.memory, backend: "file", recall: ["knowledge_graph", "file"] } },
+      {
+        memory: {
+          ...mockConfig.memory,
+          backend: "file",
+          recall: ["knowledge_graph", "file"],
+        },
+      },
     );
     render(<AgentEditor />);
-    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent("Inherit global (Knowledge Graph + File)");
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent(
+      "Inherit global (Knowledge Graph + File)",
+    );
     fireEvent.click(screen.getByLabelText("Memory Writer"));
-    fireEvent.click(screen.getByRole("option", { name: "File (markdown memory)" }));
-    expect(store.getState().agents[0]).toMatchObject({ memory_backend: "file", knowledge_graph: true });
+    fireEvent.click(
+      screen.getByRole("option", { name: "File (markdown memory)" }),
+    );
+    expect(store.getState().agents[0]).toMatchObject({
+      memory_backend: "file",
+      knowledge_graph: true,
+    });
     expect(store.getState().agents[0].memory_recall).toBeUndefined();
-    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent("Writer default (File)");
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent(
+      "Writer default (File)",
+    );
   });
 
   it("saves a plugin override, edits it, and returns to the global plugin", async () => {
