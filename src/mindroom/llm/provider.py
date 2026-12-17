@@ -61,7 +61,8 @@ class Capabilities:
     the answer to that retry records the route's ``replay_reset_scope``, from which the route's replay and its size
     read where encrypted state starts over (``native_compaction.native_replay``). ``strict_thinking_prefix`` tells
     whether rewriting earlier in-turn messages on a request would invalidate active signed thinking blocks (for
-    example on prefix-checked Claude routes without ``drop_block``). ``prompt_cache`` brackets the route's cache lifetime,
+    example on prefix-checked Claude routes without ``drop_block``). ``replay_after_prefix_change`` projects a
+    paused turn whose signed prefix was removed. ``prompt_cache`` brackets the route's cache lifetime,
     or is None when caching is disabled or unsupported. ``strict_tool_continuation`` marks live sessions that accept
     only the tool results while waiting for calls, not new user input in that same request.
     """
@@ -77,6 +78,7 @@ class Capabilities:
     strict_tool_continuation: bool = False
     system_updates: Callable[[ModelRequest], bool] | None = None
     strict_thinking_prefix: Callable[[ModelRequest], bool] | None = None
+    replay_after_prefix_change: Callable[[list[Message], ModelRequest], list[Message]] | None = None
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE

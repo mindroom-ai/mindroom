@@ -97,7 +97,7 @@ def reauthorize_paused_recall(
         with suppress(ValueError):
             live = live_runtime_config() or config
             allowed_scope = graph_scope(build.spec.id, live, runtime_paths, identity).graph_name
-    return replace(
-        paused,
-        messages=[message for message in paused.messages if message.meta.graph_recall_scope in (None, allowed_scope)],
-    )
+    messages = [message for message in paused.messages if message.meta.graph_recall_scope in (None, allowed_scope)]
+    if len(messages) < len(paused.messages) and (project := build.spec.model.capabilities.replay_after_prefix_change):
+        messages = project(messages, build.request_template)
+    return replace(paused, messages=messages)

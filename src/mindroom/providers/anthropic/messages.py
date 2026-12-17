@@ -523,6 +523,15 @@ class ClaudeProvider:
             )
         )
 
+    def _replay_after_prefix_change(self, messages: list[Message], request: ModelRequest) -> list[Message]:
+        """Drop thinking bound to an invalidated prefix without discarding the tool exchange."""
+        if (
+            not self._has_strict_thinking_prefix(request)
+            or (self.settings.effective_thinking() or {}).get("type") == "enabled"
+        ):
+            return messages
+        return native_replay_messages_for_route(messages, route=None, manual_thinking=False, prefix_changed=True)[0]
+
     def _replays_earlier_thinking(self, params: dict[str, Any]) -> bool:
         """Return whether earlier turns' thinking replays: always, unless the API checks it and nothing binds it.
 
@@ -1190,7 +1199,11 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
         return provider
     return replace(
         provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
+        capabilities=replace(
+            provider.capabilities,
+            strict_thinking_prefix=provider._has_strict_thinking_prefix,
+            replay_after_prefix_change=provider._replay_after_prefix_change,
+        ),
     )
 
 

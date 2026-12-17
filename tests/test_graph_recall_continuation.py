@@ -23,6 +23,8 @@ from tests.access_schema_support import with_current_room_member_access
 from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume, turn_tool_context
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.providers.anthropic_family_support import isolated_provider_environment, route_provider, sse_reply
+from tests.providers.golden_support import Wire
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 from tests.support.composable_graph_memory import (
     COMPOSED_TEST_MODELS,
@@ -108,6 +110,83 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
     assert episode_text(config, turns, "tool_results") == ""
     assert GRAPH_TEXT not in episode_text(config, turns, "conversation")
+
+
+@pytest.mark.parametrize(
+    ("mode", "revoked"),
+    [("strict", True), ("strict", False), ("drop_block", True), ("manual", True)],
+)
+@pytest.mark.asyncio
+async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    mode: str,
+    revoked: bool,
+) -> None:
+    """Reauthorize a real paused tool turn, then inspect the Claude SDK's serialized request."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "knowledge_graph",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    prompt = f"{_QUERY}: add 1 and 2."
+    thinking = [
+        {"type": "thinking", "thinking": "Calculate the sum.", "signature": "sig-before-approval"},
+        {"type": "redacted_thinking", "data": "opaque-before-approval"},
+    ]
+    call = {"type": "tool_use", "name": "calculate", "id": "toolu_sum", "input": {"action": "add", "a": 1, "b": 2}}
+    wire = Wire(sse_reply([*thinking, call], stop_reason="tool_use"), sse_reply([{"type": "text", "text": "Done."}]))
+    route = "anthropic" if mode == "drop_block" else "bedrock_claude"
+    settings = (
+        {"id": "anthropic.claude-sonnet-4-5", "extra_kwargs": {"thinking": {"type": "enabled", "budget_tokens": 1024}}}
+        if mode == "manual"
+        else {}
+    )
+    with isolated_provider_environment():
+        provider = route_provider(route, tmp_path / "claude", wire, **settings)
+        install_model_providers(monkeypatch, {"default": provider})
+        paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+        assert isinstance(paused, PausedAttempt), paused
+        assert len(wire.requests) == 1
+        assert GRAPH_TEXT in str(wire.body()["messages"])
+        data = config.authored_model_dump()
+        if revoked:
+            data["memory"]["backend"] = "none"
+        current = Config.model_validate(data)
+        result = await resume(
+            approval_executor(current, paths),
+            paused,
+            approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+            agent_name="mind",
+            identity=identity,
+            config=current,
+            runtime_paths=paths,
+            decisions={"toolu_sum": True},
+            request_body=prompt,
+        )
+
+    assert isinstance(result, CompletedApprovalRun), result
+    graph_search.assert_awaited_once()
+    assert len(wire.requests) == 2
+    resumed = wire.body()["messages"]
+    assert (GRAPH_TEXT in str(resumed)) is not revoked
+    blocks = [
+        {key: value for key, value in block.items() if key != "cache_control"}
+        for message in resumed
+        for block in message["content"]
+    ]
+    assert [block for block in blocks if block["type"] == "tool_use"] == [call]
+    [result_block] = [block for block in blocks if block["type"] == "tool_result"]
+    assert result_block["tool_use_id"] == call["id"]
+    assert '"result": 3.0' in str(result_block["content"])
+    assert [block for block in blocks if block["type"] in {"thinking", "redacted_thinking"}] == (
+        [] if mode == "strict" and revoked else thinking
+    )
 
 
 @pytest.mark.parametrize("fresh_hits", [False, True], ids=["no-new-recall", "new-recall"])
