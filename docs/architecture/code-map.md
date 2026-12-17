@@ -236,6 +236,7 @@ Matrix sync callback
 | `api/shared_model_accounts.py` | Admin Dashboard routes under `/api/model-accounts`: list, connect, cancel, and disconnect the shared Codex account |
 | `api/connections_native.py` | Connections portal sign-in from the iOS app: the browser gets a pending cookie, and the app confirms it with its own token before the session starts |
 | `api/connections_session_cookie.py` | Signed, process-local portal session cookies with a fixed one-hour lifetime |
+| `api/connections_api_session.py` | OpenID exchange, origin-bound bearer authentication, and revocation for personal Connections API sessions |
 | `api/egress_credentials.py` | Personal `/api/connections/egress` routes: per-agent services and keys, user services, account connections and opt-ins, and the caller's request log |
 | `api/egress_status.py` | Service status, preset, and request-log responses and the account-connection gate shared by both egress APIs |
 | `config/egress_broker.py` | `egress_broker` config models: services, preset expansion, rules, auth types, and their validation |

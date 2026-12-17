@@ -33,6 +33,7 @@ from mindroom.history.types import COMPACTION_SUMMARY_MIN_INPUT_TOKENS
 from mindroom.llm.errors import (
     NOT_REROUTABLE_CODES,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
     ProviderError,
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+_FORK_ALTERNATE_ROUTE_ERRORS = (AuthenticationFailed, CodexIncludedUsageExhausted)
 _FORK_FALLBACK_REASONS: tuple[tuple[type[Exception], str], ...] = (
     (ModelSafeguardRefusal, "safeguard_refusal"),
     (CompactionForkToolCallError, "tool_call"),
@@ -138,14 +140,14 @@ class ChunkState:
     warm_failure: Exception | None = field(default=None, init=False)
 
     def _xml_models(self) -> Iterator[SummaryModel]:
-        """Try backups first after a failed warm fork, and never revisit a primary that rejected authentication."""
+        """Try backups first after a failed warm fork, skipping the primary if XML cannot fix the failure."""
         current = self.current_model
         if self.warm_failure is None:
             yield current
         while self.fallbacks:
             fallback, self.fallbacks = self.fallbacks[0], self.fallbacks[1:]
             yield fallback
-        if self.warm_failure is not None and not isinstance(self.warm_failure, AuthenticationFailed):
+        if self.warm_failure is not None and not isinstance(self.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS):
             yield current
 
 
@@ -437,8 +439,11 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
         if isinstance(exc, WarmCacheUnavailableError):
             log_outcome("Compaction fork skipped", info=True, compaction_strategy="skipped", fork_skip_reason=str(exc))
             return None
+        if isinstance(exc, CodexIncludedUsageExhausted):
+            # A separate compaction alias can list the provider that just ran the fork as a bound backup.
+            state.fallbacks = tuple(fb for fb in state.fallbacks if fb.model is not fork.sizer.model)
         if _terminal_summary_error(exc) or (
-            isinstance(exc, AuthenticationFailed)
+            isinstance(exc, _FORK_ALTERNATE_ROUTE_ERRORS)
             and (state.fork_only or not any(fb.eligible is None or fb.eligible() for fb in state.fallbacks))
         ):
             raise
@@ -504,7 +509,9 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
         return _BuiltInput("", [], original)
 
     first = st.current_model
-    last_error: Exception | None = st.warm_failure if isinstance(st.warm_failure, AuthenticationFailed) else None
+    last_error: Exception | None = (
+        st.warm_failure if isinstance(st.warm_failure, _FORK_ALTERNATE_ROUTE_ERRORS) else None
+    )
     for route in st._xml_models():
         if route is first and isinstance(st.warm_failure, ModelSafeguardRefusal) and last_error is not None:
             # A distinct route was actually tried; don't send the history back to the refusing route.

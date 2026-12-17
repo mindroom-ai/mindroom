@@ -7,7 +7,9 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Contacts } from "./Contacts";
+import { StandaloneConnectionsHost } from "./StandaloneConnectionsHost";
+import { ConnectionsWorkspace } from "./ConnectionsWorkspace";
+import { setSignedInUser, type ConnectionsRequest } from "./request";
 import type { ContactAgent, ContactView, ContactsPage } from "./types";
 
 const json = (value: unknown, status = 200) =>
@@ -104,7 +106,17 @@ function installApi(
         connected: { google_drive: false },
         egress_services: null,
       });
-    if (path === "/api/connections/me") return json({}, 500);
+    if (path === "/api/connections/me")
+      return json({
+        matrix_user_id: bob.owner,
+        display_name: "Bob",
+        contacts_enabled: true,
+        egress_enabled: false,
+      });
+    if (path === "/api/connections/model-accounts")
+      return json({ accounts: [] });
+    if (path === "/api/connections/mcp/selection")
+      return json({ enabled: false, agents: {} });
     throw new Error(`Unexpected request: ${path}`);
   });
 }
@@ -118,15 +130,20 @@ const posts = () =>
     .mock.calls.filter(([, init]) => init?.method === "POST")
     .map(([input, init]) => [String(input), JSON.parse(String(init?.body))]);
 
-beforeEach(() => installApi(page([])));
+beforeEach(() => {
+  window.history.replaceState({}, "", "/connections/contacts");
+  setSignedInUser(bob.owner);
+  installApi(page([]));
+});
 afterEach(() => {
   cleanup();
+  setSignedInUser(null);
   vi.restoreAllMocks();
 });
 
 describe("contacts page", () => {
   it("says how to get a first contact when there is none", async () => {
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     expect(
       await screen.findByText(
         "No contacts yet. Ask your agent in your personal room to get in touch with someone.",
@@ -143,7 +160,7 @@ describe("contacts page", () => {
         contact({ id: "no", status: "declined" }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     await screen.findByRole("heading", { name: "Waiting for you" });
     expect(
       screen
@@ -166,7 +183,7 @@ describe("contacts page", () => {
         }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(within(card).getByText("Never share keys.")).toBeVisible();
     expect(within(card).getByText("- Share only free or busy.")).toBeVisible();
@@ -197,7 +214,7 @@ describe("contacts page", () => {
         }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(
       await within(card).findByText(
@@ -206,7 +223,7 @@ describe("contacts page", () => {
     ).toBeVisible();
     expect(
       within(card).getByRole("link", { name: "Connect it" }),
-    ).toHaveAttribute("href", "/connections");
+    ).toHaveAttribute("href", "/connections/#agent-mind_bob");
   });
 
   it("accepts with the tools chosen in the dialog and shows the new list", async () => {
@@ -219,7 +236,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json(page([accepted])))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept…" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent(
@@ -272,7 +289,7 @@ describe("contacts page", () => {
         }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: remote });
     expect(
       within(card).getByText(
@@ -295,7 +312,7 @@ describe("contacts page", () => {
         }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(
       within(card).getByText(
@@ -317,7 +334,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json(page([contact({ status: "active" })])))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit…" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Your rules"), {
@@ -333,7 +350,7 @@ describe("contacts page", () => {
 
   it("says that removing keeps the room only for an owner who joined it", async () => {
     installApi(page([contact({ status: "active" })]));
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Remove…" }));
     expect(await screen.findByRole("dialog")).toHaveTextContent(
       "The agents in this contact leave its room. If you joined it, you keep the room and its history; otherwise your invitation is withdrawn.",
@@ -348,7 +365,7 @@ describe("contacts page", () => {
           )
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Remove…" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -370,7 +387,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json(page([active])))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit…" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(
@@ -386,7 +403,7 @@ describe("contacts page", () => {
 
   it("sends nothing when nothing was changed", async () => {
     installApi(page([contact({ status: "active" })]));
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit…" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -405,7 +422,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json(page([contact({ status: "declined" })])))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Decline…" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent(
@@ -426,7 +443,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json(page([])))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Withdraw…" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -443,7 +460,7 @@ describe("contacts page", () => {
       agents: [],
       contacts: [contact({ effective_tools: null })],
     });
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(
       within(card).getByText(
@@ -465,7 +482,7 @@ describe("contacts page", () => {
           })
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept…" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -510,7 +527,7 @@ describe("contacts page", () => {
         });
       return undefined;
     });
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Accept…" }));
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -537,7 +554,7 @@ describe("contacts page", () => {
         ? Promise.resolve(json({}, 500))
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Could not complete the request. Try again.",
     );
@@ -552,7 +569,7 @@ describe("contacts page", () => {
           )
         : undefined,
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     fireEvent.click(await screen.findByRole("button", { name: "Edit…" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Your rules"), {
@@ -571,7 +588,7 @@ describe("contacts page", () => {
         contact({ status: "declined", decided_at: "2026-11-04T10:00:00Z" }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(
       [...card.querySelectorAll("time")].map((time) => time.dateTime),
@@ -582,7 +599,7 @@ describe("contacts page", () => {
 
   it("offers the asker of a declined request nothing to remove", async () => {
     installApi(page([contact({ status: "declined", side: "requester" })]));
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const card = await screen.findByRole("article", { name: "Alice's Mind" });
     expect(
       within(card).getByText(
@@ -606,7 +623,7 @@ describe("contacts page", () => {
         contact({ id: "no", status: "declined", side: "requester", other }),
       ]),
     );
-    render(<Contacts />);
+    render(<StandaloneConnectionsHost />);
     const [pending, declined] = await screen.findAllByRole("article", {
       name: remote,
     });
@@ -629,4 +646,70 @@ describe("contacts page", () => {
     expect(pending).not.toHaveTextContent("null");
     expect(declined).not.toHaveTextContent("null");
   });
+});
+
+it("scopes a workspace contact deep link and sends edited terms before accepting", async () => {
+  const request: ConnectionsRequest = (path, init, read) => {
+    if (path === "/api/connections/contacts") {
+      const unrelated = contact({
+        id: "unrelated",
+        you: party("other", "@reader:example.test", "Other"),
+        other: party("neighbor", "@neighbor:example.test", "Neighbor"),
+      });
+      return read(json(page([contact({}), unrelated])));
+    }
+    if (path === "/api/connections/contacts/c1/accept") {
+      expect(JSON.parse(init.body!)).toEqual({
+        rules: "Only share the total.",
+        tools: ["calculator", "shell"],
+      });
+      return read(
+        json(
+          page([contact({ status: "active", rules: "Only share the total." })]),
+        ),
+      );
+    }
+    if (path === "/api/connections/model-accounts")
+      return read(json({ accounts: [] }));
+    if (path === "/api/connections/mcp/selection")
+      return read(json({ enabled: false, agents: {} }));
+    if (path === "/api/connections") return read(json({ agents: [] }));
+    return read(json({ connected: {}, egress_services: null }));
+  };
+  render(
+    <ConnectionsWorkspace
+      backendOrigin="https://gateway.example.test"
+      request={request}
+      view="contacts"
+      agentName={agent.agent_name}
+      identity={{
+        matrix_user_id: "@reader:example.test",
+        display_name: "Reader",
+        email: null,
+        is_administrator: false,
+        egress_enabled: false,
+        contacts_enabled: true,
+        dashboard_url: "/",
+      }}
+      navigate={vi.fn()}
+      onBack={vi.fn()}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Accept…" }));
+  expect(
+    screen.queryByRole("article", { name: "Neighbor" }),
+  ).not.toBeInTheDocument();
+  const dialog = within(await screen.findByRole("dialog"));
+  const shell = dialog.getByRole("checkbox", { name: "Shell Commands" });
+  expect(shell).toHaveAccessibleDescription(
+    expect.stringContaining("Runs code"),
+  );
+  fireEvent.click(shell);
+  fireEvent.change(dialog.getByLabelText("Your rules"), {
+    target: { value: "Only share the total." },
+  });
+  fireEvent.click(dialog.getByRole("button", { name: "Accept" }));
+  expect(await screen.findByRole("heading", { name: "Active" })).toBeVisible();
+  expect(screen.getByText("Only share the total.")).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
 });

@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import require_connections_user
-from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
+from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation
+from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
@@ -54,10 +54,28 @@ class ModelAccountEntry(BaseModel):
     connection: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+@dataclass(frozen=True, slots=True)
+class _AllowanceWindow:
+    label: str
+    remaining_percent: float
+    resets_at: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Allowance:
+    windows: tuple[_AllowanceWindow, ...]
+    limits_observed_at: str | None
+    stale: bool
+
+
+class _PersonalModelAccount(ModelAccountEntry):
+    allowance: _Allowance | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ModelAccountsResponse(BaseModel):
     """Model accounts the portal user can connect or has already connected or started connecting."""
 
-    accounts: list[ModelAccountEntry]
+    accounts: list[_PersonalModelAccount]
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,11 +95,12 @@ class ModelAccountUsage:
     windows: tuple[PassiveWindow, ...]
     limits_observed_at: str | None
     incomplete: bool
+    stale: bool
 
 
 async def _portal_user(request: Request) -> SignedMatrixUser:
     try:
-        return await require_connections_user(request)
+        return await require_connections_api_user(request)
     except HTTPException as error:
         headers = {**(error.headers or {}), **CONNECTIONS_HEADERS}
         raise HTTPException(error.status_code, error.detail, headers=headers) from None
@@ -106,8 +125,9 @@ _CurrentOwner = Annotated[_Owner, Depends(_owner)]
 
 
 @router.get("")
-async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
+async def model_accounts(request: Request, owner: _CurrentOwner) -> ModelAccountsResponse:
     """List configured and existing personal slots without borrowing or refreshing OAuth tokens."""
+    reader = app_state(request.app).codex_usage
     models = configured_codex_connections(owner.config)
     known = await CODEX_LOGINS.known_connections(owner.paths, owner.user_id)
     entries = []
@@ -116,7 +136,7 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
         status, challenge = await CODEX_LOGINS.snapshot(owner.paths, owner.user_id, connection)
         if connection in models or status.has_credentials or challenge is not None:
             entries.append(
-                ModelAccountEntry(
+                _PersonalModelAccount(
                     models=models.get(connection, []),
                     display_name=_CODEX_DISPLAY_NAME if connection is None else f"{_CODEX_DISPLAY_NAME} · {connection}",
                     connected=status.signed_in,
@@ -126,7 +146,29 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
                     connection=connection,
                 ),
             )
+    if reader is not None:
+        slots = [entry.connection for entry in entries if entry.models and entry.connected]
+        quotas = await reader.read_quotas(owner.paths, owner.user_id, slots, checkpoint=False)
+        for entry in entries:
+            if (quota := quotas.get(entry.connection)) is not None:
+                entry.allowance = _Allowance(
+                    tuple(_AllowanceWindow(w.label, w.remaining_percent, w.resets_at) for w in quota.windows),
+                    quota.limits_observed_at,
+                    quota.stale,
+                )
+    await _revalidate_owner(request, owner)
     return ModelAccountsResponse(accounts=entries)
+
+
+async def _revalidate_owner(request: Request, owner: _Owner) -> None:
+    auth_user = await _portal_user(request)
+    current = config_lifecycle.require_api_state(request.app).snapshot
+    if (
+        current.runtime_paths != owner.paths
+        or current.runtime_config is not owner.config
+        or canonical_human_requester_id(auth_user.matrix_user_id, owner.config, owner.paths) != owner.user_id
+    ):
+        raise HTTPException(409, "Codex account configuration changed", headers=CONNECTIONS_HEADERS)
 
 
 @router.get("/codex/usage")
@@ -136,14 +178,7 @@ async def model_account_usage(request: Request, owner: _CurrentOwner) -> list[Mo
     if reader is None:
         raise HTTPException(503, "Codex usage is unavailable", headers=CONNECTIONS_HEADERS)
     report = await reader.read(owner.config, owner.paths, owner.user_id, portal=True)
-    auth_user = await _portal_user(request)
-    current = config_lifecycle.require_api_state(request.app).snapshot
-    if (
-        current.runtime_paths != owner.paths
-        or current.runtime_config is not owner.config
-        or canonical_human_requester_id(auth_user.matrix_user_id, owner.config, owner.paths) != owner.user_id
-    ):
-        raise HTTPException(409, "Codex account configuration changed", headers=CONNECTIONS_HEADERS)
+    await _revalidate_owner(request, owner)
     if report.pending:
         raise HTTPException(503, "Codex usage is busy", headers=CONNECTIONS_HEADERS)
     return [
@@ -153,6 +188,7 @@ async def model_account_usage(request: Request, owner: _CurrentOwner) -> list[Mo
             row.quota.windows,
             row.quota.limits_observed_at,
             report.incomplete,
+            row.quota.stale,
         )
         for row in report.accounts
     ]
@@ -169,8 +205,8 @@ def _configured(request: Request, owner: _Owner, connection: str | None) -> bool
     )
 
 
-def _check_slot(request: Request, owner: _Owner, connection: str | None) -> None:
-    require_connections_same_origin(request, owner.paths)
+def _check_slot(request: Request, connection: str | None) -> None:
+    require_connections_api_mutation(request)
     if connection is not None and not valid_codex_connection(connection):
         raise HTTPException(404, "Unknown Codex connection", headers=CONNECTIONS_HEADERS)
 
@@ -184,7 +220,7 @@ async def connect(
     connection: str | None = None,
 ) -> CodexLoginChallenge:
     """Start or reuse the owner's device sign-in, without changing their saved login yet."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     can_publish = partial(_configured, request, owner, connection)
     if not can_publish():
         raise HTTPException(404, "No user-scoped Codex models are configured", headers=CONNECTIONS_HEADERS)
@@ -208,7 +244,7 @@ async def cancel(
     connection: str | None = None,
 ) -> Response:
     """Cancel this user's in-flight login, leaving previously saved credentials alone."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     await CODEX_LOGINS.cancel_login(owner.paths, owner.user_id, connection)
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)
 
@@ -222,7 +258,7 @@ async def disconnect(
     connection: str | None = None,
 ) -> Response:
     """Forget the signed-in account and allow a new disconnected notice on the next eligible turn."""
-    _check_slot(request, owner, connection)
+    _check_slot(request, connection)
     try:
         await CODEX_LOGINS.disconnect(owner.paths, owner.user_id, connection)
     except OSError:

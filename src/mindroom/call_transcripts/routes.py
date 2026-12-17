@@ -45,6 +45,7 @@ _STATUS: Mapping[RefusalCode, int] = {
     "paused": 409,
     "call-in-progress": 409,
     "too-large": 413,
+    "unsupported-audio": 415,
     "too-many-requests": 429,
     "unavailable": 503,
 }
@@ -155,7 +156,10 @@ async def join_call(room_id: str, request: Request, caller: _SignedIn) -> dict[s
             app_name=_app_name(options.app_name),
             personal_only=options.personal_only,
         )
-    return {"call": _call_json(call)}
+    response: dict[str, object] = {"call": _call_json(call)}
+    if caller.service.accepts_ogg_opus():
+        response["acceptedAudioTypes"] = ["audio/wav", "audio/ogg"]
+    return response
 
 
 def _app_name(value: str | None) -> str | None:
@@ -188,7 +192,7 @@ async def pause_call(call_id: str, request: Request, caller: _SignedIn) -> dict[
 
 @router.post("/calls/{call_id}/speech")
 async def upload_speech(call_id: str, request: Request, caller: _SignedIn) -> dict[str, object]:
-    """Transcribe one stretch of the person's speech: a form with the WAV as ``audio`` and when it began as ``startedAt``.
+    """Transcribe one stretch of ``audio`` with its start time ``startedAt``.
 
     Check who sends it and reserve a bounded form read before accepting audio; external forms also name a source.
     """
@@ -253,7 +257,7 @@ async def _read_body(request: Request, *, max_bytes: int) -> bytes:
 
 
 async def _speech_form(request: Request) -> tuple[bytes, float, SpeakerRole]:
-    """Return the WAV, its start in seconds since the epoch, and its role from the multipart form."""
+    """Return the audio, its start in seconds since the epoch, and its role from the multipart form."""
     try:
         fields = await parse_multipart_form(request, max_bytes=_MAX_SPEECH_BODY_BYTES)
     except InvalidMultipartFormError as error:

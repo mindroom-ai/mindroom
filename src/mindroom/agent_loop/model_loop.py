@@ -25,6 +25,7 @@ from mindroom.agent_loop.tools import (
     PreparedTools,
     RefusedCall,
     answered_tool_batch,
+    clear_tool_call_arguments,
     count_tool_failures,
     count_tool_refusals,
     decline_planned_call,
@@ -54,7 +55,6 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
-    PaidOverflowHistory,
     ProviderCallSink,
     ReasoningDelta,
     ReasoningReset,
@@ -463,7 +463,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     stop_reason: LoopStopReason | None = None
     earlier_prose = False
     retry_notice: Message | None = None
-    send_history = PaidOverflowHistory()
     continuation: ContinueText | None = None
     refused_routes: set[str] = set()
     completed = False
@@ -477,8 +476,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(decision, EndRun):
                     stop_reason = decision.reason
                     break
-                # Only the reply step may overflow, not the requests hooks build from state.
-                request = replace(state.request(), paid_overflow_history=send_history)
+                request = state.request()
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
                     hooks.live_vision is not None
@@ -567,8 +565,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 request = request.without_optional_tail()
             if not await _accept_response(state, progress, tracker, hooks, request, message, steer):
                 break
-            # Corrective reissues share send history; an accepted response ends the step.
-            send_history = PaidOverflowHistory()
             calls_at_last_answer = record.model_calls
             if not message.tool_calls:
                 if turn.stop_reason in ("output_limit", "incomplete", "content_filter", "refusal"):
@@ -876,6 +872,12 @@ async def _run_tool_batch(
             failing_tools=record.failing_tools,
             definitions=request.tools,
         )
+        message.tool_calls = [
+            clear_tool_call_arguments(call)
+            if isinstance(planned_call, RefusedCall) and planned_call.malformed_arguments
+            else call
+            for call, planned_call in zip(message.tool_calls, batch.calls, strict=True)
+        ]
         if hooks.plan_tool_batch is not None and batch.planned:
             batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)

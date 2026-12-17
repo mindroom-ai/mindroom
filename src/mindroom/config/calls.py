@@ -172,6 +172,14 @@ class CallTranscriptsConfig(BaseModel):
         default_factory=list,
         description="Language codes hinted to speech-to-text (the first is sent)",
     )
+    ogg_opus_uploads: bool = Field(
+        default=False,
+        description="Accept mono Ogg/Opus call audio; enable only if the configured speech-to-text endpoint accepts it",
+    )
+    participant_name_hints: bool = Field(
+        default=False,
+        description="Send verified active native-call participant display names as speech-to-text vocabulary hints",
+    )
 
 
 class CallsConfig(BaseModel):

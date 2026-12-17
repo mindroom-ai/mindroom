@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { ConnectionsExternalLink } from "./ConnectionsLink";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   ALWAYS_OFFERED,
@@ -143,6 +144,7 @@ function YourTerms({
                 {choice && (
                   <ToolReach
                     choice={choice}
+                    agentName={agent.agent_name}
                     connected={
                       choice.provider ? connected?.[choice.provider] : undefined
                     }
@@ -252,7 +254,7 @@ export function ContactCard({
             <h3 id={titleId} className="break-words text-lg font-semibold">
               {contact.other.display_name}
             </h3>
-            <p className="break-all text-sm text-muted-foreground">
+            <p className="wrap-anywhere text-sm text-muted-foreground">
               {partyLine(contact.other)}
             </p>
             <p className="text-sm">
@@ -278,13 +280,11 @@ export function ContactCard({
           <div className="flex flex-wrap gap-2">
             {contact.room_id && (
               <Button asChild variant="outline" size="sm">
-                <a
-                  href={`https://matrix.to/#/${encodeURIComponent(contact.room_id)}`}
-                  target="_blank"
-                  rel="noreferrer noopener"
+                <ConnectionsExternalLink
+                  url={`https://matrix.to/#/${encodeURIComponent(contact.room_id)}`}
                 >
                   Open room
-                </a>
+                </ConnectionsExternalLink>
               </Button>
             )}
             {canAccept && (

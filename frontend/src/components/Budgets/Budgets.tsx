@@ -119,10 +119,8 @@ function UsdInput({
 
 function dashboardFallbackModels(models: Config["models"]): Config["models"] {
   const entries = Object.entries(models);
-  const unnamed = entries.filter(
-    ([, model]) => model.extra_kwargs?.connection == null,
-  );
-  if (unnamed.length === entries.length) return models;
+  if (entries.every(([, model]) => model.extra_kwargs?.connection == null))
+    return models;
 
   // Match Codex usage identities as providers/identity.py does, not just the authored price fields.
   const codex = entries.flatMap(([name, model]) => {
@@ -137,19 +135,26 @@ function dashboardFallbackModels(models: Config["models"]): Config["models"] {
     ({ model, id }) =>
       model.extra_kwargs?.connection != null && pricedIds.has(id),
   );
-  if (!pricedNamed) return Object.fromEntries(unnamed);
 
   const codexNames = new Set(codex.map(({ name }) => name));
-  function reachesCodex(name: string, seen = new Set<string>()): boolean {
-    const model = models[name];
-    // An unnamed fallback chain never enters a named Codex route.
-    if (model?.extra_kwargs?.connection != null || seen.has(name)) return false;
-    if (codexNames.has(name)) return true;
+  function reachesRestrictedCodex(
+    name: string,
+    seen = new Set<string>(),
+  ): boolean {
+    if (seen.has(name)) return false;
     seen.add(name);
-    return model?.fallbacks?.some((next) => reachesCodex(next, seen)) ?? false;
+    const model = models[name];
+    return (
+      model?.extra_kwargs?.connection != null ||
+      (pricedNamed && codexNames.has(name)) ||
+      (model?.fallbacks?.some((next) => reachesRestrictedCodex(next, seen)) ??
+        false)
+    );
   }
 
-  return Object.fromEntries(unnamed.filter(([name]) => !reachesCodex(name)));
+  return Object.fromEntries(
+    entries.filter(([name]) => !reachesRestrictedCodex(name)),
+  );
 }
 
 function cheapestPricedModel(models: Config["models"]): string | undefined {
@@ -253,7 +258,7 @@ function SettingsCard({
                 >
                   {options.length === 0 && "No alternatives in this picker. "}
                   {limitedOptions &&
-                    "Budget fallbacks can't use named Codex models or switch Codex connections. "}
+                    "Budget fallback chains can't use named Codex models or switch Codex connections. "}
                   {retained && "To edit an unlisted fallback, use YAML."}
                   {!retained &&
                     !limitedOptions &&

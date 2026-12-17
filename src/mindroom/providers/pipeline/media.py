@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import (
     CODEX_INCLUDED_USAGE_BLOCKED,
+    CODEX_INCLUDED_USAGE_EXHAUSTED,
     DLP_BLOCKED,
     ENCRYPTED_REPLAY_REJECTED,
     MALFORMED_TOOL_CALL,
@@ -78,6 +79,7 @@ _IMAGES: frozenset[MediaKind] = frozenset({"image"})
 _NOT_MEDIA_RELATED_CODES = frozenset(
     {
         CODEX_INCLUDED_USAGE_BLOCKED,
+        CODEX_INCLUDED_USAGE_EXHAUSTED,
         DLP_BLOCKED,
         SAFEGUARD_REFUSAL,
         MALFORMED_TOOL_CALL,

@@ -10,15 +10,15 @@ import asyncio
 import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import nio
 from fastapi import HTTPException
 
-from mindroom.api.verified_room_state import indexed_external_room_state, verified_create
-from mindroom.call_transcripts.access import ExternalRoom
+from mindroom.api.verified_room_state import indexed_external_room_state, verified_create, verified_room_state_events
+from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
 from mindroom.call_transcripts.service import external_call_title, iso_time
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.logging_config import get_logger
@@ -33,6 +33,7 @@ from mindroom.matrix_filtered_state import read_filtered_room_state
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable
 
+    from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.service import EndedRow, TranscriptMessage
     from mindroom.call_transcripts.store import CallSource
 
@@ -49,7 +50,13 @@ _STATE_REUSE_SECONDS = 5.0
 # A read of a room's state not answered in this long counts as a room that cannot be read.
 _STATE_READ_TIMEOUT_SECONDS = 20.0
 _MENTION_START = re.compile(r"(?<!\w)@")
-_CALL_STATE_TYPES = ("m.room.create", "m.room.encryption", "m.room.member", "m.room.power_levels")
+_CALL_STATE_TYPES = (
+    "m.room.create",
+    "m.room.encryption",
+    "m.room.member",
+    "m.room.power_levels",
+    PERSONAL_ROOM_OWNERSHIP_EVENT,
+)
 _EXTERNAL_STATE_UNAVAILABLE = "External transcription state is unavailable."
 
 
@@ -59,6 +66,7 @@ class _RoomState:
 
     events: Mapping[tuple[str, str], dict[str, Any]]
     strict_filtered: bool
+    hints_verified: bool = False
 
     def content(self, event_type: str, state_key: str = "") -> Mapping[str, object] | None:
         """Return one state event's content, empty for an absent event and None for malformed content."""
@@ -178,15 +186,55 @@ class CallRoom:
 
     async def is_member(self, room_id: str, user_id: str) -> bool | None:
         """Return whether the person is joined to the room; nobody is a member of a room no account is in."""
+        joined, _ = await self._membership(room_id, user_id, include_names=False)
+        return joined
+
+    async def membership_with_hints(self, room_id: str, user_id: str) -> tuple[bool | None, NameLookup | None]:
+        """Authorize using one snapshot; return a joined-only name lookup from that same read when eligible."""
+        return await self._membership(room_id, user_id, include_names=True)
+
+    async def _membership(
+        self,
+        room_id: str,
+        user_id: str,
+        *,
+        include_names: bool,
+    ) -> tuple[bool | None, NameLookup | None]:
         if not self.ready(room_id):
-            return None
+            return None, None
         client = self.reader(room_id)
         if client is None:
-            return False
+            return False, None
         state = await self._state(client, room_id)
         if state is None:
+            return None, None
+        if not state.joined(user_id):
+            return False, None
+        return True, await self._hint_lookup(client, room_id, user_id, state) if include_names else None
+
+    async def _hint_lookup(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        user_id: str,
+        state: _RoomState,
+    ) -> NameLookup | None:
+        if not state.hints_verified or state.message_type() == "m.room.encrypted":
             return None
-        return state.joined(user_id)
+        try:
+            personal = (PERSONAL_ROOM_OWNERSHIP_EVENT, "") in state.events or await self.has_personal_record(room_id)
+        except CallRefusedError:
+            return None  # Uncertain privacy classification must not block transcription or disclose names.
+        synced = client.rooms.get(room_id)
+        if not self.ready(room_id) or self.reader(room_id) is not client or (synced is not None and synced.encrypted):
+            return None
+
+        def name_for(participant: str) -> str | None:
+            if (personal and participant != user_id) or not state.joined(participant):
+                return None
+            return _display_name(state.content("m.room.member", participant))
+
+        return name_for
 
     async def may_post(self, room_id: str, user_id: str) -> bool | None:
         """Return whether the person may send the room's message event type, or None when the levels are unreadable."""
@@ -400,25 +448,30 @@ def _row_content(body: str, call: dict[str, object]) -> dict[str, Any]:
 async def _read_state(client: nio.AsyncClient, room_id: str, *, external: bool = False) -> _RoomState | None:
     """Read call-related room state; return None if the homeserver does not answer in time or state is unreadable."""
     try:
-        types = (*_CALL_STATE_TYPES, PERSONAL_ROOM_OWNERSHIP_EVENT) if external else _CALL_STATE_TYPES
         async with asyncio.timeout(_STATE_READ_TIMEOUT_SECONDS):
-            response = await read_filtered_room_state(client, room_id, types)
+            response = await read_filtered_room_state(client, room_id, _CALL_STATE_TYPES)
         if external and isinstance(response, nio.RoomGetStateResponse):
-            return _external_state(response, room_id, types)
+            return _external_state(response, room_id, _CALL_STATE_TYPES)
     except (*_MATRIX_ERRORS, HTTPException) as error:
         logger.warning("call_transcript_room_state_unreadable", room_id=room_id, error=str(error))
         return None
     if not isinstance(response, nio.RoomGetStateResponse):
         logger.warning("call_transcript_room_state_unreadable", room_id=room_id, error=str(response))
         return None
-    return _RoomState(
-        {
-            (event_type, state_key): event
-            for event in response.events
-            if isinstance(event_type := event.get("type"), str) and isinstance(state_key := event.get("state_key"), str)
-        },
-        strict_filtered=getattr(response, "is_strict_filtered_state", False) is True,
-    )
+    events = {
+        (event_type, state_key): event
+        for event in response.events
+        if isinstance(event_type := event.get("type"), str) and isinstance(state_key := event.get("state_key"), str)
+    }
+    # Do not change native admission when the state is usable for authorization but not for disclosure.
+    state = _RoomState(events, strict_filtered=getattr(response, "is_strict_filtered_state", False) is True)
+    if not state.joined(client.user_id) or len(events) != len(response.events):
+        return state  # A departed reader can get an old snapshot, even while its local sync still shows the room.
+    try:
+        verified_room_state_events(response, room_id, _CALL_STATE_TYPES, "Participant state is unavailable.")
+    except HTTPException:
+        return state
+    return replace(state, hints_verified=True)
 
 
 def _external_state(

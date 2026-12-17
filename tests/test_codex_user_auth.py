@@ -596,7 +596,6 @@ async def test_compaction_fallback_uses_the_active_codex_login(
             *,
             execution_identity: ToolExecutionIdentity | None,
             codex_requester_id: str | None,
-            paid_overflow_target: bool,
         ) -> ModelProvider:
             if model.id == "summary-model":
                 return primary
@@ -606,7 +605,6 @@ async def test_compaction_fallback_uses_the_active_codex_login(
                 paths,
                 execution_identity=execution_identity,
                 codex_requester_id=codex_requester_id,
-                paid_overflow_target=paid_overflow_target,
             )
 
         def build_openai(model: ModelConfig, runtime: ProviderRuntime) -> ModelProvider:

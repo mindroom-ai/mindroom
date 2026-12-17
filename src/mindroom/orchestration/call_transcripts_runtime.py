@@ -143,8 +143,9 @@ class CallTranscriptsRuntimeCoordinator:
                         is_disabled=self.entity_is_disabled,
                     ),
                 ),
-                SpeechTranscriber(self.config_provider, self.runtime_paths),
+                SpeechTranscriber(self.runtime_paths),
                 ModelNotesWriter(self.config_provider, self.runtime_paths),
+                config_provider=self.config_provider,
                 clock=self.clock,
             )
         return self._service
