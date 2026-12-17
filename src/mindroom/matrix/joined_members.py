@@ -6,7 +6,7 @@ import asyncio
 
 import nio
 
-__all__ = ["read_joined_members", "read_joined_room"]
+__all__ = ["read_joined_members", "read_joined_room", "require_joined_member_ids"]
 
 # The bots' client refuses a member list with this when its sync applied a change of the room's members during the
 # read, as the join of someone who calls right after joining does; a read after that change answers.
@@ -32,6 +32,18 @@ async def read_joined_members(
                 raise
         await asyncio.sleep(delay)
     return await client.joined_members(room_id)
+
+
+def require_joined_member_ids(
+    response: nio.JoinedMembersResponse | nio.JoinedMembersError,
+    room_id: str,
+    *,
+    error_message: str,
+) -> set[str]:
+    """Return the joined IDs from a successful response for the requested room."""
+    if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
+        raise RuntimeError(error_message)
+    return {member.user_id for member in response.members}
 
 
 async def read_joined_room(client: nio.AsyncClient, room_id: str) -> nio.MatrixRoom | None:

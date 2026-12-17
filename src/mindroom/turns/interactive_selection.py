@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -51,9 +51,9 @@ if TYPE_CHECKING:
 
 __all__ = ["InteractiveSelectionDispatch", "InteractiveSelections", "InteractiveSelectionsDeps"]
 
-# A selection queues as an ``interactive_selection`` barrier behind earlier ingress, but its
-# answer replies to a message, so mid-turn judging treats it as one.
-_SELECTION_RESPONSE_SOURCE_KIND = MESSAGE_SOURCE_KIND
+
+def _selection_visible_event_ids(prompt_source_event_id: str | None) -> tuple[str, ...] | None:
+    return () if prompt_source_event_id is not None else None
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ class InteractiveSelectionDispatch:
     @property
     def visible_event_ids(self) -> tuple[str, ...] | None:
         """SDK selections have no physical Matrix source event to mark."""
-        return () if self.interactive_prompt_source_event_id is not None else None
+        return _selection_visible_event_ids(self.interactive_prompt_source_event_id)
 
 
 def _allow_active_run(_room_id: str) -> bool:
@@ -120,7 +120,8 @@ class InteractiveSelections:
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=self.deps.agent_name,
-            origin=replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin,
+            # Though queued behind a selection barrier, the answer replies to a message.
+            origin=replace(facts, source_kind=MESSAGE_SOURCE_KIND).origin,
         )
 
     def _selection_turn_record(
@@ -163,8 +164,7 @@ class InteractiveSelections:
             acting_requester_id=contact_owner,
             contact_owner_substituted=contact_owner is not None,
         )
-        ticket = reserve_ingress(room, requester)
-        try:
+        with closing(reserve_ingress(room, requester)) as ticket:
             await self.enqueue_interactive_selection(
                 ticket,
                 room,
@@ -173,8 +173,10 @@ class InteractiveSelections:
                 source_event_id=event.event_id,
                 interactive_prompt_source_event_id=cast("str", event.source["prompt_source_event_id"]),
             )
-        finally:
-            ticket.close()
+
+    def _active_runs_for(self, room_id: str) -> ActiveRunPublisher | None:
+        publisher = self.deps.active_runs
+        return publisher if publisher is not None and self.deps.can_publish_active_run(room_id) else None
 
     async def _start_interactive_selection(
         self,
@@ -210,10 +212,11 @@ class InteractiveSelections:
         async def run_owned_response() -> None:
             response_claim_transferred = False
             try:
+                publisher = self._active_runs_for(room.room_id)
                 on_lock_wait = (
-                    partial(self.deps.active_runs.track, room.room_id, response_target.resolved_thread_id)
-                    if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
-                    else None
+                    None
+                    if publisher is None
+                    else partial(publisher.track, room.room_id, response_target.resolved_thread_id)
                 )
                 with response_lifecycle_reservation_context(reservation):
                     await reservation.wait_until_acquired(on_lock_wait=on_lock_wait)
@@ -372,9 +375,8 @@ class InteractiveSelections:
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
         plugin_answer = interactive_prompt_source_event_id is not None
-        if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id) or (
-            plugin_answer and await self.deps.read_selection(source_event_id) is None
-        ):
+        terminal = await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id)
+        if terminal or (plugin_answer and await self.deps.read_selection(source_event_id) is None):
             return False
         selection_handled_turn = self._selection_turn_record(
             selection,
@@ -391,29 +393,21 @@ class InteractiveSelections:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
             return False
         selection_handled_turn = pending_turn.record
+        publisher = self._active_runs_for(room.room_id)
         lease_cm = (
-            self.deps.active_runs.track(room.room_id, response_target.resolved_thread_id)
-            if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
-            else nullcontext()
+            nullcontext() if publisher is None else publisher.track(room.room_id, response_target.resolved_thread_id)
         )
         async with lease_cm:
             # Contact turns run under the room's send guard; they have no visible Thinking placeholder.
             ack_event_id = interactive_span_id = None
             if not send_refused(room.room_id):
-                # This acknowledgement is the placeholder the selection's answer then
-                # edits, which is what its `interactive_span_id` below says, so it
-                # is the turn's initial delivery and not its answer. Staging it that way
-                # also keeps it from settling the journal source: a placeholder
-                # discharges nothing, and a crash before the model finished would
-                # otherwise leave "Thinking..." in the room with
-                # nothing pending to replay.
+                # The acknowledgement is the initial reply placeholder (with model metadata), not the SDK receipt.
+                # The answer edits it; until then it must leave the journal source pending so a crash can replay it.
                 ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
                     selection_handled_turn,
                     target=response_target,
-                    # This is the turn placeholder, not the SDK's separate best-effort receipt.
                     response_text=PROGRESS_PLACEHOLDER,
                     delivery_turn_id=source_event_id,
-                    # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
                     ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
                         response_target,
                         requester_id=facts.run_requester_id,
@@ -439,7 +433,7 @@ class InteractiveSelections:
                         discovery_event_ids=selection_handled_turn.discovery_event_ids,
                     ),
                     history_boundary_event_id=source_event_id,
-                    visible_event_ids=() if plugin_answer else None,
+                    visible_event_ids=_selection_visible_event_ids(interactive_prompt_source_event_id),
                     interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                     member_display_names=room_member_display_names(room),
                     existing_event_id=ack_event_id,

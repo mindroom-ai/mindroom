@@ -1697,24 +1697,7 @@ def test_tool_approval_config_rejects_boolean_timeout_days_with_nested_location(
 
 
 def _approval_card_content(*, arguments_truncated: bool = False) -> dict[str, Any]:
-    now = datetime.now(UTC)
-    content: dict[str, Any] = {
-        "msgtype": "io.mindroom.tool_approval",
-        "body": "Approval required: read_file",
-        "tool_name": "read_file",
-        "tool_call_id": "approval-1",
-        "continuation_id": "continuation-approval-1",
-        "continuation_generation": 0,
-        "approval_id": "approval-1",
-        "arguments": {"path": "notes.txt"},
-        "status": "pending",
-        "requester_id": "@requester:localhost",
-        "approver_user_id": "@user:localhost",
-        "agent_name": "code",
-        "thread_id": "$thread",
-        "requested_at": now.isoformat(),
-        "expires_at": (now + timedelta(minutes=5)).isoformat(),
-    }
+    content: dict[str, Any] = {"arguments": {"path": "notes.txt"}}
     if arguments_truncated:
         content["arguments_truncated"] = True
     return content

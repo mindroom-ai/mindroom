@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
     "acknowledge",
+    "canonical_json",
     "claim",
     "claim_active_delivery_ownership",
     "delivery_ownership",
@@ -107,10 +108,10 @@ def _delivery_payload_json(
     payload: Mapping[str, object],
 ) -> str:
     """Return the canonical stored Matrix payload, including its identity."""
-    return _canonical_json(matrix_delivery_payload(principal_id, delivery_id, stage, payload))
+    return canonical_json(matrix_delivery_payload(principal_id, delivery_id, stage, payload))
 
 
-def _canonical_json(value: Mapping[str, object]) -> str:
+def canonical_json(value: Mapping[str, object]) -> str:
     """Encode a JSON object deterministically for storage and exact CAS comparisons."""
     return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
@@ -247,8 +248,8 @@ def enqueue(
             encode_thread_id(thread_id),
             transaction_id,
             None if payload is None else _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            None if response_intent is None else _canonical_json(response_intent),
-            None if result is None else _canonical_json(result),
+            None if response_intent is None else canonical_json(response_intent),
+            None if result is None else canonical_json(result),
             edits_event_id,
             int(edit_target_pending),
             permanent_failure_reason,
@@ -288,13 +289,13 @@ def materialize_intent(
         """,
         (
             _delivery_payload_json(principal_id, delivery_id, stage, payload),
-            None if result is None else _canonical_json(result),
+            None if result is None else canonical_json(result),
             edits_event_id,
             principal_id,
             delivery_id,
             stage.value,
-            _canonical_json(expected_response_intent),
-            None if expected_result is None else _canonical_json(expected_result),
+            canonical_json(expected_response_intent),
+            None if expected_result is None else canonical_json(expected_result),
             edits_event_id,
         ),
     )
@@ -639,7 +640,7 @@ def record_permanent_failure(
     if not reason:
         msg = "A permanent Matrix delivery failure requires a reason"
         raise ValueError(msg)
-    intent = None if expected_response_intent is None else _canonical_json(expected_response_intent)
+    intent = None if expected_response_intent is None else canonical_json(expected_response_intent)
     failed = transaction.fetchone(
         """
         UPDATE matrix_delivery_outbox SET permanent_failure_reason = ?
@@ -947,21 +948,22 @@ def has_attempted_unacknowledged_prompt_delivery(
     scope = ""
     scope_params: tuple[str, ...] = ()
     if target_event_id is not None:
-        scope = f"AND {_PROMPT_TARGET} = ?"
-        scope_params = (target_event_id,)
         if allow_unbound_create:
             # An unbound create cannot be a different event we already projected.
             scope = f"""
             AND (
               {_PROMPT_TARGET} = ?
-              OR (delivery.edits_event_id IS NULL AND delivery.sent_prompt_event_id IS NULL AND NOT EXISTS (
+              OR ({_PROMPT_TARGET} IS NULL AND NOT EXISTS (
                   SELECT 1 FROM visible_messages AS vm
                   WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
                     AND vm.logical_event_id = ?
               ))
             )
             """  # noqa: S608 - fixed target expression
-            scope_params += (target_event_id,)
+            scope_params = (target_event_id, target_event_id)
+        else:
+            scope = f"AND {_PROMPT_TARGET} = ?"
+            scope_params = (target_event_id,)
     elif thread_id is not _UNSET_THREAD:
         # Replacements keep the original message's thread. The stored delivery target can differ from that
         # projection (e.g. a hook overrode the original relation), so fall back to it only without a projection.
@@ -1105,7 +1107,7 @@ def _delivery(row: Row) -> MatrixDelivery:
 
 
 def _reply_row_json(facts: ReplyRowFacts) -> str:
-    return _canonical_json({"placeholder_only": facts.placeholder_only})
+    return canonical_json({"placeholder_only": facts.placeholder_only})
 
 
 def _reply_row(stored: str) -> ReplyRowFacts:

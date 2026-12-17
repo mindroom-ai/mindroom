@@ -36,6 +36,7 @@ from . import (
     approval_continuations,
     interactive_questions,
     membership_hooks,
+    membership_state,
     outbox,
     reads,
     replies,
@@ -1224,11 +1225,7 @@ def admitted_membership_owner(
     The row survives every fence on purpose, so this answer stays available
     for as long as the turn it authorized can still be running.
     """
-    row = transaction.fetchone(
-        "SELECT room_id, membership_epoch FROM journal_events WHERE principal_id = ? AND event_id = ?",
-        (principal_id, event_id),
-    )
-    return None if row is None else (str(row["room_id"]), int(row["membership_epoch"]))
+    return membership_state.admitted_membership_owner(transaction, principal_id, event_id)
 
 
 def pending(

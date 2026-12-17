@@ -793,7 +793,7 @@ class AgentBot:
                 visible_responses=self._visible_responses,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
                 settle_dispatch_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
-                read_selection=lambda event_id: self.journal_principal().stored_selection(event_id),
+                read_selection=principal.stored_selection,
                 dispatch_source_is_terminal=self._journal_dispatcher.source_is_terminal,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,

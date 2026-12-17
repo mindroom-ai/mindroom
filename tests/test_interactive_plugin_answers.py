@@ -80,6 +80,7 @@ _REQUESTER = "@user:localhost"
 _BRIDGE = "@bridge:localhost"
 _QUESTION = "$question"
 _THREAD = "$root"
+_redaction_targets = pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 
 
 @pytest.fixture(autouse=True)
@@ -169,11 +170,29 @@ def _assert_receipt(client: AsyncMock, sender: str) -> None:
     assert views[0].event_class is EventClass.CONTEXT_ONLY
 
 
-async def _served_prompt(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
+def _served_bot(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
     bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    return bot, _serve(bot, _ROOM, _REQUESTER)
+
+
+async def _served_prompt(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
+    bot, client = _served_bot(tmp_path)
     await _prompt(bot)
     return bot, client
+
+
+async def _drain_selections(bot: AgentBot) -> None:
+    await bot._coalescing_gate.drain_all()
+    await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
+
+
+def _requester_facts() -> IngressFacts:
+    return IngressFacts(
+        physical_sender=_REQUESTER,
+        physical_sender_is_human=True,
+        source_kind=MESSAGE_SOURCE_KIND,
+        lane_requester_id=_REQUESTER,
+    )
 
 
 async def test_single_agent_concurrent_answer_receipt_and_restart(
@@ -223,8 +242,7 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
         monkeypatch.setattr(runner, "generate_response", generated)
         await restarted._journal_dispatcher.drain_once()
         await restarted._journal_dispatcher.drain_once()
-        await restarted._coalescing_gate.drain_all()
-        await runner.inbox.wait_for_source_owned_inbox_responses()
+        await _drain_selections(restarted)
         generated.assert_awaited_once()
         request: ResponseRequest = generated.await_args.args[0]
         assert request.response_envelope.origin.may_answer_interactive_prompt
@@ -309,8 +327,7 @@ async def _pending_prompt_edit(bot: AgentBot) -> dict[str, object]:
 
 async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Path) -> None:
     """The first prompt can be an unacknowledged edit, but only an authorized user sees that it is pending."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     principal = bot.journal_principal()
     await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
     await admit(
@@ -333,8 +350,7 @@ async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Pat
 
 async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_path: Path) -> None:
     """A successful send's exact ID is discoverable while its event is still being observed for projection."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     principal = bot.journal_principal()
     await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
     prompt = interactive_prompt("Pick a shape", "circle", source_event_id="$turn")
@@ -514,8 +530,7 @@ async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, m
     generated = AsyncMock(side_effect=model)
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(generated))
     await runner.handoff_runtime_source(source)
-    await bot._coalescing_gate.drain_all()
-    await runner.inbox.wait_for_source_owned_inbox_responses()
+    await _drain_selections(bot)
     generated.assert_awaited_once()
     context: ResponseTurnContext = generated.await_args.args[0]
     assert guarded == [True]
@@ -552,8 +567,7 @@ async def test_unresolved_grant_and_departure_never_claim_a_prompt(tmp_path: Pat
 
 async def test_plugin_answer_validates_before_lookup(tmp_path: Path) -> None:
     """Reject tool calls, malformed values, and non-human identities even for an unknown question."""
-    bot = _bot(tmp_path)
-    _serve(bot, _ROOM, _REQUESTER)
+    bot, _ = _served_bot(tmp_path)
     with (
         bind_current_tool_call(Mock(spec=ToolCall)),
         pytest.raises(RuntimeError, match=r"^answer_interactive_question\(\) cannot be called from a tool call$"),
@@ -620,8 +634,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
 
 async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: Path) -> None:
     """A synthetic answer cannot resume under a later room membership."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     principal = bot.journal_principal()
     await admit_room_membership(principal, _ROOM, "join")
     await _prompt(bot)
@@ -667,12 +680,7 @@ async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, m
         PendingEvent(
             room=room,
             event=PreparedIngress(sender=_REQUESTER, event_id="$earlier", body="Earlier", source={}),
-            facts=IngressFacts(
-                physical_sender=_REQUESTER,
-                physical_sender_is_human=True,
-                source_kind=MESSAGE_SOURCE_KIND,
-                lane_requester_id=_REQUESTER,
-            ),
+            facts=_requester_facts(),
             text_debounce_seconds=20.0,
         ),
     )
@@ -683,8 +691,7 @@ async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, m
     # Do not force-drain the gate: the new barrier itself must release the debounce.
     async with asyncio.timeout(3):
         await earlier_dispatched.wait()
-        await gate.drain_all()
-        await runner.inbox.wait_for_source_owned_inbox_responses()
+        await _drain_selections(bot)
     assert dispatched == ["earlier", "answer"]
 
 
@@ -717,12 +724,9 @@ async def test_question_in_plugin_answer_reply_uses_real_source(
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
     await bot._journal_dispatcher.drain_once()
-    await bot._coalescing_gate.drain_all()
-    runner = unwrap_extracted_collaborator(bot._response_runner)
-    await runner.inbox.wait_for_source_owned_inbox_responses()
+    await _drain_selections(bot)
     model.assert_awaited_once()
-    delivered = [call.kwargs["content"] for call in client.room_send.await_args_list]
-    (prompt,) = (content for content in delivered if INTERACTIVE_PROMPT_KEY in content)
+    (prompt,) = (content for content in sent.values() if INTERACTIVE_PROMPT_KEY in content)
     assert prompt[INTERACTIVE_PROMPT_KEY]["source_event_id"] == "$turn"
     question = prompt["m.relates_to"]["event_id"]
     assert await bot.orchestrator.event_journal_store().interactive_question_owner(question) == (
@@ -773,8 +777,7 @@ async def _project_sdk_prompt(
 @pytest.mark.parametrize("edited", [False, True], ids=["original", "edit"])
 async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited: bool) -> None:
     """Sidecar hydration is not a prerequisite for replaying the prompt with its original Matrix anchor."""
-    bot = _bot(tmp_path)
-    _serve(bot, _ROOM, _REQUESTER)
+    bot, _ = _served_bot(tmp_path)
     await _project_sdk_prompt(bot, edited=edited, unresolved=True)
     store = bot.orchestrator.event_journal_store()
     visible = await store.backend.read(
@@ -800,8 +803,7 @@ async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited:
 @pytest.mark.parametrize("unresolved", [False, True], ids=["inline", "sidecar"])
 async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: bool) -> None:
     """Old projections still register, and anchor to the logical question if the old body is unresolved."""
-    bot = _bot(tmp_path)
-    _serve(bot, _ROOM, _REQUESTER)
+    bot, _ = _served_bot(tmp_path)
     content = await _project_sdk_prompt(bot, unresolved=unresolved)
     store = bot.orchestrator.event_journal_store()
     await store.backend.write(
@@ -821,8 +823,7 @@ async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: boo
 @pytest.mark.parametrize("old", ["question", "anchor"])
 async def test_old_epoch_prompt_is_not_found(tmp_path: Path, old: str) -> None:
     """Old projected history is not retryable, whether the stale epoch belongs to the prompt or its source."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     await _project_sdk_prompt(bot, unresolved=True)
     store = bot.orchestrator.event_journal_store()
     # Keep the projection as stale history while simulating a membership epoch advance.
@@ -848,8 +849,7 @@ async def test_option_matching_keeps_exact_values_before_trimming(
     value: str,
 ) -> None:
     """A string tries key then value before falling back to its trimmed form."""
-    bot = _bot(tmp_path)
-    _serve(bot, _ROOM, _REQUESTER)
+    bot, _ = _served_bot(tmp_path)
     await _project_sdk_prompt(bot, options={"1": "blue", "2": " 1 ", "3": "1", "4": "teal"})
     answer = await answer_interactive_question(_QUESTION, option, acting_user_id=_REQUESTER)
     assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
@@ -887,7 +887,7 @@ async def _assert_scrubbed_answer(bot: AgentBot, event_id: str) -> None:
     assert (row["state"], row["source_json"]) == ("settled", "")
 
 
-@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+@_redaction_targets
 async def test_redacted_prompt_cannot_replay_after_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -918,8 +918,7 @@ async def test_redacted_prompt_cannot_replay_after_restart(
         await _assert_scrubbed_answer(restarted, source.event_id)
         # A replay that read the source just before redaction must be harmless too.
         await runner.handoff_runtime_source(source)
-        await restarted._coalescing_gate.drain_all()
-        await runner.inbox.wait_for_source_owned_inbox_responses()
+        await _drain_selections(restarted)
         await _assert_scrubbed_answer(restarted, source.event_id)
         model.assert_not_awaited()
         client.room_send.assert_not_awaited()
@@ -927,15 +926,14 @@ async def test_redacted_prompt_cannot_replay_after_restart(
         await reopened.close()
 
 
-@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+@_redaction_targets
 async def test_redaction_racing_turn_record_ends_plugin_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
     """Even an in-flight selection stops without retry when the revision or logical question is redacted."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     source = await _answered_edit(bot)
     client.room_send.reset_mock()
     model = AsyncMock(return_value="should not run")
@@ -954,12 +952,15 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
     settle = AsyncMock(wraps=selections.deps.settle_dispatch_sources)
     monkeypatch.setattr(selections, "deps", replace(selections.deps, settle_dispatch_sources=settle))
     await bot._journal_dispatcher.drain_once()
-    await bot._coalescing_gate.drain_all()
-    await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
+    await _drain_selections(bot)
     settle.assert_awaited_once_with((source.event_id,))
     await _assert_scrubbed_answer(bot, source.event_id)
     model.assert_not_awaited()
     client.room_send.assert_not_awaited()
+
+
+def _answer_sources(source_event_id: str) -> ResponseSources:
+    return ResponseSources((source_event_id,), (source_event_id,), (_QUESTION,))
 
 
 async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
@@ -972,12 +973,7 @@ async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[
     response_target = selections._interactive_selection_target(_ROOM, selection)
     record = selections._selection_turn_record(
         selection,
-        facts=IngressFacts(
-            physical_sender=_REQUESTER,
-            physical_sender_is_human=True,
-            source_kind=MESSAGE_SOURCE_KIND,
-            lane_requester_id=_REQUESTER,
-        ),
+        facts=_requester_facts(),
         source_event_id=source.event_id,
         response_target=response_target,
     )
@@ -997,8 +993,8 @@ async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[
     await bot._reply_runtime.claim(
         sources=ResponseSources(
             pending_event_ids=(source.event_id,),
-            logical_source_event_ids=(source.event_id,),
-            discovery_event_ids=(_QUESTION,),
+            logical_source_event_ids=record.source_event_ids,
+            discovery_event_ids=record.discovery_event_ids,
         ),
         room_id=_ROOM,
         thread_id=_THREAD,
@@ -1011,7 +1007,7 @@ async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[
     return source.event_id, placeholder, reply.reply_id
 
 
-@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+@_redaction_targets
 async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1046,8 +1042,7 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
         model = AsyncMock(return_value="deleted prompt should not run")
         monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
         await restarted._journal_dispatcher.drain_once()
-        await restarted._coalescing_gate.drain_all()
-        await restarted._response_runner.inbox.wait_for_source_owned_inbox_responses()
+        await _drain_selections(restarted)
         assert await wait_for_background_tasks(timeout=5, owner=restarted._runtime_view)
         await _assert_scrubbed_answer(restarted, source_event_id)
         client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
@@ -1063,8 +1058,7 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
 
 async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path: Path) -> None:
     """Taking over an approval-held reply does not give prompt redaction ownership of its source."""
-    bot = _bot(tmp_path)
-    _serve(bot, _ROOM, _REQUESTER)
+    bot, _ = _served_bot(tmp_path)
     source = await _answered_edit(bot)
     principal = bot.journal_principal()
     continuation = await paused_for_approval(
@@ -1073,11 +1067,7 @@ async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path
             entity_name=bot.agent_name,
             room_id=_ROOM,
             thread_id=_THREAD,
-            sources=ResponseSources(
-                pending_event_ids=(source.event_id,),
-                logical_source_event_ids=(source.event_id,),
-                discovery_event_ids=(_QUESTION,),
-            ),
+            sources=_answer_sources(source.event_id),
         ),
     )
     assert continuation is not None
@@ -1089,11 +1079,10 @@ async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path
     assert await bot._reply_runtime.deletions_ended() == ()
 
 
-@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+@_redaction_targets
 async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: Path, target: str) -> None:
     """Deleting the replay snapshot must not take a pending source away from its live reply span."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
+    bot, client = _served_bot(tmp_path)
     source_event_id, placeholder, reply_id = await _start_plugin_answer_reply(bot, client)
     principal = bot.journal_principal()
     reply = await principal.replies.load(reply_id)
@@ -1119,7 +1108,7 @@ async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: 
         span,
     )
     assert continuation is not None
-    assert continuation.sources.pending_event_ids == (source_event_id,)
+    assert continuation.sources == _answer_sources(source_event_id)
     paused = await principal.replies.load(reply_id)
     assert paused is not None
     assert paused.state == ReplyState.PAUSED
@@ -1179,7 +1168,7 @@ async def test_config_reload_hook_can_fail_fast_and_retry_an_interactive_answer(
     assert gate.in_flight_response_count == 0
 
 
-def _wire_send_state(*events: object) -> _RoomStateResponse:
+def _wire_send_state(event: object) -> _RoomStateResponse:
     create = {
         "type": "m.room.create",
         "state_key": "",
@@ -1188,7 +1177,7 @@ def _wire_send_state(*events: object) -> _RoomStateResponse:
         "origin_server_ts": 1,
         "content": {"room_version": "12"},
     }
-    response = _RoomStateResponse.from_dict([create, *events], _ROOM)
+    response = _RoomStateResponse.from_dict([create, event], _ROOM)
     assert isinstance(response, _RoomStateResponse)
     return response
 

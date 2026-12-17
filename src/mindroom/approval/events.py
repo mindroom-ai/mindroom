@@ -59,18 +59,13 @@ def _plaintext_hash_matches(body: bytes, info: dict[str, Any]) -> bool:
         return False
     digest = sha256(body)
     for field_info in (hashes, info):
-        if "sha256" in field_info:
-            recorded = field_info["sha256"]
-            if (
-                recorded != digest.hexdigest()
-                and b64decode(
-                    recorded + "=" * (-len(recorded) % 4),
-                    altchars=b"-_",
-                    validate=True,
-                )
-                != digest.digest()
-            ):
-                return False
+        if "sha256" not in field_info:
+            continue
+        recorded = field_info["sha256"]
+        if recorded == digest.hexdigest():
+            continue
+        if b64decode(recorded + "=" * (-len(recorded) % 4), altchars=b"-_", validate=True) != digest.digest():
+            return False
     return True
 
 

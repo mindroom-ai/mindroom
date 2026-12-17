@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from . import (
@@ -190,7 +190,7 @@ class PrincipalStore(
         physical_sender: str,
         run_requester_id: str,
         contact_owner_id: str | None,
-    ) -> Literal["not_found", "already_answered"] | InteractiveSelection:
+    ) -> interactive_questions.PluginAnswerClaimResult:
         """Atomically admit the plugin answer if the current revision is still available."""
         try:
             return await self._write(

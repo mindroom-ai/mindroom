@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import storable_matrix_id
-from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime
+from mindroom.requester_identity import canonical_human_requester_id, equivalent_requester_ids
+from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime, plugin_runtime_is_current
 
 if TYPE_CHECKING:
     import nio
@@ -43,6 +44,16 @@ class InteractiveAnswerResult:
     selected_value: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _AuthorizedAnswer:
+    """The authorized sender and requester of one response, and how its receipt can be sent."""
+
+    physical_sender: str
+    run_requester: str
+    contact_owner: str | None
+    encrypted: bool
+
+
 async def answer_interactive_question(
     question_event_id: str,
     option: int | str,
@@ -50,11 +61,12 @@ async def answer_interactive_question(
     acting_user_id: str,
 ) -> InteractiveAnswerResult:
     """Claim the current question and queue its normal answer turn as an authorized user."""
-    from mindroom.requester_identity import canonical_human_requester_id  # noqa: PLC0415
-
     assert_not_in_tool_call("answer_interactive_question")
     _validate_answer(question_event_id, option, acting_user_id)
-    runtime = _require_runtime()
+    runtime = get_plugin_runtime()
+    if runtime is None or not runtime.running:
+        msg = "No live primary runtime for interactive answers"
+        raise RuntimeError(msg)
     gate = runtime.response_admission_gate
     # Reload waits for its own hooks and plugin lifespans before reopening admission.
     if not gate.admit():
@@ -81,13 +93,13 @@ async def answer_interactive_question(
         if current_client is not client:
             msg = "The interactive question's owning agent changed sessions"
             raise RuntimeError(msg)
-        physical_sender, contact_owner, encrypted = authorized
+        contact_owner = authorized.contact_owner
         claimed = await bot.journal_principal().claim_plugin_answer(
             room_id=room_id,
             question_event_id=question_event_id,
             option=option,
-            physical_sender=physical_sender,
-            run_requester_id=contact_owner or requester,
+            physical_sender=authorized.physical_sender,
+            run_requester_id=authorized.run_requester,
             contact_owner_id=contact_owner if contact_owner != requester else None,
         )
         if isinstance(claimed, str):
@@ -96,7 +108,7 @@ async def answer_interactive_question(
     finally:
         gate.release()
     if contact_owner is None:
-        await _send_receipt(client, room_id, physical_sender, claimed, encrypted=encrypted)
+        await _send_receipt(client, room_id, authorized.physical_sender, claimed, encrypted=authorized.encrypted)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
 
 
@@ -115,16 +127,8 @@ def _validate_answer(question_event_id: str, option: int | str, acting_user_id: 
         raise ValueError(msg)
 
 
-def _require_runtime() -> OrchestratorRuntime:
-    runtime = get_plugin_runtime()
-    if runtime is None or not runtime.running:
-        msg = "No live primary runtime for interactive answers"
-        raise RuntimeError(msg)
-    return runtime
-
-
 def _require_current_runtime(runtime: OrchestratorRuntime) -> None:
-    if runtime is not get_plugin_runtime() or not runtime.running:
+    if not plugin_runtime_is_current(runtime):
         msg = "Primary runtime stopped while answering an interactive question"
         raise RuntimeError(msg)
 
@@ -150,17 +154,16 @@ async def _authorize(
     room_id: str,
     acting_user_id: str,
     requester: str,
-) -> tuple[str, str | None, bool] | None:
+) -> _AuthorizedAnswer | None:
     """Authorize an answer without revealing a room one of its parties has left."""
     import aiohttp  # noqa: PLC0415
     import nio  # noqa: PLC0415
 
     from mindroom.authorization import is_sender_allowed_for_responder  # noqa: PLC0415
     from mindroom.contacts.turns import contact_admission  # noqa: PLC0415
-    from mindroom.matrix.joined_members import read_joined_members  # noqa: PLC0415
+    from mindroom.matrix.joined_members import read_joined_members, require_joined_member_ids  # noqa: PLC0415
     from mindroom.matrix.room_power import may_send_event  # noqa: PLC0415
     from mindroom.matrix.room_reconciliation import read_room_send_state  # noqa: PLC0415
-    from mindroom.requester_identity import canonical_human_requester_id, equivalent_requester_ids  # noqa: PLC0415
 
     membership_error = "Unable to verify interactive question room membership"
     transport_errors = (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError)
@@ -178,9 +181,7 @@ async def _authorize(
     ):
         # /joined_members refuses a bot that is no longer in its room. Other errors cannot establish absence.
         return None
-    if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
-        raise RuntimeError(membership_error)
-    joined = {member.user_id for member in response.members}
+    joined = require_joined_member_ids(response, room_id, error_message=membership_error)
     config, paths = runtime.config, runtime.runtime_paths
     eligible = equivalent_requester_ids(requester, config, paths) & joined
     if bot.matrix_id.full_id not in joined or not eligible:
@@ -197,19 +198,13 @@ async def _authorize(
     encrypted = ("m.room.encryption", "") in state.events
     # Homeservers see encrypted replies as m.room.encrypted, but reactions remain m.reaction.
     reply_event_type = "m.room.encrypted" if encrypted else "m.room.message"
-    physical_sender = next(
-        (
-            user
-            for user in sorted(eligible)
-            if canonical_human_requester_id(user, config, paths) == requester
-            and (
-                may_send_event(levels, user, reply_event_type, creators=state.creators)
-                or may_send_event(levels, user, "m.reaction", creators=state.creators)
-            )
-        ),
-        None,
-    )
-    if physical_sender is None:
+    for physical_sender in sorted(eligible):
+        if canonical_human_requester_id(physical_sender, config, paths) == requester and (
+            may_send_event(levels, physical_sender, reply_event_type, creators=state.creators)
+            or may_send_event(levels, physical_sender, "m.reaction", creators=state.creators)
+        ):
+            break
+    else:
         msg = "The requester cannot answer interactive prompts in this room"
         raise InteractiveAnswerRefusedError(msg)
     contact = contact_admission(
@@ -223,8 +218,9 @@ async def _authorize(
         msg = "The requester cannot start a turn in this contact room"
         raise InteractiveAnswerRefusedError(msg)
     contact_owner = contact.requester_id if contact is not None else None
+    run_requester = contact_owner or requester
     if not is_sender_allowed_for_responder(
-        contact_owner or requester,
+        run_requester,
         bot.agent_name,
         room_id,
         config,
@@ -234,7 +230,7 @@ async def _authorize(
     ):
         msg = "The requester cannot use the answering agent in this room"
         raise InteractiveAnswerRefusedError(msg)
-    return physical_sender, contact_owner, encrypted
+    return _AuthorizedAnswer(physical_sender, run_requester, contact_owner, encrypted)
 
 
 async def _send_receipt(

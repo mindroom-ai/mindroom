@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from mindroom.interactive_models import (
@@ -17,7 +17,7 @@ from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import outbox
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id, journal_principal_id
-from .membership_state import claim_active_membership_epoch, claim_membership_epoch
+from .membership_state import admitted_membership_owner, claim_active_membership_epoch, claim_membership_epoch
 from .models import DeliveryProjectionPendingError, EventClass, EventKind, SemanticConsumer
 from .schema import PENDING_STATE
 
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .models import InboundEvent
 
 __all__ = [
+    "PluginAnswerClaimResult",
     "PluginAnswerLostError",
     "claim_plugin_answer",
     "claim_reaction",
@@ -41,6 +42,31 @@ __all__ = [
     "source_candidate",
     "stored_selection",
 ]
+
+
+type PluginAnswerClaimResult = Literal["not_found", "already_answered"] | InteractiveSelection
+
+_LOCK_VISIBLE_MESSAGE = """
+    UPDATE visible_messages SET revision_event_id = revision_event_id
+    WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
+"""
+_VISIBLE_QUESTIONS = """
+    FROM interactive_questions AS iq
+    JOIN visible_messages AS vm
+      ON vm.principal_id = iq.principal_id
+     AND vm.room_id = iq.room_id
+     AND vm.logical_event_id = iq.question_event_id
+     AND vm.revision_event_id = iq.revision_event_id
+"""
+
+
+class _ProjectedPromptPayload(TypedDict):
+    """The durable prompt fields, with an optional source anchor on legacy rows."""
+
+    option_labels: dict[str, str]
+    options: dict[str, str]
+    question_text: str
+    source_event_id: NotRequired[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +113,11 @@ def _consume_selection_revision(
     return True
 
 
-def _prompt_fields(prompt: InteractivePrompt) -> dict[str, object]:
+def _decode_prompt_payload(question_json: object) -> _ProjectedPromptPayload:
+    return cast("_ProjectedPromptPayload", json.loads(str(question_json)))
+
+
+def _prompt_fields(prompt: InteractivePrompt) -> _ProjectedPromptPayload:
     """Keep the prompt facts independently of the visible body, which may live in a sidecar."""
     return {
         "option_labels": prompt.option_labels,
@@ -105,17 +135,8 @@ def _prompt_membership_epoch(
     source_event_id: str,
 ) -> int | None:
     """Resolve the membership that admitted one prompt's required source."""
-    source = transaction.fetchone(
-        """
-        SELECT room_id, membership_epoch
-        FROM journal_events
-        WHERE principal_id = ? AND event_id = ?
-        """,
-        (principal_id, source_event_id),
-    )
-    if source is None or source["room_id"] != room_id:
-        return None
-    return int(source["membership_epoch"])
+    owner = admitted_membership_owner(transaction, principal_id, source_event_id)
+    return owner[1] if owner is not None and owner[0] == room_id else None
 
 
 def prompt_is_current(
@@ -141,12 +162,7 @@ def prompt_is_current(
     ):
         return False
     row = transaction.fetchone(
-        """
-        UPDATE visible_messages
-        SET revision_event_id = revision_event_id
-        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
-        RETURNING revision_event_id
-        """,
+        _LOCK_VISIBLE_MESSAGE + " RETURNING revision_event_id",
         (principal_id, room_id, question_event_id),
     )
     if row is None:
@@ -161,7 +177,7 @@ def prompt_is_current(
     )
     if prompt is None:
         return False
-    stored = json.loads(str(prompt["question_json"]))
+    stored = _decode_prompt_payload(prompt["question_json"])
     expected_fields = _prompt_fields(expected)
     # LEGACY_COMPAT: Prompt projections without the source anchor in question_json.
     # Legacy format: projections before trusted-plugin answers omit source_event_id.
@@ -217,33 +233,44 @@ def record_projected_prompt(
             question_event_id,
             revision_event_id,
             room_id,
-            json.dumps(_prompt_fields(prompt), ensure_ascii=True, separators=(",", ":"), sort_keys=True),
+            outbox.canonical_json(_prompt_fields(prompt)),
         ),
     )
 
 
-def _selection_from_row(
-    row: Row,
+def _build_selection(
+    payload: _ProjectedPromptPayload,
     selection_key: str,
     *,
-    payload: dict[str, object] | None = None,
+    question_event_id: str,
+    thread_id: str | None,
 ) -> InteractiveSelection | None:
-    """Decode one validated selection from a stored question row."""
-    if payload is None:
-        payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
-    raw_options = cast("dict[object, object]", payload["options"])
-    selected_value = raw_options.get(selection_key)
+    """Resolve a key against the projected prompt."""
+    selected_value = payload["options"].get(selection_key)
     if selected_value is None:
         return None
-    raw_labels = cast("dict[object, object]", payload["option_labels"])
     return InteractiveSelection(
-        question_event_id=str(row["question_event_id"]),
+        question_event_id=question_event_id,
         question_text=str(payload["question_text"]),
         selection_key=selection_key,
-        selected_label=str(raw_labels.get(selection_key, selected_value)),
+        selected_label=str(payload["option_labels"].get(selection_key, selected_value)),
         selected_value=str(selected_value),
+        thread_id=thread_id,
+    )
+
+
+def _selection_from_row(row: Row, key: str) -> InteractiveSelection | None:
+    return _build_selection(
+        _decode_prompt_payload(row["question_json"]),
+        key,
+        question_event_id=str(row["question_event_id"]),
         thread_id=decode_thread_id(str(row["thread_id"])),
     )
+
+
+def _stored_selection_from_row(row: Row, key: str) -> _StoredSelection | None:
+    selection = _selection_from_row(row, key)
+    return None if selection is None else _StoredSelection(selection, str(row["revision_event_id"]))
 
 
 def _stored_selection(
@@ -269,15 +296,7 @@ def _stored_selection(
         """,
         (principal_id, source_event_id),
     )
-    if row is None:
-        return None
-    selection = _selection_from_row(row, str(row["selection_key"]))
-    if selection is None:
-        return None
-    return _StoredSelection(
-        selection=selection,
-        revision_event_id=str(row["revision_event_id"]),
-    )
+    return None if row is None else _stored_selection_from_row(row, str(row["selection_key"]))
 
 
 def stored_selection(transaction: Transaction, principal_id: str, source_event_id: str) -> InteractiveSelection | None:
@@ -365,26 +384,15 @@ def _snapshot_reaction_candidate(
         or int(question_row["membership_epoch"]) != membership_epoch
     ):
         return
-    selection = _selection_from_row(question_row, selection_key)
-    if selection is None:
-        return
-    _snapshot_selection(
-        transaction,
-        principal_id,
-        event.event_id,
-        _StoredSelection(selection, str(question_row["revision_event_id"])),
-    )
+    stored = _stored_selection_from_row(question_row, selection_key)
+    if stored is not None:
+        _snapshot_selection(transaction, principal_id, event.event_id, stored)
 
 
-_OPEN_TEXT_PROMPTS = """
+_OPEN_TEXT_PROMPTS = f"""
     SELECT iq.principal_id, iq.question_event_id, iq.revision_event_id, iq.question_json,
            vm.thread_id, vm.membership_epoch
-    FROM interactive_questions AS iq
-    JOIN visible_messages AS vm
-      ON vm.principal_id = iq.principal_id
-     AND vm.room_id = iq.room_id
-     AND vm.logical_event_id = iq.question_event_id
-     AND vm.revision_event_id = iq.revision_event_id
+    {_VISIBLE_QUESTIONS}
     WHERE vm.room_id = ? AND vm.thread_id = ? AND iq.consumed_by_source_event_id IS NULL
 """
 _OLDEST_TEXT_PROMPT_FIRST = " ORDER BY vm.revision_ts, iq.question_event_id/*bytes*/ "
@@ -468,7 +476,7 @@ def _snapshot_text_candidate(
     question_row: Row | None,
 ) -> None:
     """Snapshot one numeric answer's oldest prompt, if any."""
-    if question_row is None or (selection := _selection_from_row(question_row, selection_key)) is None:
+    if question_row is None or (stored := _stored_selection_from_row(question_row, selection_key)) is None:
         return
     source = transaction.fetchone(
         """
@@ -480,12 +488,7 @@ def _snapshot_text_candidate(
     )
     if source is None:
         return
-    _snapshot_selection(
-        transaction,
-        principal_id,
-        event.event_id,
-        _StoredSelection(selection, str(question_row["revision_event_id"])),
-    )
+    _snapshot_selection(transaction, principal_id, event.event_id, stored)
 
 
 def snapshot_source_candidate(
@@ -526,26 +529,16 @@ def _active_question_row(
 ) -> Row | None:
     """Lock one target and return its currently visible unconsumed prompt."""
     visible = transaction.fetchone(
-        """
-        UPDATE visible_messages
-        SET revision_event_id = revision_event_id
-        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
-        RETURNING room_id, thread_id, revision_event_id, revision_ts, membership_epoch
-        """,
+        _LOCK_VISIBLE_MESSAGE + " RETURNING room_id, thread_id, revision_event_id, revision_ts, membership_epoch",
         (principal_id, room_id, question_event_id),
     )
     if visible is None:
         return None
     return transaction.fetchone(
-        """
+        f"""
         SELECT iq.question_event_id, iq.revision_event_id, iq.question_json,
                vm.room_id, vm.thread_id, vm.membership_epoch, vm.revision_ts
-        FROM interactive_questions AS iq
-        JOIN visible_messages AS vm
-          ON vm.principal_id = iq.principal_id
-         AND vm.room_id = iq.room_id
-         AND vm.logical_event_id = iq.question_event_id
-         AND vm.revision_event_id = iq.revision_event_id
+        {_VISIBLE_QUESTIONS}
         WHERE iq.principal_id = ? AND iq.question_event_id = ?
           AND iq.consumed_by_source_event_id IS NULL
         """,
@@ -599,7 +592,6 @@ def _claim_selection(
     stored = _stored_selection(transaction, principal_id, source_event_id)
     if stored is None:
         return None
-    selection = stored.selection
     if not _consume_selection_revision(transaction, principal_id, source_event_id, stored):
         return None
     if claimed_consumer is not None and source["semantic_consumer"] is None:
@@ -611,7 +603,7 @@ def _claim_selection(
             """,
             (claimed_consumer.value, principal_id, source_event_id),
         )
-    return selection
+    return stored.selection
 
 
 def claim_reaction(
@@ -653,11 +645,9 @@ class PluginAnswerLostError(Exception):
 def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple[str, str] | None:
     """Find the owner candidate without checking options, consumption, or claimability."""
     owners = transaction.fetchall(
-        """
-        SELECT iq.principal_id, iq.room_id FROM interactive_questions AS iq
-        JOIN visible_messages AS vm
-          ON vm.principal_id = iq.principal_id AND vm.room_id = iq.room_id
-         AND vm.logical_event_id = iq.question_event_id AND vm.revision_event_id = iq.revision_event_id
+        f"""
+        SELECT iq.principal_id, iq.room_id
+        {_VISIBLE_QUESTIONS}
         WHERE iq.question_event_id = ?
         LIMIT 2
         """,
@@ -671,13 +661,20 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple
     return (str(owners[0]["principal_id"]), str(owners[0]["room_id"])) if owners else None
 
 
-def _plugin_selection(row: Row, payload: dict[str, object], option: int | str) -> InteractiveSelection:
-    options = cast("dict[str, str]", payload["options"])
+def _plugin_selection(
+    payload: _ProjectedPromptPayload,
+    option: int | str,
+    *,
+    question_event_id: str,
+    thread_id: str | None,
+) -> InteractiveSelection:
+    options = payload["options"]
     for match in (option, option.strip()) if isinstance(option, str) else (str(option),):
         key = match
         if isinstance(option, str) and match not in options:
             key = next((candidate for candidate, value in options.items() if value == match), match)
-        if (selection := _selection_from_row(row, key, payload=payload)) is not None:
+        selection = _build_selection(payload, key, question_event_id=question_event_id, thread_id=thread_id)
+        if selection is not None:
             return selection
     msg = "Option does not match a choice on the current interactive question"
     raise ValueError(msg)
@@ -686,10 +683,10 @@ def _plugin_selection(row: Row, payload: dict[str, object], option: int | str) -
 def _plugin_prompt_source(
     transaction: Transaction,
     principal_id: str,
-    row: Row,
-    visible: Row,
-    payload: dict[str, object],
+    payload: _ProjectedPromptPayload,
     *,
+    question_event_id: str,
+    visible_content_json: object,
     room_id: str,
     epoch: int,
 ) -> str | None:
@@ -700,10 +697,10 @@ def _plugin_prompt_source(
     # Last legacy release: all releases before trusted-plugin answers; the new format includes source_event_id.
     # Handling: read the visible body's anchor or use the logical question for an unresolved but validated sidecar.
     # Coverage: tests/test_interactive_plugin_answers.py::test_answer_of_legacy_projected_prompt.
-    elif visible["content_json"] is None:
-        return str(row["question_event_id"])
+    elif visible_content_json is None:
+        return question_event_id
     else:
-        prompt = interactive_prompt_from_content(json.loads(str(visible["content_json"])))
+        prompt = interactive_prompt_from_content(json.loads(str(visible_content_json)))
         source = None if prompt is None else prompt.source_event_id
     if (
         source is None
@@ -723,7 +720,7 @@ def claim_plugin_answer(
     physical_sender: str,
     run_requester_id: str,
     contact_owner_id: str | None,
-) -> Literal["not_found", "already_answered"] | InteractiveSelection:
+) -> PluginAnswerClaimResult:
     """Consume the current question and persist a replayable selection in the same transaction."""
     # Acknowledgement, projection and departure lock membership first. Keep that order on Postgres.
     epoch = claim_active_membership_epoch(transaction, principal_id, room_id=room_id)
@@ -731,11 +728,7 @@ def claim_plugin_answer(
         msg = "Interactive question room membership has ended"
         raise RuntimeError(msg)
     visible = transaction.fetchone(
-        """
-        UPDATE visible_messages SET revision_event_id = revision_event_id
-        WHERE principal_id = ? AND room_id = ? AND logical_event_id = ?
-        RETURNING revision_event_id, content_json, thread_id, membership_epoch
-        """,
+        _LOCK_VISIBLE_MESSAGE + " RETURNING revision_event_id, content_json, thread_id, membership_epoch",
         (principal_id, room_id, question_event_id),
     )
     if outbox.has_attempted_unacknowledged_prompt_delivery(
@@ -753,21 +746,21 @@ def claim_plugin_answer(
     revision = str(visible["revision_event_id"])
     row = transaction.fetchone(
         """
-        SELECT question_event_id, question_json, consumed_by_source_event_id, ? AS thread_id
+        SELECT question_json, consumed_by_source_event_id
         FROM interactive_questions
         WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ?
         """,
-        (visible["thread_id"], principal_id, question_event_id, revision),
+        (principal_id, question_event_id, revision),
     )
     if row is None:
         return "not_found"
-    payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
+    payload = _decode_prompt_payload(row["question_json"])
     prompt_source_event_id = _plugin_prompt_source(
         transaction,
         principal_id,
-        row,
-        visible,
         payload,
+        question_event_id=question_event_id,
+        visible_content_json=visible["content_json"],
         room_id=room_id,
         epoch=epoch,
     )
@@ -776,7 +769,12 @@ def claim_plugin_answer(
     if row["consumed_by_source_event_id"] is not None:
         return "already_answered"
 
-    selection = _plugin_selection(row, payload, option)
+    selection = _plugin_selection(
+        payload,
+        option,
+        question_event_id=question_event_id,
+        thread_id=decode_thread_id(str(visible["thread_id"])),
+    )
     source_event_id = f"interactive-answer:{uuid4().hex}"
     source = {
         "room_id": room_id,

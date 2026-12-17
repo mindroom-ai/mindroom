@@ -415,11 +415,6 @@ def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
             return None
 
 
-def _json(value: Mapping[str, object]) -> str:
-    """Encode one stable JSON object for both durable backends."""
-    return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-
-
 def get(
     transaction: Transaction,
     principal_id: str,
@@ -655,7 +650,7 @@ def create(
             continuation.runtime_generation,
             None if continuation.failure is None else continuation.failure.kind.value,
             None if continuation.failure is None else continuation.failure.detail,
-            _json(_context(continuation)),
+            outbox.canonical_json(_context(continuation)),
             time.time_ns(),
         ),
     )
@@ -769,7 +764,13 @@ def checkpoint_memory_exposures(
         WHERE principal_id = ? AND approval_id = ? AND state = 'ready' AND generation = ? AND claim_span_id = ?
         RETURNING approval_id
         """,
-        (_json(context), principal_id, continuation.approval_id, continuation.generation, continuation.claim_span_id),
+        (
+            outbox.canonical_json(context),
+            principal_id,
+            continuation.approval_id,
+            continuation.generation,
+            continuation.claim_span_id,
+        ),
     )
     return updated is not None
 
@@ -839,7 +840,7 @@ class ApprovalAdvance:
                 state,
                 next_generation,
                 publication_owner,
-                _json(_context(advanced)),
+                outbox.canonical_json(_context(advanced)),
                 principal_id,
                 self.approval_id,
                 self.claimant_generation,

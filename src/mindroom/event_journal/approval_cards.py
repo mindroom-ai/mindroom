@@ -144,6 +144,11 @@ class ApprovalCardView:
     sender_principal_id: str | None = None
 
     @property
+    def authorization_responder(self) -> str | None:
+        """Return the responder whose room access governs actions on the card."""
+        return self.responder_entity_name if self.owner_kind == "reply" else self.invoking_agent
+
+    @property
     def terminal(self) -> bool:
         """Return whether no click on this card can decide anything: it retired or is a receipt."""
         return self.retired or self.kind != "request"

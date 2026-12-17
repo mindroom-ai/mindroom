@@ -8,12 +8,26 @@ if TYPE_CHECKING:
     from .backend import Transaction
 
 __all__ = [
+    "admitted_membership_owner",
     "claim_active_membership_epoch",
     "claim_membership_epoch",
     "current_active_membership_epoch",
     "current_membership_epoch",
     "projection_generation",
 ]
+
+
+def admitted_membership_owner(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+) -> tuple[str, int] | None:
+    """Return the admitting room and epoch of one journaled event, even after a fence."""
+    row = transaction.fetchone(
+        "SELECT room_id, membership_epoch FROM journal_events WHERE principal_id = ? AND event_id = ?",
+        (principal_id, event_id),
+    )
+    return None if row is None else (str(row["room_id"]), int(row["membership_epoch"]))
 
 
 def claim_active_membership_epoch(

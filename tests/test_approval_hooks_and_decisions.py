@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 _REQUESTER = "@human:test"
+_LONG_COMMAND = "echo " * 400
 _CARD_DEADLINE_NS = 9_000_000_000_000_000_000  # The reply card fixture's default deadline.
 
 
@@ -406,7 +407,7 @@ async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
         return content
 
     manager.transport.prepare_approval_event = drop_full_arguments
-    await _card(journal, manager, "long", command="echo " * 400)
+    await _card(journal, manager, "long", command=_LONG_COMMAND)
     await heard.wait_for(1)
     [requested] = heard.requested()
     assert requested.approval.arguments_truncated is True
@@ -895,7 +896,7 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
         await approval_manager.shutdown_approval_manager()
 
 
-@pytest.mark.parametrize("command", [{"words": ["echo", "hello"]}, "echo " * 400], ids=["inline", "truncated-preview"])
+@pytest.mark.parametrize("command", [{"words": ["echo", "hello"]}, _LONG_COMMAND], ids=["inline", "truncated-preview"])
 async def test_reading_arguments_returns_full_frozen_evidence_for_a_joined_alias(
     approvals: _Approvals,
     approval_runtime: SimpleNamespace,
@@ -1039,19 +1040,29 @@ async def test_reading_arguments_requires_live_room_and_responder_access(
     assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
 
 
-@pytest.mark.parametrize("override", [{"approval_id": 5}, {"acting_user_id": None}])
-async def test_approval_arguments_reject_non_strings(override: dict[str, Any]) -> None:
-    """Input types are checked before requiring a bound runtime."""
-    with pytest.raises(TypeError, match="must be a str"):
-        await tool_approval_arguments(**({"approval_id": "card-first", "acting_user_id": _REQUESTER} | override))
+@pytest.mark.parametrize(
+    ("field", "value", "error", "message"),
+    [
+        pytest.param("approval_id", 5, TypeError, "must be a str", id="non-string-approval"),
+        pytest.param("acting_user_id", None, TypeError, "must be a str", id="non-string-actor"),
+        pytest.param("approval_id", "  ", ValueError, "must not be blank", id="blank-approval"),
+        pytest.param("acting_user_id", "\n", ValueError, "must not be blank", id="blank-actor"),
+    ],
+)
+async def test_approval_arguments_reject_invalid_ids(
+    field: str,
+    value: object,
+    error: type[Exception],
+    message: str,
+) -> None:
+    """Input is validated before requiring a bound runtime."""
+    arguments: dict[str, Any] = {"approval_id": "card-first", "acting_user_id": _REQUESTER, field: value}
+    with pytest.raises(error, match=f"^{field} {message}$"):
+        await tool_approval_arguments(**arguments)
 
 
-async def test_approval_arguments_reject_blank_ids_and_tool_calls() -> None:
+async def test_approval_arguments_require_live_runtime_outside_tool_calls() -> None:
     """The API is available only in the primary runtime and not from either tool-call context."""
-    with pytest.raises(ValueError, match=r"approval_id.*blank"):
-        await tool_approval_arguments("  ", acting_user_id=_REQUESTER)
-    with pytest.raises(ValueError, match=r"acting_user_id.*blank"):
-        await tool_approval_arguments("card-first", acting_user_id="\n")
     with pytest.raises(RuntimeError, match="until MindRoom has started"):
         await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
     message = r"^tool_approval_arguments\(\) cannot be called from a tool call$"
@@ -1062,7 +1073,15 @@ async def test_approval_arguments_reject_blank_ids_and_tool_calls() -> None:
 
 
 _ARGUMENTS_MXC = "mxc://localhost/full-args"
-_LONG_COMMAND = "echo " * 400
+_SIDECAR_SECRET = b"never-return-this-secret"
+
+
+@pytest.fixture
+def sidecar_download(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Intercept the read of approval evidence without contacting Matrix."""
+    download = AsyncMock()
+    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    return download
 
 
 async def _publish_sidecar_card(
@@ -1097,6 +1116,7 @@ async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
     approval_client: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    sidecar_download: AsyncMock,
     mode: str,
 ) -> None:
     """Only the frozen card evidence survives into a fresh approval manager; no fetch of the event is needed."""
@@ -1108,39 +1128,42 @@ async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
     replacement = _manager(journal, tmp_path)
     replacement.transport.sender_bot = manager.transport.sender_bot
     monkeypatch.setattr(approval_manager, "_MANAGER", replacement)
-    download = AsyncMock(return_value=body)
-    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    sidecar_download.return_value = body
     assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == expected
-    download.assert_awaited_once_with(approval_client, _ARGUMENTS_MXC, max_bytes=len(raw_body))
+    sidecar_download.assert_awaited_once_with(approval_client, _ARGUMENTS_MXC, max_bytes=len(raw_body))
     assert approval_client.joined_members.await_count == 2
 
 
-@pytest.mark.parametrize("failure", ["size", "encrypted hash", "plaintext hash", "json", "non-object", "transport"])
+@pytest.mark.parametrize(
+    ("raw", "mode", "download_failure"),
+    [
+        pytest.param(b'{"exact":true}', "encrypted", "extend", id="size"),
+        pytest.param(b'{"exact":true}', "encrypted", "corrupt", id="encrypted hash"),
+        pytest.param(b'{"exact":true}', "legacy-hashed", "corrupt", id="plaintext hash"),
+        pytest.param(_SIDECAR_SECRET, "encrypted", None, id="json"),
+        pytest.param(b"[]", "encrypted", None, id="non-object"),
+        pytest.param(b'{"exact":true}', "encrypted", "timeout", id="transport"),
+    ],
+)
 async def test_approval_argument_sidecar_failures_do_not_surface_secrets(
     approvals: _Approvals,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
+    sidecar_download: AsyncMock,
+    raw: bytes,
+    mode: str,
+    download_failure: str | None,
 ) -> None:
     """An exact byte count, authenticated digest, and valid JSON object all matter."""
-    private_argument = "never-return-this-secret"
-    raw = b"[]" if failure == "non-object" else (private_argument.encode() if failure == "json" else b'{"exact":true}')
-    body = await _publish_sidecar_card(
-        approvals,
-        raw,
-        mode="legacy-hashed" if failure == "plaintext hash" else "encrypted",
-    )
-    if failure == "size":
+    body = await _publish_sidecar_card(approvals, raw, mode=mode)
+    if download_failure == "extend":
         body += b"x"
-    elif failure in {"encrypted hash", "plaintext hash"}:
+    elif download_failure == "corrupt":
         body = bytes([body[0] ^ 1]) + body[1:]
-    monkeypatch.setattr(
-        approval_events,
-        "download_mxc_bytes",
-        AsyncMock(return_value=body, side_effect=TimeoutError(private_argument) if failure == "transport" else None),
-    )
+    elif download_failure == "timeout":
+        sidecar_download.side_effect = TimeoutError(_SIDECAR_SECRET.decode())
+    sidecar_download.return_value = body
     with pytest.raises(RuntimeError, match="Could not read the full arguments") as error:
         await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
-    assert private_argument not in str(error.value)
+    assert _SIDECAR_SECRET.decode() not in str(error.value)
     assert error.value.__context__ is None
 
 
@@ -1152,6 +1175,7 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
     approval_runtime: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    sidecar_download: AsyncMock,
     change: str,
 ) -> None:
     """Download completion cannot publish evidence under a stale authorization or runtime."""
@@ -1178,7 +1202,7 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
             monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
         return body
 
-    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    sidecar_download.side_effect = download
     if change in {"unbound", "manager replaced"}:
         with pytest.raises(RuntimeError, match="after MindRoom has stopped"):
             await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
@@ -1209,7 +1233,7 @@ async def _redact_approval_card(journal: EventJournalStore, card_event_id: str) 
 async def test_redacted_approval_card_skips_membership_and_evidence_reads(
     approvals: _Approvals,
     approval_client: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
+    sidecar_download: AsyncMock,
     sidecar: bool,
 ) -> None:
     """A moderator's redaction hides evidence even if the application approval is still pending."""
@@ -1220,8 +1244,6 @@ async def test_redacted_approval_card_skips_membership_and_evidence_reads(
     else:
         event_id = await _card(journal, manager, "inline")
     await _redact_approval_card(journal, event_id)
-    download = AsyncMock()
-    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
     assert await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER) is None
     approval_client.joined_members.assert_not_awaited()
-    download.assert_not_awaited()
+    sidecar_download.assert_not_awaited()

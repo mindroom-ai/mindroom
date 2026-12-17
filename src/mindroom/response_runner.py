@@ -968,10 +968,11 @@ class ResponseRunner:
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
-        """Hand a runtime source to a detached response owner; its reply, or that owner, settles it.
+        """Give an unowned runtime source to the inbox or, for an interactive answer, to its selection barrier.
 
-        The dispatcher hands over only a source no live owner holds. One that parked while the dispatcher prepared
-        the handoff gets no owner here, so a stop never finds a task it registered after draining began.
+        The barrier queues behind earlier ingress before transferring the answer to inbox ownership. The inbox owner
+        or its reply settles the source. A source that parks during handoff stays pending rather than starting new work
+        after draining begins.
         """
         if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
