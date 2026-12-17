@@ -134,6 +134,8 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_hydration_walk_version,
     upgrade_outbox_reply_rows,
     upgrade_outbox_response_intent,
+    # Cancelling legacy continuations settles their sources through the current journal code.
+    _upgrade_journal_events_lost_interactive_text,
     upgrade_continuation_identity,
     upgrade_failure_kind,
     upgrade_approval_records,
@@ -143,7 +145,6 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
     _upgrade_outbox_sent_prompt_event_id,
-    _upgrade_journal_events_lost_interactive_text,
 )
 
 
