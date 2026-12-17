@@ -545,7 +545,12 @@ def build_prepared_turn(
         for pending_event in ordered_pending_events:
             pending_event.notice = None
 
-    # Keep only independently authenticated originals, before wrapping a batch for the model.
+    source_event_revisions = {
+        item.event.event_id: item.event.source["content"][ROUTE_REVISION_KEY]
+        for item in ordered_pending_events
+        if ROUTE_REVISION_KEY in item.event.source.get("content", {})
+    }
+    # A queued edit keeps its original event ID and relation, but no longer carries the original text.
     human_prompts = tuple(
         (item.event.event_id, source_event_prompts[item.event.event_id])
         for item in ordered_pending_events
@@ -554,6 +559,7 @@ def build_prepared_turn(
         and item.facts.origin.intent == TurnIntent.USER_MESSAGE
         and item.facts.automation_origin is None
         and not item.facts.acts_for_requester
+        and item.event.event_id not in source_event_revisions
         and not EventInfo.from_event(item.event.source).is_edit
     )
     return PreparedTurn(
@@ -568,11 +574,7 @@ def build_prepared_turn(
             source_event_ids,
             discovery_event_ids=routed_aliases,
             source_event_prompts=source_event_prompts,
-            source_event_revisions={
-                pending.event.event_id: pending.event.source["content"][ROUTE_REVISION_KEY]
-                for pending in ordered_pending_events
-                if ROUTE_REVISION_KEY in pending.event.source.get("content", {})
-            },
+            source_event_revisions=source_event_revisions,
             source_dispositions={
                 pending.event.event_id: disposition
                 for pending in ordered_pending_events

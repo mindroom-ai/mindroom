@@ -7507,6 +7507,7 @@ depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.config.resolution",
     "mindroom.knowledge_graph.scope",
+    "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.plugins",

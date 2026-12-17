@@ -203,6 +203,7 @@ class ResponsePayloadPreparer:
                 response_envelope=replace(request.response_envelope, body=source.body),
                 current_prompt_is_structured=False,
                 matrix_run_metadata=metadata,
+                original_human_prompts=(),  # This route's lone source now answers its edit, not the original.
             ),
             replace(
                 preparation,

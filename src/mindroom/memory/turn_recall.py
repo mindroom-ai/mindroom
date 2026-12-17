@@ -8,6 +8,7 @@ from mindroom.ai_policy import agent_ai_policy_scope, allowed_tags, retained_des
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import uses_graph_memory
 from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
+from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
@@ -60,11 +61,9 @@ def authorized_turn_memory(  # noqa: PLR0911 - independent fail-closed authority
                 retained_destination(config.memory.embedder, policy.memory.embedder).tags,
             ):
                 return None
-        if tool_may_require_approval(policy, reader.name, agent_name=agent, fixed_arguments={"action": "search"}):
+        if not _offers_memory_search(policy, agent, paths, identity):
             return None
-    if live is not None and live is not config:
-        view = config_plugins(live, paths)
-        if "memory" not in resolve_agent_tools(live, agent, view.tools).tool_names:
+        if tool_may_require_approval(policy, reader.name, agent_name=agent, fixed_arguments={"action": "search"}):
             return None
     if not implicit_tool_read_allowed(
         reader,
@@ -76,3 +75,22 @@ def authorized_turn_memory(  # noqa: PLR0911 - independent fail-closed authority
     ):
         return None
     return f"graph:{scope.graph_name}"
+
+
+def _offers_memory_search(
+    config: Config,
+    agent: str,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> bool:
+    """Check effective function filters without constructing another set of tools."""
+    try:
+        tools = resolve_agent_tools(config, agent, config_plugins(config, paths).tools)
+        entry = next((entry for entry in tools.candidates() if entry.name == "memory"), None)
+        if entry is None or entry.defer == "code_mode":
+            return False
+        target = resolve_agent_execution(agent, config, paths, identity).worker_target
+        functions, _ = tools.functions_for(entry, paths, target, validate_filters=True)
+    except ValueError:
+        return False
+    return functions is not None and "memory" in functions

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -29,14 +28,12 @@ class KnowledgeGraphRuntime:
     runtime_paths: RuntimePaths
     config_provider: Callable[[], Config | None]
     redacted_event_ids: RedactedEventIds
-    _bound_at: float = field(default=0.0, init=False)
     _store: GraphitiStore | None = field(default=None, init=False)
     _loop: SupervisedLoop | None = field(default=None, init=False)
 
     def bind_store(self, config: Config) -> None:
         """Publish the lazy store before admitting requests, without starting background extraction."""
         if self._store is None and config.graph_store_agents():
-            self._bound_at = time.time()
             self._store = GraphitiStore(
                 lambda: self.config_provider() or config,
                 self.runtime_paths,
@@ -60,7 +57,6 @@ class KnowledgeGraphRuntime:
             config_provider=self.config_provider,
             store=store,
             redacted_event_ids=self.redacted_event_ids,
-            started_at=self._bound_at,
         )
         self._loop = SupervisedLoop("knowledge_graph_ingestion", worker.run)
         self._loop.start()

@@ -1,8 +1,8 @@
 """Background ingestion: the finished turns of graph-enabled agents become graph episodes.
 
 Stored sessions are the source of truth; a per-graph state file records how far each conversation has been ingested,
-so a restart resumes where the last pass stopped and changing the embedder or the generation, which names a new graph,
-starts over.
+so a restart resumes where the last pass stopped.
+Graph memory reads only turns admitted for that graph name, even if it has no cursor yet.
 """
 
 from __future__ import annotations
@@ -184,7 +184,6 @@ class KnowledgeGraphIngestionWorker:
     config_provider: Callable[[], Config | None]
     store: GraphStore
     redacted_event_ids: RedactedEventIds
-    started_at: float = field(default_factory=time.time)
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_CONCURRENT_GRAPHS), init=False)
     # Whether each maintained graph's last pass was clean, kept only after a pass that tried something, so one graph's
@@ -284,11 +283,7 @@ class KnowledgeGraphIngestionWorker:
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
-            state = await asyncio.to_thread(
-                self._load_state,
-                scope.graph_name,
-                self.started_at if scope.memory else now,
-            )
+            state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
             storage = await asyncio.to_thread(
                 create_session_storage,
                 scope.agent_name,
@@ -371,7 +366,8 @@ class KnowledgeGraphIngestionWorker:
             storage,
             sessions,
             agent_name=scope.agent_name,
-            since=int(started_at) if scope.memory else int(started_at) - settings.backfill_days * _DAY_SECONDS,
+            # Graph memory's admission stamp, not worker uptime, decides which history belongs to this graph.
+            since=0 if scope.memory else int(started_at) - settings.backfill_days * _DAY_SECONDS,
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
@@ -422,7 +418,7 @@ class KnowledgeGraphIngestionWorker:
             sessions,
             session.session_id,
             session.turns,
-            cutoff=state["started_at"] - (0 if scope.memory else settings.backfill_days * _DAY_SECONDS),
+            cutoff=0 if scope.memory else state["started_at"] - settings.backfill_days * _DAY_SECONDS,
             kinds=kinds,
         )
         thread_kind = classify_thread(session.turns, automation_thread_ids)
