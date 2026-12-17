@@ -78,7 +78,7 @@ async def render_pooled_recall(
     runtime_paths: RuntimePaths,
     agent_name: str,
 ) -> tuple[str, bool]:
-    """Select and render the pooled evidence, and report whether any selected hit came from the graph."""
+    """Select and render the pooled evidence, and report whether a graph hit was rendered."""
     writer = [Candidate(text, f"[{label}] {text}", 0.0) for result in memories if (text := result.get("memory"))]
     graph_by_key, writer_by_key = _unique(graph), _unique(writer)
     # First interleaved slot wins the position; the graph hit wins the provenance for a shared key.
@@ -97,14 +97,13 @@ async def render_pooled_recall(
         return "", False
     graph_items = {hit.item for hit in graph_by_key.values()}
     has_graph = any(hit.item in graph_items for hit in selected)
-    return (
-        render_prompt_template(
-            config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
-            context_type="memory and knowledge graph" if has_graph else label,
-            memory_lines="\n".join(f"- {hit.text}" for hit in selected),
-        ),
-        has_graph,
+    lines = "\n".join(f"- {hit.text}" for hit in selected)
+    rendered = render_prompt_template(
+        config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
+        context_type="memory and knowledge graph" if has_graph else label,
+        memory_lines=lines,
     )
+    return rendered, has_graph and lines in rendered
 
 
 def _unique(candidates: list[Candidate[str]]) -> dict[str, Candidate[str]]:

@@ -100,6 +100,49 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert [row["memory"] for row in writer.results] == [_FILE_TEXT]
 
 
+@pytest.mark.parametrize(
+    ("template", "rendered", "exposed"),
+    [
+        ("Use lookup.", "Use lookup.", False),
+        ("Use {{memory_lines}}.", "Use {memory_lines}.", False),
+        ("Use:\n{memory_lines}", "Use:", True),
+    ],
+    ids=["omitted", "escaped", "interpolated"],
+)
+@pytest.mark.asyncio
+async def test_recall_exposure_requires_rendered_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    template: str,
+    rendered: str,
+    *,
+    exposed: bool,
+) -> None:
+    """A valid template that omits the pool does not mark the answer as graph-informed."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config("knowledge_graph", prompts={"MEMORY_CONTEXT_PROMPT_TEMPLATE": template})
+    persist_entity_accounts(config, paths)
+    ctx = _turn(paths)
+    answer_text = "Independent model answer."
+    model = ScriptedModel([answer(answer_text)])
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await ai_response(ctx, paths, config)
+
+    assert result.completed is not None, result.text
+    graph_search.assert_awaited_once()
+    (request,) = model.requests
+    assert any(rendered in m.get_content_string() for m in request.messages)
+    assert any(GRAPH_TEXT in m.get_content_string() for m in request.messages) is exposed
+    assert ctx.session_id is not None
+    store = create_session_storage("mind", config, paths, ctx.execution_identity)
+    runs = store.logged_runs(ctx.session_id)
+    [run] = runs
+    assert (answer_text in episode_text(config, runs, "conversation")) is not exposed
+    assert ((run.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is exposed
+
+
 @pytest.mark.parametrize("has_facts", [False, True], ids=["empty-graph", "recalled"])
 @pytest.mark.asyncio
 async def test_todo_receipt_remains_visible_but_is_not_graph_evidence_after_recall(
