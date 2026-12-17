@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import INTERACTIVE_ANSWER_EVENT_TYPE
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.requester_identity import canonical_human_requester_id, equivalent_requester_ids
 from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime, plugin_runtime_is_current
@@ -414,6 +415,7 @@ async def _authorize(
     return await _authorize_sender(
         runtime,
         bot.agent_name,
+        bot_id,
         client,
         room_id,
         acting_user_id,
@@ -427,6 +429,7 @@ async def _authorize(
 async def _authorize_sender(
     runtime: OrchestratorRuntime,
     agent_name: str,
+    bot_id: str,
     client: nio.AsyncClient,
     room_id: str,
     acting_user_id: str,
@@ -495,6 +498,10 @@ async def _authorize_sender(
         require_resolved_membership=True,
     ):
         msg = "The requester cannot use the answering agent in this room"
+        raise InteractiveAnswerRefusedError(msg)
+    receipt_event_type = "m.room.encrypted" if encrypted else INTERACTIVE_ANSWER_EVENT_TYPE
+    if contact is None and not may_send_event(levels, bot_id, receipt_event_type, creators=state.creators):
+        msg = "The answering agent cannot publish the interactive answer receipt in this room"
         raise InteractiveAnswerRefusedError(msg)
     return _AuthorizedAnswer(
         physical_sender,

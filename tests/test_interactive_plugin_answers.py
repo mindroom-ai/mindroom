@@ -435,6 +435,35 @@ async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
     ).status == "answered"
 
 
+@pytest.mark.parametrize("encrypted", [False, True], ids=["plaintext", "encrypted"])
+async def test_room_answer_requires_bot_power_for_the_receipt_wire_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """A legal request cannot consume a choice whose winner the owning bot cannot publish."""
+    bot, client = await _served_prompt(tmp_path)
+    if encrypted:
+        client.rooms[_ROOM].encrypted = True
+        client.olm = Mock()
+        monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", True)
+    wire_type = "m.room.encrypted" if encrypted else INTERACTIVE_ANSWER_EVENT_TYPE
+    events = {"m.room.message": 0, "m.reaction": 0}
+    levels = {"events_default": 50, "events": events}
+    _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
+    with pytest.raises(InteractiveAnswerRefusedError, match="cannot publish the interactive answer receipt"):
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+    # Grant only the actual wire type; both message and reaction power were already available.
+    events[wire_type] = 0
+    _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
+    answer = await answer_interactive_question(_QUESTION, 2, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert (answer.status, answer.selected_value) == ("answered", "red")
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="2")
+
+
 @pytest.mark.parametrize("events_default", [0, 50], ids=["can-send", "read-only"])
 @pytest.mark.parametrize(
     ("encrypted", "history"),
@@ -1039,6 +1068,7 @@ async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, m
     bot = _contact_bot(config, paths)
     config.agents[bot.agent_name].access = ResponderAccessConfig(users=[CO_OWNER])
     client = _serve(bot, CONTACT_ROOM, OWNER, CO_OWNER, CAROL)
+    _set_power(client, CONTACT_ROOM, levels={"events": {INTERACTIVE_ANSWER_EVENT_TYPE: 50}})
     await _prompt(bot, CONTACT_ROOM)
     with pytest.raises(InteractiveAnswerRefusedError, match="contact room"):
         await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=CAROL)

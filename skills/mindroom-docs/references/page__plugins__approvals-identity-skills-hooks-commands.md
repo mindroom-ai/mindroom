@@ -75,12 +75,14 @@ Only the winning answer includes `selected_key`, `selected_label`, and `selected
 MindRoom queues the normal answer turn in the question's conversation and publishes the winner for clients that display answered choices.
 Contact rooms skip winner publication and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
 A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
+Outside contact rooms, MindRoom also raises `InteractiveAnswerRefusedError` without consuming the answer if the agent lacks send power for the winner receipt (`io.mindroom.interactive_answer` in plaintext rooms or `m.room.encrypted` in encrypted rooms).
 Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 The call raises `RuntimeError` without waiting if the primary runtime is shutting down or has closed admission for reload.
 An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting or if the agent leaves the room during the claim.
 If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
-A gap that has already exhausted the repair budget does not block the answer.
+After the repair budget is exhausted, MindRoom verifies the original and the exact revision in Matrix before accepting the click or resuming a pending answer.
+A missing or redacted event returns `"not_found"` for a click and stops a pending answer; a failed verification read is retryable.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
