@@ -123,19 +123,23 @@ export interface ModelAccount {
   has_credentials: boolean;
   plan_type: string | null;
   challenge: ModelAccountChallenge | null;
+  allowance?: ModelAccountAllowance;
 }
 
-export interface ModelAccountUsage {
+export interface ModelAccountAllowance {
+  windows: {
+    label: string;
+    remaining_percent: number;
+    resets_at: string | null;
+  }[];
+  limits_observed_at: string | null;
+  stale?: boolean;
+}
+
+export interface ModelAccountUsage extends ModelAccountAllowance {
   connection: string | null;
   reported_tokens_7d: number | null;
   incomplete: boolean;
-  windows: {
-    id: string;
-    label: string;
-    used_percent: number;
-    resets_at: string;
-  }[];
-  limits_observed_at: string | null;
 }
 
 export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {

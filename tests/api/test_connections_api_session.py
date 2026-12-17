@@ -147,7 +147,7 @@ def test_codex_usage_rechecks_connections_bearer_after_read(
     response = client.get(path, headers=headers)
     assert response.status_code == 200, response.text
     [row] = response.json()
-    assert set(row) == {"connection", "reported_tokens_7d", "windows", "limits_observed_at", "incomplete"}
+    assert set(row) == {"connection", "reported_tokens_7d", "windows", "limits_observed_at", "incomplete", "stale"}
 
     assert sign_in(client, "openid-secret").status_code == 200
     state = app_state(main.app)
