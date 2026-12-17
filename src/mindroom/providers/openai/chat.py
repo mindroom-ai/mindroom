@@ -43,6 +43,7 @@ from mindroom.providers.openai.chat_wire import (
     chat_turn_error,
     folds_chat_tool_context_gauge,
     is_empty_keepalive_chunk,
+    requires_chat_reasoning,
     wraps_openrouter_gemini_tool_results,
 )
 from mindroom.providers.openai.errors import (
@@ -227,18 +228,18 @@ class ChatAdapter:
         folding = (
             ("fold_tool_context_gauge",) if folds_chat_tool_context_gauge(self.wire, body, self.identity.id) else ()
         )
+        history = ("quoted_history",) if requires_chat_reasoning(self.wire, body) else ()
         return wire_context_key(
             cache_route_key=self.cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
-            flags=(*wrapping, *folding, self._cache_control(request)),
+            flags=(*wrapping, *folding, *history, self._cache_control(request)),
         )
 
     def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
-        # A suffix starts at an assistant, so it renders in isolation. Count tool definitions only for the full request.
-        rendered = replace(request, messages=request.messages[start:]) if start else request
-        body = sdk_request_body(self._request_kwargs(rendered), SDK_OPTION_KEYS)
-        chat_body_parts(body, rendered.messages, parts, static=not start)
+        # Decide which exchanges are quoted before taking the suffix; a result can answer a call before the cut.
+        body = sdk_request_body(self._request_kwargs(request, start=start), SDK_OPTION_KEYS)
+        chat_body_parts(body, request.messages[start:], parts, static=not start)
 
     def takes_system_update(self, request: ModelRequest) -> bool:
         """Return whether the body ``stream`` sends for ``request`` caches the system prompt, which an update keeps.
@@ -263,7 +264,13 @@ class ChatAdapter:
             extended_cache_time=self.settings.extended_cache_time if ttl is None else ttl == "1h",
         )
 
-    def _chat_kwargs(self, request: ModelRequest, inline_file_ids: dict[int, str] | None = None) -> dict[str, Any]:
+    def _chat_kwargs(
+        self,
+        request: ModelRequest,
+        inline_file_ids: dict[int, str] | None = None,
+        *,
+        start: int = 0,
+    ) -> dict[str, Any]:
         return chat_request_kwargs(
             model_id=self.identity.id,
             messages=request.messages,
@@ -277,6 +284,7 @@ class ChatAdapter:
             fallback_model=request.fallback_model,
             plain_text=request.overrides.plain_text,
             inline_file_ids=inline_file_ids,
+            start=start,
         )
 
     def _request_kwargs(
@@ -285,15 +293,16 @@ class ChatAdapter:
         *,
         for_dispatch: bool = False,
         inline_file_ids: dict[int, str] | None = None,
+        start: int = 0,
     ) -> dict[str, Any]:
-        kwargs = self._chat_kwargs(request, inline_file_ids)
+        kwargs = self._chat_kwargs(request, inline_file_ids, start=start)
         # The cache ladder runs on the final body.
         if (cache_control := self._cache_control(request)) is None:
             return kwargs
         if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
             reason = "authored_cache_markers"
             raise WarmCacheUnavailableError(reason)
-        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
+        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages[start:]))
 
     def _attribute_rejected_media(
         self,
