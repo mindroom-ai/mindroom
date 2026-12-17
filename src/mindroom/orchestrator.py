@@ -113,7 +113,7 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
-from mindroom.tool_system.plugin_actions import bind_plugin_runtime
+from mindroom.tool_system.plugin_actions import bind_plugin_runtime, get_plugin_runtime
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -1532,7 +1532,7 @@ class _MultiAgentOrchestrator:
                     name="embedder_startup_health_check",
                 )
                 self.config_reload.startup_published(config)
-                if not self._stopping:
+                if not self.config_reload.shutting_down:
                     bind_plugin_runtime(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
@@ -2063,6 +2063,8 @@ class _MultiAgentOrchestrator:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self.reactive_triggers.begin_shutdown()
         self.config_reload.begin_shutdown()
+        if get_plugin_runtime() is self:
+            bind_plugin_runtime(None)
         self.workflow_engine.begin_shutdown()
         self.agent_cli_registry.begin_shutdown()
 
@@ -2075,7 +2077,6 @@ class _MultiAgentOrchestrator:
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
-        bind_plugin_runtime(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._tool_job_runtime.begin_shutdown()

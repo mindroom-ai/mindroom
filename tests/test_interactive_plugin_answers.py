@@ -949,6 +949,27 @@ async def test_unavailable_owner_does_not_disclose_private_prompts(
     assert not await bot.journal_principal().pending()
 
 
+async def test_api_drain_refuses_new_and_suspended_plugin_answers(tmp_path: Path) -> None:
+    """Shutdown withdraws plugin admission without closing the general response gate."""
+    bot, client = await _served_prompt(tmp_path)
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    joined = client.joined_members.return_value
+
+    async def begin_draining(_room_id: str) -> nio.JoinedMembersResponse:
+        runtime.begin_shutdown()
+        return joined
+
+    client.joined_members.side_effect = begin_draining
+    with pytest.raises(RuntimeError, match="Primary runtime stopped"):
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert runtime.running
+    assert not runtime.response_admission_gate.closed
+    with pytest.raises(RuntimeError, match="No live primary runtime"):
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
 @pytest.mark.parametrize("question_id", [_QUESTION, "$missing"])
 async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
     tmp_path: Path,
