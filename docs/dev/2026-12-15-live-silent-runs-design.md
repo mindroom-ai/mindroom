@@ -1,51 +1,38 @@
-# Silent runs are live replies with a quiet presentation
+# Silent runs are ordinary replies with quiet progress
 
-A person opening a thread must be able to see and inspect work already in progress, even when the agent is just checking whether there is anything to report.
-Whether work is important enough to show is not a decision the agent can make in advance.
-Silence controls interruption and initial disclosure, not whether the agent can stream permitted progress.
+A person opening a conversation should be able to inspect permitted progress while an agent checks whether it has anything to report.
+Silence controls interruption and initial disclosure, not whether the agent can stream.
+A quiet contact is a privacy boundary, not a silent automation; no progress is disclosed before admission or participation.
 
-## One owner
+## Wire contract
 
-Use the normal reply, span, progress renderer, active-run lease and durable delivery order.
-A quiet contact is a privacy boundary, not a silent automation, and participation must still be established before showing work.
-Keep existing model and deployment controls, including tool visibility, encryption and non-streaming model support.
-Background jobs retain their own lifetimes; a continuation which enters a reply turn uses the same rules as any other turn.
+Use an ordinary `m.room.message` parent and ordinary `m.replace` checkpoints targeting it, with the same live frames, threading and fallback rules as other replies.
+The effective quiet progress content is `m.notice` with `io.mindroom.stream_status` set to `pending` or `streaming`, and both `io.mindroom.quiet_progress: true` and `io.mindroom.suppress_push: true`.
+A checkpoint has the same markers both on the outer fallback and in `m.new_content`.
+`io.mindroom.silent_scheduled` is reserved for wakes and immutable audit records, not the editable reply; `suppress_push` alone does not identify quiet work.
+The quiet boolean may be hoisted beside the existing status and push hints on encrypted events; nothing else about the run belongs outside encryption.
+A ciphertext hint does not authenticate quiet progress: classify using the trusted sender in that room and effective cleartext, not flags inherited from an older revision.
 
-## Two presentations
-
-An ordinary reply keeps its normal Matrix parent.
-A silent turn uses a provisional `io.mindroom.scheduled.run` event authored by the responding agent, related by `m.reference` to the thread root, not a thread reply.
-It carries `io.mindroom.silent_scheduled: true`, `io.mindroom.suppress_push: true`, the normal `pending` or `streaming` status, and `io.mindroom.scheduled_run` version 1 with `outcome: running`, `task_id`, `trigger_event_id`, `agent_name`, and `started_at_ms`.
-Include `thread_id` equal to the reference root; omit both for room mode.
-A replacement has the same event type and an `m.replace` relation to the original live target; its `m.new_content` carries the running metadata and replacement progress.
-Only the existing non-sensitive transport hints belong outside encryption.
-Do not copy the wake body, prompt preview or audit-only traces into live metadata.
-Use the same permitted live frames and checkpoint content as ordinary progress, targeting the provisional event with same-type replacements.
-
-The existing active-run lease per sender and scope indicates Working without room-wide typing or any quiet-specific lease field.
-Chat follows the existing reference history and sync stream, including late opens, decryption and redactions, without counting progress as a message, a new thread, an unread, a notification or a change in thread sort time.
-A trusted live row is collapsed initially and is display-only.
-Expanding shows the shared live reply surface and keeps the user's choice as updates arrive.
+Chat collapses quiet progress in its normal conversation position, without adding notifications, unread state, or a Stop control.
+Drafts are for expanded progress, not previews or Find.
+Use the existing active-run lease to indicate Working; no separate running metadata is needed.
+Server-side reply counts and thread ordering can move when the parent arrives; completion does not move it again.
 
 ## Settlement
 
-Keep a nullable live target on the reply, separate from its public event ID.
-The latter identifies one public create and determines the target of deferred edits; binding a quiet event there would cause findings to become invisible edits or be rejected as duplicate creates.
-A late provisional acknowledgement after settlement is a redaction obligation, not a new binding.
-Retire the reference through the existing durable delivery and redaction machinery, including after restart.
-A successful no-report result keeps the existing grouped audit, not a second completed progress message.
-Preserve the distinct standalone and final-line no-report rules, suppression hooks, receipts and already-shown answers.
-A finding, approval, error or visible cancellation uses the ordinary message path once, with its usual notification policy, rather than an edit of a hidden event.
-An approved continuation can stream into a quiet reference without changing the public waiting message before settlement.
-A missing state permission or optional live transport must not lose the reply or leak the wake.
+A finding or visible error replaces progress with ordinary `m.text` and terminal status; neither the fallback nor `m.new_content` retains the quiet flags.
+The terminal edit keeps applicable schedule attribution and normal notification policy, even when the parent was already read during progress.
+A quiet create does not automatically reopen a thread; a verified managed promotion can reopen it using the edit's timestamp, subject to the same-turn resolution guard.
+An explicit reopen on fire is independent.
+
+Suppression retires the progress with the ordinary reply lifecycle and retains the existing immutable audit, grouped as before.
+An ordinary visible automation suppresses only standalone `NO_REPLY`; explicit silent runs also suppress a final `NO_REPLY` line.
+Keep the visible approval pause and its card, and finish a previously public reply in place without streaming unchecked drafts onto it.
+A whole-response hook can withhold drafts even during a run, and audit-only data never belongs in frames or checkpoints.
 
 ## Alternatives and verification
 
-A normal message hidden by CSS would still affect other clients, thread ordering and push delivery.
-Editing a silent event into a finding would not create an ordinary notifying message.
-Frames alone do not provide durable discovery on reload.
-A second runner or job registry would duplicate lifecycle and authorization decisions.
-
-Exercise creation before first text, reload, decryption, replay, interrupted delivery, ordinary findings, no-report grouping, approvals and failures on both sides of the contract.
-Check the rendered timeline and actual Matrix traffic, not only component snapshots.
-Ship the reader before activating the writer so existing clients continue to ignore the new provisional records and still receive findings.
+A separate reference target would need another write and recovery path and does not use ordinary message placement, replacement, or delivery.
+Frames alone do not give late readers a durable parent or fallback.
+Exercise raw create, edit, terminal and retirement traffic, in clear and encrypted rooms, with reload, replay, approval and failures.
+Upgrade Chat's reader before activating the writer; the abandoned live-reference protocol never shipped and has no compatibility path.
