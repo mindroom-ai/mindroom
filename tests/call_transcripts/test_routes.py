@@ -7,6 +7,7 @@ import json
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -1151,6 +1152,62 @@ async def test_external_speech_pause_resume_and_end(api: Api) -> None:
     native_id = (await api.join(ANN)).json()["call"]["id"]
     _refusal(await api.speech(native_id, ANN, source="remote"), 400, "invalid")
     await api.world.settled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["self", "remote"])
+@pytest.mark.parametrize(
+    ("offset", "seconds", "overlaps"),
+    [
+        (20, 2, False),
+        (28, 2, False),
+        (29, 2, True),
+        (32, 1, True),
+        (39, 2, True),
+        (40, 2, False),
+        (26, 3.9, False),  # The Ogg clip ends just before the pause.
+        (27, 3.9, True),  # A 2-second clip would fit; this Ogg clip crosses the boundary.
+    ],
+)
+async def test_external_pause_admission_uses_the_audio_interval(
+    api: Api,
+    source: str,
+    offset: int,
+    seconds: float,
+    *,
+    overlaps: bool,
+) -> None:
+    """Both external roles use the validated audio interval, not the late HTTP arrival time."""
+    ogg = seconds == 3.9
+    api.world.config.calls.transcripts.ogg_opus_uploads = ogg
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    capture_start = api.world.clock.now + offset
+    api.world.clock.advance(30)
+    assert (await api.pause(call_id, ANN, paused=True)).status_code == 200
+    api.world.clock.advance(10)
+    assert (await api.pause(call_id, ANN, paused=False)).status_code == 200
+    api.world.clock.advance(5)
+
+    mime_type = "audio/ogg" if ogg else "audio/wav"
+    response = await api.speech(
+        call_id,
+        ANN,
+        audio=SPEECH_OGG.read_bytes() if ogg else _wav(seconds),
+        started_at=datetime.fromtimestamp(capture_start, UTC).isoformat(),
+        source=source,
+        mime_type=mime_type,
+    )
+
+    if overlaps:
+        _refusal(response, 409, "paused")
+        assert api.world.transcriber.requests == []
+    else:
+        assert response.status_code == 200, response.text
+        line = response.json()["line"]
+        assert datetime.fromisoformat(line["saidAt"]).timestamp() == capture_start
+        assert (line["kind"], line["seconds"]) == ("speech", seconds)
+        assert api.world.transcriber.requests == [(call_id, ANN, seconds)]
+        assert api.world.transcriber.audio_types == [mime_type]
 
 
 @pytest.mark.asyncio
