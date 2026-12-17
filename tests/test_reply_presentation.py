@@ -30,7 +30,7 @@ from mindroom.reply_presentation import (
     with_answer,
     with_trailing_note,
 )
-from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.tool_system.events import ToolTraceEntry, deserialize_tool_trace, serialize_tool_trace
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
@@ -294,6 +294,54 @@ def test_an_ending_note_no_longer_shows_a_running_call_as_running(kind: NoteKind
     assert [entry.type for entry in ended.tool_trace] == ["tool_call_completed"]
     assert waiting[0] == "🔧 `counter` [1] ⏳"
     assert [entry.type for entry in waiting[1]] == ["tool_call_started"]
+
+
+@pytest.mark.parametrize("kind", [NoteKind.RESTART, NoteKind.CANCELLED, NoteKind.INTERRUPTED])
+def test_a_cut_short_reply_marks_only_unconfirmed_calls_as_errors(kind: NoteKind) -> None:
+    """A stopped card says its outcome is unknown, without rewriting finished results or exposing private previews."""
+    success = ToolTraceEntry(type="tool_call_completed", tool_name="noop")
+    failure = ToolTraceEntry(type="tool_call_completed", tool_name="fetch", result_preview="Not found", is_error=True)
+    confidential = ToolTraceEntry(
+        type="tool_call_started",
+        tool_name="sharing_write",
+        args_preview="action=stage_item",
+        result_preview="Unconfirmed",
+    )
+    shown = Presentation(segments=(_answer("🔧 `counter` [3] ⏳", success, failure, _RUNNING, confidential),))
+
+    def end(presentation: Presentation) -> Presentation:
+        if kind is NoteKind.RESTART:
+            return after_restart(presentation)
+        return with_trailing_note(presentation, note_segment(kind))
+
+    ended = end(shown)
+    body, trace = render_body(ended)
+    assert "⏳" not in body
+    assert all(entry.type == "tool_call_completed" for entry in trace)
+    succeeded, failed, interrupted, hidden = trace
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert failed.is_error is True
+    assert failed.result_preview == "Not found"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+    assert hidden.is_error is True
+    assert hidden.result_preview == "Unconfirmed"
+    assert hidden.public_previews() == (None, None)
+    assert _RUNNING.type == "tool_call_started"
+    assert _RUNNING.is_error is False
+
+    wire = serialize_tool_trace(trace)
+    assert wire[2]["is_error"] is True
+    assert wire[2]["result_preview"] == interrupted.result_preview
+    assert wire[3] == {"type": "tool_call_completed", "tool_name": "sharing_write", "is_error": True}
+    restored = deserialize_tool_trace(wire)
+    assert restored[2].is_error is True
+    assert restored[2].result_preview == interrupted.result_preview
+    repeated_body, repeated_trace = render_body(end(ended))
+    assert repeated_body == body
+    internal_wire = serialize_tool_trace(trace, include_internal=True)
+    assert serialize_tool_trace(repeated_trace, include_internal=True) == internal_wire
 
 
 @pytest.mark.parametrize("kind", [NoteKind.DELIVERY_FAILED, NoteKind.CANCELLED])

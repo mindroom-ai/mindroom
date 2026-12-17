@@ -236,7 +236,7 @@ def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -
         # Real-model A/B: shown full outputs without this check, models repeated cut-off calls that had taken effect.
         sentence += (
             "; no output was available before interruption, so it may already have taken effect; "
-            "check before repeating it."
+            "check before repeating it, and do not report it as succeeded unless verified."
         )
     else:
         outcome, result_kind = ("failed", "error") if tool.is_error else ("finished", "output")
@@ -272,31 +272,40 @@ def _render_retained_tool_context(snapshot: InterruptedReplaySnapshot, *, max_ch
     if not tools:
         return ""
 
-    lines = [_retained_tool_context_header(tools)]
-    tool_entries = chain(
-        ((tool, False) for tool in snapshot.completed_tools),
+    header = _retained_tool_context_header(tools)
+    kept: list[str] = []
+    size = len(header)
+    running_count = len(snapshot.interrupted_tools)
+    # Select unconfirmed calls first, then restore the usual order for display.
+    prioritized = chain(
         ((tool, True) for tool in snapshot.interrupted_tools),
+        ((tool, False) for tool in snapshot.completed_tools),
     )
-    for index, (tool, interrupted) in enumerate(tool_entries):
+    for tool, interrupted in prioritized:
         line = f"- {_render_retained_tool_sentence(tool, interrupted=interrupted)}"
-        if max_chars is None or len("\n".join([*lines, line])) <= max_chars:
-            lines.append(line)
-            continue
+        line_size = 1 + len(line)
+        if max_chars is not None and size + line_size > max_chars:
+            break
+        kept.append(line)
+        size += line_size
 
-        omitted = len(tools) - index
-        while True:
-            omission_line = (
-                f"- {omitted} additional tool call(s) omitted from retained context "
-                "because the replay size limit was reached."
-            )
-            if len(lines) == 1 or len("\n".join([*lines, omission_line])) <= max_chars:
-                break
-            lines.pop()
-            omitted += 1
-        lines.append(omission_line)
-        break
+    # Make room for the notice, dropping lower-priority lines first and counting every omitted call.
+    notice: list[str] = []
+    while max_chars is not None and len(kept) < len(tools):
+        omitted = len(tools) - len(kept)
+        omitted_running = max(0, running_count - len(kept))
+        kind = "still-running tool" if omitted_running == omitted else "tool"
+        detail = f" ({omitted_running} still running)" if 0 < omitted_running < omitted else ""
+        omission_line = (
+            f"- {omitted} additional {kind} call(s) omitted from retained context{detail} "
+            "because the replay size limit was reached."
+        )
+        if not kept or size + 1 + len(omission_line) <= max_chars:
+            notice.append(omission_line)
+            break
+        size -= 1 + len(kept.pop())
 
-    return "\n".join(lines)
+    return "\n".join([header, *kept[running_count:], *kept[:running_count], *notice])
 
 
 def _render_interrupted_replay_content(

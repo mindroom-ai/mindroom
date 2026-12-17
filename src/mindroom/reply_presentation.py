@@ -73,6 +73,7 @@ INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
 _RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
 _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
 STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
+_INTERRUPTED_TOOL_RESULT_PREVIEW = "Interrupted before returning a result; outcome unknown."
 
 
 def _format_stream_error_note(error: Exception | str) -> str:
@@ -322,16 +323,22 @@ def with_trailing_note(presentation: Presentation, note: Segment) -> Presentatio
 
 
 def _cut_short(work: Segment) -> Segment:
-    """Return a segment whose running calls no longer show as running, since the span that ran them ended.
+    """Return a segment whose running calls show as interrupted with an unknown outcome.
 
     A later attempt is told about them only from the reply's tool-call records, which keep a recorded call as started.
     """
     text = work.text
-    for index, entry in enumerate(work.tool_trace, start=1):
+    trace = list(work.tool_trace)
+    for index, entry in enumerate(work.tool_trace):
         if entry.type == "tool_call_started":
-            text = complete_pending_tool_block(text, entry.tool_name, index)
-    trace = tuple(replace(entry, type="tool_call_completed") for entry in work.tool_trace)
-    return replace(work, text=text, tool_trace=trace)
+            text = complete_pending_tool_block(text, entry.tool_name, index + 1)
+            trace[index] = replace(
+                entry,
+                type="tool_call_completed",
+                is_error=True,
+                result_preview=entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW,
+            )
+    return replace(work, text=text, tool_trace=tuple(trace))
 
 
 def after_restart(possibly_shown: Presentation, *, config_change: bool = False) -> Presentation:

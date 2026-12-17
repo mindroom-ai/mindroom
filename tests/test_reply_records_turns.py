@@ -51,6 +51,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_ERROR,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
@@ -2303,9 +2304,9 @@ async def _stopped_in_a_tool(bot: AgentBot, *, runs: bool = True) -> asyncio.Tas
     return response
 
 
-def _last_trace_types(bot: AgentBot) -> list[str]:
+def _last_trace_events(bot: AgentBot) -> list[dict[str, object]]:
     content = bot.client.room_send.await_args_list[-1].kwargs["content"]
-    return [event["type"] for event in content.get("m.new_content", content)["io.mindroom.tool_trace"]["events"]]
+    return content.get("m.new_content", content)[TOOL_TRACE_CONTENT_KEY]["events"]
 
 
 @pytest.mark.parametrize("runs", [True, False])
@@ -2339,10 +2340,17 @@ async def test_a_replay_no_longer_shows_the_call_its_stopped_attempt_left_runnin
         account = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1]
         assert ("The `counter` tool was still running" in account) is runs
         assert "The `counter` tool finished" not in account
+        assert "their effects stand" not in account
+        assert ("do not report it as succeeded unless verified" in account) is runs
         assert _sent_bodies(restarted)[-1] == (
             f"🔧 `counter` [1]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         )
-        assert _last_trace_types(restarted) == ["tool_call_completed"]
+        [event] = _last_trace_events(restarted)
+        assert event["type"] == "tool_call_completed"
+        assert event["is_error"] is True
+        assert event["result_preview"] == "Interrupted before returning a result; outcome unknown."
+        recorded = await restarted._reply_runtime.reply_tool_calls((await _reply(restarted)).reply_id)
+        assert [entry.type for entry in recorded] == (["tool_call_started"] if runs else [])
     finally:
         response.cancel()
         with suppress(asyncio.CancelledError):
@@ -2361,7 +2369,9 @@ async def test_a_stop_during_a_tool_call_no_longer_shows_it_as_running(tmp_path:
     await asyncio.wait_for(response, timeout=5)
 
     assert _sent_bodies(bot)[-1] == "🔧 `counter` [1]\n\n**[Response cancelled by user]**"
-    assert _last_trace_types(bot) == ["tool_call_completed"]
+    [event] = _last_trace_events(bot)
+    assert event["type"] == "tool_call_completed"
+    assert event["is_error"] is True
 
 
 async def test_a_replay_of_an_attempt_that_showed_only_its_placeholder_is_warned_its_work_is_unknown(
@@ -2382,6 +2392,7 @@ async def test_a_replay_of_an_attempt_that_showed_only_its_placeholder_is_warned
         account = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1]
         assert account.startswith("A previous attempt at replying to the current message was interrupted")
         assert "what that attempt did is unknown" in account
+        assert "do not report any unconfirmed action as succeeded unless verified" in account
         assert _sent_bodies(restarted)[-1] == "The complete report."
     finally:
         response.cancel()
