@@ -13,13 +13,12 @@ from backend.services.instance_lifecycle import reconcile_account_instances
 from backend.services.subscription_projection import (
     PermanentEventError,
     account_id_for_stripe_subscription,
-    has_paid_subscription_payment as has_paid_subscription_payment,
     invoice_subscription_id,
     maybe_timestamp_to_iso,
-    payment_row as payment_row,
+    payment_row,
     subscription_fields,
     subscription_status,
-    upsert_payment as upsert_payment,
+    upsert_payment,
 )
 
 router = APIRouter()

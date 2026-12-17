@@ -253,6 +253,7 @@ class PublicPlan(BaseModel):
     stripe_price_id_yearly: str | None = None
 
 
+# Keep the public OpenAPI component name `Trial` separate from the internal pricing model.
 class Trial(BaseModel):
     """Trial configuration."""
 
@@ -261,16 +262,12 @@ class Trial(BaseModel):
     applicable_plans: list[str]
 
 
-# Keep the public OpenAPI component name `Trial` separate from the internal pricing model.
-PublicTrial = Trial
-
-
 class PricingConfigResponse(BaseModel):
     """Public pricing configuration response model."""
 
     product: Product
     plans: dict[str, PublicPlan]
-    trial: PublicTrial
+    trial: Trial
     discounts: Discounts
 
 
