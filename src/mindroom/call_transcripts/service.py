@@ -847,13 +847,14 @@ class CallTranscriptService:
             raise CallRefusedError(code="paused", message="Transcription is paused.")
         if call.ended_at is not None and said_at >= call.ended_at:
             raise CallRefusedError(code="forbidden", message="That was said after the call ended.")
-        # From when the device says it began to when it arrived: a device clock running behind cannot move a stretch
-        # said during a pause to before it.
+        # The external recorder owns both capture and pause; transport delay is not speech.
+        # Native participants can have clocks behind the person who paused the call.
+        audio_end = said_at + seconds
         if await asyncio.to_thread(
             self._store.overlaps_pause,
             call.id,
             start=said_at,
-            end=max(now, said_at + seconds),
+            end=audio_end if call.source_kind == "external" else max(now, audio_end),
         ):
             raise CallRefusedError(code="paused", message="That was said while transcription was paused.")
         self._count_speech(user_id, now)

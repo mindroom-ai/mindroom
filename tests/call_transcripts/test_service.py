@@ -605,6 +605,8 @@ async def test_external_presence_expires_from_persisted_heartbeat_across_restart
     world.restart()
     world.clock.advance(2)
 
+    await _refused("forbidden", lambda: world.say(call.id, ANN))
+    assert world.transcriber.requests == []
     world.room.readable = False
     await _refused("not-found", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
     world.room.readable = True
@@ -2220,6 +2222,51 @@ async def test_a_stretch_that_overlapped_a_pause_is_refused_whenever_it_arrives(
     await world.service.leave(call.id, ANN)
     await world.service.leave(call.id, BOB)
     await _refused("paused", lambda: world.say(call.id, BOB, ago=25, seconds=2))
+
+
+@pytest.mark.asyncio
+async def test_external_pause_history_survives_a_restart(world: World) -> None:
+    """No uploads during an active pause; after restart only audio overlapping either gap is refused."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    await world.settled()
+    world.clock.advance(30)
+    await world.service.pause(call.id, ANN, paused=True)
+    await _refused("paused", lambda: world.say(call.id, ANN, ago=10))  # [20, 22) predates the open pause.
+    world.clock.advance(10)
+    await world.service.pause(call.id, ANN, paused=False)
+    world.clock.advance(5)
+    await world.service.pause(call.id, ANN, paused=True)
+    world.clock.advance(5)
+    await world.service.pause(call.id, ANN, paused=False)
+    world.restart()
+    world.clock.advance(5)
+
+    await _refused("paused", lambda: world.say(call.id, ANN, ago=16))  # [39, 41) crosses the first pause.
+    await _refused("paused", lambda: world.say(call.id, ANN, ago=11))  # [44, 46) crosses the second pause.
+    assert world.transcriber.requests == []
+    between = await world.say(call.id, ANN, ago=15)
+    assert (between.kind, between.said_at, between.seconds) == ("speech", START + 40, 2)
+
+
+@pytest.mark.asyncio
+async def test_external_pre_pause_speech_respects_the_post_end_window(world: World) -> None:
+    """Pre-pause audio can arrive after leaving, but not at the 30-second deadline."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(30)
+    await world.service.pause(call.id, ANN, paused=True)
+    world.clock.advance(10)
+    await world.service.pause(call.id, ANN, paused=False)
+    world.clock.advance(5)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.clock.advance(5)
+
+    late = await world.say(call.id, ANN, ago=30)
+    assert late.said_at == START + 20
+    await _refused("forbidden", lambda: world.say(call.id, ANN, ago=5))  # At the call's end.
+    world.clock.advance(DELAY - 5)
+    await _refused("forbidden", lambda: world.say(call.id, ANN, ago=55))  # Same pre-pause clip.
+    assert world.transcriber.requests == [(call.id, ANN, 2.0)]
 
 
 @pytest.mark.asyncio
