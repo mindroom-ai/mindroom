@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -84,7 +85,8 @@ async def test_bridge_e2ee_uses_matrix_compatible_hkdf(monkeypatch: pytest.Monke
     await bridge.connect(SfuGrant(url="wss://sfu.example.org", jwt="jwt"))
 
     assert room.options is not None
-    provider = room.options.e2ee.key_provider_options
+    assert room.options.e2ee is None
+    provider = room.options.encryption.key_provider_options
     assert provider.key_derivation_function == rtc.KeyDerivationFunction.HKDF
     derived = HKDF(
         algorithm=hashes.SHA256(),
@@ -125,6 +127,7 @@ class _FakeE2EERoom:
         self.log: list[tuple[object, ...]] = []
         self.listeners: dict[str, list[Callable[..., object]]] = {}
         self.e2ee_manager = SimpleNamespace(
+            enabled=True,
             key_provider=SimpleNamespace(set_key=self._set_key),
             frame_cryptors=lambda: list(self.cryptors),
         )
@@ -1913,3 +1916,57 @@ async def test_cascaded_bridge_applies_startup_pending_mid_call_and_closed_speak
     await bridge2.start_agent(options)
     assert tts_kwargs[-1]["speed"] == 1.6
     await bridge2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_remote_key_never_leaves_data_sender_on_remote_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native LiveKit uses the last installed slot for data, even for another participant."""
+    bridge, room = await _connected_e2ee_bridge(monkeypatch)
+    bridge.set_frame_key(_ALICE, b"A" * 16, 23)
+    assert not bridge.data_encryption_ready()
+    for index in (7, 8, 0):
+        bridge.set_frame_key(_OWN, b"B" * 16, index)
+        bridge.set_frame_key(_ALICE, b"C" * 16, 23)
+        assert room.log[-1] == ("key", _OWN, index)
+        assert bridge.data_encryption_ready()
+    room.e2ee_manager.enabled = False
+    assert not bridge.data_encryption_ready()
+
+
+@pytest.mark.asyncio
+async def test_only_recent_encrypted_unmuted_single_microphone_can_attribute_screen_speech() -> None:
+    """A matched screen must not be attached based on a silent, stale, or second microphone."""
+    room = MagicMock()
+    room.remote_participants = {}
+    identity = "@alice:example.org:ALICEDEV"
+    audio = _AuthorizedParticipantAudioInput(room, rtc, frozenset({identity}))
+    stream = _AudioFrameStream(MagicMock(aclose=AsyncMock()), identity)
+    publication = SimpleNamespace(
+        kind=rtc.TrackKind.KIND_AUDIO,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        subscribed=True,
+        muted=False,
+        track=SimpleNamespace(muted=False),
+        encryption_type=rtc.EncryptionType.GCM,
+    )
+    room.remote_participants[identity] = SimpleNamespace(track_publications={"TR_mic": publication})
+    cryptor = rtc.FrameCryptor(0, identity, "TR_mic", 0, enabled=True)
+    room.e2ee_manager.frame_cryptors.return_value = [cryptor]
+    audio._streams["TR_mic"] = identity, stream
+    try:
+        assert not audio.sole_encrypted_microphone(identity)
+        stream.last_received = time.monotonic() - 6
+        assert not audio.sole_encrypted_microphone(identity)
+        stream.last_received = time.monotonic()
+        assert audio.sole_encrypted_microphone(identity)
+        publication.muted = True
+        assert not audio.sole_encrypted_microphone(identity)
+        publication.muted = False
+        audio._streams["TR_other"] = identity, stream
+        assert not audio.sole_encrypted_microphone(identity)
+        del audio._streams["TR_other"]
+        room.e2ee_manager.frame_cryptors.return_value = []
+        assert not audio.sole_encrypted_microphone(identity)
+    finally:
+        audio._streams.clear()
+        await audio.aclose()

@@ -75,7 +75,7 @@ type _MessageCallback = Callable[[nio.MatrixRoom, nio.RoomMessageFormatted], Awa
 type _MediaCallback = Callable[[nio.MatrixRoom, MatrixMediaEvent], Awaitable[TurnDispatchOutcome]]
 type _ReactionCallback = Callable[[nio.MatrixRoom, nio.ReactionEvent], Awaitable[TurnDispatchOutcome]]
 type _ApprovalCallback = Callable[[nio.MatrixRoom, nio.UnknownEvent], Awaitable[None]]
-type _RtcCallback = Callable[[nio.MatrixRoom, nio.UnknownEvent], Awaitable[None]]
+type _RtcCallback = Callable[[nio.MatrixRoom, nio.UnknownEvent | nio.RoomJoinRulesEvent], Awaitable[None]]
 type _RoomLifecycleCallback = Callable[[nio.MatrixRoom, nio.RoomMemberEvent], Awaitable[None]]
 type _RedactionCallback = Callable[[nio.MatrixRoom, nio.RedactionEvent], Awaitable[None]]
 type _ApprovalContinuationCallback = Callable[[str], Awaitable[bool | None]]
@@ -572,7 +572,7 @@ def _run_internal_event(
 async def _run_rtc_event(
     dispatcher: JournalDispatcher,
     room: nio.MatrixRoom,
-    event: nio.UnknownEvent,
+    event: nio.UnknownEvent | nio.RoomJoinRulesEvent,
 ) -> bool:
     """Run a supported durable MatrixRTC room event when calls are enabled."""
     callback = dispatcher.callbacks.on_rtc
@@ -603,7 +603,7 @@ _BINDINGS: dict[EventKind, _Binding] = {
     EventKind.WORKFLOW_CONTROL: _Binding(nio.UnknownEvent, _run_workflow_event),
     EventKind.WORKFLOW_ANSWER: _Binding(nio.UnknownEvent, _run_workflow_event),
     EventKind.ROOM_LIFECYCLE: _Binding(nio.RoomMemberEvent, _completing(lambda c: c.on_room_lifecycle)),
-    EventKind.RTC: _Binding(nio.UnknownEvent, _run_rtc_event),
+    EventKind.RTC: _Binding((nio.UnknownEvent, nio.RoomJoinRulesEvent), _run_rtc_event),
     EventKind.REDACTION: _Binding(nio.RedactionEvent, _completing(lambda c: c.on_redaction)),
 }
 

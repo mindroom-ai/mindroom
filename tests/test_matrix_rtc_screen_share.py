@@ -1,0 +1,224 @@
+"""The plain IPC channel never confers Matrix authorization on a delegated image."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextvars import copy_context
+from typing import Any
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from mindroom.matrix_rtc import screen_share
+from mindroom.matrix_rtc.audio_protocol import encode_frame
+from mindroom.matrix_rtc.screen_share import (
+    ScreenConsent,
+    ScreenShare,
+    current_screen_image,
+    current_screen_turn,
+    parse_screen_share,
+)
+
+_SHARE = ScreenShare("!room:x", "@alice:x:443", "A", str(uuid4()), "TR_abc")
+_NOW = 10_000
+_JPEG = b"\xff\xd8\xff" + b"synthetic" + b"\xff\xd9"
+
+
+def _event(**overrides: object) -> dict[str, object]:
+    return {
+        "v": 1,
+        "room_id": _SHARE.room_id,
+        "device_id": _SHARE.device_id,
+        "share_id": _SHARE.share_id,
+        "track_sid": _SHARE.track_sid,
+        "active": True,
+        **overrides,
+    }
+
+
+def _frame(**overrides: object) -> dict[str, object]:
+    return {
+        "mime_type": "image/jpeg",
+        "width": 10,
+        "height": 8,
+        "data_base64": base64.b64encode(_JPEG).decode(),
+        "share_id": _SHARE.share_id,
+        "track_sid": _SHARE.track_sid,
+        "capture_ts_ms": _NOW,
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"v": True},
+        {"v": 1.0},
+        {"device_id": "B"},
+        {"room_id": []},
+        {"active": 1},
+        {"share_id": "generic"},
+        {"share_id": str(uuid4()).upper()},
+        {"track_sid": ""},
+        {"track_sid": "x" * 130},
+        {"unexpected": "value"},
+    ],
+)
+def test_parse_only_the_authenticated_device_wire_shape(overrides: dict[str, Any]) -> None:
+    """The caller identity comes from Olm, not from message fields or splitting an MXID."""
+    parse = lambda data: parse_screen_share(data, _SHARE.user_id, _SHARE.device_id)  # noqa: E731
+    assert parse(_event()) == (_SHARE, True)
+    assert parse(_event(active=False)) == (_SHARE, False)
+    assert parse(_event(**overrides)) is None
+
+
+@pytest.fixture
+def consent(monkeypatch: pytest.MonkeyPatch) -> ScreenConsent:
+    """A new call with a validated Olm opt-in, before any matched frame."""
+    monkeypatch.setattr(screen_share, "_now_ms", lambda: _NOW)
+    screen = ScreenConsent(lambda _msg: None)
+    screen.update(_SHARE, active=True, allowed=lambda: True)
+    assert screen.current() is None
+    return screen
+
+
+@pytest.mark.asyncio
+async def test_no_revival_on_stop_or_stale_sample(consent: ScreenConsent) -> None:
+    """A Stop wins over queued samples; the logical call rejects duplicate Olm Starts."""
+    updates = []
+    consent.listener = updates.append
+    consent.sample(_SHARE.share_id, _NOW)
+    assert consent.current() == _SHARE
+    with consent.turn(_frame()):
+        assert current_screen_turn() == _SHARE
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id).content == _JPEG
+        assert current_screen_image("!other:x", _SHARE.user_id) is None
+        assert current_screen_image(_SHARE.room_id, "@bob:x") is None
+        consent.update(_SHARE, active=False, allowed=lambda: True)
+        assert current_screen_turn() is None
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
+    assert updates == [_SHARE, None]
+    consent.sample(_SHARE.share_id, _NOW)
+    assert consent.current() is None
+
+
+@pytest.mark.asyncio
+async def test_recheck_consent_on_dispatch_and_expire_task_copies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copied task context must lose its image and capability at turn end."""
+    now = _NOW
+    allowed = True
+    monkeypatch.setattr(screen_share, "_now_ms", lambda: now)
+    messages = []
+    screen = ScreenConsent(messages.append)
+    screen.update(_SHARE, active=True, allowed=lambda: allowed)
+    screen.sample(_SHARE.share_id, _NOW)
+    with screen.turn(_frame()):
+        assert await asyncio.to_thread(current_screen_turn) == _SHARE
+        saved = copy_context()
+    assert saved.run(current_screen_turn) is None
+    with screen.turn(_frame()):
+        now += 3001
+        assert screen.current() is None
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is not None
+        now += 2000
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
+    allowed = False
+    screen.sample(_SHARE.share_id, now)
+    assert screen.current() is None
+    assert messages[-1] == {"type": "ClearScreen"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"capture_ts_ms": _NOW - 5001},
+        {"capture_ts_ms": _NOW + 1},
+        {"capture_ts_ms": True},
+        {"width": 1281},
+        {"height": -1},
+        {"mime_type": "image/png"},
+        {"share_id": "another"},
+        {"track_sid": "TR_other"},
+        {"data_base64": "bad"},
+        {"data_base64": "A" * 350_000},
+    ],
+)
+async def test_reject_bad_ipc_image(consent: ScreenConsent, overrides: dict[str, Any]) -> None:
+    """Fail closed on stale, malformed or cross-publication IPC without killing voice."""
+    consent.sample(_SHARE.share_id, _NOW)
+    with consent.turn(_frame(**overrides)):
+        assert current_screen_turn() is None
+    largest = _frame(data_base64=base64.b64encode(b"A" * 262144).decode())
+    assert len(encode_frame({"type": "RespondRequest", "req": 1, "screen_frame": largest})) < 1 << 20
+
+
+def test_unauthorized_sender_cannot_replace_or_stop_a_share(consent: ScreenConsent) -> None:
+    """Failed media authorization cannot replace an authenticated publication."""
+    consent.sample(_SHARE.share_id, _NOW)
+    other = ScreenShare("!room:x", "@alice:x", "B", str(uuid4()), "TR_other")
+    consent.update(other, active=True, allowed=lambda: False)
+    consent.update(_SHARE, active=False, allowed=lambda: False)
+    assert consent.current() is _SHARE
+    consent.update(other, active=True, allowed=lambda: True)
+    consent.sample(other.share_id, _NOW)
+    assert consent.current() is other
+
+
+@pytest.mark.parametrize("waiter", [False, True], ids=["late-listener", "offer-handoff"])
+def test_control_expiry_follows_the_current_listener_not_its_install_time(
+    consent: ScreenConsent,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    waiter: bool,
+) -> None:
+    """A frozen first frame expires at its original deadline, including across the offer handoff."""
+    now = _NOW
+    loop = Mock()
+    monkeypatch.setattr(screen_share, "_now_ms", lambda: now)
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    pending, active = Mock(), Mock()
+    if waiter:
+        consent.listener = pending
+    consent.sample(_SHARE.share_id, now)
+    now += 2500
+    consent.listener = active
+    active.assert_not_called()
+    loop.call_later.assert_called_once()
+    delay, callback, *args = loop.call_later.call_args.args
+    assert delay == pytest.approx(3.001 if waiter else 0.501)
+    now += 501
+    callback(*args)
+    active.assert_called_once_with(None)
+    assert pending.call_count == int(waiter)
+    assert consent.current() is None
+    with consent.turn(_frame()):
+        assert current_screen_turn() is None
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is not None
+
+
+@pytest.mark.parametrize("replace_share", [False, True])
+def test_queued_expiry_cannot_revoke_newer_sample_or_publication(
+    consent: ScreenConsent,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    replace_share: bool,
+) -> None:
+    """A cancelled timer already queued for dispatch must not revoke another binding."""
+    loop, active = Mock(), Mock()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    consent.listener = active
+    consent.sample(_SHARE.share_id, _NOW - 1000)
+    _, callback, *args = loop.call_later.call_args.args
+    if replace_share:
+        other = ScreenShare(_SHARE.room_id, _SHARE.user_id, _SHARE.device_id, str(uuid4()), "TR_new")
+        consent.update(other, active=True, allowed=lambda: True)
+        consent.sample(other.share_id, _NOW - 1000)
+    else:
+        consent.sample(_SHARE.share_id, _NOW)
+    loop.call_later.return_value.cancel.assert_called_once()
+    active.reset_mock()
+    callback(*args)
+    active.assert_not_called()

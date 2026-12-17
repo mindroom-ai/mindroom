@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path  # noqa: TC003
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID
 
 import nio
@@ -1245,7 +1245,7 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     await _handle_invite(bot, room, event)
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
-    restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost")
+    restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost", on_full_state=ANY)
     assert fenced_during_join == [True]
     welcome_message.assert_not_awaited()
     assert bot._room_lifecycle.decrypt_notice_is_fenced("!agent-invited:localhost")
@@ -2411,11 +2411,15 @@ async def test_owner_does_not_join_a_room_its_saved_invite_record_names(
         config_provider=lambda: config,
         bots=lambda: {ROUTER_AGENT_NAME: bot},
     )
+
+    async def restore_snoozes(room_id: str) -> None:
+        await snoozes.restore_room(bot, room_id)
+
     lifecycle = bot._room_lifecycle
     lifecycle.deps = replace(
         lifecycle.deps,
         change_membership=AsyncMock(return_value=True),
-        on_room_joined=lambda room_id: snoozes.restore_room(bot, room_id),
+        on_room_joined=restore_snoozes,
     )
     monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
 

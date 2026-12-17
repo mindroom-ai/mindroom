@@ -30,7 +30,7 @@ from mindroom.matrix.thread_diagnostics import (
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -45,10 +45,12 @@ __all__ = [
     "ThreadReadMode",
     "complete_thread_history",
     "consecutive_agent_messages",
+    "count_consecutive_agent_senders",
     "latest_agent_message_snapshot",
     "projected_thread_history",
     "projected_visible_message",
     "projected_visible_messages",
+    "read_reply_senders",
     "refetched_thread_history",
     "with_delivered_response",
 ]
@@ -466,24 +468,43 @@ async def consecutive_agent_messages(
     limit: int,
     agent_ids: frozenset[str] = frozenset(),
 ) -> int:
-    """Count the newest messages in one conversation that agents or teams wrote, looking back at most ``limit``.
+    """Count the newest messages in one conversation that agents or teams wrote, looking back at most ``limit``."""
+    senders = await read_reply_senders(reader, room_id=room_id, thread_id=thread_id, limit=limit)
+    return count_consecutive_agent_senders(senders, config, runtime_paths, agent_ids=agent_ids)
 
-    Passive polls are not replies. ``agent_ids`` are agents this deployment does not run that count too. Any other
-    sender, the router included, ends the run: it writes only for a person.
-    """
+
+async def read_reply_senders(
+    reader: ConversationReader,
+    *,
+    room_id: str,
+    thread_id: str | None,
+    limit: int,
+) -> Iterator[str]:
+    """Read a bounded page of reply senders, newest first. Passive polls are not replies."""
     page = await reader.read(
         room_id=room_id,
         thread_id=thread_id,
         limit=limit,
         exclude_event_types=POLL_START_EVENT_TYPES,
     )
+    return (message.sender for message in reversed(page.messages))
+
+
+def count_consecutive_agent_senders(
+    newest_first_senders: Iterable[str],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    agent_ids: frozenset[str] = frozenset(),
+) -> int:
+    """Count managed and explicitly supplied external agent senders until the first other sender.
+
+    The router ends the run: it writes only for a person.
+    """
     registry = entity_identity_registry(config, runtime_paths)
     count = 0
-    for message in reversed(page.messages):
-        if (
-            message.sender not in agent_ids
-            and registry.current_entity_name_for_user_id(message.sender, include_router=False) is None
-        ):
+    for sender in newest_first_senders:
+        if sender not in agent_ids and registry.current_entity_name_for_user_id(sender, include_router=False) is None:
             break
         count += 1
     return count

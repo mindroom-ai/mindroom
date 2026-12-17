@@ -7,6 +7,7 @@ import json
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -17,11 +18,12 @@ import starlette.formparsers
 
 from mindroom.api import main
 from mindroom.api.client_sessions import client_session_store
-from mindroom.call_transcripts import routes
+from mindroom.call_transcripts import routes, service
 from mindroom.call_transcripts.notes import _prompt
 from mindroom.call_transcripts.service import AgentCallRoom
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
+from tests.call_transcripts.test_ogg_opus import SPEECH_OGG
 from tests.call_transcripts.test_service import (
     AGENT,
     ANN,
@@ -94,6 +96,7 @@ class Api:
         audio: bytes | None = None,
         started_at: str | None = "1970-01-01T00:16:40.000Z",
         source: str | None = None,
+        mime_type: str = "audio/wav",
     ) -> httpx.Response:
         """Upload a stretch of speech as MindRoom Chat does."""
         data = {} if started_at is None else {"startedAt": started_at}
@@ -102,7 +105,7 @@ class Api:
         return await self.client.post(
             f"{PREFIX}/calls/{call_id}/speech",
             headers=self.headers(user_id),
-            files={"audio": ("speech.wav", _wav() if audio is None else audio, "audio/wav")},
+            files={"audio": ("speech.wav", _wav() if audio is None else audio, mime_type)},
             data=data,
         )
 
@@ -386,6 +389,31 @@ async def test_speech_becomes_a_line(api: Api) -> None:
         "text": "We ship on Friday.",
     }
     assert api.world.transcriber.requests == [(call_id, ANN, 2.0)]
+
+
+@pytest.mark.asyncio
+async def test_negotiated_opus_and_wav_are_detected_from_bytes(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 415 consumes no speech admission; WAV fallback and later negotiated Opus both use canonical MIME."""
+    monkeypatch.setattr(service, "_SPEECH_PER_MINUTE", 2)
+    audio = SPEECH_OGG.read_bytes()
+    joined = (await api.join(ANN)).json()
+    call_id = joined["call"]["id"]
+    assert "acceptedAudioTypes" not in joined
+    _refusal(await api.speech(call_id, ANN, audio=audio), 415, "unsupported-audio")
+    assert not api.world.transcriber.requests
+    assert not api.world.store.lines(call_id)
+
+    fallback = await api.speech(call_id, ANN, audio=_wav(rate=8_000), mime_type="audio/ogg")
+    assert fallback.status_code == 200
+    assert fallback.json()["line"]["seconds"] == 2
+    api.world.config.calls.transcripts.ogg_opus_uploads = True
+    assert (await api.join(ANN)).json()["acceptedAudioTypes"] == ["audio/wav", "audio/ogg"]
+    compressed = await api.speech(call_id, ANN, audio=audio)  # Misleading WAV filename and MIME.
+    assert compressed.status_code == 200
+    assert compressed.json()["line"]["seconds"] == 3.9
+    _refusal(await api.speech(call_id, ANN, audio=audio[:-1]), 400, "invalid")
+    _refusal(await api.speech(call_id, ANN, audio=audio.ljust(1_000_001, b"\0")), 413, "too-large")
+    assert api.world.transcriber.audio_types == ["audio/wav", "audio/ogg"]
 
 
 @pytest.mark.asyncio
@@ -786,6 +814,18 @@ async def _post_external(
 
 
 @pytest.mark.asyncio
+async def test_opus_capability_does_not_change_destination(api: Api) -> None:
+    """External clients negotiate at start and renewal, never during destination preflight."""
+    api.world.config.calls.transcripts.ogg_opus_uploads = True
+    preflight = await api.client.get(f"{PREFIX}/destination", headers=api.headers(ANN), params={"roomId": ROOM})
+    assert preflight.json() == {"id": ROOM, "label": ROOM, "isPersonalAssistant": False}
+    started = (await _post_external(api, ANN)).json()
+    assert started["acceptedAudioTypes"] == ["audio/wav", "audio/ogg"]
+    heartbeat = (await _post_external(api, ANN, call_id=started["call"]["id"])).json()
+    assert heartbeat["acceptedAudioTypes"] == ["audio/wav", "audio/ogg"]
+
+
+@pytest.mark.asyncio
 async def test_agent_only_polls_the_agent_instead_of_the_simultaneous_external_capture(api: Api) -> None:
     """Agent-only reads keep their own membership, caller privacy and cursor, without falling back to capture."""
     external_id = (await _post_external(api, ANN)).json()["call"]["id"]
@@ -1112,6 +1152,62 @@ async def test_external_speech_pause_resume_and_end(api: Api) -> None:
     native_id = (await api.join(ANN)).json()["call"]["id"]
     _refusal(await api.speech(native_id, ANN, source="remote"), 400, "invalid")
     await api.world.settled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["self", "remote"])
+@pytest.mark.parametrize(
+    ("offset", "seconds", "overlaps"),
+    [
+        (20, 2, False),
+        (28, 2, False),
+        (29, 2, True),
+        (32, 1, True),
+        (39, 2, True),
+        (40, 2, False),
+        (26, 3.9, False),  # The Ogg clip ends just before the pause.
+        (27, 3.9, True),  # A 2-second clip would fit; this Ogg clip crosses the boundary.
+    ],
+)
+async def test_external_pause_admission_uses_the_audio_interval(
+    api: Api,
+    source: str,
+    offset: int,
+    seconds: float,
+    *,
+    overlaps: bool,
+) -> None:
+    """Both external roles use the validated audio interval, not the late HTTP arrival time."""
+    ogg = seconds == 3.9
+    api.world.config.calls.transcripts.ogg_opus_uploads = ogg
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    capture_start = api.world.clock.now + offset
+    api.world.clock.advance(30)
+    assert (await api.pause(call_id, ANN, paused=True)).status_code == 200
+    api.world.clock.advance(10)
+    assert (await api.pause(call_id, ANN, paused=False)).status_code == 200
+    api.world.clock.advance(5)
+
+    mime_type = "audio/ogg" if ogg else "audio/wav"
+    response = await api.speech(
+        call_id,
+        ANN,
+        audio=SPEECH_OGG.read_bytes() if ogg else _wav(seconds),
+        started_at=datetime.fromtimestamp(capture_start, UTC).isoformat(),
+        source=source,
+        mime_type=mime_type,
+    )
+
+    if overlaps:
+        _refusal(response, 409, "paused")
+        assert api.world.transcriber.requests == []
+    else:
+        assert response.status_code == 200, response.text
+        line = response.json()["line"]
+        assert datetime.fromisoformat(line["saidAt"]).timestamp() == capture_start
+        assert (line["kind"], line["seconds"]) == ("speech", seconds)
+        assert api.world.transcriber.requests == [(call_id, ANN, seconds)]
+        assert api.world.transcriber.audio_types == [mime_type]
 
 
 @pytest.mark.asyncio

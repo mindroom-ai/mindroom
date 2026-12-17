@@ -8,6 +8,7 @@ import base64
 import errno
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +18,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
+from mindroom.api.app_state import app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.main import Config
 from mindroom.constants import agent_session_namespace
@@ -40,7 +42,7 @@ from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
+from mindroom.usage.limit_store import format_utc_iso, normalize_codex_scope_key, record_codex_headers
 from tests.api.conftest import api_snapshot, publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
@@ -242,6 +244,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
                 "has_credentials": True,
                 "plan_type": "pro",
                 "challenge": None,
+                "allowance": {"windows": [], "limits_observed_at": None, "stale": False},
             }
             for action in ("connect", "cancel", "disconnect"):
                 assert (await mutate(action, "alice", Origin="https://other.example.org")).status_code == 403
@@ -266,6 +269,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert auth_file.read_bytes() == original
             assert (await mutate("disconnect", "alicealias")).status_code == 204
             assert not (home / "auth.json").exists()
+            assert "allowance" not in await read("alice")
             assert not disconnected_notice_sent(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
@@ -768,6 +772,7 @@ async def test_named_rows_and_removed_slots_are_isolated(
         stale = await rows("alice")
         assert stale["work"]["models"] == []
         assert stale["work"]["connected"]
+        assert "allowance" not in stale["work"]
         assert (await client.post(f"{_PATH}/codex/work/connect", headers=headers["alice"])).status_code == 404
         assert (await client.post(f"{_PATH}/codex/default/disconnect", headers=headers["alice"])).status_code == 404
         assert (await client.post(f"{_PATH}/codex/work/disconnect", headers=headers["alice"])).status_code == 204
@@ -896,6 +901,7 @@ async def test_model_usage_marks_unreadable_sources_without_disclosing_them(
 async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa: PLR0915 - exercise both private reads
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     secondary_reset: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths, headers = portal
     payload = {
@@ -967,6 +973,17 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
     home = user_codex_home(paths.storage_root, _ALICE, "work")
     login = {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}}
     write_codex_auth(home, login, credentials_manager=manager)
+    default_home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(default_home, login, credentials_manager=manager)
+    default_key = normalize_codex_scope_key(
+        default_home,
+        codex_login_owner(codex_home=default_home, credentials_manager=manager),
+    )
+    record_codex_headers(
+        default_key,
+        {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-at": str(now + 300)},
+    )
+    observed = datetime.fromtimestamp(now - 3600, UTC)
     key = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
     record_codex_headers(
         key,
@@ -976,6 +993,7 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
             "x-codex-secondary-used-percent": "80",
             **({"x-codex-secondary-reset-at": str(now + secondary_reset)} if secondary_reset is not None else {}),
         },
+        now=observed,
     )
     endpoint = f"{_PATH}/codex/usage"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
@@ -987,6 +1005,36 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
             assert str(home) not in response.text
             assert usage_scope not in response.text
             return {entry["connection"]: entry for entry in response.json()}
+
+        async def status(who: str) -> dict[str | None, dict]:
+            response = await client.get(_PATH, headers=headers[who])
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "private, no-store"
+            return {entry.get("connection"): entry for entry in response.json()["accounts"]}
+
+        reader = app_state(main.app).codex_usage
+        assert reader is not None
+        with monkeypatch.context() as patches:
+            scan = AsyncMock(side_effect=AssertionError("Status must not scan usage"))
+            patches.setattr(reader, "read", scan)
+            alias, other = await status("alicealias"), await status("bob")
+            scan.assert_not_awaited()
+        assert alias["work"]["allowance"] == {
+            "windows": [
+                {
+                    "label": "5-hour window",
+                    "remaining_percent": 75,
+                    "resets_at": format_utc_iso(datetime.fromtimestamp(now + 300, UTC)),
+                },
+            ],
+            "limits_observed_at": format_utc_iso(observed),
+            "stale": True,
+        }
+        assert alias[None]["allowance"]["windows"][0]["remaining_percent"] == 0
+        assert not alias[None]["allowance"]["stale"]
+        assert "allowance" not in alias["personal"]
+        assert all("allowance" not in row for row in other.values())
+        assert not (home / "quota-history.json").exists()
 
         assert (await client.get(endpoint)).status_code == 401
         assert (await client.get(endpoint, params={"user_id": _BOB}, headers=headers["alice"])).status_code == 400
@@ -1009,10 +1057,13 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
         }
         [window] = alice["work"]["windows"]
         assert window["used_percent"] == 25
+        assert window["remaining_percent"] == 75
+        assert alice["work"]["stale"]
         assert bob["work"]["windows"] == []
         assert alice["personal"]["windows"] == []
         write_codex_auth(home, login, credentials_manager=manager)
         assert (await read("alice"))["work"]["windows"] == []
+        assert (await status("alice"))["work"]["allowance"]["windows"] == []
 
         # Removing an agent hides its reports without deleting any retained sessions or changing the login.
         publish_api_payload(main.app, payload | {"agents": {"code": payload["agents"]["code"]}})

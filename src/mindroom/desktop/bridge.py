@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
+from mindroom.desktop import macos_input_monitor
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
@@ -57,7 +58,16 @@ from mindroom.desktop.command_parameters import (
 )
 from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
-from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
+from mindroom.desktop.gui_actions import (
+    InputAuthority,
+    InputMonitorUnavailableError,
+    InputRefusedError,
+    execute_batch_step,
+    execute_fallback_control,
+    execute_semantic_control,
+    gui_input_scope,
+    run_input,
+)
 from mindroom.desktop.macos_ax_activation import CHROMIUM_APP_IDS
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
 from mindroom.desktop.observations import (
@@ -74,15 +84,19 @@ from mindroom.desktop.os_safety import (
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     UserInterruptedError,
+    UserTakeoverError,
     per_app_guidance_hint,
 )
 from mindroom.desktop.protocol import (
     DESKTOP_APP_ACTIONS,
+    DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_APP_STATE_FILTER_PARAMETERS,
     DESKTOP_BROWSER_ACTIONS,
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
+    DESKTOP_LIVE_SESSION_EVENT_TYPE,
+    DESKTOP_OVERLAY_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
     DESKTOP_SEMANTIC_CONTROL_ACTIONS,
     DESKTOP_SHELL_ACTIONS,
@@ -95,6 +109,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     batch_duration_ms,
     desktop_app_state_options,
+    desktop_display_id,
     desktop_full_state,
     desktop_observation_mode,
     desktop_settle_ms,
@@ -102,6 +117,8 @@ from mindroom.desktop.protocol import (
     desktop_wait_state,
     desktop_window_id,
     event_content,
+    normalize_gui_control_action,
+    normalize_overlay_action,
     validate_batch_steps,
 )
 from mindroom.desktop.provider import (
@@ -132,6 +149,7 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.accessibility import AccessibilityState, DesktopAppScope, InputDestination
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
+    from mindroom.desktop.overlay import DesktopOverlay
     from mindroom.desktop.protocol import EncryptedDesktopMedia
     from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -152,12 +170,12 @@ _MAX_FUTURE_SKEW_MS = 30_000
 _EFFECTFUL_SHELL_ACTIONS = frozenset({"run_shell", "kill_shell"})
 _STOP_DELIVERY_TIMEOUT_SECONDS = 2.0
 _BROWSER_ESCAPE = object()
-type _ActiveControl = asyncio.Task[BrowserProviderResult] | Literal["browser_setup"] | None
+type _ActiveControl = asyncio.Task[BrowserProviderResult] | Literal["browser_setup", "live"] | None
 type _ControlDomain = Literal["native", "browser"]
 _MAX_ERROR_CHARS = 2_048
 _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
-    "get_app_state": frozenset({"app", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
-    "screenshot": frozenset({"app", "window_id"}),
+    "get_app_state": frozenset({"app", "display_id", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
+    "screenshot": frozenset({"app", "display_id", "window_id"}),
 }
 _OBSERVATION_ACCESS_ENDED = "Access to this application ended before the observation could be returned."
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
@@ -303,6 +321,12 @@ class _ControlGrant:
 
 
 @dataclass(frozen=True, slots=True)
+class _InputLease:
+    grant: _ControlGrant | None
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True)
 class _ParkedInput:
     controller_key: str
     grant: _ControlGrant | None
@@ -321,6 +345,9 @@ class _PreparedCommand:
     app_state_options: DesktopAppStateOptions = field(default_factory=DesktopAppStateOptions)
     observed_root: ObservedRootRef | None = None
     batch_steps: tuple[ResolvedBatchStep, ...] = ()
+    display_id: str | None = None
+    input_lease: _InputLease | None = None
+    live_interrupted: Callable[[], bool] | None = None
 
 
 @dataclass(slots=True)
@@ -329,6 +356,7 @@ class _ActionProgress:
 
     total_steps: int | None = None
     completed_steps: int = 0
+    last_destination: InputDestination | None = None
     outcome: Literal["not_sent", "partial", "unknown", "completed"] = "not_sent"
 
     @property
@@ -342,9 +370,11 @@ class _ActionProgress:
 
     def record_error(self, exc: Exception) -> None:
         # A refusal before sending this step's input cannot erase earlier effects.
-        if isinstance(exc, UserInterruptedError) and exc.input_sent:
+        if isinstance(exc, (UserInterruptedError, UserTakeoverError)) and exc.input_sent:
             self.outcome = exc.action_outcome
-        elif isinstance(exc, (AccessibilityActionOutcomeUnknownError, DesktopInputOutcomeUnknownError)):
+        elif isinstance(exc, (AccessibilityActionOutcomeUnknownError, DesktopInputOutcomeUnknownError)) or (
+            isinstance(exc, InputMonitorUnavailableError) and exc.input_sent
+        ):
             self.outcome = "unknown"
         elif isinstance(exc, AccessibilityScrollPartialError) or (
             isinstance(exc, AccessibilityBlockingSheetError) and exc.input_sent
@@ -367,6 +397,7 @@ class _Execution:
     result: dict[str, object]
     observed_state: AccessibilityState | None = None
     follow_up_app: str | None = None
+    follow_up_destination: InputDestination | None = None
     pinned_window_id: int | None = None
     previous_fingerprint: str | None = None
     browser_image: BrowserImage | None = None
@@ -392,6 +423,8 @@ class DesktopBridge:
     filesystem: DesktopFilesystem | None = None
     shell: DesktopShell | None = None
     approval_interlock: DesktopApprovalInterlock | None = None
+    overlay: DesktopOverlay | None = None
+    _overlay_keys: frozenset[str] = field(default_factory=frozenset, init=False)
     clock: Callable[[], float] = time.time
     monotonic_clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -400,6 +433,9 @@ class DesktopBridge:
     preserved_controller_keys: frozenset[str] = frozenset()  # Saved pins excluded for this temporary run.
     display_sleep_assertion: DisplaySleepAssertion = field(default_factory=DisplaySleepAssertion)
     escape_monitor_factory: Callable[[Callable[[], None]], EscapeInterruptMonitor] | None = None
+    on_foreground_yield_changed: Callable[[bool], None] | None = None
+    live_answer: Callable[[AuthenticatedToDeviceEvent], None] | None = None
+    live_overlay_cancel: Callable[[str], None] | None = None
     _journal: DesktopCommandJournal = field(init=False)
     _observations: DesktopObservations = field(init=False)
     _escape_monitor: EscapeInterruptMonitor = field(init=False, repr=False)
@@ -415,6 +451,8 @@ class DesktopBridge:
     _capacity_available: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _stopped: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _accepting: bool = field(default=True, init=False)
+    # The durable queue stores requests, never authority: a restart cannot inherit a grant.
+    _input_leases: dict[tuple[str, str], _InputLease] = field(default_factory=dict, init=False, repr=False)
     _control_grants: dict[str, _ControlGrant] = field(default_factory=dict, init=False)
     _control_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _revoked_computer_controllers: set[str] = field(default_factory=set, init=False, repr=False)
@@ -474,7 +512,11 @@ class DesktopBridge:
         elif self.policy.allow_control:
             expired = _ControlGrant(deadline=-math.inf, expires_at_ms=None, computer=False)
             self._control_grants = dict.fromkeys(self._controllers, expired)
-        self._escape_monitor = (self.escape_monitor_factory or EscapeInterruptMonitor)(self._on_physical_escape)
+        self._escape_monitor = (
+            macos_input_monitor.PhysicalInputMonitor(self._on_physical_escape, monotonic_clock=self.monotonic_clock)
+            if self.escape_monitor_factory is None
+            else self.escape_monitor_factory(self._on_physical_escape)
+        )
 
     @property
     def _user_interrupted(self) -> bool:
@@ -482,9 +524,19 @@ class DesktopBridge:
         with self._control_lock:
             return bool(self._interrupted_controllers) or self._user_interrupted_event.is_set()
 
-    def _is_controller_interrupted(self, controller_key: str, domain: _ControlDomain | None = None) -> bool:
+    def _is_controller_interrupted(
+        self,
+        controller_key: str,
+        domain: _ControlDomain | None = None,
+        *,
+        live: bool = False,
+    ) -> bool:
         with self._control_lock:
             needed = self._interrupted_controllers.get(controller_key)
+            # A new live session has its own local consent and observations. Never clear the
+            # ordinary latch for it: Esc rotates the exact grant pinned before the prompt.
+            if live and needed == {"native"}:
+                return self._user_interrupted_event.is_set()
             return bool(needed) if domain is None else needed is not None and domain in needed
 
     @contextmanager
@@ -502,6 +554,7 @@ class DesktopBridge:
             if not self._escape_pending:
                 return
             self._escape_pending = False
+            interrupted = set(self._interrupted_controllers)
         try:
             for entry in self._queued_commands():
                 command = entry.command
@@ -511,6 +564,9 @@ class DesktopBridge:
                     self._remember_response(command, entry.command_fingerprint, response, entry.controller_key)
                     with self._control_lock:
                         self._interrupted_controllers.setdefault(entry.controller_key, set()).add(domain)
+                    interrupted.add(entry.controller_key)
+            for key in interrupted:
+                self._observations.invalidate_inputs(key)
         except Exception:
             with self._control_lock:
                 self._escape_pending = True
@@ -558,9 +614,16 @@ class DesktopBridge:
             and parked.expires_at_ms > now_ms
         }
 
+    def _overlay_activity(self, keys: frozenset[str]) -> None:
+        with self._control_lock:
+            self._overlay_keys = keys
+            self._stop_idle_escape_monitor()
+
     def _stop_idle_escape_monitor(self) -> None:
         # Called with the control lock: a later scope must not start before this nonjoining stop.
-        if self._escape_kill_switch_armed and not self._active_controls and not self._active_parked_controller_keys():
+        if self._escape_kill_switch_armed and not (
+            self._active_controls or self._overlay_keys or self._active_parked_controller_keys()
+        ):
             self._escape_kill_switch_armed = False
             self._escape_monitor.stop(wait=False)
 
@@ -589,12 +652,18 @@ class DesktopBridge:
                     self._user_interrupted_event.clear()
                 self._stop_idle_escape_monitor()
 
+    def _interrupt_overlays(self) -> None:
+        if self._overlay_keys and self.overlay is not None:
+            self.overlay.interrupt()
+            for controller_key in self._overlay_keys:
+                self._interrupted_controllers.setdefault(controller_key, set()).add("native")
+
     def _on_physical_escape(self) -> None:
         with self._control_lock:
-            if not self._escape_kill_switch_armed:
+            if not self._escape_kill_switch_armed and not self._active_controls:
                 return
             parked_keys = self._active_parked_controller_keys()
-            if not self._active_controls and not parked_keys:
+            if not self._active_controls and not parked_keys and not self._overlay_keys:
                 self._stop_idle_escape_monitor()
                 return
             self._escape_pending = True
@@ -608,7 +677,10 @@ class DesktopBridge:
             for operation, key in self._active_controls.items():
                 if isinstance(operation, asyncio.Task) and self._accepting and key not in already_interrupted:
                     operation.get_loop().call_soon_threadsafe(operation.cancel, _BROWSER_ESCAPE)
-                self._interrupted_controllers.setdefault(key, set()).add("native" if operation is None else "browser")
+                self._interrupted_controllers.setdefault(key, set()).add(
+                    "native" if operation in (None, "live") else "browser",
+                )
+            self._interrupt_overlays()
             for key in parked_keys:
                 self._interrupted_controllers.setdefault(key, set()).add("browser")
             for (key, _), command in self._in_flight.items():
@@ -627,6 +699,12 @@ class DesktopBridge:
         """Persist authenticated admission before the durable sync consumer acknowledges."""
         if not self._accepting:
             raise _DesktopBridgeStoppedError
+        if (
+            event.type == DESKTOP_LIVE_SESSION_EVENT_TYPE
+            and self.live_answer is not None
+            and self._match_controller(event) is not None
+        ):
+            self.live_answer(event)
         if event.type != DESKTOP_COMMAND_EVENT_TYPE:
             return
         controller_key = self._match_controller(event)
@@ -638,19 +716,24 @@ class DesktopBridge:
         except DesktopProtocolError as exc:
             logger.warning("desktop_command_malformed", reason=str(exc))
             return
+        self._admit_command(command, controller_key)
+
+    def _admit_command(self, command: DesktopCommand, controller_key: str) -> None:
         fingerprint = _command_fingerprint(command)
         with self._interruption_boundary():
             if self._replay_cached(command, fingerprint, controller_key):
                 return
-            error = self._policy_error(command, controller_key) or self._journal.sequence_error(command, controller_key)
-            if error is not None:
+            if error := self._policy_error(command, controller_key):
+                self._queue_response(self._pre_dispatch_error(command, error), controller_key)
+            elif error := self._journal.sequence_error(command, controller_key):
                 self._queue_response(self._error_response(command, error), controller_key)
-                return
-            if command.action == "request_status":
+            elif command.action == "request_status":
                 self._queue_response(self._request_status_response(command, controller_key), controller_key)
-                return
-            self._journal.admit(command, fingerprint, controller_key)
-        (self._shell_work_available if command.action == "run_shell" else self._work_available).set()
+            else:
+                self._journal.admit(command, fingerprint, controller_key)
+                if command.action in DESKTOP_APP_CONTROL_ACTIONS:
+                    self._input_leases[controller_key, command.request_id] = self._input_lease(command, controller_key)
+                (self._shell_work_available if command.action == "run_shell" else self._work_available).set()
 
     def _replay_cached(self, command: DesktopCommand, fingerprint: str, controller_key: str) -> bool:
         cached = self._journal.get(command.request_id, controller_key)
@@ -712,6 +795,7 @@ class DesktopBridge:
     ) -> None:
         retired = retired or controller_key not in self._controllers
         self._journal.remember_response(command, fingerprint, response, controller_key, delivered=retired)
+        self._input_leases.pop((controller_key, command.request_id), None)
         (self._capacity_available if retired else self._response_available).set()
 
     def _recover_interrupted(self) -> None:
@@ -909,13 +993,26 @@ class DesktopBridge:
         """
         status = self._bridge_status()
         remaining, expires_at_ms = self._top_level_lease_summary()
+        # The live scope arms Esc before consent. Only local approval binds the answer route;
+        # keep Stop available between packets without announcing control over the opt-in prompt.
+        with self._control_lock:
+            live_key = self._active_controls.get("live")
+            live = (
+                live_key is not None
+                and self.live_answer is not None
+                and not self._user_interrupted_event.is_set()
+                and self._control_available(live_key)
+            )
         return {
             **status,
             "file_roots": self.filesystem.list_folders()["folders"] if self.filesystem is not None else [],
             "gui_mode": status["gui_mode"] if self._accepting else "stopped",
             "lease_expires_at_ms": expires_at_ms,
             "lease_remaining_seconds": remaining,
-            "active_action": next((cmd.action for cmd in self._in_flight.values() if cmd.action != "run_shell"), None),
+            "active_action": next(
+                (cmd.action for cmd in self._in_flight.values() if cmd.action != "run_shell"),
+                "live" if live else None,
+            ),
             "shell": shell_status(self.shell),
             "controllers": {key: self._controller_local_status(key) for key in self._controllers},
         }
@@ -1012,6 +1109,8 @@ class DesktopBridge:
             if not self._clear_interruption(target):
                 msg = "Wait for interrupted desktop control to finish before granting control again."
                 raise ValueError(msg)
+            if self.overlay is not None:
+                self.overlay.cancel(target)
             self._revoked_computer_controllers.discard(target)
             self._control_grants[target] = _ControlGrant(
                 deadline=math.inf if duration_seconds is None else self.monotonic_clock() + duration_seconds,
@@ -1035,6 +1134,8 @@ class DesktopBridge:
         """Drop live control and its computer scope immediately without cancelling active workers."""
         if controller_key is not None:
             self._require_controller(controller_key)
+        if self.overlay is not None:
+            self.overlay.cancel(controller_key)
         with self._control_lock:
             if controller_key is None:
                 # HUD Stop uses an unscoped revoke; the history only informs later denial wording.
@@ -1062,6 +1163,12 @@ class DesktopBridge:
             msg = "The desktop bridge is stopping."
             raise ValueError(msg)
 
+    def _withdraw_changed_overlays(self, controllers: dict[str, DesktopControllerPolicy]) -> None:
+        if self.overlay is not None:
+            for key, policy in self._controllers.items():
+                if policy != controllers.get(key):
+                    self.overlay.cancel(key)
+
     def update_controllers(self, controllers: tuple[DesktopControllerPolicy, ...]) -> dict[str, object]:
         """Replace live pairings, including clearing them all before unpaired shutdown."""
         new_map = {controller_journal_key(entry.controller): entry for entry in controllers}
@@ -1082,6 +1189,7 @@ class DesktopBridge:
             key for key, entry in self._controllers.items() if self._pairing_changed(entry, new_map.get(key))
         ]
         with self._interruption_boundary():
+            self._withdraw_changed_overlays(new_map)
             self._controllers = new_map
             self.policy = next_policy
             for key in invalidated_keys:
@@ -1110,6 +1218,9 @@ class DesktopBridge:
     def retire_controller(self, controller_key: str) -> None:
         """Retire a pin's queued work and invalidate any ongoing outbox delivery."""
         self._journal.retire_controller(controller_key)
+        for key in list(self._input_leases):
+            if key[0] == controller_key:
+                del self._input_leases[key]
         self._delivery_keys.pop(controller_key, None)
         self._capacity_available.set()
 
@@ -1163,6 +1274,9 @@ class DesktopBridge:
     def close(self) -> None:
         """Close durable command storage, pinned folders, safety guards, and provider AX enablements after workers stop."""
         try:
+            if self.overlay is not None:
+                self.overlay.close()
+                self.overlay = None
             self._disarm_safety_guards()
         finally:
             try:
@@ -1181,6 +1295,125 @@ class DesktopBridge:
                     if self.filesystem is not None:
                         self.filesystem.close()
 
+    @contextmanager
+    def live_control(
+        self,
+        user_id: str,
+        agent_user_id: str,
+        agent_device_id: str,
+        app_id: str,
+    ) -> Iterator[tuple[DesktopControllerPolicy, Callable[[], bool]]]:
+        """Pin an existing controller and grant; keep the shared Esc tap armed between packets."""
+        matches = [
+            (key, entry)
+            for key, entry in self._controllers.items()
+            if (entry.controller.user_id, entry.controller.device_id) == (agent_user_id, agent_device_id)
+            and entry.pairing_id
+            and user_id in entry.allowed_requester_ids
+            and len(entry.allowed_agent_names) == 1
+        ]
+        if len(matches) != 1 or "live" in self._active_controls or self.approval_interlock is None:
+            msg = "Live desktop controller unavailable."
+            raise ValueError(msg)
+        key, entry = matches[0]
+        with self._interruption_boundary():
+            grant = self._control_grants.get(key)
+            unwinding = self._is_controller_interrupted(key) and self._execution_lock.locked()
+
+        def current() -> bool:
+            if not self._escape_monitor.armed:
+                return False
+            with self._control_lock:
+                if not (
+                    self._accepting
+                    and self._escape_kill_switch_armed
+                    and self._controllers.get(key) is entry
+                    and self._control_grants.get(key) is grant
+                    and self._control_policy_error(key, live=True) is None
+                    and self.client.user_id == user_id
+                ):
+                    return False
+                scope = self._app_scope(key)
+            return app_access_refusal(app_id, allowed_app_ids=self.policy.allowed_app_ids, scope=scope) is None
+
+        if unwinding or self._control_policy_error(key, live=True) or self._app_access_refusal(app_id, key):
+            msg = "Live desktop control unavailable."
+            raise ValueError(msg)
+        with self._active_control_scope(key, "live"):
+            yield entry, current
+
+    async def execute_live(
+        self,
+        command: DesktopCommand,
+        controller: DesktopControllerPolicy,
+        observations: DesktopObservations,
+        allowed: Callable[[], bool],
+    ) -> _Execution | DesktopResponse:
+        """Run one locally constructed command without durable admission, follow-ups or media delivery."""
+        key = controller_journal_key(controller.controller)
+        if (
+            self._active_controls.get("live") != key
+            or command.action not in {"get_app_state", "click", "drag", "annotate", "clear_annotations"}
+            or (command.action in {"click", "drag"} and command.parameters.get("confirm") is not True)
+            or not allowed()
+            or self._policy_error(command, key, live=True)
+        ):
+            return self._error_response(command, "Live desktop access ended.")
+        lease = self._input_lease(command, key)
+        async with asyncio.timeout(max(0.0, lease.deadline - self.monotonic_clock())):
+            await resolve_pinned_device(self.client, controller.controller)
+        if self._execution_lock.locked() or not allowed() or self._policy_error(command, key, live=True):
+            return self._error_response(command, "Live desktop unavailable.")
+
+        def interrupted() -> bool:
+            return self._user_interrupted_event.is_set() or not allowed()
+
+        async with self._execution_lock:
+            try:
+                prepared = self._prepare_command(command, key, live_observations=observations)
+                if command.action == "get_app_state":
+                    prepared = replace(prepared, mode="screenshot")
+                with desktop_app_scope(
+                    lambda: (
+                        "stopped" if interrupted() else self._command_app_scope(command, key, controller.pairing_id)
+                    ),
+                    input_refusal=lambda app: self._app_input_refusal(app, key),
+                ):
+                    prepared = replace(prepared, input_lease=lease, live_interrupted=interrupted)
+                    result = await self._execute_safely(prepared, key)
+                    if isinstance(result, _Execution) and result.observed_state is not None:
+                        state = result.observed_state
+                        self._require_safe_observation(state.app_id)
+                        if interrupted() or missing_macos_desktop_permissions():
+                            return self._error_response(command, "Window capture unavailable.")
+                        capture = await asyncio.to_thread(
+                            self._required_gui_provider().screenshot,
+                            app_id=state.app_id,
+                            state_id=state.state_id,
+                        )
+                        self._require_safe_observation(state.app_id)
+                        if interrupted() or capture.mime_type != "image/jpeg":
+                            return self._error_response(command, "Window capture interrupted.")
+                        result.result["jpeg"] = capture.content
+                        observations.remember(
+                            result.observed_state,
+                            command,
+                            controller_key=key,
+                            screenshot_captured=True,
+                            tree_captured=False,
+                            pinned_window_id=prepared.pinned_window_id,
+                        )
+                    return result
+            except (DesktopGUIError, DesktopShellError, UserInterruptedError) as exc:
+                progress = _ActionProgress()
+                progress.record_error(exc)
+                if progress.action_may_have_run:
+                    self._invalidate_app_diff_bases_for_command(command)
+                return self._error_response(command, "Live action denied.", result=progress.fields(command.action))
+            finally:
+                # A journal worker can have consumed its wakeup while we held its lane.
+                self._work_available.set()
+
     async def _process(
         self,
         entry: DesktopCommandJournalEntry,
@@ -1189,7 +1422,7 @@ class DesktopBridge:
         command, controller_key = entry.command, entry.controller_key
         assert command is not None
         if error := self._policy_error(command, controller_key):
-            return self._error_response(command, error)
+            return self._pre_dispatch_error(command, error)
         pin_error = None
         assert controller is not None
         try:
@@ -1205,12 +1438,15 @@ class DesktopBridge:
             if current is not None and current.pairing_id != controller.pairing_id
             else pin_error or self._policy_error(command, controller_key)
         )
+        lease = self._input_leases.get((controller_key, command.request_id))
+        if command.action in DESKTOP_APP_CONTROL_ACTIONS and lease is None:
+            policy_error = policy_error or "Desktop input no longer has its original local grant."
         if policy_error is not None:
-            return self._error_response(command, policy_error)
+            return self._pre_dispatch_error(command, policy_error)
         try:
             prepared = self._prepare_command(command, controller_key)
         except DesktopProtocolError as exc:
-            return self._error_response(command, str(exc))
+            return self._pre_dispatch_error(command, str(exc))
         uses_app_scope = command.action in DESKTOP_APP_ACTIONS or command.action == "list_apps"
         with self._interruption_boundary():
             # Stop new app observations, but let the file lane drain and the fenced shell return its refusal.
@@ -1222,7 +1458,7 @@ class DesktopBridge:
         params = {
             key: value for key, value in prepared.command.parameters.items() if key not in {"observation", "settle_ms"}
         }
-        prepared = replace(prepared, command=replace(prepared.command, parameters=params))
+        prepared = replace(prepared, command=replace(prepared.command, parameters=params), input_lease=lease)
         scope = (
             desktop_app_scope(
                 lambda: self._command_app_scope(command, controller_key, controller.pairing_id),
@@ -1251,7 +1487,23 @@ class DesktopBridge:
             and current.command_fingerprint == selected.command_fingerprint
         )
 
-    def _prepare_command(self, command: DesktopCommand, controller_key: str) -> _PreparedCommand:
+    def _prepare_command(
+        self,
+        command: DesktopCommand,
+        controller_key: str,
+        *,
+        live_observations: DesktopObservations | None = None,
+    ) -> _PreparedCommand:
+        if command.action in DESKTOP_OVERLAY_ACTIONS:
+            command = replace(command, parameters=normalize_overlay_action(command.action, command.parameters))
+        elif "confirm" in command.parameters:
+            args = normalize_gui_control_action(
+                command.action,
+                command.parameters,
+                allow_element_ref=False,
+                allowed_extra_keys=frozenset({"app", "state_id", "observation", "settle_ms"}),
+            )
+            command = replace(command, parameters={**command.parameters, **args})
         if command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
             unexpected = sorted({"observation", "settle_ms", "window_id"} & command.parameters.keys())
             if unexpected:
@@ -1270,6 +1522,10 @@ class DesktopBridge:
             command.parameters.get("window_id"),
             supplied="window_id" in command.parameters,
         )
+        display_id = desktop_display_id(command.action, command.parameters)
+        if display_id is not None and self._app_scope(controller_key) != "computer":
+            msg = "Selecting a display requires active whole-computer control."
+            raise DesktopProtocolError(msg)
         options = desktop_app_state_options(command.action, command.parameters, mode=mode)
         desktop_full_state(
             command.action,
@@ -1292,6 +1548,7 @@ class DesktopBridge:
             batch_steps = self._observations.resolve_batch(command, validated_steps, controller_key=controller_key)
             destination = self._observations.input_destination(command.parameters.get("state_id"))
             input_steps = [step.destination for step in batch_steps if step.destination is not None]
+            self._require_display_scope(controller_key, destination, *input_steps)
             previous_fingerprint = (
                 self._observations.state_fingerprint(input_steps[0].state_id) if len(input_steps) == 1 else None
             )
@@ -1310,15 +1567,18 @@ class DesktopBridge:
             else None
         )
         if "state_id" in command.parameters:
-            resolved = self._observations.resolve(command, controller_key=controller_key)
+            observations = live_observations or self._observations
+            resolved = observations.resolve(command, controller_key=controller_key)
             state_id = resolved.parameters["state_id"]
+            destination = observations.input_destination(state_id)
+            self._require_display_scope(controller_key, destination)
             return _PreparedCommand(
                 command=resolved,
                 mode=mode,
                 settle_ms=settle_ms,
                 settle_ms_supplied=settle_ms_supplied,
-                input_destination=self._observations.input_destination(state_id),
-                previous_fingerprint=self._observations.state_fingerprint(state_id),
+                input_destination=destination,
+                previous_fingerprint=observations.state_fingerprint(state_id),
                 app_state_options=options,
                 observed_root=observed_root,
             )
@@ -1328,9 +1588,15 @@ class DesktopBridge:
             settle_ms=settle_ms,
             settle_ms_supplied=settle_ms_supplied,
             pinned_window_id=requested_window_id,
+            display_id=display_id,
             app_state_options=options,
             observed_root=observed_root,
         )
+
+    def _require_display_scope(self, key: str, *targets: InputDestination | None) -> None:
+        if any(t is not None and t.requires_computer for t in targets) and self._app_scope(key) != "computer":
+            msg = "The observed display requires active whole-computer control; request fresh app state."
+            raise DesktopProtocolError(msg)
 
     def _poll_deadline_monotonic(
         self,
@@ -1441,6 +1707,54 @@ class DesktopBridge:
             )
         return success_response(command, result=execution.result, screenshot=screenshot)
 
+    def _input_lease(self, command: DesktopCommand, key: str) -> _InputLease:
+        with self._control_lock:
+            deadline = self.monotonic_clock() + (command.expires_at_ms / 1000 - self.clock())
+            return _InputLease(self._control_grants.get(key), deadline)
+
+    def _input_authority(
+        self,
+        command: DesktopCommand,
+        key: str,
+        lease: _InputLease,
+        live_interrupted: Callable[[], bool] | None,
+    ) -> InputAuthority:
+        app_id = required_str_parameter(command.parameters, "app")
+        grant, deadline = lease.grant, lease.deadline
+        live = live_interrupted is not None
+        # The orderOut acknowledgement retires the prompt, not this action's dependency
+        # on that exact HUD. A new supervisor may never inherit the previous approval.
+        overlay = self.overlay if command.parameters.get("confirm") is True else None
+        generation = overlay.host.generation if overlay is not None else None
+
+        def check() -> None:
+            # The call, observation and route can expire between constructing and posting a native event.
+            if live_interrupted is not None and live_interrupted():
+                raise UserInterruptedError
+            if overlay is not None and (self.overlay is not overlay or overlay.host.generation is not generation):
+                msg = "Local confirmation HUD disconnected. Request fresh app state before acting."
+                raise InputRefusedError(msg)
+            with self._control_lock:
+                if self._user_interrupted_event.is_set() or self._is_controller_interrupted(key, live=live):
+                    raise UserInterruptedError
+                if error := self._policy_error(command, key, live=live):
+                    raise InputRefusedError(error)
+                if not self._accepting or grant is None or self._control_grants.get(key) is not grant:
+                    msg = "Local desktop control grant ended or was replaced."
+                    raise InputRefusedError(msg)
+                if self.monotonic_clock() >= deadline:
+                    msg = "Desktop command expired before local execution."
+                    raise InputRefusedError(msg)
+
+        monitor = self._escape_monitor
+        return InputAuthority(
+            app_id,
+            check,
+            min(deadline, grant.deadline) if grant is not None else deadline,
+            monitor if isinstance(monitor, macos_input_monitor.PhysicalInputMonitor) else None,
+            self.on_foreground_yield_changed,
+        )
+
     async def _execute_safely(
         self,
         prepared: _PreparedCommand,
@@ -1448,7 +1762,15 @@ class DesktopBridge:
     ) -> _Execution | DesktopResponse:
         command = prepared.command
         try:
-            return await self._execute(prepared, controller_key)
+            scope: AbstractContextManager[None] = nullcontext()
+            if command.action in DESKTOP_APP_CONTROL_ACTIONS:
+                lease = prepared.input_lease or self._input_lease(command, controller_key)
+                prepared = replace(prepared, input_lease=lease)
+                authority = self._input_authority(command, controller_key, lease, prepared.live_interrupted)
+                authority.check()
+                scope = gui_input_scope(authority)
+            with scope:
+                return await self._execute(prepared, controller_key)
         except UserInterruptedError as exc:
             progress = _ActionProgress()
             progress.record_error(exc)
@@ -1470,12 +1792,15 @@ class DesktopBridge:
         ) as exc:
             if isinstance(exc, AccessibilityError):
                 self._invalidate_app_diff_bases_for_command(command)
+            respond = self._pre_dispatch_error if isinstance(exc, InputRefusedError) else self._error_response
             return (
                 self._blocking_sheet_response(command, exc)
                 if isinstance(exc, AccessibilityBlockingSheetError)
-                else self._error_response(command, self._with_shell_hint(str(exc)))
+                else respond(command, self._with_shell_hint(str(exc)))
             )
         except Exception:
+            if prepared.live_interrupted is not None:
+                raise
             logger.exception(
                 "desktop_command_execution_failed",
                 request_id=command.request_id,
@@ -1561,6 +1886,7 @@ class DesktopBridge:
                 app_id,
                 include_elements=mode != "screenshot",
                 pinned_window_id=execution.pinned_window_id,
+                destination=execution.follow_up_destination,
                 previous_fingerprint=previous_fingerprint,
                 wait_budget_ms=wait_budget_ms,
                 deadline_monotonic=deadline,
@@ -1613,12 +1939,16 @@ class DesktopBridge:
         *,
         include_elements: bool,
         pinned_window_id: int | None,
+        destination: InputDestination | None = None,
         previous_fingerprint: str | None = None,
         wait_budget_ms: int = 0,
         deadline_monotonic: float | None = None,
     ) -> _FollowUpObservation:
         self._require_safe_observation(app_id)
         provider = self._required_gui_provider()
+        # Only expanded screens need explicit pinning. An implicit primary must stay implicit.
+        screen = destination if destination is not None and destination.is_screen else None
+        display_id = screen.display_id if screen is not None and screen.requires_computer else None
         warning = None
         try:
             state = await asyncio.to_thread(
@@ -1629,6 +1959,8 @@ class DesktopBridge:
                 previous_fingerprint=previous_fingerprint,
                 wait_budget_ms=wait_budget_ms,
                 deadline_monotonic=deadline_monotonic,
+                display_id=display_id,
+                primary_only=screen is not None and not screen.requires_computer,
             )
         except AccessibilityError as exc:
             if pinned_window_id is None or exc.refusal is not None:
@@ -1644,6 +1976,13 @@ class DesktopBridge:
             warning = f"Pinned window {pinned_window_id} closed; follow-up fell back to the active window."
             pinned_window_id = None
         self._require_safe_observation(app_id)
+        if screen is not None and (
+            state.topology_id != screen.topology_id
+            or state.display_id != screen.display_id
+            or state.requires_computer != screen.requires_computer
+        ):
+            msg = "The screen binding changed during input; request fresh app state."
+            raise DesktopProviderError(msg)
         return _FollowUpObservation(state, pinned_window_id, warning=warning)
 
     async def _retry_follow_up_capture(
@@ -1731,7 +2070,11 @@ class DesktopBridge:
                 )
                 self._require_safe_observation(app_id)
             except AccessibilityWindowChangedError as exc:
-                if not is_follow_up or round(self.clock() * 1000) >= command.expires_at_ms:
+                if (
+                    app_id == PRIMARY_SCREEN_APP_ID
+                    or not is_follow_up
+                    or round(self.clock() * 1000) >= command.expires_at_ms
+                ):
                     raise
                 return await self._retry_follow_up_capture(
                     command,
@@ -1743,7 +2086,13 @@ class DesktopBridge:
                     include_bounds=include_bounds,
                     original_error=exc,
                 )
-            if refused := self._observation_refused(command, result, app_id, controller_key):
+            if refused := self._observation_refused(
+                command,
+                result,
+                app_id,
+                controller_key,
+                requires_computer=observed_state.requires_computer,
+            ):
                 return refused
             screenshot = await upload_encrypted_media(
                 self.client,
@@ -1800,7 +2149,7 @@ class DesktopBridge:
             self._observations.invalidate_diff_bases(app_id)
         return response
 
-    def _policy_error(self, command: DesktopCommand, controller_key: str) -> str | None:
+    def _policy_error(self, command: DesktopCommand, controller_key: str, *, live: bool = False) -> str | None:
         now_ms = round(self.clock() * 1000)
         controller_entry = self._controllers.get(controller_key)
         error: str | None
@@ -1823,13 +2172,23 @@ class DesktopBridge:
                     check_screen=False,
                 ):
                     return refusal.message
-            error = self._control_policy_error(controller_key) if command.action in DESKTOP_CONTROL_ACTIONS else None
+            error = (
+                self._control_policy_error(controller_key, live=live)
+                if command.action in DESKTOP_CONTROL_ACTIONS
+                else None
+            )
         return error
 
-    def _control_policy_error(self, controller_key: str | None = None, *, esc_interruptible: bool = True) -> str | None:
+    def _control_policy_error(
+        self,
+        controller_key: str | None = None,
+        *,
+        esc_interruptible: bool = True,
+        live: bool = False,
+    ) -> str | None:
         key = self._primary_controller_key() if controller_key is None else controller_key
         with self._control_lock:
-            if esc_interruptible and key in self._interrupted_controllers:
+            if esc_interruptible and self._is_controller_interrupted(key, live=live):
                 return USER_INTERRUPTED_ERROR
             grant = self._control_grants.get(key)
         if grant is None:
@@ -1874,7 +2233,11 @@ class DesktopBridge:
             ):
                 result["state"] = "cancelled"
             return _Execution(result)
-        with self._agent_input() if command.action in DESKTOP_CONTROL_ACTIONS else nullcontext():
+        if command.action == "clear_annotations":
+            return await self._present(prepared, controller_key)
+        # The approval interlock must settle *before* admission as agent input, never inside it.
+        deferred = command.parameters.get("confirm") is True
+        with self._agent_input() if command.action in DESKTOP_CONTROL_ACTIONS and not deferred else nullcontext():
             if command.action in DESKTOP_BROWSER_ACTIONS:
                 return await self._execute_browser(command, controller_key)
             return await self._execute_desktop(prepared, controller_key)
@@ -2096,22 +2459,23 @@ class DesktopBridge:
             reject_unexpected_parameters(parameters, allowed=frozenset())
             return await self._status_execution(command, controller_key)
         if refusal := app_access_refusal(scope=command_app_scope() or "saved_apps", check_screen=False):
-            raise DesktopProviderError(refusal)
+            raise InputRefusedError(refusal)
         if command.action == "list_apps":
             return await self._list_apps_execution(command, controller_key)
         provider = self._required_gui_provider()
         if permission_error := self._gui_permission_error(command, mode=mode):
             # Keep the lock refusal first, but report missing TCC before probing primary-screen visibility.
-            raise DesktopProviderError(app_access_refusal() or permission_error)
+            raise InputRefusedError(app_access_refusal() or permission_error)
         if refusal := self._app_access_refusal(required_str_parameter(parameters, "app"), controller_key):
-            raise DesktopProviderError(refusal)
+            raise InputRefusedError(refusal)
         if command.action == "launch_app":
             return await self._launch_app(provider, command, command.parameters, controller_key)
         if command.action in _READ_STATE_PARAMETERS:
             return await self._execute_app_state_read(provider, prepared, controller_key)
         if command.action == "wait_for":
             return await self._execute_wait_for(provider, prepared, controller_key)
-        return await self._execute_gui_control(provider, prepared, controller_key)
+        execute = self._execute_batch if command.action == "batch" else self._execute_gui_control
+        return await execute(provider, prepared, controller_key)
 
     async def _list_apps_execution(self, command: DesktopCommand, controller_key: str) -> _Execution:
         reject_unexpected_parameters(command.parameters, allowed=frozenset())
@@ -2129,6 +2493,136 @@ class DesktopBridge:
 
         return _Execution(reply(leftmost_fitting(command, 0, len(listed), reply)))
 
+    async def confirm_live_control(
+        self,
+        controller: DesktopControllerPolicy,
+        *,
+        session_id: str,
+        authorized: Callable[[], bool],
+        timeout: float = 10.0,  # noqa: ASYNC109 - also sets the user-visible native countdown
+    ) -> bool:
+        """Require separate physical consent inside the authenticated live controller's armed scope."""
+        key = controller_journal_key(controller.controller)
+        grant = self._control_grants.get(key)
+        if (
+            self.overlay is None
+            or self.approval_interlock is None
+            or grant is None
+            or not session_id
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            return False
+
+        def current() -> bool:
+            return (
+                self._accepting
+                and self._escape_kill_switch_armed
+                and self._escape_monitor.armed
+                and self._controllers.get(key) is controller
+                and self._control_grants.get(key) is grant
+                and self._control_policy_error(key, live=True) is None
+                and authorized()
+            )
+
+        if not current():
+            return False
+        self.overlay.on_change = self._overlay_activity
+        try:
+            await self.overlay.confirm_live(
+                key,
+                controller,
+                session_id,
+                authorized=current,
+                remaining=lambda: min(timeout, grant.deadline - self.monotonic_clock()),
+                interlock=self.approval_interlock,
+            )
+        except (DesktopProtocolError, DesktopShellError):
+            return False
+        return current()
+
+    async def _present(
+        self,
+        prepared: _PreparedCommand,
+        key: str,
+    ) -> DesktopResponse:
+        command = prepared.command
+        overlay = self.overlay
+        if overlay is None or self.approval_interlock is None:
+            msg = "On-screen annotations and confirmation require the MindRoom Chat macOS app HUD."
+            return self._error_response(command, msg, result={"action_outcome": "not_sent"})
+        armed = self._escape_kill_switch_armed and self._escape_monitor.armed
+        if command.action != "clear_annotations" and not armed:
+            msg = "Local HUD requires the physical Escape monitor."
+            return self._error_response(command, msg, result={"action_outcome": "not_sent"})
+        overlay.on_change = self._overlay_activity
+        lease = prepared.input_lease or self._input_lease(command, key)
+        grant = lease.grant
+        controller = self._controllers.get(key)
+        live = prepared.live_interrupted is not None
+
+        def authorized() -> bool:
+            if not self._escape_monitor.armed or (prepared.live_interrupted and prepared.live_interrupted()):
+                return False
+            with self._control_lock:
+                return (
+                    self._accepting
+                    and grant is not None
+                    and self._control_grants.get(key) is grant
+                    and self._grant_active(grant)
+                    and self._controllers.get(key) == controller
+                    and not self._is_controller_interrupted(key, live=live)
+                )
+
+        def remaining() -> float:
+            if grant is None:
+                return 0.0
+            expires = min(command.expires_at_ms, grant.expires_at_ms or command.expires_at_ms)
+            return min(expires / 1000 - self.clock(), min(lease.deadline, grant.deadline) - self.monotonic_clock())
+
+        try:
+            result = await overlay.present(
+                command,
+                key,
+                prepared.input_destination,
+                authorized=authorized,
+                remaining=remaining,
+                interlock=self.approval_interlock,
+            )
+        except (DesktopProtocolError, DesktopGUIError) as exc:
+            if self._is_controller_interrupted(key, live=live):
+                return self._user_interrupted_response(command, extra={"action_outcome": "not_sent"})
+            return self._error_response(command, str(exc), result={"action_outcome": "not_sent"})
+        return success_response(command, result=result)
+
+    async def _confirmation_guard(self, destination: InputDestination, action: str) -> Callable[[bool], None]:
+        # The approved display is not the recipient. Bind AX focus and normal-window stacking
+        # before showing the pill; never retarget after orderOut, even if the tap is quiet.
+        focus = await asyncio.to_thread(macos_input_monitor.foreground_focus) if destination.is_screen else None
+        if destination.is_screen and focus is None:
+            raise UserTakeoverError
+
+        def check(posted: bool) -> None:
+            current = macos_input_monitor.foreground_focus() if focus is not None else None
+            if not self._escape_monitor.armed:
+                raise InputMonitorUnavailableError(input_sent=posted)
+            # Only clicks start with a down; a drag posts a move first. A prior click may
+            # focus the clicked field, but the app, window and stacking geometry must stay pinned.
+            if posted and action in {"click", "double_click"} and focus is not None and current is not None:
+                changed = current[:2] != focus[:2] or current[3:] != focus[3:]
+            else:
+                changed = current != focus
+            if changed:
+                raise UserTakeoverError(input_sent=posted)
+
+        return check
+
+    def _confirmed_input(self, prepared: _PreparedCommand) -> AbstractContextManager[None]:
+        # Recheck the live turn after the asynchronous prompt, before entering the device interlock.
+        if prepared.live_interrupted is not None and prepared.live_interrupted():
+            raise UserInterruptedError
+        return self._agent_input()
+
     async def _execute_gui_control(
         self,
         provider: DesktopProvider,
@@ -2137,17 +2631,24 @@ class DesktopBridge:
     ) -> _Execution | DesktopResponse:
         command = prepared.command
         destination = prepared.input_destination
-        if command.action == "batch":
-            return await self._execute_batch(provider, prepared, controller_key)
         required_str_parameter(command.parameters, "state_id")
         assert destination is not None
         app_id = destination.app_id
-        if self._is_controller_interrupted(controller_key):
+        live = prepared.live_interrupted is not None
+        if self._is_controller_interrupted(controller_key, live=live):
             return self._user_interrupted_response(command)
         progress = _ActionProgress()
         result: dict[str, object]
         with self._active_control_scope(controller_key):
+            confirm = command.parameters.get("confirm") is True
             try:
+                check_consent = await self._confirmation_guard(destination, command.action) if confirm else None
+                if confirm or command.action == "annotate":
+                    response = await self._present(prepared, controller_key)
+                    if not response.ok or not confirm:
+                        return response
+                    params = {k: v for k, v in command.parameters.items() if k != "confirm"}
+                    command = replace(command, parameters=params)
                 if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
                     await execute_semantic_control(
                         provider,
@@ -2156,16 +2657,17 @@ class DesktopBridge:
                         is_interrupted=self._user_interrupted_event.is_set,
                     )
                 else:
-                    await execute_fallback_control(
-                        provider,
-                        command,
-                        destination=destination,
-                        is_interrupted=self._user_interrupted_event.is_set,
-                        deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
-                    )
-            except UserInterruptedError as exc:
-                progress.record_error(exc)
-                return self._action_interrupted_response(command, progress, app_id=app_id)
+                    with self._confirmed_input(prepared) if confirm else nullcontext():
+                        await execute_fallback_control(
+                            provider,
+                            command,
+                            destination=destination,
+                            is_interrupted=prepared.live_interrupted or self._user_interrupted_event.is_set,
+                            check_consent=check_consent,
+                            deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
+                        )
+            except (InputMonitorUnavailableError, UserTakeoverError, UserInterruptedError) as exc:
+                return self._physical_interruption(command, controller_key, exc, progress, live=live)
             except BackgroundClickEffectUnverifiedError as exc:
                 self._observations.invalidate_diff_bases(app_id)
                 result = self._unknown_control_result(command, exc, progress=progress)
@@ -2178,12 +2680,13 @@ class DesktopBridge:
                 result = progress.fields(command.action)
             finally:
                 self._observations.invalidate_fingerprints(app_id)
-        if self._is_controller_interrupted(controller_key):
+        if self._is_controller_interrupted(controller_key, live=live):
             progress.outcome = "unknown"
             return self._action_interrupted_response(command, progress, app_id=app_id)
         return _Execution(
             self._with_chromium_browser_hint(result, app_id),
             follow_up_app=app_id,
+            follow_up_destination=destination,
             pinned_window_id=destination.pinned_window_id,
             previous_fingerprint=prepared.previous_fingerprint if progress.outcome != "partial" else None,
         )
@@ -2209,6 +2712,7 @@ class DesktopBridge:
             root_state_id=None if observed_root is None else observed_root.state_id,
             root_element_index=None if observed_root is None else observed_root.element_index,
             deadline_monotonic=self._poll_deadline_monotonic(command, mode=prepared.mode),
+            display_id=prepared.display_id,
         )
         result = self._with_chromium_browser_hint({"action": command.action}, state.app_id)
         result = self._with_first_access_app_hint(
@@ -2237,7 +2741,7 @@ class DesktopBridge:
             return self._user_interrupted_response(command)
         with self._active_control_scope(controller_key):
             try:
-                await asyncio.to_thread(provider.launch_app, app_id)
+                await run_input(command.action, partial(provider.launch_app, app_id))
             finally:
                 self._observations.invalidate_diff_bases(app_id)
                 self._observations.invalidate_fingerprints(app_id)
@@ -2261,7 +2765,7 @@ class DesktopBridge:
             msg = "Desktop batch requires at least one validated step."
             raise DesktopProtocolError(msg)
         app_id = required_str_parameter(command.parameters, "app")
-        progress = _ActionProgress(total_steps=len(batch_steps))
+        progress = _ActionProgress(total_steps=len(batch_steps), last_destination=prepared.input_destination)
         mutated_window_ids: set[int | None] = set()
         edited_targets: set[tuple[str | None, int | None]] = set()
         initial_destination = prepared.input_destination
@@ -2284,6 +2788,7 @@ class DesktopBridge:
                         progress=progress,
                         step_action=step.action,
                         error=pre_error,
+                        input_refused=True,
                         pinned_window_id=follow_up_pinned_window_id,
                     )
                 # Both components were validated against the caller's observation before step 0.
@@ -2308,6 +2813,7 @@ class DesktopBridge:
                     return step_failure
                 progress.step_completed(mutating=destination is not None)
                 if destination is not None:
+                    progress.last_destination = destination
                     mutated_window_ids.add(destination.window_id)
                     follow_up_pinned_window_id = destination.pinned_window_id
                 if target[1] is not None and step.action in {"set_value", "type_text", "paste"}:
@@ -2321,6 +2827,7 @@ class DesktopBridge:
         return _Execution(
             self._with_chromium_browser_hint(progress.fields(command.action), app_id),
             follow_up_app=app_id,
+            follow_up_destination=progress.last_destination,
             pinned_window_id=follow_up_pinned_window_id,
             previous_fingerprint=prepared.previous_fingerprint,
         )
@@ -2373,9 +2880,8 @@ class DesktopBridge:
                 wait_window_id=pinned_window_id,
                 check_wait=lambda: self._wait_for_blocked_error(app_id, command, controller_key),
             )
-        except UserInterruptedError as exc:
-            progress.record_error(exc)
-            return self._action_interrupted_response(command, progress, app_id=app_id)
+        except (InputMonitorUnavailableError, UserTakeoverError, UserInterruptedError) as exc:
+            return self._physical_interruption(command, controller_key, exc, progress, step_action=step.action)
         except (AccessibilityActionOutcomeUnknownError, DesktopInputOutcomeUnknownError) as exc:
             if isinstance(exc, BackgroundClickEffectUnverifiedError) and self._is_controller_interrupted(
                 controller_key,
@@ -2399,6 +2905,7 @@ class DesktopBridge:
                 error=(exc.refusal if isinstance(exc, DesktopGUIError) else None) or str(exc),
                 pinned_window_id=pinned_window_id,
                 blocking_sheet=isinstance(exc, AccessibilityBlockingSheetError),
+                input_refused=isinstance(exc, InputRefusedError),
             )
         except Exception:
             self._observations.invalidate_diff_bases(app_id)
@@ -2414,6 +2921,31 @@ class DesktopBridge:
             if step.action not in {"wait", "wait_for"}:
                 self._observations.invalidate_fingerprints(app_id)
         return None
+
+    def _physical_interruption(
+        self,
+        command: DesktopCommand,
+        controller_key: str,
+        exc: InputMonitorUnavailableError | UserTakeoverError | UserInterruptedError,
+        progress: _ActionProgress,
+        *,
+        step_action: str | None = None,
+        live: bool = False,
+    ) -> DesktopResponse:
+        progress.record_error(exc)
+        unavailable = isinstance(exc, InputMonitorUnavailableError)
+        if isinstance(exc, UserInterruptedError) or self._is_controller_interrupted(controller_key, live=live):
+            return self._action_interrupted_response(command, progress)
+        self._observations.invalidate_inputs(controller_key)
+        result = progress.fields(command.action)
+        result.update(
+            error_code="input_monitor_unavailable" if unavailable else "user_takeover",
+            retryable=False,
+            requires_requery=True,
+        )
+        if step_action is not None:
+            result["failed_step"] = {"index": progress.completed_steps, "action": step_action}
+        return self._error_response(command, str(exc), result=result)
 
     def _action_interrupted_response(
         self,
@@ -2465,13 +2997,17 @@ class DesktopBridge:
         error: AppAccessRefusal | str,
         pinned_window_id: int | None = None,
         blocking_sheet: bool = False,
+        input_refused: bool = False,
     ) -> _Execution | DesktopResponse:
         if error == USER_INTERRUPTED_ERROR:
             return self._action_interrupted_response(command, progress, app_id=app_id)
         error_text = self._with_shell_hint(str(error))
         result: dict[str, object] = {"refusal_reason": "blocking_sheet"} if blocking_sheet else {}
         if not progress.action_may_have_run:
-            if blocking_sheet:
+            if input_refused:
+                result.update(progress.fields(command.action))
+                result["failed_step"] = {"index": progress.completed_steps, "action": step_action}
+            elif blocking_sheet:
                 result["action_outcome"] = progress.outcome
             return self._error_response(command, error_text, result=result)
         self._observations.invalidate_diff_bases(app_id)
@@ -2490,6 +3026,7 @@ class DesktopBridge:
         return _Execution(
             {**result, "warning": warning + _BATCH_FOLLOW_UP_ADVICE},
             follow_up_app=app_id,
+            follow_up_destination=progress.last_destination,
             pinned_window_id=pinned_window_id,
             allow_diff=False,
         )
@@ -2699,7 +3236,10 @@ class DesktopBridge:
             "durable_commands": True,
         }
         with self._control_lock:
-            status["escape_kill_switch_armed"] = self._escape_kill_switch_armed
+            started = self._escape_kill_switch_armed
+        status["escape_kill_switch_armed"] = started and (
+            not isinstance(self._escape_monitor, macos_input_monitor.PhysicalInputMonitor) or self._escape_monitor.armed
+        )
         if self._is_controller_interrupted(controller_key) if controller_key is not None else self._user_interrupted:
             status["interrupted_by_user"] = True
         if controller_key is not None:
@@ -2892,7 +3432,8 @@ class DesktopBridge:
                 isinstance(app_id, str) and bool(app_id) and self._observation_allowed(app_id, controller_key)
             )
         elif isinstance(state, dict) and isinstance(app, dict) and isinstance(app_id := app.get("id"), str) and app_id:
-            if self._observation_allowed(app_id, controller_key):
+            display_allowed = not state.get("requires_computer") or self._app_scope(controller_key) == "computer"
+            if display_allowed and self._observation_allowed(app_id, controller_key):
                 state_id = state.get("state_id")
                 return response, state_id if isinstance(state_id, str) else None
         else:
@@ -2976,13 +3517,20 @@ class DesktopBridge:
             include_bounds=include_bounds,
         )
         with self._control_lock:
-            if refused := self._observation_refused(command, result, observed_state.app_id, controller_key):
+            if refused := self._observation_refused(
+                command,
+                result,
+                observed_state.app_id,
+                controller_key,
+                requires_computer=observed_state.requires_computer,
+            ):
                 return refused
             if fitted is None:
                 return self._bounded_fallback_response(
                     command,
                     result,
-                    screenshot=screenshot,
+                    # Never detach expanded display pixels from their replay and coordinate binding.
+                    screenshot=None if observed_state.requires_computer else screenshot,
                     app_id=observed_state.app_id,
                 )
             fitted_state, candidate, rendered_full = fitted
@@ -3109,9 +3657,13 @@ class DesktopBridge:
         result: dict[str, object],
         app_id: str,
         controller_key: str,
+        *,
+        requires_computer: bool = False,
     ) -> DesktopResponse | None:
         """Return the receipt alone if shutdown or app scope bars fresh observation."""
-        if self._observation_allowed(app_id, controller_key):
+        if self._observation_allowed(app_id, controller_key) and (
+            not requires_computer or self._app_scope(controller_key) == "computer"
+        ):
             return None
         return success_response(command, result=_without_app_observation(result))
 
@@ -3294,6 +3846,17 @@ class DesktopBridge:
             error=USER_INTERRUPTED_ERROR,
             result={"interrupted_by_user": True, "requires_requery": True, **(extra or {})},
         )
+
+    def _pre_dispatch_error(self, command: DesktopCommand, error: str) -> DesktopResponse:
+        # Policy can refuse the original lease before any step has started. Don't echo
+        # user-supplied step actions from a potentially unvalidated command.
+        result: dict[str, object] = {}
+        if command.action in DESKTOP_APP_CONTROL_ACTIONS:
+            result["action_outcome"] = "not_sent"
+            steps = command.parameters.get("steps")
+            if command.action == "batch" and isinstance(steps, list):
+                result.update(completed_steps=0, total_steps=len(steps))
+        return self._error_response(command, error, result=result)
 
     @staticmethod
     def _error_response(

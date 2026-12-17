@@ -627,6 +627,62 @@ async def test_thread_tag_live_observer_transitions_edits_and_rearming(tmp_path:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "restore"])
+@pytest.mark.parametrize("provenance", ["trusted", "retired", "forged", "future", "boolean"])
+async def test_tag_import_checkpoints_without_replaying_and_rearms(
+    tmp_path: Path,
+    mode: str,
+    provenance: str,
+) -> None:
+    """An actual import is observed, not fired; a human claim does not mask an addition."""
+    config, paths = _make_config(tmp_path)
+    writer = entity_ids(config, paths)["research"].full_id
+    if provenance == "retired":
+        state = MatrixState.load(paths)
+        state.add_account("agent_retired", "mindroom_retired", None, domain="localhost")
+        save_matrix_state(state, paths)
+        writer = "@mindroom_retired:localhost"
+    bot = _make_fake_bot()
+    store = ReactiveTriggerStore(paths)
+    rule = store.create_trigger(
+        _thread_tag_rule(transition="added", once=False),
+        initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=time.time()),
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    source = _tag_state_source(
+        event_id="$import",
+        sender="@mindroom_forged:localhost" if provenance == "forged" else writer,
+    )
+    source["content"]["io.mindroom.original_ts"] = {
+        "future": source["origin_server_ts"] + 1,
+        "boolean": True,
+    }.get(provenance, source["origin_server_ts"] - 1)
+    if mode == "live":
+        await service.observe_state_event(_ROOM_A, source)
+    else:
+        bot.client.room_get_state = AsyncMock(
+            return_value=nio.RoomGetStateResponse([_member_state_source(), source], _ROOM_A),
+        )
+        await service.restore_room(bot, _ROOM_A)
+
+    suppressed = provenance in {"trusted", "retired"}
+    assert [firing.dedupe_key for firing in store.list_due_firings()] == ([] if suppressed else ["$import"])
+    checkpoint = store.get_thread_checkpoint(rule.trigger_id)
+    assert checkpoint is not None
+    assert checkpoint.tag_present
+    assert checkpoint.state_event_id == "$import"
+    await service.observe_state_event(_ROOM_A, _tag_state_source(present=False, event_id="$removed"))
+    await service.observe_state_event(_ROOM_A, _tag_state_source(event_id="$genuine"))
+    assert [firing.dedupe_key for firing in store.list_due_firings()][-1] == "$genuine"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "restore"])
 @pytest.mark.parametrize(("transition", "no_tools_claim"), [("added", False), ("removed", False), ("removed", True)])
 @pytest.mark.parametrize("author", ["human", "current", "retired", "unpersisted"])
 async def test_tag_firing_uses_physical_sender_denials(
