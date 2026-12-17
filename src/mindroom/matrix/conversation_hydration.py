@@ -638,14 +638,16 @@ class ConversationHydrator:
             raise RuntimeError(msg)
         return client
 
-    async def repair_room_history(self, room_id: str) -> None:
+    async def repair_room_history(self, room_id: str) -> bool:
         """Install what a sync gap skipped in a room, if a repair is owed, and nothing else.
 
-        The messages a gap skipped reach the journal only through this repair, older than what arrived after the gap.
+        Return whether this caller waited for repair, so it knows if it should recheck external authorization.
         """
         recovery = await self.store.room_history_recovery(room_id)
         if recovery is not None and recovery.state is HistoryRecoveryState.REPAIRABLE:
             await self.ensure_hydrated(room_id=room_id, thread_id=None)
+            return True
+        return False
 
     async def ensure_hydrated(self, *, room_id: str, thread_id: str | None) -> None:
         """Hydrate a conversation once, sharing one task among concurrent readers.

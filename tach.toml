@@ -746,6 +746,10 @@ depends_on = [
 path = "mindroom.interactive_models"
 depends_on = []
 visibility = [
+    "mindroom.approval.continuation_runner",
+    "mindroom.delivery_gateway",
+    "mindroom.hooks.context",
+    "mindroom.plugin_api",
     "mindroom.event_journal",
     "mindroom.interactive",
 ]
@@ -1748,6 +1752,7 @@ visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager", "min
 [[modules]]
 path = "mindroom.approval.transport"
 depends_on = [
+    "mindroom.matrix.history_visibility",
     "mindroom.approval.manager",
     "mindroom.constants",
     "mindroom.event_journal",
@@ -1956,6 +1961,8 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.interactive_models",
+    "mindroom.matrix.visible_body",
     "mindroom.memory.contracts",
     "mindroom.tool_system.plugins",
     "mindroom.ai_policy",
@@ -5467,6 +5474,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.delivery_gateway"
 depends_on = [
+    "mindroom.interactive_models",
+    "mindroom.matrix.visible_body",
     "mindroom.ai_run_metadata",
     "mindroom.background_tasks",
     "mindroom.live_frames.frames",
@@ -7984,7 +7993,6 @@ visibility = [
     "mindroom.matrix.thread_fork_access",
     "mindroom.workflow_runs.answers",
     "mindroom.custom_tools.thread_link_markers",
-    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -8027,6 +8035,7 @@ visibility = [
 path = "mindroom.matrix.history_visibility"
 depends_on = ["mindroom.matrix.identity", "mindroom.matrix_filtered_state"]
 visibility = [
+    "mindroom.approval.transport",
     "mindroom.matrix.client_session",
     "mindroom.thread_tags",
     "mindroom.thread_tag_vocabulary",
@@ -8884,6 +8893,8 @@ depends_on = [
     "mindroom.matrix_content_keys",
 ]
 visibility = [
+    "mindroom.approval.continuation_runner",
+    "mindroom.delivery_gateway",
     "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
@@ -10129,6 +10140,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.hooks.context"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.constants",
     "mindroom.hooks.matrix_admin",
     "mindroom.hooks.registry",
@@ -10512,6 +10524,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.plugin_api"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.command_registry",
     "mindroom.agent_loop.helper",
     "mindroom.config.main",
@@ -11815,11 +11828,8 @@ depends_on = [
     "mindroom.contacts.turns",
     "mindroom.event_journal",
     "mindroom.logging_config",
-    "mindroom.matrix.client_delivery",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.joined_members",
-    "mindroom.matrix.message_builder",
-    "mindroom.matrix.provenance",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
     "mindroom.matrix_identifiers",

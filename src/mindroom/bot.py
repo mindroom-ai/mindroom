@@ -1191,6 +1191,10 @@ class AgentBot:
         """Wake this bot after an SDK caller commits a runtime source."""
         self._journal_dispatcher.wake()
 
+    async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
+        """Try to deliver the outbox receipt for an accepted plugin answer."""
+        await self._delivery_gateway.flush_interactive_answer_receipt(revision_event_id)
+
     async def after_goal_stop(self, stopped: AppliedTransition) -> None:
         """Wake the local span or approval after the goal command committed its Stop."""
         await self._delivery_gateway.after_reply_commit(stopped)

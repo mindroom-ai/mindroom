@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
+from typing import TYPE_CHECKING, Any, Literal, assert_never
 from uuid import uuid4
 
 from mindroom import interactive
@@ -95,11 +95,13 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
+from mindroom.interactive_models import interactive_prompt_from_content
 from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -1221,9 +1223,7 @@ class ApprovalContinuationRunner:
             raise RuntimeError(msg)
         event_id = delivery.edits_event_id or acknowledged_event_id
         assert delivery.payload is not None
-        payload = dict(delivery.payload)
-        nested = payload.get("m.new_content")
-        visible = cast("dict[str, Any]", nested) if isinstance(nested, dict) else payload
+        visible = visible_content_from_content(delivery.payload)
         semantic = delivery.result if isinstance(delivery.result, dict) else {}
         interactive_metadata = InteractiveMetadata.from_metadata(semantic.get("interactive"))
         reply = None if delivery.reply_id is None else await self.deps.replies.store.replies.load(delivery.reply_id)
@@ -1242,6 +1242,8 @@ class ApprovalContinuationRunner:
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",
             extra_content=visible,
             interactive_metadata=interactive_metadata,
+            revision_event_id=acknowledged_event_id,
+            interactive_prompt=interactive_prompt_from_content(visible),
         )
 
     @with_ai_policy_scope(

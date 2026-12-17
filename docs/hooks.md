@@ -663,11 +663,14 @@ Direct workflow replies also report `shown=False` for their workflow start, sinc
 In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
 Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](plugins.md#prompt-reuse-and-reply-references).
 These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
-In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
 A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
 Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
+
+In `message:after_response`, `ctx.result.response_event_id` is the original visible message and `revision_event_id` is the actual Matrix event that delivered this revision, even when the final streamed reply was sent as an edit.
+When the delivered revision carries a question, `ctx.result.interactive_prompt` has its `question_text`, read-only `options` and `option_labels` keyed by choice, and optional `recommended_key`; both mappings include the one-based numeric keys.
+Pass both event IDs when [answering from a plugin](plugins.md#answering-interactive-questions).
 
 ```python
 MessageEnvelope(
@@ -719,6 +722,9 @@ ResponseResult(
     delivery_kind: str,  # "sent" or "edited"
     response_kind: str,
     envelope: MessageEnvelope,
+    *,
+    revision_event_id: str | None = None,
+    interactive_prompt: InteractivePrompt | None = None,
 )
 ```
 

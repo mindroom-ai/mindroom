@@ -53,6 +53,7 @@ from mindroom.final_delivery import (
     Suppression,
     hook_failure_reason,
 )
+from mindroom.interactive_models import interactive_answer_delivery_id, interactive_prompt_from_content
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
@@ -86,6 +87,7 @@ from mindroom.matrix.room_history_reads import (
 )
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
+from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind, ReplyState
 from mindroom.reply_lifecycle import Outcome as ReplyOutcome
@@ -557,10 +559,11 @@ class _PreparedAnswer:
 
 @dataclass(frozen=True, slots=True)
 class _DeliveredText:
-    """The reply event and its formatted body, before Matrix edit wrapping or long-text extraction."""
+    """The Matrix delivery and its formatted body before long-text extraction."""
 
     event_id: str
     body: str
+    event: DeliveredMatrixEvent
 
 
 @dataclass(frozen=True)
@@ -752,7 +755,8 @@ class DeliveryGateway:
             return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
         assert row.payload is not None, "an acknowledged delivery has a wire payload"
         content = dict(row.payload)
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        revision_event_id = row.acknowledged_event_id if row.reply_id is not None else None
+        return DeliveredMatrixEvent(event_id, content, revision_event_id=revision_event_id)
 
     async def _send_claimed(
         self,
@@ -798,13 +802,24 @@ class DeliveryGateway:
         operation: str = "send_message",
     ) -> DeliveredMatrixEvent:
         """Send one frozen event of a claimed delivery, mapping refusals to exceptions."""
+        client = self._ready_client()
+        wire_event_type = None
+        if claimed.event_type == content_keys.INTERACTIVE_ANSWER_EVENT_TYPE:
+            room = client.rooms.get(claimed.room_id)
+            encrypted = room is not None and room.encrypted
+            if not encrypted and (claimed.result or {}).get("require_encryption") is True:
+                msg = "Interactive answer receipt is waiting for encrypted room state"
+                raise _DeliveryRefusedError(msg)
+            # Pin the actual PUT. A cached plaintext room is reverified before it can send the receipt.
+            wire_event_type = "m.room.encrypted" if encrypted else claimed.event_type
         outcome = await send_frozen_outcome(
-            self._ready_client(),
+            client,
             claimed.room_id,
             FrozenContent(content),
             operation=operation,
             message_type=claimed.event_type,
             transaction_id=transaction_id,
+            wire_event_type=wire_event_type,
             transient_failure_recoverable=True,
         )
         if isinstance(outcome, MatrixDeliveryFailure):
@@ -929,14 +944,29 @@ class DeliveryGateway:
         """Use the same writer and exact locks for recovery and normal delivery."""
         return self._response_delivery(self._send_claimed_event, handoff=None)
 
-    def _silent_run_worker(self) -> MatrixDeliveryWorker:
+    def _audit_delivery_worker(self, event_type: str) -> MatrixDeliveryWorker:
         """Audit rows use the same outbox but do not project or complete a visible response."""
         return replace(
             self._recovery_worker(),
-            event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            event_type=event_type,
             completes_turns=False,
+            resend_after_reconciliation_miss=event_type != content_keys.INTERACTIVE_ANSWER_EVENT_TYPE,
             observe_delivered=None,
         )
+
+    async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
+        """Try to publish a committed winner now; recovery owns what Matrix did not acknowledge."""
+        delivery_id = interactive_answer_delivery_id(revision_event_id)
+        try:
+            await self._audit_delivery_worker(content_keys.INTERACTIVE_ANSWER_EVENT_TYPE).flush(
+                delivery_id=delivery_id,
+                stage=DeliveryStage.FINAL,
+            )
+        except Exception:
+            self.deps.logger.exception(
+                "Interactive answer receipt deferred to outbox recovery",
+                delivery_id=delivery_id,
+            )
 
     async def _delivered_under_a_previous_device(self, claimed: MatrixDelivery) -> str | None:
         """Return the exact marker-bearing event an earlier device delivered."""
@@ -1016,19 +1046,23 @@ class DeliveryGateway:
         Nothing escapes here.
         """
         outcome = await self._recovery_worker().recover()
-        audit = await self._silent_run_worker().recover()
         failed_deliveries = {
             (item.delivery_id, item.stage): item
             for item in outcome.unsent
             if item.delivery_id is not None and item.stage is not None
         }
         # Debt a crash or an earlier failure left: notes owed, events to redact.
-        unsent = [*outcome.unsent, *audit.unsent]
+        unsent = list(outcome.unsent)
+        recovered = outcome.recovered
+        for event_type in (content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE, content_keys.INTERACTIVE_ANSWER_EVENT_TYPE):
+            audit = await self._audit_delivery_worker(event_type).recover()
+            recovered += audit.recovered
+            unsent.extend(audit.unsent)
         for reply in await self.deps.outbox.replies.with_pending_work():
             reason = await self._settle_reply_debt(reply.reply_id, failed_deliveries=failed_deliveries)
             if reason is not None:
                 unsent.append(StuckDelivery(reason=reason, reply_id=reply.reply_id))
-        return replace(outcome, recovered=outcome.recovered + audit.recovered, unsent=tuple(unsent))
+        return replace(outcome, recovered=recovered, unsent=tuple(unsent))
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Find a retry that no longer needs admission or preparation as a new response."""
@@ -1919,7 +1953,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return _DeliveredText(outcome.event_id, content["body"])
+            return _DeliveredText(outcome.event_id, content["body"], outcome)
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2003,7 +2037,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"])
+            return _DeliveredText(request.event_id, content["body"], outcome)
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -2137,7 +2171,10 @@ class DeliveryGateway:
 
         if await run_coroutine_until_complete(record()):
             try:
-                await self._silent_run_worker().flush(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+                await self._audit_delivery_worker(content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE).flush(
+                    delivery_id=delivery_id,
+                    stage=DeliveryStage.FINAL,
+                )
             except Exception:
                 self.deps.logger.exception("Silent schedule audit deferred to outbox recovery", delivery_id=delivery_id)
 
@@ -2292,6 +2329,12 @@ class DeliveryGateway:
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},
             interactive_metadata=metadata,
+            revision_event_id=delivered.event.revision_event_id,
+            interactive_prompt=(
+                interactive_prompt_from_content(visible_content_from_content(delivered.event.content_sent))
+                if delivered.event.revision_event_id is not None
+                else None
+            ),
         )
 
     def _add_final_metadata(

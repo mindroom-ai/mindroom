@@ -445,6 +445,8 @@ async def _emit_after_response(service: ResponseHookService, *, response_kind: s
         response_text="final reply",
         response_event_id="$reply",
         delivery_kind="sent",
+        revision_event_id="$reply",
+        interactive_prompt=None,
     )
     assert await wait_for_background_tasks(5.0, owner=service.hook_context.runtime)
 
@@ -487,6 +489,8 @@ async def test_after_response_does_not_wait_for_the_reply_mirror(tmp_path: Path)
             response_text="final reply",
             response_event_id="$reply",
             delivery_kind="sent",
+            revision_event_id="$reply",
+            interactive_prompt=None,
         ),
         timeout=1,
     )

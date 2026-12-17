@@ -343,6 +343,8 @@ async def test_each_reply_lifecycle_hook_carries_its_reply_s_turn_id(tmp_path: P
         response_text="Hi",
         response_event_id="$reply",
         delivery_kind="sent",
+        revision_event_id="$reply",
+        interactive_prompt=None,
     )
     await service._emit_cancelled_response(identity=identity)
 

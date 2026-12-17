@@ -11,9 +11,12 @@ from uuid import uuid4
 from mindroom.interactive_models import (
     InteractivePrompt,
     InteractiveSelection,
+    interactive_answer_delivery_id,
     interactive_prompt_from_content,
 )
+from mindroom.matrix_content_keys import INTERACTIVE_ANSWER_EVENT_TYPE, SUPPRESS_PUSH_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.reply_lifecycle import WriteStage
 
 from . import outbox
 from .history_recovery import HistoryRecoveryState
@@ -122,8 +125,8 @@ def _decode_prompt_payload(question_json: object) -> _ProjectedPromptPayload:
 def _prompt_fields(prompt: InteractivePrompt) -> _ProjectedPromptPayload:
     """Keep the prompt facts independently of the visible body, which may live in a sidecar."""
     return {
-        "option_labels": prompt.option_labels,
-        "options": prompt.options,
+        "option_labels": dict(prompt.option_labels),
+        "options": dict(prompt.options),
         "question_text": prompt.question_text,
         "source_event_id": prompt.source_event_id,
     }
@@ -683,19 +686,14 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> Quest
 
 def _plugin_selection(
     payload: _ProjectedPromptPayload,
-    option: int | str,
+    option: int,
     *,
     question_event_id: str,
     thread_id: str | None,
 ) -> InteractiveSelection:
-    options = payload["options"]
-    for match in (option, option.strip()) if isinstance(option, str) else (str(option),):
-        key = match
-        if isinstance(option, str) and match not in options:
-            key = next((candidate for candidate, value in options.items() if value == match), match)
-        selection = _build_selection(payload, key, question_event_id=question_event_id, thread_id=thread_id)
-        if selection is not None:
-            return selection
+    selection = _build_selection(payload, str(option), question_event_id=question_event_id, thread_id=thread_id)
+    if selection is not None:
+        return selection
     msg = "Option does not match a choice on the current interactive question"
     raise ValueError(msg)
 
@@ -768,7 +766,9 @@ def claim_plugin_answer(
     *,
     room_id: str,
     question_event_id: str,
-    option: int | str,
+    revision_event_id: str,
+    option: int,
+    receipt_encryption: bool | None,
     physical_sender: str,
     run_requester_id: str,
     contact_owner_id: str | None,
@@ -802,16 +802,15 @@ def claim_plugin_answer(
         epoch=epoch,
         has_visible_message=visible is not None,
     )
-    if visible is None:
+    if visible is None or visible["revision_event_id"] != revision_event_id:
         return "not_found"
-    revision = str(visible["revision_event_id"])
     row = transaction.fetchone(
         """
         SELECT question_json, consumed_by_source_event_id
         FROM interactive_questions
         WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ?
         """,
-        (principal_id, question_event_id, revision),
+        (principal_id, question_event_id, revision_event_id),
     )
     if row is None:
         return "not_found"
@@ -865,8 +864,34 @@ def claim_plugin_answer(
             PENDING_STATE,
         ),
     )
-    stored = _StoredSelection(selection, revision)
+    stored = _StoredSelection(selection, revision_event_id)
     _snapshot_selection(transaction, principal_id, source_event_id, stored)
     if not _consume_selection_revision(transaction, principal_id, source_event_id, stored):
         raise PluginAnswerLostError
+    if (
+        receipt_encryption is not None
+        and outbox.enqueue(
+            transaction,
+            principal_id,
+            delivery_id=interactive_answer_delivery_id(revision_event_id),
+            stage=WriteStage.FINAL,
+            event_type=INTERACTIVE_ANSWER_EVENT_TYPE,
+            room_id=room_id,
+            membership_epoch=epoch,
+            thread_id=selection.thread_id,
+            edits_event_id=None,
+            result={"require_encryption": receipt_encryption},
+            payload={
+                "version": 1,
+                "m.relates_to": {"rel_type": "m.reference", "event_id": question_event_id},
+                "revision_event_id": revision_event_id,
+                "selection_key": selection.selection_key,
+                "answerer_user_id": physical_sender,
+                SUPPRESS_PUSH_KEY: True,
+            },
+        )
+        is None
+    ):
+        msg = "Interactive answer receipt could not be recorded for this membership"
+        raise RuntimeError(msg)
     return selection

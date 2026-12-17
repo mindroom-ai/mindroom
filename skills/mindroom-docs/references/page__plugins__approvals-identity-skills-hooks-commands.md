@@ -58,10 +58,11 @@ The plugin must authenticate the requester and show these arguments only to them
 
 ## Answering interactive questions
 
-A trusted plugin can call `await answer_interactive_question(question_event_id, option, acting_user_id=user_id)` from `mindroom.plugin_api`.
-Pass the question's Matrix event ID and a one-based index, option emoji, or exact option value.
-For strings, MindRoom checks the exact key before the exact value, then tries the same order without surrounding whitespace.
-Pass a one-based `int` index if values might collide with numbered keys or contain surrounding whitespace.
+A trusted plugin can call `await answer_interactive_question(question_event_id, option, revision_event_id=revision_event_id, acting_user_id=user_id)` from `mindroom.plugin_api`.
+Read the question and both IDs from the [`message:after_response` result](https://docs.mindroom.chat/hooks/#message-objects) and keep them with the buttons you render.
+Pass the button's one-based `int` number, not an emoji, a string, or `bool`.
+For a Matrix original, the question and revision IDs match; for a replacement, use the original question ID and the edit's own ID.
+Do not fetch the latest revision when the person clicks: an old button must not answer a replacement question.
 The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
 MindRoom checks that one of the person's Matrix identities is joined to the room, can read both the question and its current edit under the room's history visibility, and can send a reply or reaction there.
 In an encrypted room the same identity must have been joined when both the question and its current edit were posted, because the agent's ability to decrypt earlier events does not show that the person has the historical keys.
@@ -69,15 +70,15 @@ In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.re
 In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
 `InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
-An absent or unreadable question, an acting user with no joined identity, and an unavailable owning agent or one that has left the room all return `"not_found"`.
+An absent, unreadable, or replaced revision, an acting user with no joined identity, and an unavailable owning agent or one already gone from the room at lookup all return `"not_found"`.
 Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
-MindRoom queues the normal answer turn in the question's conversation and tries to post a notice; a notice failure does not undo the answer.
-Contact rooms skip the notice and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
+MindRoom queues the normal answer turn in the question's conversation and publishes the winner for clients that display answered choices.
+Contact rooms skip winner publication and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
 A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
 Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 While the primary runtime is reloading and admission is closed, the call raises a retryable `RuntimeError` immediately rather than waiting for the reload to finish.
-An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
+An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting or if the agent leaves the room during the claim.
 If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
 A gap that has already exhausted the repair budget does not block the answer.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+from nio import crypto
 
 from mindroom import response_runner
 from mindroom.authorization import ReplyMembershipPendingError
@@ -28,7 +29,7 @@ from mindroom.hooks.decorators import hook
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.guarded_rooms import send_refused
-from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, INTERACTIVE_ANSWER_EVENT_TYPE
 from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
 from mindroom.reply_lifecycle import ReplyState, WriteStage
 from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
@@ -99,6 +100,7 @@ def _serve(bot: AgentBot, room_id: str, *joined: str) -> AsyncMock:
     bot._first_sync_done = True
     bind_plugin_runtime(bot.orchestrator)
     client = cast("AsyncMock", bot.client)
+    bot._sending_device_id = client.device_id
     client.joined_members.return_value = joined_members_response(room_id, bot.matrix_id.full_id, *joined)
     _set_power(client, room_id)
     unique_room_send_responses(client)
@@ -157,6 +159,11 @@ def _set_power(
         member_events = tuple(_member(member.user_id) for member in client.joined_members.return_value.members)
     events.extend(member_events)
     client.room_get_state.return_value = nio.RoomGetStateResponse(events=events, room_id=room_id)
+    client.room_get_state_event.return_value = (
+        nio.RoomGetStateEventResponse({}, "m.room.encryption", "", room_id)
+        if encrypted
+        else nio.RoomGetStateEventError("Not encrypted", "M_NOT_FOUND", http_status=404)
+    )
 
 
 def _set_newcomer_state(
@@ -211,33 +218,19 @@ async def _prompt(bot: AgentBot, room_id: str = _ROOM, *, thread_id: str | None 
     await store.settle("$turn")
 
 
-def _assert_receipt(client: AsyncMock, sender: str) -> None:
+def _assert_receipt(client: AsyncMock, answerer: str, *, revision: str, key: str) -> None:
     client.room_send.assert_awaited_once()
-    notice = client.room_send.call_args.kwargs["content"]
-    assert notice["msgtype"] == "m.notice"
-    assert notice["m.mentions"] == {}
-    assert notice["m.relates_to"] == {
-        "rel_type": "m.thread",
-        "event_id": _THREAD,
-        "is_falling_back": False,
-        "m.in_reply_to": {"event_id": _QUESTION},
+    call = client.room_send.await_args.kwargs
+    assert call["message_type"] == INTERACTIVE_ANSWER_EVENT_TYPE
+    content = {key: value for key, value in call["content"].items() if key != DURABLE_DELIVERY_ID_KEY}
+    assert content == {
+        "version": 1,
+        "m.relates_to": {"rel_type": "m.reference", "event_id": _QUESTION},
+        "revision_event_id": revision,
+        "selection_key": key,
+        "answerer_user_id": answerer,
+        "io.mindroom.suppress_push": True,
     }
-    assert "com.mindroom.original_sender" not in notice
-    assert "com.mindroom.source_kind" not in notice
-    views = ingestion_timeline_views(
-        room_id=_ROOM,
-        source={
-            "type": "m.room.message",
-            "event_id": "$receipt",
-            "sender": sender,
-            "origin_server_ts": 3000,
-            "content": notice,
-        },
-        self_sender=sender,
-        provenance=nio.TimelineEventProvenance.LIVE,
-    )
-    assert views is not None
-    assert views[0].event_class is EventClass.CONTEXT_ONLY
 
 
 def _served_bot(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
@@ -277,14 +270,17 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
     client = _serve(bot, _ROOM, _REQUESTER)
     await _prompt(bot)
     with pytest.raises(ValueError, match="current interactive question"):
-        await answer_interactive_question(_QUESTION, 3, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 3, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     first, second = await asyncio.gather(
-        *(answer_interactive_question(_QUESTION, " 🔴 ", acting_user_id=_REQUESTER) for _ in range(2)),
+        *(
+            answer_interactive_question(_QUESTION, 2, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+            for _ in range(2)
+        ),
     )
     assert {first.status, second.status} == {"answered", "already_answered"}
     (winner,) = (result for result in (first, second) if result.status == "answered")
-    assert (winner.selected_key, winner.selected_label, winner.selected_value) == ("🔴", "Red", "red")
-    _assert_receipt(client, bot.matrix_id.full_id)
+    assert (winner.selected_key, winner.selected_label, winner.selected_value) == ("2", "Red", "red")
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="2")
     await store.close()
 
     restarted_store = EventJournalStore.open_sqlite(path)
@@ -376,7 +372,9 @@ async def test_cancelled_plugin_answer_dispatches_the_committed_turn(
     dispatcher.start()
     try:
         await asyncio.wait_for(idle.wait(), timeout=3)
-        caller = asyncio.create_task(answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER))
+        caller = asyncio.create_task(
+            answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER),
+        )
         with pytest.raises(asyncio.CancelledError):
             await caller
         await asyncio.wait_for(dispatched.wait(), timeout=3)
@@ -397,21 +395,30 @@ async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(t
     levels = {"users": users, "events_default": 50, "events": {"m.reaction": 50, "m.room.encrypted": 50}}
     _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
     with pytest.raises(InteractiveAnswerRefusedError):
-        await answer_interactive_question(_QUESTION, 12, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 12, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     client.room_send.assert_not_awaited()
     levels["events"]["m.reaction"] = 0
     _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
-    answer = await answer_interactive_question(_QUESTION, "blue", acting_user_id=_REQUESTER)
+    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert answer.status == "answered"
     assert answer.selected_value == "blue"
     if encrypted:
         client.room_send.assert_not_awaited()  # The cached room is still plaintext.
     else:
-        _assert_receipt(client, bot.matrix_id.full_id)
+        _assert_receipt(client, _BRIDGE, revision=_QUESTION, key="1")
     (pending,) = await bot.journal_principal().pending()
     assert pending.sender == _BRIDGE
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
-    assert (await answer_interactive_question(_QUESTION, "2", acting_user_id=_REQUESTER)).status == "already_answered"
+    assert (
+        await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id="@outsider:localhost",
+        )
+    ).status == "not_found"
+    assert (
+        await answer_interactive_question(_QUESTION, 2, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "already_answered"
 
 
 async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
@@ -420,10 +427,12 @@ async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
     levels = {"events": {"m.room.message": 0, "m.reaction": 50, "m.room.encrypted": 50}}
     _set_power(client, _ROOM, levels=levels, encrypted=True)
     with pytest.raises(InteractiveAnswerRefusedError):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     levels["events"].update({"m.room.message": 50, "m.room.encrypted": 0})
     _set_power(client, _ROOM, levels=levels, encrypted=True)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
 
 
 @pytest.mark.parametrize("events_default", [0, 50], ids=["can-send", "read-only"])
@@ -444,28 +453,56 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
     _set_newcomer_state(bot, client, events_default=events_default, encrypted=encrypted, history=history)
     await _project_sdk_prompt(bot, edited=True)
     for option in (1, 999):
-        missing = await answer_interactive_question("$missing", option, acting_user_id=_NEWCOMER)
+        missing = await answer_interactive_question(
+            "$missing",
+            option,
+            revision_event_id="$missing",
+            acting_user_id=_NEWCOMER,
+        )
         assert missing == InteractiveAnswerResult("not_found")
-        assert await answer_interactive_question(_QUESTION, option, acting_user_id=_NEWCOMER) == missing
+        assert (
+            await answer_interactive_question(
+                _QUESTION,
+                option,
+                revision_event_id="$revision",
+                acting_user_id=_NEWCOMER,
+            )
+            == missing
+        )
     client.room_send.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "answered",
         "1",
         "Circle",
         "circle",
     )
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "already_answered",
     )
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_NEWCOMER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     if encrypted:
         client.room_send.assert_not_awaited()  # No plaintext receipt from the stale room cache.
     else:
-        _assert_receipt(client, bot.matrix_id.full_id)
+        _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
 
 
 @pytest.mark.parametrize("pending_create", [False, True], ids=["projected", "pending-create"])
@@ -485,7 +522,12 @@ async def test_encryption_seen_during_send_state_refuses_before_checking_power(
     _set_newcomer_state(bot, client, events_default=50, encrypted=True, history=None)
     client.room_get_state.side_effect = [plaintext, client.room_get_state.return_value]
 
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_NEWCOMER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     assert not await bot.journal_principal().pending()
@@ -504,7 +546,7 @@ async def test_answer_requires_history_of_both_prompt_and_edit(tmp_path: Path, j
         history=("joined", 1),
     )
     await _project_sdk_prompt(bot, edited=True)
-    answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
     if joined_at < 2000:
         assert answer.status == "answered"
         assert answer.selected_value == "circle"
@@ -529,7 +571,7 @@ async def test_answer_uses_the_invite_that_started_current_membership(tmp_path: 
         member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 3000, replaces="$invite")),
         history=("invited", 1),
     )
-    answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     if invited_at < 2000:
         assert answer.status == "answered"
         assert answer.selected_value == "blue"
@@ -548,7 +590,12 @@ async def test_shared_history_does_not_reveal_a_prompt_from_before_the_policy_ch
         member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 2500)),
         history=("shared", 2200),
     )
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     assert not await bot.journal_principal().pending()
@@ -570,7 +617,7 @@ async def test_answer_selects_one_alias_with_both_history_and_send_power(tmp_pat
         history=("joined", 1),
     )
     with pytest.raises(InteractiveAnswerRefusedError, match="cannot answer interactive prompts"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -622,13 +669,25 @@ async def test_pending_first_prompt_edit_is_hidden_from_newcomers(
     )
     await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
+    assert (
+        await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id="$revision",
+            acting_user_id="@outsider:localhost",
+        )
+    ).status == "not_found"
     client.room_get_state.assert_not_awaited()
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_NEWCOMER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
     client.room_get_event.assert_not_awaited()
     client.room_send.assert_not_awaited()
 
@@ -677,11 +736,16 @@ async def test_pending_create_checks_event_history_before_power(
     await _pending_prompt_create(bot)
     client.room_get_event.side_effect = lambda *_: _prompt_event(2000)
 
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_NEWCOMER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     client.room_get_event.assert_awaited_with(_ROOM, _QUESTION)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
@@ -699,9 +763,14 @@ async def test_pending_create_fails_closed_without_matrix_timestamp(tmp_path: Pa
     client.room_get_event.side_effect = [nio.RoomGetEventError("Cannot read event", errcode, http_status=status)]
     if status == 503:
         with pytest.raises(RuntimeError, match=_HISTORY_ERROR):
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     else:
-        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+        assert await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id=_REQUESTER,
+        ) == InteractiveAnswerResult(
             "not_found",
         )
     assert not await bot.journal_principal().pending()
@@ -739,14 +808,21 @@ async def test_answer_rechecks_history_when_pending_create_is_projected_before_c
         return _prompt_event(3000)
 
     client.room_get_event.side_effect = observe_then_project
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     client.room_get_event.assert_awaited_once_with(_ROOM, _QUESTION)
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
     _set_power(client, _ROOM)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).selected_value == "circle"
 
 
 async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_path: Path) -> None:
@@ -759,12 +835,24 @@ async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_pat
 
     async def observe(_delivery: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         assert (
-            await answer_interactive_question(event_id, 1, acting_user_id="@outsider:localhost")
+            await answer_interactive_question(
+                event_id,
+                1,
+                revision_event_id=event_id,
+                acting_user_id="@outsider:localhost",
+            )
         ).status == "not_found"
-        assert (await answer_interactive_question("$unrelated", 1, acting_user_id=_REQUESTER)).status == "not_found"
+        assert (
+            await answer_interactive_question(
+                "$unrelated",
+                1,
+                revision_event_id="$unrelated",
+                acting_user_id=_REQUESTER,
+            )
+        ).status == "not_found"
         client.room_get_state.assert_not_awaited()
         with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-            await answer_interactive_question(event_id, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(event_id, 1, revision_event_id=event_id, acting_user_id=_REQUESTER)
         client.room_send.assert_not_awaited()
         return (
             projection(
@@ -788,7 +876,9 @@ async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_pat
         )
         == _QUESTION
     )
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).selected_value == "circle"
 
 
 @pytest.mark.parametrize(
@@ -807,7 +897,9 @@ async def test_prompt_is_not_found_when_its_bot_has_left(
     """A stale cache must not expose a question from a room the answering bot has left."""
     bot, client = await _served_prompt(tmp_path)
     client.joined_members.return_value = membership
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "not_found"
     client.room_get_state.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
@@ -816,7 +908,9 @@ async def test_uncached_room_is_not_found_for_a_running_bot(tmp_path: Path) -> N
     """A running bot that no longer syncs the room must not disclose a prior prompt."""
     _, client = await _served_prompt(tmp_path)
     client.rooms = {}
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "not_found"
     client.joined_members.assert_not_awaited()
 
 
@@ -840,9 +934,17 @@ async def test_unavailable_owner_does_not_disclose_private_prompts(
             bot._runtime_view.ingestion_quiesced = True
 
     for requester in (_REQUESTER, "@former_member:localhost"):
-        missing = await answer_interactive_question("$missing", 1, acting_user_id=requester)
+        missing = await answer_interactive_question(
+            "$missing",
+            1,
+            revision_event_id="$missing",
+            acting_user_id=requester,
+        )
         assert missing == InteractiveAnswerResult("not_found")
-        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=requester) == missing
+        assert (
+            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=requester)
+            == missing
+        )
     client.joined_members.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
@@ -864,7 +966,7 @@ async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
 
     monkeypatch.setattr(EventJournalStore, "interactive_question_owner", stop_after_lookup)
     with pytest.raises(RuntimeError, match="Primary runtime stopped"):
-        await answer_interactive_question(question_id, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(question_id, 1, revision_event_id=question_id, acting_user_id=_REQUESTER)
     client.joined_members.assert_not_awaited()
 
 
@@ -883,9 +985,14 @@ async def test_session_change_is_only_disclosed_to_a_joined_requester(tmp_path: 
     client.joined_members.side_effect = read_members
     if joined:
         with pytest.raises(RuntimeError, match="changed sessions"):
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     else:
-        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+        assert await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id=_REQUESTER,
+        ) == InteractiveAnswerResult(
             "not_found",
         )
     assert not await bot.journal_principal().pending()
@@ -896,10 +1003,10 @@ async def test_membership_transport_failure_is_not_reported_as_not_found(tmp_pat
     bot, client = await _served_prompt(tmp_path)
     client.joined_members.return_value = nio.JoinedMembersError("Offline", "M_UNKNOWN", room_id=_ROOM, http_status=503)
     with pytest.raises(RuntimeError, match="room membership"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     client.joined_members.side_effect = OSError("Matrix unavailable")
     with pytest.raises(RuntimeError, match="room membership"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
 
 
@@ -913,8 +1020,10 @@ async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, m
     client = _serve(bot, CONTACT_ROOM, OWNER, CO_OWNER, CAROL)
     await _prompt(bot, CONTACT_ROOM)
     with pytest.raises(InteractiveAnswerRefusedError, match="contact room"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=CAROL)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=OWNER)).status == "answered"
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=CAROL)
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=OWNER)
+    ).status == "answered"
     client.room_send.assert_not_awaited()
     principal = bot.journal_principal()
     (source,) = await principal.pending()
@@ -950,7 +1059,7 @@ async def test_unresolved_grant_and_departure_never_claim_a_prompt(tmp_path: Pat
     bot, client = await _served_prompt(tmp_path)
     bot.config.agents[bot.agent_name].access = ResponderAccessConfig(current_room_members=True)
     with pytest.raises(ReplyMembershipPendingError):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     bot.config.agents[bot.agent_name].access = ResponderAccessConfig(users=[_REQUESTER])
     principal = bot.journal_principal()
     successful_state = client.room_get_state.return_value
@@ -961,7 +1070,7 @@ async def test_unresolved_grant_and_departure_never_claim_a_prompt(tmp_path: Pat
 
     client.room_get_state.side_effect = depart
     with pytest.raises(RuntimeError, match="membership has ended"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not any(event.kind is EventKind.INTERACTIVE_ANSWER for event in await principal.pending())
     client.room_send.assert_not_awaited()
 
@@ -973,14 +1082,84 @@ async def test_plugin_answer_validates_before_lookup(tmp_path: Path) -> None:
         bind_current_tool_call(Mock(spec=ToolCall)),
         pytest.raises(RuntimeError, match=r"^answer_interactive_question\(\) cannot be called from a tool call$"),
     ):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     with pytest.raises(TypeError, match="option"):
-        await answer_interactive_question(_QUESTION, True, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, True, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     with pytest.raises(ValueError, match="question_event_id"):
-        await answer_interactive_question("\0", 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question("\0", 1, revision_event_id="\0", acting_user_id=_REQUESTER)
+    with pytest.raises(ValueError, match="revision_event_id"):
+        await answer_interactive_question(_QUESTION, 1, revision_event_id="\0", acting_user_id=_REQUESTER)
+    with pytest.raises(ValueError, match="positive index"):
+        await answer_interactive_question(_QUESTION, 0, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     with pytest.raises(InteractiveAnswerRefusedError, match="human"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=bot.matrix_id.full_id)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
+        await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id=bot.matrix_id.full_id,
+        )
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "not_found"
+
+
+@pytest.mark.parametrize("option", ["1", "blue", "🔵"])
+async def test_option_rejects_strings_before_lookup(tmp_path: Path, option: str) -> None:
+    """A numeric-looking string, stored value or emoji is not a button number."""
+    await _served_prompt(tmp_path)
+    with pytest.raises(TypeError, match="option"):
+        await answer_interactive_question(
+            _QUESTION,
+            cast("int", option),
+            revision_event_id=_QUESTION,
+            acting_user_id=_REQUESTER,
+        )
+
+
+async def test_old_click_cannot_answer_a_replacement_that_reuses_yes(tmp_path: Path) -> None:
+    """An edit can reuse a button key and value without reusing consent."""
+    bot, client = _served_bot(tmp_path)
+    principal = bot.journal_principal()
+    await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+    await principal.settle("$turn")
+    original = interactive_prompt("Read the file?", "yes", source_event_id="$turn")
+    replacement = interactive_edit(_QUESTION, "Change the file?", "yes", source_event_id="$turn")
+    for event_id, ts, content in ((_QUESTION, 2000, original), ("$revision", 3000, replacement)):
+        cast("dict[str, object]", content[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+        await admit(
+            principal,
+            event_id,
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            sender=bot.matrix_id.full_id,
+            ts=ts,
+            event_class=EventClass.CONTEXT_ONLY,
+            content=content,
+        )
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("not_found")
+    assert not await principal.pending()
+    client.room_send.assert_not_awaited()
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("answered", "1", "Yes", "yes")
+    assert await answer_interactive_question(
+        _QUESTION,
+        99,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("not_found")
+    (source,) = await principal.pending()
+    selection = await principal.stored_selection(source.event_id)
+    assert selection is not None
+    assert selection.question_text == "Change the file?"
 
 
 async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tmp_path: Path) -> None:
@@ -990,7 +1169,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
     edited = await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
     client.room_send.assert_not_awaited()
     await principal.acknowledge_matrix_delivery(
         delivery_id="$edit",
@@ -1008,7 +1187,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
         ),
     )
     with pytest.raises(ValueError, match="current interactive question"):
-        await answer_interactive_question(_QUESTION, "blue", acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 2, revision_event_id="$revision", acting_user_id=_REQUESTER)
     await admit(
         principal,
         "$reaction",
@@ -1021,7 +1200,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
     )
     native, plugin = await asyncio.gather(
         principal.claim_interactive_reaction(source_event_id="$reaction"),
-        answer_interactive_question(_QUESTION, "1", acting_user_id=_REQUESTER),
+        answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER),
     )
     if native is not None:
         assert native.selected_value == "circle"
@@ -1040,7 +1219,9 @@ async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: P
     await admit_room_membership(principal, _ROOM, "join")
     await _prompt(bot)
     client.room_send.side_effect = OSError("Matrix unavailable")
-    assert (await answer_interactive_question(_QUESTION, 2, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 2, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
     client.room_send.assert_awaited_once()
     (source,) = await principal.pending()
     await admit_room_membership(principal, _ROOM, "leave")
@@ -1087,7 +1268,9 @@ async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, m
     )
     await asyncio.sleep(0)
     assert not earlier_dispatched.is_set()
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
     await bot._journal_dispatcher.drain_once()
     # Do not force-drain the gate: the new barrier itself must release the debounce.
     async with asyncio.timeout(3):
@@ -1123,11 +1306,15 @@ async def test_question_in_plugin_answer_reply_uses_real_source(
         '{"question":"Pick a shape", "options":[{"label":"Circle","value":"circle"}]}\n```',
     )
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
     await bot._journal_dispatcher.drain_once()
     await _drain_selections(bot)
     model.assert_awaited_once()
-    (prompt,) = (content for content in sent.values() if INTERACTIVE_PROMPT_KEY in content)
+    ((revision_event_id, prompt),) = (
+        (event_id, content) for event_id, content in sent.items() if INTERACTIVE_PROMPT_KEY in content
+    )
     assert prompt[INTERACTIVE_PROMPT_KEY]["source_event_id"] == "$turn"
     question = prompt["m.relates_to"]["event_id"]
     owner = await bot.orchestrator.event_journal_store().interactive_question_owner(question)
@@ -1135,7 +1322,9 @@ async def test_question_in_plugin_answer_reply_uses_real_source(
     assert (owner.principal_id, owner.room_id) == (bot.journal_principal().principal_id, _ROOM)
     assert owner.created_ts is not None
     assert owner.revision_ts is not None
-    assert (await answer_interactive_question(question, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
+    assert (
+        await answer_interactive_question(question, 1, revision_event_id=revision_event_id, acting_user_id=_REQUESTER)
+    ).selected_value == "circle"
 
 
 async def _project_sdk_prompt(
@@ -1188,7 +1377,12 @@ async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited:
     )
     assert visible is not None
     assert visible["content_json"] is None
-    result = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    result = await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision" if edited else _QUESTION,
+        acting_user_id=_REQUESTER,
+    )
     assert result.status == "answered"
     assert result.selected_value == "circle"
     principal = bot.journal_principal()
@@ -1218,7 +1412,9 @@ async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: boo
     prompt = interactive_prompt_from_content(content)
     assert prompt is not None
     assert await principal.interactive_prompt_is_current(room_id=_ROOM, question_event_id=_QUESTION, expected=prompt)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
     (source,) = await principal.pending()
     assert source.source["prompt_source_event_id"] == (_QUESTION if unresolved else "$turn")
 
@@ -1234,28 +1430,27 @@ async def test_old_epoch_prompt_is_not_found(tmp_path: Path, old: str) -> None:
     if old == "anchor":
         await store.backend.write(lambda tx: tx.execute("UPDATE visible_messages SET membership_epoch = 1"))
     assert await store.interactive_question_owner(_QUESTION) is not None
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     client.room_send.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.parametrize(
-    ("option", "key", "value"),
-    [("1", "1", "blue"), (" 1 ", "2", " 1 "), ("  1  ", "1", "blue"), ("  teal  ", "4", "teal")],
-)
-async def test_option_matching_keeps_exact_values_before_trimming(
-    tmp_path: Path,
-    option: str,
-    key: str,
-    value: str,
-) -> None:
-    """A string tries key then value before falling back to its trimmed form."""
+async def test_button_index_uses_only_its_explicit_numbered_key(tmp_path: Path) -> None:
+    """Button numbers address aliases, not values or insertion positions."""
     bot, _ = _served_bot(tmp_path)
-    await _project_sdk_prompt(bot, options={"1": "blue", "2": " 1 ", "3": "1", "4": "teal"})
-    answer = await answer_interactive_question(_QUESTION, option, acting_user_id=_REQUESTER)
-    assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
+    # Neither iteration position nor the option whose value equals the index gets picked.
+    await _project_sdk_prompt(bot, options={"🟢": "3", "2": "1", "1": "blue"})
+    with pytest.raises(ValueError, match="current interactive question"):
+        await answer_interactive_question(_QUESTION, 3, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", "1", "blue")
 
 
 def _prompt_redaction(target: str) -> nio.Event:
@@ -1299,10 +1494,20 @@ async def test_plugin_answer_repairs_sync_gap_before_claiming(
     client.room_messages.side_effect = page
     if not repair_available:
         with pytest.raises(RuntimeError, match="history recovery") as raised:
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(
+                _QUESTION,
+                1,
+                revision_event_id="$revision" if redacted == "$revision" else _QUESTION,
+                acting_user_id=_REQUESTER,
+            )
         assert "Raw Matrix transport detail" not in str(raised.value)
     else:
-        answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        answer = await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id="$revision" if redacted == "$revision" else _QUESTION,
+            acting_user_id=_REQUESTER,
+        )
         assert await principal.room_history_recovery(_ROOM) is None
         if redacted is None:
             assert answer.selected_value == "circle"
@@ -1313,6 +1518,74 @@ async def test_plugin_answer_repairs_sync_gap_before_claiming(
         assert not await principal.pending()
         client.room_send.assert_not_awaited()
     client.room_messages.assert_awaited_once()
+
+
+async def test_answer_rechecks_requester_after_paging_room_history(tmp_path: Path) -> None:
+    """Losing room access during pagination cannot leave a usable approval to answer."""
+    bot, client = await _served_prompt(tmp_path)
+    principal = bot.journal_principal()
+    assert await record_room_history_recovery(principal, _ROOM) is not None
+
+    async def page(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+        client.joined_members.return_value = joined_members_response(_ROOM, bot.matrix_id.full_id)
+        return nio.RoomMessagesResponse(_ROOM, [], "start", None)
+
+    client.room_messages.side_effect = page
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
+        "not_found",
+    )
+    client.room_messages.assert_awaited_once()
+    client.room_send.assert_not_awaited()
+    assert not await principal.pending()
+
+
+async def test_winning_receipt_recovers_without_replaying_or_settling_the_answer(tmp_path: Path) -> None:
+    """A lost send retries the exact receipt without touching the pending answer turn."""
+    bot, client = await _served_prompt(tmp_path)
+    client.room_send.side_effect = OSError("Matrix response lost")
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
+    first_send = client.room_send.await_args.kwargs
+    client.room_send.side_effect = None
+    client.room_send.return_value = nio.RoomSendResponse("$receipt", _ROOM)
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    assert (await gateway.recover_deliveries()).recovered == 1
+    assert client.room_send.await_args.kwargs == first_send
+    assert first_send["message_type"] == "io.mindroom.interactive_answer"
+    assert (
+        await answer_interactive_question(_QUESTION, 2, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "already_answered"
+    assert (await gateway.recover_deliveries()).recovered == 0
+    assert client.room_send.await_count == 2
+    (source,) = await bot.journal_principal().pending()
+    assert source.kind is EventKind.INTERACTIVE_ANSWER
+
+
+async def test_receipt_recovery_preserves_the_encryption_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even a retry on stale Matrix state cannot send a known-encrypted receipt in plaintext."""
+    bot, client = await _served_prompt(tmp_path)
+    _set_power(client, _ROOM, encrypted=True)
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    # Even across retry, a stale plaintext cache cannot publish a known-encrypted receipt.
+    assert (await gateway.recover_deliveries()).recovered == 0
+    client.room_send.assert_not_awaited()
+    client.rooms[_ROOM].encrypted = True
+    client.olm = Mock()
+    monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", True)
+    assert (await gateway.recover_deliveries()).recovered == 1
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="1")
 
 
 @pytest.mark.parametrize("block", ["first-sync", "unreadable"])
@@ -1326,13 +1599,18 @@ async def test_plugin_answer_does_not_consume_without_complete_room_history(tmp_
     recovery = await record_room_history_recovery(principal, _ROOM)
     assert recovery is not None
     if block == "unreadable":
-        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+        assert await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id=_NEWCOMER,
+        ) == InteractiveAnswerResult(
             "not_found",
         )
     else:
         bot._first_sync_done = False
         with pytest.raises(RuntimeError, match="first sync"):
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
     client.room_messages.assert_not_awaited()
@@ -1348,24 +1626,25 @@ async def test_plugin_answer_retries_when_a_sync_gap_arrives_before_claim(
     hydrator = bot.conversation_reader.hydrator
     repair = hydrator.repair_room_history
 
-    async def repair_then_record_gap(room_id: str) -> None:
-        await repair(room_id)
+    async def repair_then_record_gap(room_id: str) -> bool:
+        repaired = await repair(room_id)
         assert await record_room_history_recovery(principal, room_id) is not None
+        return repaired
 
     with monkeypatch.context() as patch:
         patch.setattr(hydrator, "repair_room_history", repair_then_record_gap)
         with pytest.raises(RuntimeError, match=r"^Interactive question room history recovery is pending$"):
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
     client.room_messages.assert_not_awaited()
 
     client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [], "start", None)
-    answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert (answer.status, answer.selected_value) == ("answered", "blue")
     assert await principal.room_history_recovery(_ROOM) is None
     client.room_messages.assert_awaited_once()
-    _assert_receipt(client, bot.matrix_id.full_id)
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="1")
 
 
 async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery(tmp_path: Path) -> None:
@@ -1398,9 +1677,9 @@ async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery
         event_class=EventClass.CONTEXT_ONLY,
         content=content,
     )
-    surviving = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    surviving = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert (surviving.status, surviving.selected_value) == ("answered", "blue")
-    new = await answer_interactive_question(new_question, 1, acting_user_id=_REQUESTER)
+    new = await answer_interactive_question(new_question, 1, revision_event_id=new_question, acting_user_id=_REQUESTER)
     assert (new.status, new.selected_value) == ("answered", "circle")
     assert client.room_send.await_count == 2
     assert await principal.room_history_recovery(_ROOM) == recovery
@@ -1424,7 +1703,7 @@ async def test_plugin_answer_rechecks_authorization_after_repair(tmp_path: Path,
 
     client.room_messages.side_effect = page
     with pytest.raises(RuntimeError, match=changed):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert await principal.room_history_recovery(_ROOM) is None
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
@@ -1433,7 +1712,9 @@ async def test_plugin_answer_rechecks_authorization_after_repair(tmp_path: Path,
 async def _answered_edit(bot: AgentBot, *, thread_id: str | None = _THREAD) -> JournalEvent:
     """Claim the edited prompt without draining its pending answer."""
     await _project_sdk_prompt(bot, edited=True, thread_id=thread_id)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
+    ).status == "answered"
     (source,) = await bot.journal_principal().pending()
     return source
 
@@ -1812,7 +2093,7 @@ async def test_config_reload_hook_can_fail_fast_and_retry_an_interactive_answer(
         assert gate.closed
         for event_id in (_QUESTION, "$missing"):
             with pytest.raises(RuntimeError, match="temporarily closed to new interactive answers"):
-                await answer_interactive_question(event_id, 1, acting_user_id=_REQUESTER)
+                await answer_interactive_question(event_id, 1, revision_event_id=event_id, acting_user_id=_REQUESTER)
             refused.append(event_id)
 
     candidate = runtime.config.model_copy(update={"administrators": ["@admin:localhost"]})
@@ -1837,7 +2118,9 @@ async def test_config_reload_hook_can_fail_fast_and_retry_an_interactive_answer(
     client.joined_members.assert_not_awaited()
     assert not await bot.journal_principal().pending()
     assert not gate.closed
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "blue"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).selected_value == "blue"
     assert examined == [_QUESTION]
     assert gate.in_flight_response_count == 0
 
@@ -1871,7 +2154,7 @@ async def test_answer_fails_closed_when_send_state_decoder_drops_an_event(
         {"type": event_type} if event_type is not None else None,
     )
     with pytest.raises(RuntimeError, match=message):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -1880,7 +2163,9 @@ async def test_answer_can_use_fallback_state_when_only_unrelated_state_was_dropp
     """A dropped room topic does not make send authorization incomplete."""
     _, client = await _served_prompt(tmp_path)
     client.room_get_state.return_value = _wire_send_state(client, {"type": "m.room.topic"})
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
 
 
 async def test_answer_fails_closed_for_invalid_v12_power_levels(tmp_path: Path) -> None:
@@ -1888,7 +2173,7 @@ async def test_answer_fails_closed_for_invalid_v12_power_levels(tmp_path: Path) 
     bot, client = await _served_prompt(tmp_path)
     _set_power(client, _ROOM, levels={"users_default": "50", "events_default": 50})
     with pytest.raises(RuntimeError, match="Unable to read live room send state"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -1954,7 +2239,7 @@ async def test_answer_fails_closed_when_history_visibility_cannot_be_verified(tm
             )
             client.room_get_event.side_effect = [nio.RoomGetEventError("Offline", "M_UNKNOWN", http_status=503)]
     with pytest.raises(RuntimeError, match=_HISTORY_ERROR):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -1985,7 +2270,12 @@ async def test_answer_hides_prompt_when_history_state_no_longer_confirms_members
             _set_power(client, _ROOM, member_events=(_member(_REQUESTER),))
         case "requester-left":
             _set_power(client, _ROOM, member_events=(_member(bot.matrix_id.full_id),))
-    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult(
         "not_found",
     )
     assert not await bot.journal_principal().pending()

@@ -4176,13 +4176,16 @@ class TestInteractiveQuestionClaims:
     async def _claim_as_bob(
         alice: PrincipalStore,
         question_event_id: str,
+        revision_event_id: str,
         *,
         allows_timestamp: Callable[[int], bool] | None = None,
     ) -> PluginAnswerClaimResult:
         return await alice.claim_plugin_answer(
             room_id=ROOM,
             question_event_id=question_event_id,
+            revision_event_id=revision_event_id,
             option=1,
+            receipt_encryption=None,
             physical_sender=BOB,
             run_requester_id=BOB,
             contact_owner_id=None,
@@ -4205,7 +4208,7 @@ class TestInteractiveQuestionClaims:
             payload=interactive_edit("$target", "Choose?", "yes", source_event_id="$turn"),
             edits_event_id="$target",
         )
-        answer = partial(self._claim_as_bob, alice, "$target")
+        answer = partial(self._claim_as_bob, alice, "$target", "$first-edit")
         assert await journal_store.interactive_question_owner("$target") is None
         assert await answer() == "not_found"
 
@@ -4272,7 +4275,7 @@ class TestInteractiveQuestionClaims:
         await _claim_pending_prompt_create(alice)
         for event_id in ("$turn", "$unrelated"):
             assert await journal_store.interactive_question_owner(event_id) is None
-            assert await self._claim_as_bob(alice, event_id) == "not_found"
+            assert await self._claim_as_bob(alice, event_id, event_id) == "not_found"
 
     async def test_a_replacement_question_does_not_overwrite_its_source_owned_selection(
         self,

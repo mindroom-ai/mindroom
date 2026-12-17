@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
     from mindroom.hooks.context import HookContextSupport, MessageEnvelope
+    from mindroom.interactive_models import InteractivePrompt
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -1070,6 +1071,8 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
+        revision_event_id: str | None,
+        interactive_prompt: InteractivePrompt | None,
         run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
@@ -1101,6 +1104,8 @@ class ResponseHookService:
                 delivery_kind=delivery_kind,
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
+                revision_event_id=revision_event_id,
+                interactive_prompt=interactive_prompt,
             ),
             run=run,
         )
@@ -1353,6 +1358,8 @@ class ResponseLifecycle:
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
+                        revision_event_id=final_delivery_outcome.revision_event_id,
+                        interactive_prompt=final_delivery_outcome.interactive_prompt,
                         run=run,
                     )
             elif (failure_reason := hook_failure_reason(final_delivery_outcome.ending)) is not None:

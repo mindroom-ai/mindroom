@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # noqa: TC003 - public prompt annotations are resolvable
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
 __all__ = [
     "INTERACTIVE_PROMPT_KEY",
     "InteractivePrompt",
     "InteractiveSelection",
+    "interactive_answer_delivery_id",
     "interactive_prompt_content",
     "interactive_prompt_from_content",
     "reaction_key_appearance",
@@ -27,10 +30,19 @@ class InteractivePrompt:
 
     creator_agent: str
     question_text: str
-    options: dict[str, str]
-    option_labels: dict[str, str]
+    options: Mapping[str, str]
+    option_labels: Mapping[str, str]
     source_event_id: str
     recommended_key: str | None = None
+
+    def __post_init__(self) -> None:  # noqa: D105
+        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
+        object.__setattr__(self, "option_labels", MappingProxyType(dict(self.option_labels)))
+
+
+def interactive_answer_delivery_id(revision_event_id: str) -> str:
+    """Give a winner receipt its own outbox identity, separate from the answer turn."""
+    return f"interactive-answer-receipt:{revision_event_id}"
 
 
 def reaction_key_appearance(key: str) -> str:

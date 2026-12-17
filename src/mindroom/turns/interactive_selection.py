@@ -102,7 +102,7 @@ class InteractiveSelectionsDeps:
     dispatch_source_is_terminal: Callable[[str], Coroutine[Any, Any, bool]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
-    repair_room_history: Callable[[str], Awaitable[None]] = _noop_repair_room_history
+    repair_room_history: Callable[[str], Awaitable[object]] = _noop_repair_room_history
 
 
 @dataclass

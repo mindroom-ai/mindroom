@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.event_journal.interactive_questions import PluginAnswerClaimResult, QuestionOwner
-    from mindroom.interactive_models import InteractiveSelection
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.runtime_protocols import OrchestratorRuntime
 
@@ -66,13 +65,14 @@ class _AuthorizedAnswer:
 
 async def answer_interactive_question(
     question_event_id: str,
-    option: int | str,
+    option: int,
     *,
+    revision_event_id: str,
     acting_user_id: str,
 ) -> InteractiveAnswerResult:
-    """Claim the current question and queue its normal answer turn as an authorized user."""
+    """Answer a rendered prompt revision by its one-based button number as an authorized user."""
     assert_not_in_tool_call("answer_interactive_question")
-    _validate_answer(question_event_id, option, acting_user_id)
+    _validate_answer(question_event_id, option, revision_event_id, acting_user_id)
     runtime = get_plugin_runtime()
     if runtime is None or not runtime.running:
         msg = "No live primary runtime for interactive answers"
@@ -94,12 +94,10 @@ async def answer_interactive_question(
     # Until membership is verified, an unavailable bot must look like a missing prompt.
     if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
         return InteractiveAnswerResult("not_found")
-    authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    authorized = await _authorize_answer(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
     _require_current_runtime(runtime)
-    if authorized is None or room_id not in client.rooms:
+    if authorized is None:
         return InteractiveAnswerResult("not_found")
-    _require_synced_client(runtime, bot, client)
-    await _repair_answer_history(bot, room_id)
     claimed = await _claim_answer(
         runtime,
         bot,
@@ -107,6 +105,7 @@ async def answer_interactive_question(
         config,
         room_id,
         question_event_id,
+        revision_event_id,
         option,
         requester,
         authorized,
@@ -114,7 +113,7 @@ async def answer_interactive_question(
     if isinstance(claimed, str):
         return InteractiveAnswerResult(claimed)
     if authorized.contact_owner is None:
-        await _send_receipt(client, room_id, authorized.physical_sender, claimed, encrypted=authorized.encrypted)
+        await bot.flush_interactive_answer_receipt(revision_event_id)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
 
 
@@ -125,7 +124,8 @@ async def _claim_answer(
     config: Config,
     room_id: str,
     question_event_id: str,
-    option: int | str,
+    revision_event_id: str,
+    option: int,
     requester: str,
     authorized: _AuthorizedAnswer,
 ) -> PluginAnswerClaimResult:
@@ -145,7 +145,9 @@ async def _claim_answer(
             claimed = await bot.journal_principal().claim_plugin_answer(
                 room_id=room_id,
                 question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
                 option=option,
+                receipt_encryption=authorized.encrypted if contact_owner is None else None,
                 physical_sender=authorized.physical_sender,
                 run_requester_id=authorized.run_requester,
                 contact_owner_id=contact_owner if contact_owner != requester else None,
@@ -162,18 +164,25 @@ async def _claim_answer(
         gate.release()
 
 
-def _validate_answer(question_event_id: str, option: int | str, acting_user_id: str) -> None:
-    if not isinstance(question_event_id, str) or not isinstance(acting_user_id, str):
-        msg = "question_event_id and acting_user_id must be strings"
+def _validate_answer(question_event_id: str, option: int, revision_event_id: str, acting_user_id: str) -> None:
+    for name, event_id in (("question_event_id", question_event_id), ("revision_event_id", revision_event_id)):
+        if not isinstance(event_id, str):
+            msg = f"{name} must be a string"
+            raise TypeError(msg)
+        if not event_id.strip() or storable_matrix_id(event_id) is None:
+            msg = f"{name} must be a storable Matrix event ID"
+            raise ValueError(msg)
+    if not isinstance(acting_user_id, str):
+        msg = "acting_user_id must be a string"
         raise TypeError(msg)
-    if not question_event_id.strip() or storable_matrix_id(question_event_id) is None or not acting_user_id.strip():
-        msg = "A storable question_event_id and non-blank acting_user_id are required"
+    if not acting_user_id.strip():
+        msg = "acting_user_id must not be blank"
         raise ValueError(msg)
-    if type(option) is not int and not isinstance(option, str):
-        msg = "option must be an integer index or a string"
+    if type(option) is not int:
+        msg = "option must be an integer index"
         raise TypeError(msg)
-    if (isinstance(option, int) and option < 1) or (isinstance(option, str) and not option.strip()):
-        msg = "option must be a positive index or a non-blank string"
+    if option < 1:
+        msg = "option must be a positive index"
         raise ValueError(msg)
 
 
@@ -206,14 +215,12 @@ def _require_synced_client(runtime: OrchestratorRuntime, bot: AgentBot, client: 
         raise RuntimeError(msg)
 
 
-async def _repair_answer_history(bot: AgentBot, room_id: str) -> None:
+async def _repair_answer_history(bot: AgentBot, room_id: str) -> bool:
     try:
-        await bot.conversation_reader.hydrator.repair_room_history(room_id)
+        return await bot.conversation_reader.hydrator.repair_room_history(room_id)
     except Exception:
         # Keep cancellation intact and do not expose Matrix transport details through the plugin API.
         logger.warning("interactive_answer_history_recovery_failed", room_id=room_id)
-    else:
-        return
     msg = "Unable to complete interactive question room history recovery"
     raise RuntimeError(msg)
 
@@ -297,6 +304,35 @@ async def _answer_timestamps(
     if event_ts is None:
         return None
     raise RuntimeError(_HISTORY_ERROR) from (event_ts if isinstance(event_ts, Exception) else None)
+
+
+async def _authorize_answer(
+    runtime: OrchestratorRuntime,
+    bot: AgentBot,
+    client: nio.AsyncClient,
+    owner: QuestionOwner,
+    question_event_id: str,
+    acting_user_id: str,
+    requester: str,
+) -> _AuthorizedAnswer | None:
+    config = runtime.config
+    room_id = owner.room_id
+    authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    _require_current_runtime(runtime)
+    if authorized is None or room_id not in client.rooms:
+        return None
+    _require_synced_client(runtime, bot, client)
+    if not await _repair_answer_history(bot, room_id):
+        return authorized
+    # Pagination can take long enough for Matrix authorization to change.
+    _require_synced_client(runtime, bot, client)
+    if runtime.config is not config:
+        msg = "MindRoom configuration changed while authorizing the interactive answer"
+        raise RuntimeError(msg)
+    repaired = await runtime.event_journal_store().interactive_question_owner(question_event_id)
+    if repaired is None or (repaired.room_id, repaired.principal_id) != (room_id, owner.principal_id):
+        return None
+    return await _authorize(runtime, bot, client, repaired, question_event_id, acting_user_id, requester)
 
 
 async def _authorize(
@@ -455,47 +491,3 @@ async def _authorize_sender(
         encrypted,
         _allows_for_room(readable[physical_sender], encrypted=encrypted),
     )
-
-
-async def _send_receipt(
-    client: nio.AsyncClient,
-    room_id: str,
-    physical_sender: str,
-    selection: InteractiveSelection,
-    *,
-    encrypted: bool,
-) -> None:
-    import nio  # noqa: PLC0415
-
-    from mindroom.matrix.client_delivery import send_room_event_result  # noqa: PLC0415
-    from mindroom.matrix.message_builder import build_thread_relation  # noqa: PLC0415
-    from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT  # noqa: PLC0415
-
-    question = selection.question_event_id
-    room = client.rooms.get(room_id)
-    if room is None or (encrypted and not room.encrypted):
-        # nio chooses the wire encryption from its room cache, which can lag the live state we just read.
-        logger.warning("interactive_answer_receipt_room_state_unavailable", question_event_id=question)
-        return
-    relation = (
-        {"m.in_reply_to": {"event_id": question}}
-        if selection.thread_id is None
-        else build_thread_relation(selection.thread_id, question)
-    )
-    try:
-        response = await send_room_event_result(
-            client,
-            room_id,
-            "m.room.message",
-            {
-                "msgtype": "m.notice",
-                "body": f"{physical_sender} selected {selection.selected_label}.",
-                "m.mentions": {},
-                "m.relates_to": relation,
-            },
-            provenance=UNRESTRICTED_OUTPUT,
-        )
-        if not isinstance(response, nio.RoomSendResponse):
-            logger.warning("interactive_answer_receipt_not_delivered", question_event_id=question)
-    except Exception:
-        logger.exception("interactive_answer_receipt_failed", question_event_id=question)
