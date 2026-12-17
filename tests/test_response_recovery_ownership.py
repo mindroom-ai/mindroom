@@ -21,6 +21,7 @@ from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_payload_preparation import DispatchPayloadInputs
@@ -438,7 +439,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
                 entity_name="general",
                 room_id=room_id,
                 thread_id="$thread",
-                empty_presentation="{}",
+                empty_presentation=encode_presentation(Presentation()),
             ),
         )
     ).transition
@@ -451,7 +452,7 @@ async def test_supersede_replay_releases_deferred_sources_without_lost_owner_war
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="placeholder",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=20,

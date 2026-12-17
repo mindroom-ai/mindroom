@@ -26,6 +26,7 @@ from mindroom.hooks.ingress import HookIngressPolicy, IngressHookRunner
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.event_info import EventInfo
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from mindroom.run_metadata_keys import ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY
@@ -722,7 +723,7 @@ def _reply(
         membership_epoch=1,
         state=state,
         last_span_id="span-2",
-        presentation="",
+        presentation=encode_presentation(Presentation()),
         revision=1,
         reply_sequence=2,
         created_at_ns=1,
@@ -798,7 +799,7 @@ async def test_an_edit_of_a_message_someone_answered_after_is_ignored(tmp_path: 
             replace(
                 _reply(event_id=None, state=rl.ReplyState.ACTIVE),
                 current_span_id="span-running",
-                possibly_shown="Thinking...",
+                possibly_shown=encode_presentation(Presentation(placeholder="Thinking...")),
             ),
             None,
             id="unacknowledged-create",

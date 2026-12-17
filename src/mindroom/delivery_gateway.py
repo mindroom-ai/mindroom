@@ -1783,11 +1783,16 @@ class DeliveryGateway:
                 and reply.room_id in client.rooms
             )
 
+        retired: set[str] = set()
         for applied in await store.replies.retire_quiet_replies(generation, frozenset(client.rooms)):
             await self._run_reply_effects(applied.post_commit)
             reply = applied.transition.reply
             assert reply is not None
-            await self._settle_reply_debt(reply.reply_id, redact_only_if=still_authorized)
+            retired.add(reply.reply_id)
+        # Give freshly retired drafts priority within the bounded departure pass.
+        for reply in sorted(await store.replies.with_pending_work(), key=lambda reply: reply.reply_id not in retired):
+            if reply.redaction_pending:
+                await self._settle_reply_debt(reply.reply_id, redact_only_if=still_authorized)
 
     async def settle_reply_debt(self, reply_id: str) -> bool:
         """Redact what a reply owes removed and deliver its note; return whether both are settled."""

@@ -45,6 +45,7 @@ from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_scope import suppress_decision
 from mindroom.room_settings import MODEL, resolve_room_setting
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
@@ -1120,8 +1121,8 @@ async def _retain_membership_before_admission(bot: AgentBot, retained: str) -> N
             await asyncio.gather(runner, return_exceptions=True)
 
 
-async def _released_quiet_notice(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Write the quiet notice, then let its span release while the source waits for replay."""
+async def _quiet_notice(bot: AgentBot, monkeypatch: pytest.MonkeyPatch, *, ended: bool) -> None:
+    """Write the quiet notice, then release its span or suppress it with redaction still owed."""
     send = AsyncMock(return_value=nio.RoomSendResponse("$quiet", ROOM))
     monkeypatch.setattr(bot.client, "room_send", send)
     async with reply_span(
@@ -1140,18 +1141,31 @@ async def _released_quiet_notice(bot: AgentBot, monkeypatch: pytest.MonkeyPatch)
             )
             == "$quiet"
         )
-        await handle.runtime.decide(handle, lambda reply, span: rl.release(reply, span, now_ns=time.time_ns()))
-    assert await bot.journal_principal().is_pending("$quiet-source")
+        if ended:
+            redact = AsyncMock(return_value=nio.RoomRedactError("Retry later", "M_LIMIT_EXCEEDED"))
+            monkeypatch.setattr(bot.client, "room_redact", redact)
+            await bot._delivery_gateway.end_reply_span(handle, suppress_decision(handle, retire_progress=True))
+            redact.assert_awaited_once_with(ROOM, "$quiet", reason="Reply removed")
+            assert handle.reply.state is rl.ReplyState.GONE
+            assert handle.reply.redaction_pending == ("$quiet",)
+        else:
+            await handle.runtime.decide(handle, lambda reply, span: rl.release(reply, span, now_ns=time.time_ns()))
+    assert await bot.journal_principal().is_pending("$quiet-source") is not ended
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redaction_refused", [False, True])
+@pytest.mark.parametrize(
+    ("ended", "redaction_refused"),
+    [(False, False), (False, True), (True, False)],
+    ids=["active-draft", "forbidden-redaction", "already-ended"],
+)
 async def test_entity_removal_leaves_with_retained_input_before_closing_stores(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ended: bool,
     redaction_refused: bool,
 ) -> None:
-    """Removal retires the released notice before leave, even if Matrix refuses the redaction."""
+    """Removal attempts both new and previously owed redactions before leave."""
     bot = _agent_bot(tmp_path)
     await _retain_membership_before_admission(bot, "join")
     bot._room_lifecycle.deps = replace(
@@ -1187,7 +1201,7 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores( 
         assert bot.client is not None
         monkeypatch.setattr(bot.client, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[ROOM])))
         assert ROOM in bot.client.rooms
-        await _released_quiet_notice(bot, monkeypatch)
+        await _quiet_notice(bot, monkeypatch, ended=ended)
         async with reply_span(
             bot.journal_principal(),
             room_id=ROOM,
