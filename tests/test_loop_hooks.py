@@ -147,6 +147,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     The job definitions project first, so the participation decision and mid-turn compaction see the definitions the
     request sends. The approval receipt and any parent steering join the request before mid-turn compaction sizes it.
     An agent publishes child usage before any of them, and only an agent can continue for unread parent steering.
+    The same scoped recall hook runs before and after agent request preparation.
     """
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
@@ -165,6 +166,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     leader = leader_loop_hooks(_built_team(model), turn)
 
     assert _stages(agent.before_request) == [
+        "_scoped_recall_hook",
         "child_usage_hook",
         "job_definitions_hook",
         "participation_hook",
@@ -172,7 +174,9 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
         "_prune_in_turn_tool_images_hook",
         "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
+        "_scoped_recall_hook",
     ]
+    assert agent.before_request[0] is agent.before_request[-1]
     assert _stages(leader.before_request) == [
         "approval_receipt_hook",
         "_prune_in_turn_tool_images_hook",

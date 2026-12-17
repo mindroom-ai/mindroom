@@ -1688,9 +1688,10 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
 ) -> None:
     """Participation, the approval receipt, image pruning, and child steering all precede compaction sizing.
 
-    The checkpoint then saves what is sent, and saves again before a tool batch runs. A reply with a job actor
-    projects its job definitions before participation. The delegated-child usage hook comes first and does
-    nothing in a top-level reply, as does the child steering hook at its own stage.
+    The checkpoint then saves settled progress, and saves again before a tool batch runs. A reply with a job actor
+    projects its job definitions before participation. The delegated-child usage hook precedes those stages and does
+    nothing in a top-level reply, as does the child steering hook at its own stage. Scoped recall is checked before
+    all of these stages and again after the checkpoint.
     """
     reply = _reply(tmp_path, monkeypatch, [answer('{"action":"respond","reason":"Yes."}'), answer("ok")])
     captured: dict[str, Any] = {}
@@ -1706,6 +1707,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
 
     hooks = captured["hooks"]
     assert [function.__qualname__.split(".")[0] for function in hooks.before_request] == [
+        "_scoped_recall_hook",
         "child_usage_hook",
         "participation_hook",
         "approval_receipt_hook",
@@ -1713,6 +1715,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
         "child_steering_before_request_hook",
         "mid_turn_compaction_hook",
         "checkpoint_hooks",
+        "_scoped_recall_hook",
     ]
     assert hooks.before_dispatch.__qualname__.split(".")[0] == "checkpoint_hooks"
     assert hooks.answer_tool_calls is not None

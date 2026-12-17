@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.store import EpisodeKind
     from mindroom.session_storage.store import LoggedRun
 
+ATLAS_QUERY = "Atlas observatory"
 GRAPH_TEXT = "The Atlas observatory is operational."
 COMPOSED_TEST_MODELS = {"default": {"provider": "openai", "id": "test-model"}}
 

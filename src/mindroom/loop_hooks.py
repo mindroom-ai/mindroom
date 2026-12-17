@@ -196,16 +196,12 @@ def agent_loop_hooks(
         ),
     )
 
-    async def recheck_recall(state: LoopState) -> None:
-        # Saved resumes check before tool dispatch; in-place waits must check again before sizing or replay.
-        messages = reauthorize_recall(state.messages, build, turn.config, turn.runtime_paths, turn.execution_identity)
-        if messages is not state.messages:
-            state.messages[:] = messages
-
+    # Check recall before sizing and again after any waits in compaction or checkpointing.
+    recheck_recall = _scoped_recall_hook(build, turn)
     # Show a delegated child's usage before a compaction the request may wait for.
     hooks = replace(
         hooks,
-        before_request=(recheck_recall, child_usage_hook(turn.config), *hooks.before_request),
+        before_request=(recheck_recall, child_usage_hook(turn.config), *hooks.before_request, recheck_recall),
     )
     if (resolve := build.inline_tool_approval) is not None:
         plugin_plan = hooks.plan_tool_batch
@@ -494,6 +490,18 @@ def _tool_batch_planner(
 def _stream_steer() -> StreamSteerHook | None:
     wait = ai_runtime.requester_steer_waiter()
     return None if wait is None else StreamSteerHook(wait, ai_runtime.accept_pre_output_steer, carry_request_usage)
+
+
+def _scoped_recall_hook(build: AgentBuild, turn: HookTurn) -> BeforeRequestHook:
+    """Drop revoked scoped recall from the live messages at a request preparation boundary."""
+
+    async def recheck(state: LoopState) -> SendRequest:
+        messages = reauthorize_recall(state.messages, build, turn.config, turn.runtime_paths, turn.execution_identity)
+        if messages is not state.messages:
+            state.messages[:] = messages
+        return SendRequest()
+
+    return recheck
 
 
 def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
