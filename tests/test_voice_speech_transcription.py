@@ -9,6 +9,7 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.call_transcripts.segments import SpeechResult
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
@@ -147,18 +148,15 @@ async def test_call_transcriber_forwards_the_format_and_merges_only_opted_in_nam
     config.calls.transcripts.languages = ["nl", "en"]
     config.calls.transcripts.participant_name_hints = hints
     transcriber = SpeechTranscriber(test_runtime_paths(tmp_path))
-    assert (
-        await transcriber.transcribe(
-            SPEECH_OGG.read_bytes(),
-            config=config,
-            call_id="call",
-            user_id="@ann:example.org",
-            seconds=3.9,
-            mime_type="audio/ogg",
-            prompt="Ann, Jura",
-        )
-        == "hello"
-    )
+    assert await transcriber.transcribe(
+        SPEECH_OGG.read_bytes(),
+        config=config,
+        call_id="call",
+        user_id="@ann:example.org",
+        seconds=3.9,
+        mime_type="audio/ogg",
+        prompt="Ann, Jura",
+    ) == SpeechResult("hello")
     [request] = requests
     assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg' in request.read()
     assert _form_fields(request)["prompt"] == ("MindRoom, Tuwunel Ann, Jura" if hints else "MindRoom, Tuwunel")

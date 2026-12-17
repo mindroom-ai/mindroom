@@ -20,6 +20,7 @@ from mindroom.api import main
 from mindroom.api.client_sessions import client_session_store
 from mindroom.call_transcripts import routes, service
 from mindroom.call_transcripts.notes import _prompt
+from mindroom.call_transcripts.segments import SpeechSegment
 from mindroom.call_transcripts.service import AgentCallRoom
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
@@ -1073,7 +1074,16 @@ async def test_external_uploads_have_separate_slots_and_cannot_impersonate(api: 
     api.world.clock.advance(10)
     transcriber = api.world.transcriber
     transcriber.gate = asyncio.Event()
-    uploads = [asyncio.create_task(api.speech(call_id, ANN))]
+    uploads = [
+        asyncio.create_task(
+            api.client.post(
+                f"{PREFIX}/calls/{call_id}/speech",
+                headers=api.headers(ANN),
+                data={"source": "self", "startedAt": "1970-01-01T00:16:45Z", "userId": BOB, "remoteSpeaker": "1"},
+                files={"audio": ("speech.wav", _wav(), "audio/wav")},
+            ),
+        ),
+    ]
     try:
         async with asyncio.timeout(5):
             await transcriber.started.wait()
@@ -1088,6 +1098,8 @@ async def test_external_uploads_have_separate_slots_and_cannot_impersonate(api: 
                             "startedAt": "1970-01-01T00:16:47Z",
                             "userId": BOB,
                             "displayName": "Bob",
+                            "remoteSpeaker": "16",
+                            "remote_speaker": "16",
                         },
                         files={"audio": ("speech.wav", _wav(), "audio/wav")},
                     ),
@@ -1104,11 +1116,70 @@ async def test_external_uploads_have_separate_slots_and_cannot_impersonate(api: 
     assert (local.status_code, remote.status_code) == (200, 200)
     ours, theirs = local.json()["line"], remote.json()["line"]
     assert "speaker" not in ours
+    assert "remoteSpeaker" not in ours
     assert theirs["speaker"] == "others"
+    assert "remoteSpeaker" not in theirs
     assert [ours["userId"], theirs["userId"]] == [ANN, ANN]
     assert (await api.live(BOB)).json()["names"] == {ANN: "Ann"}
     assert {line["id"] for line in (await api.live(BOB)).json()["lines"]} == {ours["id"], theirs["id"]}
     assert transcriber.requests == [(call_id, ANN, 2.0), (call_id, ANN, 2.0)]
+
+
+@pytest.mark.asyncio
+async def test_segmented_upload_acknowledges_first_row_and_polls_the_rest(api: Api) -> None:
+    """Cursors follow insertion order, while final turns follow speech order and gaps break speaker runs."""
+    call_id = (await _post_external(api, ANN)).json()["call"]["id"]
+    world = api.world
+    world.clock.advance(30)
+    world.transcriber.text = "First. Second. Third."
+    world.transcriber.segments = (
+        SpeechSegment(250, 750, "First.", 1),
+        SpeechSegment(750, 1000, "Second.", 2),
+        SpeechSegment(1000, 1750, "Third.", 1),
+    )
+    response = await api.speech(call_id, ANN, source="remote", started_at="1970-01-01T00:16:54Z")
+    assert response.status_code == 200, response.text
+    first = response.json()["line"]
+    second, third = (await api.live(BOB, after=first["id"])).json()["lines"]
+    assert len({line["id"] for line in (first, second, third)}) == 3
+    assert [(line["text"], line["remoteSpeaker"], line["seconds"]) for line in (first, second, third)] == [
+        ("First.", 1, 0.5),
+        ("Second.", 2, 0.25),
+        ("Third.", 1, 0.75),
+    ]
+    assert first["saidAt"] == "1970-01-01T00:16:54.250Z"
+    assert (first["userId"], first["speaker"]) == (ANN, "others")  # An older reader still sees Others.
+
+    world.transcriber.text = "Local."
+    world.transcriber.segments = (SpeechSegment(500, 1500, "Local.", 16),)
+    local = (await api.speech(call_id, ANN, source="self", started_at="1970-01-01T00:16:49Z")).json()["line"]
+    assert "remoteSpeaker" not in local
+    assert "speaker" not in local
+    assert local["seconds"] == 2.0
+    assert (await api.live(BOB, after=third["id"])).json()["lines"] == [local]
+
+    world.transcriber.segments = (SpeechSegment(0, 1000, "More.", 1),)
+    for start, text in [("57", "More."), ("59", None)]:
+        world.transcriber.text = text
+        line = (await api.speech(call_id, ANN, source="remote", started_at=f"1970-01-01T00:16:{start}Z")).json()["line"]
+        if text is None:
+            assert line["kind"] == "gap"
+            assert "remoteSpeaker" not in line
+    world.transcriber.text = "More."
+    await api.speech(call_id, ANN, source="remote", started_at="1970-01-01T00:17:01Z")
+    await world.service.leave(call_id, ANN)
+    await world.settled()
+    world.clock.advance(30)
+    await world.tick()
+
+    [transcript] = world.notes.transcripts
+    assert [(turn.text, turn.remote_speaker, turn.offset_seconds) for turn in transcript.turns] == [
+        ("Local.", None, 4),
+        ("First.", 1, 9),
+        ("Second.", 2, 9),
+        ("Third. More.", 1, 10),
+        ("More.", 1, 16),
+    ]
 
 
 @pytest.mark.asyncio

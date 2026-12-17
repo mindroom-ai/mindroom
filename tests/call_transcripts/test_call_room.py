@@ -1292,8 +1292,10 @@ async def test_the_row_and_the_transcript_message_start_no_agent_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("large", [False, True], ids=["inline", "sidecar"])
+@pytest.mark.parametrize("remote_speaker", [None, 2], ids=["others", "speaker-2"])
 async def test_external_transcript_preserves_attribution_in_matrix_and_context(
     large: bool,
+    remote_speaker: int | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Matrix metadata, hydrated history body and notes keep two sources without inventing a sender."""
@@ -1306,7 +1308,7 @@ async def test_external_transcript_preserves_attribution_in_matrix_and_context(
         body="Others volunteered to book the room.",
         turns=(
             _Turn(sender=ANN, text="We need a room.", offset_seconds=4),
-            _Turn(sender=ANN, text=speech, speaker="others", offset_seconds=11),
+            _Turn(sender=ANN, text=speech, speaker="others", offset_seconds=11, remote_speaker=remote_speaker),
         ),
     )
     message = replace(base, transcript=replace(base.transcript, source_kind="external", app_name="Meetings"))
@@ -1360,7 +1362,11 @@ async def test_external_transcript_preserves_attribution_in_matrix_and_context(
         _in_room(client, ROOM),
         trusted_sender_ids={ROUTER},
     )
-    assert "Ann: We need a room.\nOthers: I'll book the room." in visible["body"]
+    label = "Others" if remote_speaker is None else f"Speaker {remote_speaker}"
+    assert (
+        f"Transcript (Others are unidentified, not the recorder):\nAnn: We need a room.\n{label}: I'll book the room."
+        in visible["body"]
+    )
     assert "Ann: I'll book the room." not in visible["body"]
     assert "Ann: We need a room." not in visible["content"]["formatted_body"]
     assert visible["content"][CALL_TRANSCRIPT_CONTENT_KEY] == {
@@ -1368,6 +1374,12 @@ async def test_external_transcript_preserves_attribution_in_matrix_and_context(
         "duration_seconds": 125,
         "turns": [
             {"sender": ANN, "text": "We need a room.", "offset_seconds": 4},
-            {"sender": ANN, "speaker": "others", "text": speech, "offset_seconds": 11},
+            {
+                "sender": ANN,
+                "speaker": "others",
+                "text": speech,
+                "offset_seconds": 11,
+                **({"remote_speaker": remote_speaker} if remote_speaker is not None else {}),
+            },
         ],
     }
