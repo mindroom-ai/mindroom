@@ -67,7 +67,7 @@ from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.cancellation import CancelSource
     from mindroom.constants import ToolTracePreviewLimits
@@ -289,15 +289,33 @@ def _entry_json(entry: ToolTraceEntry) -> str:
 
 async def recorded_pending_tool_calls(
     store: ReplyStore,
+    reply_id: str,
     shown: Presentation,
+    *,
+    spans: Sequence[rl.Span] | None = None,
 ) -> dict[str, tuple[ToolTraceEntry, ...]]:
-    """Read the authoritative tool outcomes for pending cards, which may lag the execution ledger."""
+    """Read pending cards' outcomes across the spans that share each shown segment."""
     span_ids = pending_span_ids(shown)
     if not span_ids:
         return {}
+    reply_spans = tuple(spans) if spans is not None else await store.spans(reply_id)
+    # An approval resume takes over the preceding span's segment, but a replay or edit starts a new one.
+    groups: dict[str, list[str]] = {}
+    group: list[str] = []
+    for span in reply_spans:
+        if span.kind is not rl.SpanKind.APPROVAL_RESUME:
+            group = []
+        group.append(span.span_id)
+        groups[span.span_id] = group
+    pending_groups = {span_id: tuple(groups[span_id]) if span_id in groups else (span_id,) for span_id in span_ids}
+    query_span_ids = tuple(dict.fromkeys(member for group_ids in pending_groups.values() for member in group_ids))
+    recorded = {
+        span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
+        for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
+    }
     return {
-        span_id: tuple(deserialize_tool_trace([json.loads(entry) for entry in entries]))
-        for span_id, entries in (await store.tool_calls_by_span(span_ids)).items()
+        span_id: tuple(entry for member in group_ids for entry in recorded.get(member, ()))
+        for span_id, group_ids in pending_groups.items()
     }
 
 
@@ -710,7 +728,7 @@ class ReplyRuntime:
         spans = await self.store.replies.spans(claimed.reply_id) if claimed.kind is rl.SpanKind.REPLAY else ()
         stopped = [span.bot_generation for span in spans if span.span_id != claimed.span_id]
         config_change = bool(stopped) and replaced_for_config_change(stopped[-1])
-        handle = await _handle_for(self, transition.reply, claimed, empty, config_change=config_change)
+        handle = await _handle_for(self, transition.reply, claimed, empty, spans=spans, config_change=config_change)
         # Approval history outlives the continuation that held this reply, including in-place resumes.
         handle.replayed_approval = any(
             span.outcome is rl.SpanOutcome.PAUSED or span.approval_id is not None for span in spans
@@ -863,6 +881,7 @@ async def _handle_for(
     span: rl.Span,
     empty: Presentation,
     *,
+    spans: Sequence[rl.Span],
     config_change: bool = False,
 ) -> SpanHandle:
     """Build the handle a claimed span runs with, from the records alone."""
@@ -876,7 +895,7 @@ async def _handle_for(
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
-    recorded = await recorded_pending_tool_calls(runtime.store.replies, shown)
+    recorded = await recorded_pending_tool_calls(runtime.store.replies, reply.reply_id, shown, spans=spans)
     restarted = after_restart(shown, config_change=config_change, recorded_by_span=recorded)
     base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
     return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)

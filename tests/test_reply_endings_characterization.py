@@ -149,7 +149,7 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.scripted_agent_helpers import registered_toolkit, stored_runs
-from tests.streaming_metadata_helpers import ai_run
+from tests.streaming_metadata_helpers import ai_run, running_task
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.plugins import publish_hook_plugin
@@ -2868,6 +2868,79 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     _first, *after_pause = turn.models["default"].requests
     assert len(after_pause) == len(resumed)
     assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("ending", ["stop", "replay"])
+async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """An approval resume can finish the tool without writing an edit to its paused card."""
+    running = asyncio.Event()
+    call_id = "provider-call"
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", call_id, text="approved")),
+                [_blocks(running)],
+                calls(tool_call("echo", call_id, text="replayed")),
+                answer("Done."),
+            ],
+        },
+    )
+    _require_echo_approval(turn)
+    request = _plain_request(_target())
+    principal = turn.bot.journal_principal()
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            async with running_task(turn.runner.generate_response(request)) as response:
+                await asyncio.wait_for(running.wait(), timeout=10)
+                reply = await turn.reply()
+                paused, resume = await principal.replies.spans(reply.reply_id)
+                assert (paused.kind, resume.kind) == (rl.SpanKind.TURN, rl.SpanKind.APPROVAL_RESUME)
+                [segment] = (await turn.presentation()).segments
+                assert segment.span_id == paused.span_id
+                [pending] = segment.tool_trace
+                assert (pending.type, pending.tool_call_id) == ("tool_call_started", call_id)
+                rows = await principal.replies.tool_calls_by_span((paused.span_id, resume.span_id))
+                assert set(rows) == {resume.span_id}
+                [entry] = map(json.loads, rows[resume.span_id])
+                assert (entry["type"], entry["tool_call_id"], entry["result_preview"]) == (
+                    "tool_call_completed",
+                    call_id,
+                    "echoed approved",
+                )
+                if ending == "stop":
+                    assert await asyncio.wait_for(_stop(turn), timeout=10)
+                    await asyncio.wait_for(response, timeout=10)
+                else:
+                    request_task_cancel(response, process_shutdown=True)
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(response, timeout=10)
+                    stopped = await principal.approvals.approval_continuation_for_source(_SOURCE)
+                    assert stopped is not None
+                    await dispatch_approval(turn.runner.approvals, stopped, target=_target())
+                    turn.bot.config.tool_approval = ToolApprovalConfig()
+                    assert await turn.runner.generate_response(request) == Owned()
+    finally:
+        await shutdown_approval_runtime()
+
+    events = _trace_events(turn.homeserver.writes[-1])
+    expected = ["echoed approved"] if ending == "stop" else ["echoed approved", "echoed replayed"]
+    actual = [
+        (event["type"], event["tool_call_id"], event.get("is_error", False), event["result_preview"])
+        for event in events
+    ]
+    assert actual == [("tool_call_completed", call_id, False, result) for result in expected]
+    if ending == "replay":
+        assert (await principal.replies.spans(reply.reply_id))[-1].kind is rl.SpanKind.REPLAY
+        assert _RESTART_INTERRUPTED_RESPONSE_NOTE in turn.homeserver.bodies[-1]
 
 
 async def _replay_interrupted_approval(
