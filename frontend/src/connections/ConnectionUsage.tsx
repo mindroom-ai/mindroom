@@ -44,12 +44,10 @@ export function ConnectionUsage({
           className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
         >
           {windows.map((reading, index) => {
-            const { label, resets_at, reset } = reading;
-            const percent =
-              "remaining_percent" in reading
-                ? reading.remaining_percent
-                : 100 - reading.used_percent;
-            const remaining = `${allowancePercent.format(percent / 100)} left`;
+            const { label, remaining_percent, resets_at, reset } = reading;
+            const remaining = `${allowancePercent.format(
+              remaining_percent / 100,
+            )} left`;
             return (
               <Fragment key={`${label}-${index}`}>
                 <span aria-hidden="true">{label.replace(/ window$/i, "")}</span>
@@ -58,7 +56,7 @@ export function ConnectionUsage({
                   aria-label={label}
                   aria-valuetext={remaining}
                   max={100}
-                  value={percent}
+                  value={remaining_percent}
                 />
                 <strong
                   aria-hidden="true"

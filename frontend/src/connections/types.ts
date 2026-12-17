@@ -127,10 +127,11 @@ export interface ModelAccount {
 }
 
 export interface ModelAccountAllowance {
-  windows: ({
+  windows: {
     label: string;
+    remaining_percent: number;
     resets_at: string | null;
-  } & ({ remaining_percent: number } | { used_percent: number }))[];
+  }[];
   limits_observed_at: string | null;
   stale?: boolean;
 }

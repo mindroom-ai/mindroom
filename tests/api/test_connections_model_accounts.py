@@ -1057,6 +1057,7 @@ async def test_usage_only_reads_owned_attempt_proofs_and_current_limits(  # noqa
         }
         [window] = alice["work"]["windows"]
         assert window["used_percent"] == 25
+        assert window["remaining_percent"] == 75
         assert alice["work"]["stale"]
         assert bob["work"]["windows"] == []
         assert alice["personal"]["windows"] == []

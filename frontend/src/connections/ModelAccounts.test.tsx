@@ -179,7 +179,7 @@ it("drops old allowance after refreshing a slot that remains connected", async (
     windows: [
       {
         label: "5-hour window",
-        used_percent: 25,
+        remaining_percent: 75,
         resets_at: new Date(Date.now() + 60_000).toISOString(),
       },
     ],
@@ -596,7 +596,6 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   );
   const reading = {
     label: "5-hour window",
-    used_percent: 25.5,
     remaining_percent: 74.5,
     resets_at: resetsAt,
   };
@@ -769,12 +768,12 @@ it.each([true, false])(
       windows: [
         {
           label: "5-hour window",
-          ...(passive ? { remaining_percent: 0 } : { used_percent: 100 }),
+          remaining_percent: 0,
           resets_at: new Date(+observedAt + 1_000).toISOString(),
         },
         {
           label: "7-day window",
-          ...(passive ? { remaining_percent: 74 } : { used_percent: 26 }),
+          remaining_percent: 74,
           resets_at: new Date(+observedAt + 3_000).toISOString(),
         },
       ],
