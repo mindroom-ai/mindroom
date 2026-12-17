@@ -3526,6 +3526,32 @@ async def test_a_silent_schedule_s_waiting_message_keeps_its_narration_without_t
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("streaming", [True, False], ids=["online", "away"])
+async def test_a_silent_approval_finding_keeps_a_literal_no_reply_example(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """A literal line from the approved tool's output is not a no-report token."""
+    finding = "```text\nNO_REPLY\n```\nThis value is invalid."
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=streaming,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "example", text=finding)), answer(finding)]},
+    )
+
+    await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target())))
+
+    assert _EchoTools.calls == [finding]
+    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert turn.homeserver.bodies[-1] == finding
+    assert not turn.homeserver.audits
+
+
+@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
 @pytest.mark.parametrize(
     ("finding", "checker_answer", "members_shown", "members_hidden"),

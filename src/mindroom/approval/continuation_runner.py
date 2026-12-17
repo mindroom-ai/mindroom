@@ -256,7 +256,7 @@ def _pause_display(
     hold_no_reply: Literal["prefix", "marker"] | None,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
-    # The resume restores this answer and trace even when the pause's Matrix payload hides them.
+    # Preserve the visible check's withheld prefix, but don't resume a quiet check's whole no-report marker.
     canonical = handle.presentation(
         paused.response_text or "",
         tuple(paused.tool_trace),
@@ -264,6 +264,8 @@ def _pause_display(
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
     shown = project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
+    if hold_no_reply == "marker":
+        canonical = shown
     raw_body, trace = render_body(shown)
     body = paused.acknowledged_response_text
     if body is None:
