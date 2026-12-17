@@ -23,5 +23,5 @@ Clients only trust a matching revision and the question author's event, not an a
 The receipt omits labels and values; a receipt must not reveal a prompt whose metadata a reader cannot see.
 
 Enqueue the receipt in the winning claim's transaction and send it independently of the answer turn; retry from the same outbox row without replaying or settling the turn.
-The normal outbox identity marker supports exact changed-device reconciliation; retain unresolved receipt debt rather than guessing and publishing a duplicate.
-A room known to be encrypted when the claim won must never get a plaintext retry, and a room that enables encryption before publication must use its new wire type.
+The normal outbox identity marker supports exact reconciliation when the device or send endpoint changes; retain unresolved receipt debt rather than guessing and publishing a duplicate.
+Never send a receipt in plaintext if the room was already known to be encrypted, and freeze the actual send endpoint with the first attempt so recovery cannot repeat a plaintext send as an encrypted one.

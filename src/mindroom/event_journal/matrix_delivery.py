@@ -233,6 +233,8 @@ class MatrixDeliveryWorker:
 
     prepare_before_claim: _PrepareDelivery | None = None
     claim: _ClaimDelivery | None = None
+    # Some event types can change their send endpoint when the room enables encryption.
+    transaction_endpoint_matches: Callable[[MatrixDelivery], bool] | None = None
 
     def _delivery_lock(self, delivery_id: str) -> asyncio.Lock:
         """Return the lock ordering visible delivery for one durable identity."""
@@ -470,7 +472,9 @@ class MatrixDeliveryWorker:
             return True
         if claimed.sending_device_id is None or self.sending_device_id is None:
             return False
-        return claimed.sending_device_id == self.sending_device_id
+        return claimed.sending_device_id == self.sending_device_id and (
+            self.transaction_endpoint_matches is None or self.transaction_endpoint_matches(claimed)
+        )
 
     async def flush(self, *, delivery_id: str, stage: DeliveryStage) -> str | None:
         """Send one enqueued delivery, or resend the identical one.
@@ -480,8 +484,8 @@ class MatrixDeliveryWorker:
 
         Between the claim and the send sits the one question the outbox cannot
         answer from its own state: is the frozen transaction ID still proof
-        that a resend cannot duplicate? When it is not -- when the device that
-        attempted this row is not the device about to retry it -- the room is
+        that a resend cannot duplicate? If the retry would use a different
+        device or send endpoint than the earlier attempt, the room is
         asked directly, and an answer already there is adopted instead of sent
         again.
         """

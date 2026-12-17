@@ -1628,25 +1628,83 @@ async def test_winning_receipt_recovers_without_replaying_or_settling_the_answer
     assert source.kind is EventKind.INTERACTIVE_ANSWER
 
 
-async def test_receipt_recovery_preserves_the_encryption_floor(
+@pytest.mark.parametrize("initially_encrypted", [True, False], ids=["encryption-floor", "encryption-upgrade"])
+async def test_receipt_encryption_deferral_survives_device_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    initially_encrypted: bool,
 ) -> None:
-    """Even a retry on stale Matrix state cannot send a known-encrypted receipt in plaintext."""
+    """No PUT on a stale plaintext cache means a new device can still make the first attempt."""
     bot, client = await _served_prompt(tmp_path)
-    _set_power(client, _ROOM, encrypted=True)
+    _set_power(client, _ROOM, encrypted=initially_encrypted)
+    if not initially_encrypted:
+        client.room_get_state_event.return_value = nio.RoomGetStateEventError("Offline", http_status=503)
     assert (
         await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     ).status == "answered"
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
-    # Even across retry, a stale plaintext cache cannot publish a known-encrypted receipt.
+    _set_power(client, _ROOM, encrypted=True)
     assert (await gateway.recover_deliveries()).recovered == 0
     client.room_send.assert_not_awaited()
+
+    bot._sending_device_id = "new-device"
     client.rooms[_ROOM].encrypted = True
     client.olm = Mock()
     monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", True)
     assert (await gateway.recover_deliveries()).recovered == 1
+    client.room_messages.assert_not_awaited()
     _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="1")
+    receipt = await bot.journal_principal().load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id(_QUESTION),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert receipt.result == {"require_encryption": True}
+
+
+async def test_receipt_reconciles_when_encryption_changes_the_transaction_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ambiguous plaintext attempt must not be repeated as a new encrypted event on the same device."""
+    bot, client = await _served_prompt(tmp_path)
+    client.room_send.side_effect = OSError("Matrix accepted the receipt but its reply was lost")
+    assert (
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    ).status == "answered"
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="1")
+    accepted = nio.UnknownEvent(
+        {
+            "type": INTERACTIVE_ANSWER_EVENT_TYPE,
+            "event_id": "$accepted",
+            "sender": bot.matrix_id.full_id,
+            "origin_server_ts": 4000,
+            "content": client.room_send.await_args.kwargs["content"],
+        },
+        INTERACTIVE_ANSWER_EVENT_TYPE,
+    )
+    client.room_send.side_effect = None
+    client.room_send.return_value = nio.RoomSendResponse("$duplicate", _ROOM)
+    _set_power(client, _ROOM, encrypted=True)
+    client.rooms[_ROOM].encrypted = True
+    client.olm = Mock()
+    monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", True)
+
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [], "start", None)
+    outcome = await gateway.recover_deliveries()
+    client.room_send.assert_awaited_once()
+    assert outcome.failed == 1
+
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [accepted], "start", None)
+    assert (await gateway.recover_deliveries()).recovered == 1
+    client.room_send.assert_awaited_once()
+    receipt = await bot.journal_principal().load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id(_QUESTION),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert receipt.acknowledged_event_id == "$accepted"
 
 
 @pytest.mark.parametrize("block", ["first-sync", "unreadable"])

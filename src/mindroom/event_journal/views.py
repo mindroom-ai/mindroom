@@ -658,6 +658,7 @@ class MatrixDeliveryView(_MembershipEpochView):
         stage: DeliveryStage,
         sending_device_id: str | None = None,
         proven_recovery: RoomHistoryRecovery | None = None,
+        receipt_encrypted: bool | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before network I/O and return the row as it stood."""
         return await self._write(
@@ -666,6 +667,7 @@ class MatrixDeliveryView(_MembershipEpochView):
             stage=stage,
             sending_device_id=sending_device_id,
             proven_recovery=proven_recovery,
+            receipt_encrypted=receipt_encrypted,
         )
 
     async def record_matrix_delivery_device(

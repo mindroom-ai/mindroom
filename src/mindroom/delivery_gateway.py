@@ -450,6 +450,11 @@ def _reply_row_wire_content(claimed: MatrixDelivery) -> dict[str, Any]:
     return envelope
 
 
+def _receipt_requires_encryption(receipt: MatrixDelivery) -> bool:
+    """Read the receipt's encryption floor, frozen as its endpoint on the first attempt."""
+    return (receipt.result or {}).get("require_encryption") is True
+
+
 class _DeliveryRefusedError(RuntimeError):
     """Matrix declined one outbox delivery, leaving it unacknowledged."""
 
@@ -808,13 +813,8 @@ class DeliveryGateway:
         client = self._ready_client()
         wire_event_type = None
         if claimed.event_type == content_keys.INTERACTIVE_ANSWER_EVENT_TYPE:
-            room = client.rooms.get(claimed.room_id)
-            encrypted = room is not None and room.encrypted
-            if not encrypted and (claimed.result or {}).get("require_encryption") is True:
-                msg = "Interactive answer receipt is waiting for encrypted room state"
-                raise _DeliveryRefusedError(msg)
-            # Pin the actual PUT. A cached plaintext room is reverified before it can send the receipt.
-            wire_event_type = "m.room.encrypted" if encrypted else claimed.event_type
+            # The final PUT guard uses the frozen endpoint, even if sync changes the room after claim.
+            wire_event_type = "m.room.encrypted" if _receipt_requires_encryption(claimed) else claimed.event_type
         outcome = await send_frozen_outcome(
             client,
             claimed.room_id,
@@ -957,7 +957,27 @@ class DeliveryGateway:
             resend_after_reconciliation_miss=not is_receipt,
             observe_delivered=None,
             claim=self._claim_interactive_answer_receipt if is_receipt else None,
+            transaction_endpoint_matches=self._receipt_endpoint_matches if is_receipt else None,
         )
+
+    def _receipt_endpoint_matches(self, receipt: MatrixDelivery) -> bool:
+        """Compare the frozen endpoint with the one the synced client would use now."""
+        room = self._ready_client().rooms.get(receipt.room_id)
+        return _receipt_requires_encryption(receipt) == bool(room is not None and room.encrypted)
+
+    async def _receipt_encryption_before_first_attempt(self, receipt: MatrixDelivery) -> bool | None:
+        """Check that nio can use the verified wire type before committing to it."""
+        client = self._ready_client()
+        encrypted = await resolve_room_encryption_outcome(
+            client,
+            receipt.room_id,
+            operation="prepare_interactive_answer_receipt",
+            verify_plaintext=True,
+        )
+        # The encrypted endpoint is usable only once nio's cache also knows to encrypt the PUT.
+        room = client.rooms.get(receipt.room_id)
+        cached_encrypted = bool(room is not None and room.encrypted)
+        return cached_encrypted if encrypted is cached_encrypted else None
 
     async def _claim_interactive_answer_receipt(
         self,
@@ -970,6 +990,7 @@ class DeliveryGateway:
         outbox = self.deps.outbox
         receipt = await outbox.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
         proven_recovery = None
+        receipt_encrypted = None
         # Stale memberships only reconcile earlier attempts, never send.
         if (
             receipt is not None
@@ -995,6 +1016,8 @@ class DeliveryGateway:
                     membership_epoch=receipt.membership_epoch,
                 )
                 return None
+            if not receipt.attempted:
+                receipt_encrypted = await self._receipt_encryption_before_first_attempt(receipt)
         if self.deps.sending_device_id() != sending_device_id:
             msg = "Matrix device changed before claiming the interactive answer receipt"
             raise RuntimeError(msg)
@@ -1003,6 +1026,7 @@ class DeliveryGateway:
             stage=stage,
             sending_device_id=sending_device_id,
             proven_recovery=proven_recovery,
+            receipt_encrypted=receipt_encrypted,
         )
 
     async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:

@@ -385,6 +385,7 @@ def claim(  # noqa: C901, PLR0911
     stage: DeliveryStage,
     sending_device_id: str | None,
     proven_recovery: RoomHistoryRecovery | None = None,
+    receipt_encrypted: bool | None = None,
 ) -> MatrixDelivery | None:
     """Freeze one delivery and atomically record its first device intent.
 
@@ -467,18 +468,25 @@ def claim(  # noqa: C901, PLR0911
         )
         if unresolved_initial is not None:
             return None
+    result_json = None
     if current["event_type"] == INTERACTIVE_ANSWER_EVENT_TYPE:
         receipt = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
         assert receipt is not None, "the receipt row is locked"
-        if not _receipt_claim_allowed(transaction, principal_id, receipt, proven_recovery):
+        if not _receipt_claim_allowed(transaction, principal_id, receipt, proven_recovery, receipt_encrypted):
             return None
+        # Before the first attempt this is a floor. Freeze the actual send endpoint with that attempt.
+        result_json = (
+            canonical_json({**(receipt.result or {}), "require_encryption": receipt_encrypted})
+            if receipt_encrypted is not None
+            else None
+        )
     marked = transaction.fetchone(
         """
-        UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?
+        UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?, result_json = COALESCE(?, result_json)
         WHERE principal_id = ? AND delivery_id = ? AND stage = ? AND attempted = 0
         RETURNING delivery_id
         """,
-        (sending_device_id, principal_id, delivery_id, stage.value),
+        (sending_device_id, result_json, principal_id, delivery_id, stage.value),
     )
     delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
     return None if delivery is None else replace(delivery, attempted=marked is None)
@@ -489,8 +497,9 @@ def _receipt_claim_allowed(
     principal_id: str,
     receipt: MatrixDelivery,
     proven_recovery: RoomHistoryRecovery | None,
+    receipt_encrypted: bool | None,
 ) -> bool:
-    """Keep the local tombstone and history generation checks at claim time."""
+    """Require current prompt and encryption evidence before marking a receipt attempted."""
     from .journal import room_history_recovery  # noqa: PLC0415 - journal imports the outbox
 
     if receipt.resolved:
@@ -507,6 +516,10 @@ def _receipt_claim_allowed(
         return False
     if receipt.membership_epoch != current_membership_epoch(transaction, principal_id, receipt.room_id):
         return True  # The worker only reconciles a stale membership; it never sends.
+    if not receipt.attempted:
+        requires_encryption = (receipt.result or {}).get("require_encryption") is True
+        if receipt_encrypted is None or (requires_encryption and not receipt_encrypted):
+            return False
     recovery = room_history_recovery(transaction, principal_id, receipt.room_id)
     return recovery is None or recovery == proven_recovery
 
