@@ -190,6 +190,7 @@ class PrincipalStore(
         physical_sender: str,
         run_requester_id: str,
         contact_owner_id: str | None,
+        allows_timestamp: Callable[[int], bool] | None = None,
     ) -> interactive_questions.PluginAnswerClaimResult:
         """Atomically admit the plugin answer if the current revision is still available."""
         try:
@@ -201,6 +202,7 @@ class PrincipalStore(
                 physical_sender=physical_sender,
                 run_requester_id=run_requester_id,
                 contact_owner_id=contact_owner_id,
+                allows_timestamp=allows_timestamp,
             )
         except interactive_questions.PluginAnswerLostError:
             return "already_answered"
@@ -269,7 +271,7 @@ class EventJournalStore:
             _approval_signals=self.approval_signals,
         )
 
-    async def interactive_question_owner(self, question_event_id: str) -> tuple[str, str] | None:
+    async def interactive_question_owner(self, question_event_id: str) -> interactive_questions.QuestionOwner | None:
         """Find the candidate principal and room without deciding whether the prompt is answerable."""
         return await self.backend.read(
             partial(interactive_questions.question_owner, question_event_id=question_event_id),

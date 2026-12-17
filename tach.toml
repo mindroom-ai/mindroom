@@ -8036,6 +8036,7 @@ visibility = [
     "mindroom.plugin_http",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_markers",
+    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -11815,6 +11816,7 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.logging_config",
     "mindroom.matrix.client_delivery",
+    "mindroom.matrix.history_visibility",
     "mindroom.matrix.joined_members",
     "mindroom.matrix.message_builder",
     "mindroom.matrix.provenance",

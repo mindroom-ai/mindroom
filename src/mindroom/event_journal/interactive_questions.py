@@ -22,7 +22,7 @@ from .models import DeliveryProjectionPendingError, EventClass, EventKind, Seman
 from .schema import PENDING_STATE
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from .backend import Row, Transaction
     from .models import InboundEvent
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PluginAnswerClaimResult",
     "PluginAnswerLostError",
+    "QuestionOwner",
     "claim_plugin_answer",
     "claim_reaction",
     "claim_text",
@@ -642,23 +643,40 @@ class PluginAnswerLostError(Exception):
     """Roll back all writes when another source consumes the prompt."""
 
 
-def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple[str, str] | None:
+@dataclass(frozen=True, slots=True)
+class QuestionOwner:
+    """The prompt's candidate owner, with timestamps once the prompt is projected."""
+
+    principal_id: str
+    room_id: str
+    created_ts: int | None = None
+    revision_ts: int | None = None
+
+
+def question_owner(transaction: Transaction, *, question_event_id: str) -> QuestionOwner | None:
     """Find the owner candidate without checking options, consumption, or claimability."""
-    owners = transaction.fetchall(
+    projected = transaction.fetchall(
         f"""
-        SELECT iq.principal_id, iq.room_id
+        SELECT iq.principal_id, iq.room_id, vm.created_ts, vm.revision_ts
         {_VISIBLE_QUESTIONS}
         WHERE iq.question_event_id = ?
         LIMIT 2
         """,
         (question_event_id,),
     )
-    if not owners:
-        owners = outbox.pending_prompt_owners(transaction, target_event_id=question_event_id)
+    owners = projected or outbox.pending_prompt_owners(transaction, target_event_id=question_event_id)
     if len(owners) > 1:
         msg = "Interactive question has ambiguous ownership"
         raise RuntimeError(msg)
-    return (str(owners[0]["principal_id"]), str(owners[0]["room_id"])) if owners else None
+    if not owners:
+        return None
+    (owner,) = owners
+    return QuestionOwner(
+        str(owner["principal_id"]),
+        str(owner["room_id"]),
+        int(owner["created_ts"]) if projected else None,
+        int(owner["revision_ts"]) if projected else None,
+    )
 
 
 def _plugin_selection(
@@ -720,6 +738,7 @@ def claim_plugin_answer(
     physical_sender: str,
     run_requester_id: str,
     contact_owner_id: str | None,
+    allows_timestamp: Callable[[int], bool] | None = None,
 ) -> PluginAnswerClaimResult:
     """Consume the current question and persist a replayable selection in the same transaction."""
     # Acknowledgement, projection and departure lock membership first. Keep that order on Postgres.
@@ -728,9 +747,19 @@ def claim_plugin_answer(
         msg = "Interactive question room membership has ended"
         raise RuntimeError(msg)
     visible = transaction.fetchone(
-        _LOCK_VISIBLE_MESSAGE + " RETURNING revision_event_id, content_json, thread_id, membership_epoch",
+        _LOCK_VISIBLE_MESSAGE + " RETURNING revision_event_id, content_json, thread_id, membership_epoch, "
+        "created_ts, revision_ts",
         (principal_id, room_id, question_event_id),
     )
+    if visible is not None and int(visible["membership_epoch"]) != epoch:
+        visible = None
+    # A pending delivery can acquire a visible projection since ownership was read.
+    if (
+        visible is not None
+        and allows_timestamp is not None
+        and not (allows_timestamp(int(visible["created_ts"])) and allows_timestamp(int(visible["revision_ts"])))
+    ):
+        return "not_found"
     if outbox.has_attempted_unacknowledged_prompt_delivery(
         transaction,
         principal_id,
@@ -741,7 +770,7 @@ def claim_plugin_answer(
     ):
         msg = "Matrix prompt delivery projection is pending"
         raise DeliveryProjectionPendingError(msg, room_id=room_id)
-    if visible is None or int(visible["membership_epoch"]) != epoch:
+    if visible is None:
         return "not_found"
     revision = str(visible["revision_event_id"])
     row = transaction.fetchone(

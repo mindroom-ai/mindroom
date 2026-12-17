@@ -62,6 +62,7 @@ from mindroom.event_journal.identity import (
     encode_thread_id,
     journal_principal_id,
 )
+from mindroom.event_journal.interactive_questions import QuestionOwner
 from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationCursor,
@@ -4165,14 +4166,19 @@ async def test_upgrade_outbox_for_sent_prompt_event_ids(journal_database: Callab
         stage=DeliveryStage.FINAL,
         event_id="$matrix",
     )
-    assert await reopened.interactive_question_owner("$matrix") == (alice.principal_id, ROOM)
+    assert await reopened.interactive_question_owner("$matrix") == QuestionOwner(alice.principal_id, ROOM)
 
 
 class TestInteractiveQuestionClaims:
     """A journal source owns an immutable replayable selection."""
 
     @staticmethod
-    async def _claim_as_bob(alice: PrincipalStore, question_event_id: str) -> PluginAnswerClaimResult:
+    async def _claim_as_bob(
+        alice: PrincipalStore,
+        question_event_id: str,
+        *,
+        allows_timestamp: Callable[[int], bool] | None = None,
+    ) -> PluginAnswerClaimResult:
         return await alice.claim_plugin_answer(
             room_id=ROOM,
             question_event_id=question_event_id,
@@ -4180,6 +4186,7 @@ class TestInteractiveQuestionClaims:
             physical_sender=BOB,
             run_requester_id=BOB,
             contact_owner_id=None,
+            allows_timestamp=allows_timestamp,
         )
 
     async def test_plugin_answer_waits_for_the_first_prompt_edit(
@@ -4205,7 +4212,8 @@ class TestInteractiveQuestionClaims:
         delivery = await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
         assert delivery is not None
         assert delivery.payload is not None
-        assert await journal_store.interactive_question_owner("$target") == (alice.principal_id, ROOM)
+        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(alice.principal_id, ROOM)
+        assert await answer(allows_timestamp=lambda _: False) == "not_found"
         with pytest.raises(DeliveryProjectionPendingError, match="projection is pending"):
             await answer()
         assert [event.event_id for event in await alice.pending()] == ["$turn"]
@@ -4216,6 +4224,14 @@ class TestInteractiveQuestionClaims:
             event_id="$first-edit",
             delivered_projections=(projection("$first-edit", sender="alice", ts=2_000, content=delivery.payload),),
         )
+        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(
+            alice.principal_id,
+            ROOM,
+            created_ts=1_000,
+            revision_ts=2_000,
+        )
+        assert await answer(allows_timestamp=lambda ts: ts == 1_000) == "not_found"
+        assert await answer(allows_timestamp=lambda ts: ts == 2_000) == "not_found"
         expected = InteractiveSelection(
             question_event_id="$target",
             question_text="Choose?",
@@ -4239,6 +4255,7 @@ class TestInteractiveQuestionClaims:
         }
         assert await alice.stored_selection(accepted.event_id) == expected
         await alice.settle(accepted.event_id)
+        assert await answer(allows_timestamp=lambda _: False) == "not_found"
         assert await answer() == "already_answered"
 
     async def test_plugin_answer_does_not_guess_the_event_id_of_a_pending_create(
