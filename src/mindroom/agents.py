@@ -122,7 +122,12 @@ from mindroom.tool_system.worker_routing import (
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind, worker_mounts_agent_workspace
+from mindroom.workers.backend_kinds import (
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+    worker_mounts_agent_workspace,
+)
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 from mindroom.workers.named import named_workers_refusal
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
@@ -1332,10 +1337,14 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             for entry in complete
             if entry.name in allowed
             and entry.name not in disabled_tool_names
-            and agent_tools.runs_in_worker(entry.name, placement)
+            and agent_tools.runs_in_sandbox(entry.name, placement)
         }
         deferred_configs: dict[str, EffectiveToolConfig] = {}
     else:
+        if scratch_workers_enabled(runtime_paths):
+            disabled_tool_names |= {
+                name for name in agent_tools.tool_names if agent_tools.runs_in_worker(name, placement)
+            }
         selected = agent_tools.candidates(
             depth=delegation_depth,
             room_tools=room_tools,
@@ -1724,7 +1733,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         and (name := entry.adapted.functions[0].registered_toolkit) is not None
     )
     configured_routes = {
-        name: agent_tools.runs_in_worker(name, placement)
+        name: sandboxed or agent_tools.runs_in_worker(name, placement)
         for name in (*configured_names, *(name for name in deferred_configs if not config.is_tool_preset(name)))
     }
     # Keep surviving parent and peer tools local, after configured and CLI-lazy tools.
@@ -1813,7 +1822,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             or (
                 # A deferred shell is not built yet; use the same routing and policy checks as its schema.
                 "shell" in deferred_configs
-                and agent_tools.runs_in_worker("shell", placement)
+                and (agent_tools.runs_in_worker("shell", placement) or scratch_workers_enabled(runtime_paths))
                 and (target := agent_runtime.execution.worker_target) is not None
                 and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
             )

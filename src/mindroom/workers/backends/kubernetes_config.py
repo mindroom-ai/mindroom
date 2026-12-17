@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NAMED_WORKERS_MAX_ENV",
+    "SCRATCH_WORKER_LABEL",
     "KubernetesWorkerBackendConfig",
     "configured_named_workers_max",
     "configured_sandbox_mount_blocking_runtime_class",
@@ -172,6 +174,11 @@ _EXTRA_VOLUME_QUANTITY_PATHS = (
         "resourceFieldRef|resource_field_ref",
         "divisor",
     ),
+)
+SCRATCH_WORKER_LABEL = "mindroom.ai/off-cluster-scratch"
+_SCRATCH_URL_ENV = KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]
+_SCRATCH_URL_RE = re.compile(
+    r"https://(?P<host>[a-z0-9.{}-]+)(?::(?P<port>[0-9]{1,5}))?(?P<path>(?:/[a-zA-Z0-9._~{}-]+)*)/?",
 )
 _DNS_SUBDOMAIN_RE = re.compile(
     r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*",
@@ -473,6 +480,37 @@ def _read_extra_volumes_env(env: Mapping[str, str]) -> tuple[dict[str, object], 
     return _canonical_manifests(volumes, _EXTRA_VOLUME_QUANTITY_PATHS, "V1Volume", _EXTRA_VOLUMES_JSON_ENV)
 
 
+def _validate_scratch_config(config: KubernetesWorkerBackendConfig) -> None:
+    """Validate scratch settings before any backend provisioning or routing."""
+    template = config.scratch_url_template
+    if template is None:
+        return
+    if config.auth_secret_name is not None or config.enable_service_links:
+        msg = "Off-cluster scratch workers require per-worker auth and no Kubernetes service links."
+        raise WorkerBackendError(msg)
+    if not math.isfinite(config.named_worker_max_age_seconds) or config.named_worker_max_age_seconds < 1:
+        msg = "Off-cluster scratch workers require a positive, finite maximum age."
+        raise WorkerBackendError(msg)
+    match = _SCRATCH_URL_RE.fullmatch(template)
+    if match is not None and template.count("{worker}") == 1:
+        labels = match["host"].split(".")
+        segments = match["path"].split("/")[1:]
+        dns_host = match["host"].replace("{worker}", "worker")
+        if (
+            ("{worker}" in labels or "{worker}" in segments)
+            and _DNS_SUBDOMAIN_RE.fullmatch(dns_host) is not None
+            and len(match["host"].replace("{worker}", "w" * 63)) <= 253
+            and all(len(label) <= 63 for label in labels)
+            and all(
+                part == "{worker}" or (not ({"{", "}"} & set(part)) and part not in {".", ".."}) for part in segments
+            )
+            and (match["port"] is None or 0 < int(match["port"]) <= 65535)
+        ):
+            return
+    msg = f"{_SCRATCH_URL_ENV} must be an HTTPS URL with one literal {{worker}} DNS label or path segment."
+    raise WorkerBackendError(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class KubernetesWorkerBackendConfig:
     """Resolved environment-backed configuration for the Kubernetes provider."""
@@ -519,9 +557,11 @@ class KubernetesWorkerBackendConfig:
     # How long a call waits for a ready worker to finish preparing itself before it runs in the worker as it is.
     setup_timeout_seconds: float = _DEFAULT_SETUP_TIMEOUT_SECONDS
     tailnet_ssh_release_id: str | None = None
+    scratch_url_template: str | None = None
 
     def __post_init__(self) -> None:
         """Validate and normalize Kubernetes configuration."""
+        _validate_scratch_config(self)
         if self.named_workers_max < 0:
             msg = f"{NAMED_WORKERS_MAX_ENV} must be non-negative."
             raise WorkerBackendError(msg)
@@ -531,7 +571,7 @@ class KubernetesWorkerBackendConfig:
         if self.worker_port == WORKER_SSH_PORT:
             msg = f"{_PORT_ENV} cannot be {WORKER_SSH_PORT}; that port is reserved for SSH."
             raise WorkerBackendError(msg)
-        for label in (LABEL_TAILNET_SSH, LABEL_TAILNET_SSH_RELEASE, LABEL_WORKER_SANDBOX):
+        for label in (LABEL_TAILNET_SSH, LABEL_TAILNET_SSH_RELEASE, LABEL_WORKER_SANDBOX, SCRATCH_WORKER_LABEL):
             if label in self.extra_labels:
                 msg = f"{_EXTRA_LABELS_JSON_ENV} must not set {label}; MindRoom sets it on eligible workers."
                 raise WorkerBackendError(msg)
@@ -607,8 +647,9 @@ class KubernetesWorkerBackendConfig:
             msg = f"{_IMAGE_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
-        storage_pvc_name = read_env(env, _STORAGE_PVC_ENV)
-        if not storage_pvc_name:
+        scratch_url_template = read_env(env, _SCRATCH_URL_ENV) or None
+        storage_pvc_name = read_env(env, _STORAGE_PVC_ENV) or ""
+        if not storage_pvc_name and scratch_url_template is None:
             msg = f"{_STORAGE_PVC_ENV} must be set when {WORKER_BACKEND_ENV}=kubernetes."
             raise WorkerBackendError(msg)
 
@@ -633,6 +674,7 @@ class KubernetesWorkerBackendConfig:
             runtime_class_name=runtime_class_name,
             runtime_class_preserves_inodes=runtime_class_preserves_inodes,
             storage_pvc_name=storage_pvc_name,
+            scratch_url_template=scratch_url_template,
             storage_mount_path=read_env(env, _STORAGE_MOUNT_PATH_ENV, _DEFAULT_STORAGE_MOUNT_PATH)
             or _DEFAULT_STORAGE_MOUNT_PATH,
             storage_subpath_prefix=read_env(env, _STORAGE_SUBPATH_PREFIX_ENV),
@@ -756,6 +798,8 @@ def kubernetes_backend_config_signature(
         auth_token or "",
         str(storage_root),
     )
+    if config.scratch_url_template is not None:
+        signature = (*signature, f"scratch:{config.scratch_url_template}")
     if config.runtime_class_name is not None:
         signature = (*signature, f"runtime-class:{config.runtime_class_name}")
     if config.runtime_class_preserves_inodes:
@@ -800,6 +844,7 @@ def kubernetes_backend_cleanup_signature(
         config.auth_secret_name or "",
         _kubernetes_cleanup_client_identity(runtime_paths),
         str(storage_root),
+        *(("scratch",) if config.scratch_url_template is not None else ()),
     )
 
 

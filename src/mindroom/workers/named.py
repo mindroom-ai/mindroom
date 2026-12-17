@@ -35,7 +35,7 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
 )
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.backends.kubernetes_config import (
     NAMED_WORKERS_MAX_ENV,
     configured_named_workers_max,
@@ -349,6 +349,8 @@ def named_workers_refusal(agent_name: str | None, config: Config | None, runtime
             "Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs "
             "when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0."
         )
+    if scratch_workers_enabled(runtime_paths) and config.resolve_agent(agent_name).tools.worker_tools != ():
+        return "Off-cluster named workers require explicit local placement (worker_tools: [])."
     if configured_named_workers_max(runtime_paths) == 0:
         return _DISABLED_REFUSAL
     return None
@@ -360,6 +362,7 @@ def parse_named_worker_sandbox(
     mount_read_only: object,
     *,
     runtime_paths: RuntimePaths | None,
+    named: bool = False,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Parse and validate sandbox options, raising ``NamedWorkerError`` on invalid combinations."""
     try:
@@ -367,6 +370,7 @@ def parse_named_worker_sandbox(
             sandbox,
             mount_dir,
             mount_read_only,
+            scratch_only=named and runtime_paths is not None and scratch_workers_enabled(runtime_paths),
             blocking_runtime_class_name=(
                 configured_sandbox_mount_blocking_runtime_class(runtime_paths) if runtime_paths is not None else None
             ),
@@ -454,6 +458,9 @@ def validate_effective_sandbox(
     arguments: Mapping[str, object],
 ) -> None:
     """Verify runtimeClassName, ``mindroom_output_path``, and on-disk ``mount_dir`` for one effective locked sandbox."""
+    if scratch_workers_enabled(runtime_paths) and sandbox != WorkerSandboxConfig():
+        msg = "Off-cluster workers require empty scratch."
+        raise NamedWorkerError(msg)
     if sandbox is None:
         return
     if normalize_output_path_argument(arguments.get(OUTPUT_PATH_ARGUMENT)) is not None:
@@ -546,6 +553,7 @@ def named_worker_call(
         mount_dir,
         mount_read_only,
         runtime_paths=runtime_paths,
+        named=True,
     )
     fleet = _owned_fleet(_current_named_worker_owner() or turn_id)
     if fleet is None:

@@ -147,6 +147,7 @@ __all__ = [
     "serialize_runtime_paths",
     "shell_execution_runtime_env_values",
     "shell_extra_env_values",
+    "startup_manifest_json",
     "startup_manifest_sha256",
     "subagent_sessions_dir",
     "subprocess_path_with_prepends",
@@ -861,7 +862,7 @@ def _serialize_startup_manifest(
     }
 
 
-def _startup_manifest_json(
+def startup_manifest_json(
     runtime_paths: RuntimePaths,
     *,
     tool_validation_snapshot: Mapping[str, object] | None = None,
@@ -892,7 +893,7 @@ def startup_manifest_sha256(
     sandbox_mount: Mapping[str, object] | None = None,
 ) -> str:
     """Return one stable content hash for sandbox-runner startup state."""
-    payload = _startup_manifest_json(
+    payload = startup_manifest_json(
         runtime_paths,
         tool_validation_snapshot=tool_validation_snapshot,
         public_runtime=public_runtime,
@@ -921,7 +922,7 @@ def write_startup_manifest(
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     _write_manifest_without_following_symlinks(
         manifest_path,
-        _startup_manifest_json(
+        startup_manifest_json(
             runtime_paths,
             tool_validation_snapshot=tool_validation_snapshot,
             public_runtime=public_runtime,

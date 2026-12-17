@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, TypeIs
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import create_background_task
+from mindroom.config.resolution import agent_policy
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -17,7 +18,7 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.backends.kubernetes_config import (
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,
@@ -92,6 +93,8 @@ def parse_delegation_sandbox(
             args.get("sandbox"),
             args.get("mount_dir"),
             args.get("mount_read_only"),
+            scratch_only=scratch_workers_enabled(runtime_paths)
+            and (dedicated_worker is True or args.get("sandbox") is True or args.get("mount_dir") is not None),
             blocking_runtime_class_name=configured_sandbox_mount_blocking_runtime_class(runtime_paths),
         )
     except ValueError as exc:
@@ -123,7 +126,7 @@ def sandbox_persona_refusal(persona: SubagentPersona | None, agent_mode: AgentMo
     return None
 
 
-def dedicated_worker_refusal(  # noqa: PLR0911
+def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placement refusals
     caller_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -146,6 +149,14 @@ def dedicated_worker_refusal(  # noqa: PLR0911
         return _INVALID_RESOURCE_PROFILE
     if resource_profile is not None and backend is not WorkerBackendKind.KUBERNETES:
         return "Cannot delegate: resource_profile requires the kubernetes worker backend."
+    if scratch_workers_enabled(runtime_paths):
+        if config.resolve_agent(caller_name).tools.worker_tools != () or (
+            agent_policy(config, caller_name).effective_execution_scope != "user_agent"
+        ):
+            return "Cannot delegate: off-cluster workers require worker_tools: [] and user_agent scope."
+        if sandbox not in (None, WorkerSandboxConfig()):
+            return "Cannot delegate: off-cluster workers require empty scratch."
+        sandbox = WorkerSandboxConfig()
     if sandbox is None:
         return None
     if backend is not WorkerBackendKind.KUBERNETES:
@@ -209,6 +220,8 @@ def _validate_sandbox_execution(  # noqa: PLR0911
     except ValueError as exc:
         return f"Cannot delegate: {exc}"
     worker_target = execution.worker_target
+    if scratch_workers_enabled(runtime_paths) and execution.execution_scope != "user_agent":
+        return "Cannot delegate: off-cluster children require user_agent scope."
     if execution.execution_scope is None or worker_target.worker_key is None:
         return "Cannot delegate: sandboxed subagents require an agent with a worker execution scope."
     tools = live_plugins(config, runtime_paths).tools
@@ -222,7 +235,7 @@ def _validate_sandbox_execution(  # noqa: PLR0911
     if not any(
         entry.name in allowed
         and (minimal or entry.defer != "code_mode")
-        and agent_tools.runs_in_worker(entry.name, placement)
+        and agent_tools.runs_in_sandbox(entry.name, placement)
         for entry in candidates
     ):
         return (
@@ -257,6 +270,8 @@ def validate_sandbox_child(
 ) -> str | None:
     """Recheck a saved child's sandbox requirements, skipping the mount probe during preauthorization lookup."""
     if (sandbox := child.worker_sandbox) is None:
+        if child.dedicated_worker and scratch_workers_enabled(runtime_paths):
+            return "Cannot resume a non-sandboxed dedicated subagent on off-cluster scratch workers."
         return None
     if not child.dedicated_worker:
         return "Cannot run sandboxed subagent without dedicated_worker placement."
@@ -315,7 +330,7 @@ def child_placement(
     no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
     ``_SandboxedSubagentUnavailableError``.
     """
-    if child.worker_sandbox is not None:
+    if child.worker_sandbox is not None or (child.dedicated_worker and scratch_workers_enabled(runtime_paths)):
         if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
             raise _SandboxedSubagentUnavailableError(refusal)
     elif (

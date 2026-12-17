@@ -20,7 +20,7 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tools import shell as shell_tool
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 if TYPE_CHECKING:
@@ -171,7 +171,11 @@ def minimal_shell_problems(
     if require_api_server and headless_base_url is None and get_api_server_address() is None:
         return ["Run MindRoom with its API server (without `--no-api`), because the CLI calls back through it."]
     if not runs_in_primary:
-        return _worker_problems(runtime_paths)
+        return (
+            ["Set `worker_tools: []` for local minimal Bash, or launch an explicitly dedicated sandbox child."]
+            if scratch_workers_enabled(runtime_paths)
+            else _worker_problems(runtime_paths)
+        )
     if shell_tool.shell_refuses_commands(
         runtime_paths,
         allow_without_worker=config.defaults.allow_shell_without_worker,

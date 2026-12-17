@@ -34,6 +34,7 @@ from mindroom.tool_system.worker_routing import (
     supports_tool_name_for_worker_scope,
     unsupported_shared_only_integration_message,
 )
+from mindroom.workers.backend_kinds import scratch_workers_enabled
 from mindroom.workers.named import named_workers_refusal
 
 if TYPE_CHECKING:
@@ -274,6 +275,7 @@ def get_tool_by_name(
         init_kwargs = dict(settings.values)
         extra_env_passthrough = init_kwargs.get("extra_env_passthrough")
         proxy_tool_init_overrides = dict(settings.tool_init_overrides or {})
+        hybrid_shell = False
         if tool_name == "shell":
             init_kwargs["runs_in_worker"] = routed
             init_kwargs["sandbox"] = sandbox
@@ -283,11 +285,14 @@ def get_tool_by_name(
             init_kwargs["allow_without_worker"] = (
                 runtime_config is not None and runtime_config.defaults.allow_shell_without_worker
             )
-            init_kwargs["named_workers"] = (
-                not sandbox_required
-                and routed
+            scratch = scratch_workers_enabled(runtime_paths)
+            named = (
+                not (sandbox_required or in_sandbox_request)
+                and (routed or scratch)
                 and named_workers_refusal(routing_agent_name, runtime_config, runtime_paths) is None
             )
+            hybrid_shell = named and scratch and not routed
+            init_kwargs["named_workers"] = named
         init_kwargs.update(
             _build_managed_tool_init_kwargs(
                 metadata,
@@ -340,8 +345,9 @@ def get_tool_by_name(
                 tools=tools,
                 sandbox_required=sandbox_required,
                 expected_sandbox=worker_sandbox,
+                honor_primary_placement=tool_name != "shell" or hybrid_shell,
             )
-            if routed
+            if routed or hybrid_shell
             else None,
         )
         toolkit.tool_construction = construction

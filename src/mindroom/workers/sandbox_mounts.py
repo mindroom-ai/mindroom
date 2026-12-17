@@ -52,12 +52,13 @@ def _normalize_sandbox_mount_dir(mount_dir: str) -> str:
     return relative.as_posix()
 
 
-def parse_sandbox_config(
+def parse_sandbox_config(  # noqa: C901 - validate placement, types and path together
     sandbox: object,
     mount_dir: object,
     mount_read_only: object,
     *,
     blocking_runtime_class_name: str | None = None,
+    scratch_only: bool = False,
 ) -> tuple[WorkerSandboxConfig | None, bool]:
     """Validate and normalize ``sandbox``/``mount_dir``/``mount_read_only`` options without touching disk."""
     if sandbox is not None and not isinstance(sandbox, bool):
@@ -75,6 +76,11 @@ def parse_sandbox_config(
     if mount_read_only is True and mount_dir is None:
         msg = "mount_read_only requires mount_dir."
         raise ValueError(msg)
+    if scratch_only:
+        if sandbox is False or mount_dir is not None:
+            msg = "Off-cluster workers require empty scratch: do not disable sandbox or set mount_dir."
+            raise ValueError(msg)
+        return WorkerSandboxConfig(), True
     normalized_mount_dir: str | None = None
     if mount_dir is not None:
         try:

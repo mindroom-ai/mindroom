@@ -53,6 +53,7 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.workers.backend_kinds import scratch_workers_enabled
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -114,6 +115,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             dedicated_worker_refusal(agent_name, config, runtime_paths, resource_profile=None) is None
         )
         self._resource_profiles = self._dedicated_workers and resource_profiles_available(runtime_paths)
+        self._scratch_workers = scratch_workers_enabled(runtime_paths)
         self._sandbox_workers = sandbox_workers_available(agent_name, config, runtime_paths)
         self._minimal_sandbox = (
             self._sandbox_workers and execution_identity is not None and execution_identity.channel == "matrix"
@@ -143,7 +145,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             *(() if self._authoring else ("system_prompt", "tools", "skills", "knowledge", "profile")),
             *(() if self._dedicated_workers else ("dedicated_worker",)),
             *(() if self._resource_profiles else ("resource_profile",)),
-            *(() if self._sandbox_workers else ("sandbox", "mount_dir", "mount_read_only")),
+            *(
+                ()
+                if self._sandbox_workers and not self._scratch_workers
+                else ("sandbox", "mount_dir", "mount_read_only")
+            ),
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
@@ -164,6 +170,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             model = properties["model"]
             properties["model"] = {**model, "description": f"{model['description']} {additions}"}
         if "minimal" in properties:
+            sandbox_option = "dedicated_worker=true" if self._scratch_workers else "sandbox=true"
             if self._minimal_targets:
                 targets = (
                     "All targets"
@@ -175,9 +182,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                     "Use standard mode for approvals or full role/docs."
                 )
                 if self._minimal_sandbox:
-                    minimal_description += " sandbox=true: Bash-only sandbox."
+                    minimal_description += f" {sandbox_option}: Bash-only sandbox."
             else:
-                minimal_description = "With sandbox=true: Bash-only sandbox."
+                minimal_description = f"With {sandbox_option}: Bash-only sandbox."
             properties["minimal"] = {**properties["minimal"], "description": minimal_description}
         if self._authoring:
             profile = properties["profile"]
@@ -226,10 +233,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mode = "" if self._background_jobs_available() else "Waits inline. "
         if matrix:
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
+        scratch_note = (
+            " dedicated_worker=true runs the child in empty Kubernetes scratch."
+            if self._scratch_workers and self._dedicated_workers
+            else ""
+        )
         return (
             f"Fresh child; allowed: {available_targets}. Keeps configured tools/workspace/memory, not this conversation. "
             f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
-            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
+            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "") + scratch_note
         )
 
     async def run_subagent(

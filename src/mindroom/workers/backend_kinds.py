@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from mindroom.runtime_env_policy import WORKER_BACKEND_ENV
+from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY, WORKER_BACKEND_ENV
 from mindroom.workers.backend import WorkerBackendError
 
 if TYPE_CHECKING:
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "WorkerBackendKind",
+    "scratch_workers_enabled",
     "worker_backend_kind",
     "worker_mounts_agent_workspace",
 ]
@@ -56,6 +57,15 @@ def worker_backend_kind(runtime_paths: RuntimePaths) -> WorkerBackendKind:
     return kind
 
 
+def scratch_workers_enabled(runtime_paths: RuntimePaths) -> bool:
+    """Return whether Kubernetes was selected with an explicit scratch URL template."""
+    return bool(runtime_paths.env_value(KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"])) and (
+        worker_backend_kind(runtime_paths) is WorkerBackendKind.KUBERNETES
+    )
+
+
 def worker_mounts_agent_workspace(runtime_paths: RuntimePaths) -> bool:
     """Return whether worker-routed tool calls see the agent's workspace rather than runner scratch storage."""
-    return worker_backend_kind(runtime_paths).dedicated or runtime_paths.env_flag(_STATIC_RUNNER_AGENT_STORAGE_ENV)
+    return not scratch_workers_enabled(runtime_paths) and (
+        worker_backend_kind(runtime_paths).dedicated or runtime_paths.env_flag(_STATIC_RUNNER_AGENT_STORAGE_ENV)
+    )

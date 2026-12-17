@@ -324,8 +324,11 @@ class _FakeAppsApi:
         namespace: str,
         *,
         propagation_policy: str | None = None,
+        body: dict[str, Any] | None = None,
     ) -> None:
         _ = namespace
+        if body is not None and name in self.deployments:
+            assert body["preconditions"]["uid"] == self.deployments[name].metadata.uid
         self.deleted_names.append(name)
         self.deleted_propagation_policies.append(propagation_policy)
         if self.delete_read_lag_by_name.get(name, 0) > 0:
@@ -9149,3 +9152,108 @@ def test_kubernetes_sandbox_mounted_ready_cache_rechecks_rotated_mount_dir(tmp_p
     build_dir.symlink_to(rotated_dir)
     with pytest.raises(WorkerBackendError, match="symlink"):
         backend.ensure_worker(spec, now=16.0)
+
+
+def test_off_cluster_scratch_launch_has_no_primary_storage(tmp_path: Path) -> None:
+    """Only a pinned empty sandbox may provision, with independent runner auth and no PVC or primary staging."""
+    paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "primary",
+        process_env={
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "example.org/worker:test",
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
+        },
+    )
+    config = KubernetesWorkerBackendConfig.from_runtime(paths)
+    backend, apps, core = _backend(runtime_paths=paths)
+    backend.config = backend._resources.config = config
+    normal_key = "v1:default:user_agent:@alice:example.org:code"
+    spec = WorkerSpec(
+        named_worker_key(normal_key, "e" * 32),
+        private_agent_names=frozenset(),
+        state_scope_worker_key=normal_key,
+        sandbox=WorkerSandboxConfig(),
+        resource_profile="large",
+    )
+    for denied in (
+        _spec(_TEST_SCOPED_WORKER_KEY_A),
+        _named_spec(),
+        replace(spec, sandbox=WorkerSandboxConfig(mount_dir="repo")),
+    ):
+        with pytest.raises(WorkerBackendError, match="scratch"):
+            backend.ensure_worker(denied)
+    assert apps.deployments == core.services == core.secrets == {}
+    handle = backend.ensure_worker(spec)
+    worker_id = handle.worker_id
+    assert handle.endpoint == f"https://workers.example.org/{worker_id}/api/sandbox-runner/execute"
+    assert not (paths.storage_root / config.storage_subpath_prefix).exists()
+    manifest = apps.created_bodies[-1]
+    pod = manifest["spec"]["template"]
+    for metadata in (
+        manifest["metadata"],
+        core.created_bodies[0]["metadata"],
+        core.created_secret_bodies[0]["metadata"],
+    ):
+        assert metadata["labels"]["mindroom.ai/off-cluster-scratch"] == "true"
+        assert metadata["annotations"]["mindroom.ai/scratch-ttl-seconds"] == "14400"
+    assert pod["spec"]["automountServiceAccountToken"] is False
+    startup = pod["metadata"]["annotations"]["mindroom.ai/scratch-startup-manifest"]
+    assert str(paths.config_path) not in startup
+    snapshot = json.loads(startup)
+    assert not snapshot["eager_setup_plugins"]
+    assert set(snapshot["tool_validation_snapshot"]) <= {"shell", "filesystem"}
+    runner = deserialize_runtime_paths(snapshot["runtime_paths"])
+    [startup_mount] = (mount for mount in pod["spec"]["containers"][0]["volumeMounts"] if mount.get("readOnly"))
+    assert sandbox_startup_manifest_path(runner.storage_root).parent == Path(startup_mount["mountPath"])
+    [container] = pod["spec"]["containers"]
+    assert container["resources"]["limits"]["cpu"] == config.resources_for_profile("large")[1]["cpu"]
+    assert all("persistentVolumeClaim" not in volume for volume in pod["spec"]["volumes"])
+    assert all(v["emptyDir"]["sizeLimit"] for v in pod["spec"]["volumes"] if "emptyDir" in v)
+    with pytest.raises(WorkerBackendError, match="empty scratch"):
+        backend.ensure_worker(replace(spec, sandbox=None))
+    assert backend.ensure_worker(spec).incarnation == handle.incarnation
+    assert len(apps.created_bodies) == 1
+    backend.retire_worker(spec.worker_key)
+    assert apps.deployments == core.services == core.secrets == {}
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "http://{worker}.example.org",
+        "https://a{worker}.example.org",
+        "https://example.org/p{worker}",
+        "https://login@example.org/{worker}",
+        "https://{worker}.example.org/?q=1",
+        "https://{worker}.example.org/#x",
+        "https://{worker}.example.org:65536",
+        "https://{worker}.example.org/../x",
+        "https://{worker}.example.org//x",
+        "https://{worker}.example.org/%2fx",
+        "https://{worker}.example.org/{worker}",
+        "https://example.org/",
+        "https://example.org\\@other.example.org/{worker}",
+    ],
+)
+def test_off_cluster_scratch_rejects_ambiguous_url_templates(template: str) -> None:
+    """Only complete DNS labels and unambiguous path segments are substituted."""
+    backend, _, _ = _backend()
+    with pytest.raises(WorkerBackendError, match="HTTPS URL with one literal"):
+        replace(backend.config, scratch_url_template=template)
+
+
+def test_off_cluster_scratch_health_uses_same_https_prefix_without_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Health uses the runner's private route without reaching a redirect destination."""
+    backend, _, _ = _backend()
+    backend._resources.config = replace(backend.config, scratch_url_template="https://{worker}.example.org/gateway")
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(307, headers={"Location": "https://other.example.org/healthz"})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "Client", lambda **_kwargs: client)
+    with pytest.raises(WorkerBackendError, match="must not redirect"):
+        type(backend._resources).read_worker_health(backend._resources, "example", timeout_seconds=1)
+    assert urls == ["https://example.example.org/gateway/healthz"]

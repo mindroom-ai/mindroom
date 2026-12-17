@@ -2341,3 +2341,49 @@ def test_resolve_locked_worker_options_policy() -> None:
             sandbox_specified=True,
             scope="run",
         )
+
+
+@pytest.mark.asyncio
+async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools(tmp_path: Path) -> None:
+    """Admission and construction agree on explicit remote placement without changing the primary's worker_tools."""
+    paths = _paths(
+        tmp_path,
+        {**_K8S_ENV, "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"},
+    )
+    cfg = _config(paths)
+    cfg.agents["leader"].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    identity = _identity()
+    opts = {"dedicated_worker": True, "resource_profile": "large"}
+    assert parse_delegation_sandbox(opts, runtime_paths=paths) == (True, "large", WorkerSandboxConfig())
+    for denied in ({"sandbox": False}, {"mount_dir": "repo"}):
+        assert isinstance(parse_delegation_sandbox({**opts, **denied}, runtime_paths=paths), str)
+    assert (
+        _validate_sandbox_execution(
+            caller_name="leader",
+            child_name="leader",
+            config=cfg,
+            runtime_paths=paths,
+            execution_identity=identity,
+            sandbox=WorkerSandboxConfig(),
+            resource_profile="large",
+        )
+        is None
+    )
+    build = create_agent(
+        "leader",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=TurnModel("default", "default", None, False),
+        provider=ScriptedModel(answer("ok")),
+        plugins=config_plugins(cfg, paths),
+        delegation_depth=1,
+        worker_sandbox=WorkerSandboxConfig(),
+    )
+    run = build.spec.functions["run_shell_command"]
+    assert "worker" not in run.parameters["properties"]
+    assert not {"run_unsandboxed_shell_command", "view_file", "run_subagent"} & set(build.spec.functions)
+    with pytest.raises(RuntimeError, match="requires an active sandbox placement"):
+        await run.entrypoint(args="pwd")

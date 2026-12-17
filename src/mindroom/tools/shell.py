@@ -72,6 +72,7 @@ from mindroom.tool_system.tool_environment import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.workers.backend_kinds import scratch_workers_enabled
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -409,6 +410,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
             # Whether calls may name a worker of their own, which the primary then routes them to.
             self._named_workers = named_workers
+            self._scratch_workers = scratch_workers_enabled(runtime_paths)
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
             self._sandbox = sandbox
@@ -489,15 +491,25 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
             if self._named_workers:
-                notes = (*notes, _NAMED_WORKERS_NOTE)
+                notes = (
+                    *notes,
+                    (
+                        "Omit `worker` to run locally; a named worker starts with empty Kubernetes scratch. "
+                        "Reuse its name in this reply; set `resource_profile` on its first call."
+                        if self._scratch_workers
+                        else _NAMED_WORKERS_NOTE
+                    ),
+                )
                 managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
             if not read_only:
                 managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
                 unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
                 unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
-            hidden = (
-                () if self._named_workers else ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
-            )
+            hidden = set()
+            if self._scratch_workers or not self._named_workers:
+                hidden.update(("sandbox", "mount_dir", "mount_read_only"))
+            if not self._named_workers:
+                hidden.update(("worker", "resource_profile"))
             properties = {
                 name: value for name, value in function.parameters["properties"].items() if name not in hidden
             }
@@ -505,9 +517,19 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
-                offer_service=True,
+                offer_service=not self._scratch_workers,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
+            )
+
+        def runs_on_primary(self, function_name: str, arguments: Mapping[str, object]) -> bool:
+            """Only the hybrid primary shell can keep a call, and only without a placement request."""
+            return self._primary_local_execution and (
+                function_name == "run_unsandboxed_shell_command"
+                or all(
+                    arguments.get(name) is None
+                    for name in ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+                )
             )
 
         @property

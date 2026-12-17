@@ -19,6 +19,8 @@ from mindroom.tool_system.settings import (
     resolve_tool_settings,
     validate_authored_tool_entry_overrides,
 )
+from mindroom.workers.backend_kinds import scratch_workers_enabled
+from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -92,6 +94,19 @@ class AgentTools:
         if metadata is not None and metadata.factory is None and tool_name not in self.local_toolkits:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
+
+    def runs_in_sandbox(self, tool_name: str, placement: ToolPlacement) -> bool:
+        """Return whether a sandbox child may route this toolkit, regardless of its parent's local placement."""
+        return tool_name in SANDBOX_ALLOWED_TOOLKITS and (
+            self.runs_in_worker(tool_name, placement)
+            or (
+                scratch_workers_enabled(placement.runtime_paths)
+                and not placement.proxy_config.runner_mode
+                and tool_name not in self.local_toolkits
+                and (metadata := self.tools.get(tool_name)) is not None
+                and metadata.factory is not None
+            )
+        )
 
     def workspace_in_worker(self, tool_names: Iterable[str], placement: ToolPlacement) -> bool:
         """Return whether any of ``tool_names`` that work on workspace paths runs in a worker, where attachments go."""

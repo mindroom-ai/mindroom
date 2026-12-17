@@ -559,6 +559,7 @@ def _prepare_shell_worker(
         arguments.get("mount_dir"),
         arguments.get("mount_read_only"),
         runtime_paths=runtime_paths,
+        named=worker is not None or arguments.get("sandbox") is True or arguments.get("mount_dir") is not None,
     )
     if worker is None and sandbox_config is None:
         if resource_profile is not None:

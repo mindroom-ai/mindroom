@@ -52,6 +52,7 @@ from mindroom.workers.named import (
     named_workers_refusal,
     sandbox_mount_relative_path,
 )
+from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.identity_helpers import persist_entity_accounts
@@ -2219,3 +2220,83 @@ def test_named_worker_formatting_preserves_failed_tool_outcome_and_rewrites_sand
         content=str(exp_out),
         saved_output=exp_out,
     )
+
+
+@pytest.mark.asyncio
+async def test_off_cluster_scratch_shell_is_local_unless_named(
+    tmp_path: Path,
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One trusted toolkit runs pwd here and sends only explicit named calls to sandbox scratch."""
+    paths = replace(
+        runtime_paths,
+        process_env={
+            **runtime_paths.process_env,
+            "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
+        },
+    )
+    config = _CONFIG.model_copy(deep=True)
+    config.agents["code"].worker_tools = []
+    config.defaults.allow_shell_without_worker = True
+    target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
+    shell = get_tool_by_name(
+        "shell",
+        paths,
+        tools=builtin_tool_registry(),
+        runs_in_worker=False,
+        runtime_config=config,
+        tool_config_overrides={"shell_path_prepend": "/local-only/bin"},
+        worker_target=target,
+    )
+    run = _offered_entrypoint(shell, "run_shell_command")
+    runner = replace(runtime_paths, storage_root=tmp_path / "remote-storage", process_env={})
+    posts = _route_through(monkeypatch, backend, _runner_routes_responder(runner))
+    with tool_runtime_context(_tool_context(paths, config=config)):
+        async with execution_resources(response=True):
+            local = await run(args="pwd")
+            assert str(local).startswith("/")
+            first = await run(args="echo abc > mark", worker="build", resource_profile="large")
+            again = await run(args="cat mark", worker="build")
+            assert first == "[worker: build, started]\n"
+            assert again == "[worker: build]\nabc"
+            child = get_tool_by_name(
+                "shell",
+                paths,
+                tools=builtin_tool_registry(),
+                runs_in_worker=True,
+                runtime_config=config,
+                worker_target=target,
+                worker_sandbox=WorkerSandboxConfig(),
+            )
+            child_run = _offered_entrypoint(child, "run_shell_command")
+            placement = DedicatedWorkerPlacement("a" * 32, "large", WorkerSandboxConfig())
+            with dedicated_worker_placement(_identity().session_id, placement):
+                separate_scratch = await child_run(args="test ! -e mark && printf separate")
+            assert separate_scratch == "separate"
+            for kwargs in (
+                {"worker": "bad/worker"},
+                {"worker": "build", "sandbox": False},
+                {"worker": "build", "mount_dir": "repo"},
+            ):
+                with pytest.raises(NamedWorkerError):
+                    await run(args="pwd", **kwargs)
+
+            def unavailable(_spec: WorkerSpec, **_kwargs: object) -> WorkerHandle:
+                msg = "test provisioning failure"
+                raise WorkerBackendError(msg)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(backend, "ensure_worker", unavailable)
+                with pytest.raises(WorkerBackendError, match="provisioning failure"):
+                    await run(args="pwd", worker="build")
+    assert len(posts) == 3
+    assert posts[0][0] == posts[1][0] != posts[2][0]
+    assert all(request["sandbox"] and not request["execution_env"] for _, request in posts)
+    assert "/local-only/bin" not in repr(posts)
+    first_spec, reused, child_spec = backend.specs
+    assert first_spec == reused
+    assert pinned_worker_kind(child_spec.worker_key) == "subagent"
+    assert all((spec.resource_profile, spec.sandbox) == ("large", WorkerSandboxConfig()) for spec in backend.specs)
+    assert await _retired(backend) == [first_spec.worker_key]
