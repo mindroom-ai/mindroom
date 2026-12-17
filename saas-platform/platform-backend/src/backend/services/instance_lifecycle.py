@@ -415,11 +415,7 @@ async def _refresh_status_from_stripe(sb: Client, subscription_id: str) -> dict[
         if not stripe_subscription_id or not stripe.api_key:
             return subscription
         remote = await to_thread.run_sync(stripe.Subscription.retrieve, stripe_subscription_id)
-        if (
-            remote.get("trial_end") is not None
-            and remote["status"] in SERVICE_STATUSES
-            and not has_paid_subscription_payment(sb, stripe_subscription_id)
-        ):
+        if remote["status"] in SERVICE_STATUSES and not has_paid_subscription_payment(sb, stripe_subscription_id):
             # Stripe can report active before the first invoice settles, and its payment webhook can arrive late.
             invoices = await to_thread.run_sync(
                 partial(stripe.Invoice.list, subscription=stripe_subscription_id, status="paid", limit=10)

@@ -55,7 +55,13 @@ async def apply_stripe_subscription(seam, db, remote, event=None):
     with (
         patch.object(webhooks, "ensure_supabase", return_value=db),
         patch.object(
-            instance_lifecycle, "stripe", Mock(api_key="test", Subscription=Mock(retrieve=Mock(return_value=remote)))
+            instance_lifecycle,
+            "stripe",
+            Mock(
+                api_key="test",
+                Subscription=Mock(retrieve=Mock(return_value=remote)),
+                Invoice=Mock(list=Mock(return_value=Mock(data=[]))),
+            ),
         ),
         patch.object(webhooks.stripe.Subscription, "retrieve", return_value=remote),
     ):
@@ -120,6 +126,7 @@ async def test_subscription_records_the_price_it_pays(seam, billing_cycle, unit_
 async def test_refresh_logs_the_fields_it_corrected():
     db = database()
     db.row("subscriptions", id="local_1")["stripe_price_id"] = "price_pro"
+    db.tables["payments"] = [{"subscription_id": "sub_1", "amount": 200, "status": "succeeded"}]
     remote = subscription("active", "pro")
     remote["items"]["data"][0]["price"]["unit_amount"] = 20000
     retrieve = Mock(return_value=remote)
@@ -169,9 +176,10 @@ async def test_refresh_of_an_unchanged_subscription_writes_nothing():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["active", "past_due"])
-async def test_refresh_recovers_positive_invoices_for_converted_trials(status):
+@pytest.mark.parametrize("trial_end", [None, 1_800_000_000], ids=["no-trial", "converted-trial"])
+async def test_refresh_recovers_positive_invoices(status, trial_end):
     db = database()
-    remote = subscription(status) | {"trial_end": 1_800_000_000}
+    remote = subscription(status) | {"trial_end": trial_end}
     invoice = {
         "id": "in_paid",
         "customer": "cus_1",

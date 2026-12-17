@@ -113,6 +113,8 @@ def platform() -> Iterator[Platform]:
             "accounts": [{"id": ACCOUNT_ID, "email": "customer@example.com", "stripe_customer_id": "cus_1"}],
             "subscriptions": [],
             "instances": [],
+            # Most lifecycle tests model a paying workspace on the default Stripe subscription.
+            "payments": [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}],
             "webhook_events": [],
             "cleanup_runs": [],
         }
@@ -520,7 +522,6 @@ async def test_nightly_job_catches_missed_cancellation_and_records_run(platform:
 @pytest.mark.asyncio
 async def test_past_due_subscription_keeps_instance_running(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("past_due"))
-    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
     platform.db.tables["instances"].append(_instance("running"))
 
     summary = await reconcile_subscription_instances(SUBSCRIPTION_ID)
@@ -712,6 +713,9 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
         if stripe_subscription_id == "sub_stripe_1":
             # The resubscription webhook rebinds the row while the old subscription is being fetched.
             platform.subscription().update({"stripe_subscription_id": "sub_stripe_2", "status": "active"})
+            platform.db.tables["payments"].append(
+                {"subscription_id": "sub_stripe_2", "amount": 20, "status": "succeeded"}
+            )
             return _stripe_subscription("canceled")
         return {**_stripe_subscription("active"), "id": stripe_subscription_id}
 
@@ -2586,9 +2590,10 @@ async def test_active_converted_trial_without_positive_payment_stays_running_at_
     platform.db.tables["instances"].append(
         _instance("running", openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
     )
+    platform.db.tables["payments"] = []
     if payment is not None:
         amount, status = payment
-        platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": amount, "status": status}]
+        platform.db.tables["payments"].append({"subscription_id": "sub_stripe_1", "amount": amount, "status": status})
 
     platform.stripe.api_key = "test"
     platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("active") | {
@@ -2603,6 +2608,63 @@ async def test_active_converted_trial_without_positive_payment_stays_running_at_
     key_requests.assert_not_called()
     assert platform.instance()["status"] == "running"
     assert not platform.scaled_down()
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subscription(
+    platform: Platform, key_requests: Mock
+) -> None:
+    now = datetime(2026, 11, 2, tzinfo=UTC)
+    timestamp = int(now.timestamp())
+    stripe_id = "sub_recheckout"
+    platform.db.tables["subscriptions"].append(_subscription("cancelled", trial_ends_at=now.isoformat()))
+    # Recheckout arrives before the instance has been held; its key still has the non-resetting trial cap.
+    platform.db.tables["instances"].append(
+        _instance("running", openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+    )
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}]
+    remote = _stripe_subscription("active") | {"id": stripe_id, "created": timestamp}
+    free_invoice = {
+        "id": "in_discounted",
+        "customer": "cus_1",
+        "currency": "usd",
+        "created": timestamp,
+        "amount_paid": 0,
+        "parent": {"subscription_details": {"subscription": stripe_id}},
+    }
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = remote
+    platform.stripe.Invoice.list.return_value = Mock(data=[free_invoice])
+    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": timestamp - 1}):
+        _send_webhook("customer.subscription.created", remote)
+    _send_webhook("invoice.payment_succeeded", free_invoice)
+
+    subscription = platform.subscription()
+    assert (subscription["stripe_subscription_id"], subscription["status"], subscription["trial_ends_at"]) == (
+        stripe_id,
+        "active",
+        None,
+    )
+    assert platform.db.row("payments", invoice_id="in_discounted")["amount"] == 0
+    key_requests.assert_not_called()
+    assert platform.instance()["openrouter_key_limit_usd"] == 5
+
+    # The next invoice charges the customer, but its payment webhook never arrives.
+    paid_at = now + timedelta(days=30)
+    paid_invoice = free_invoice | {"id": "in_paid", "amount_paid": 1500, "created": int(paid_at.timestamp())}
+    platform.stripe.Invoice.list.return_value = Mock(data=[paid_invoice])
+    assert not (await reconcile_all_subscriptions(now=paid_at)).errors
+    platform.stripe.Invoice.list.assert_called_once_with(subscription=stripe_id, status="paid", limit=10)
+    assert platform.db.row("payments", invoice_id="in_paid")["subscription_id"] == stripe_id
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 15, "limit_reset": "monthly"},
+    )
+    assert (platform.instance()["status"], platform.instance()["openrouter_key_limit_usd"]) == ("running", 15)
     platform.provision.assert_not_awaited()
 
 
@@ -2674,15 +2736,18 @@ async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_mo
     [
         pytest.param("2026-11-30T23:59:00Z", "sub_stripe_1", "running", id="payment-after-month-boundary"),
         pytest.param(None, "sub_stripe_recheckout", "stopped", id="paid-recheckout"),
+        pytest.param(None, None, "running", id="non-stripe"),
     ],
 )
 async def test_paid_subscription_restores_manually_capped_key_once(
-    platform: Platform, key_requests: Mock, trial_end: str | None, stripe_id: str, instance_status: str
+    platform: Platform, key_requests: Mock, trial_end: str | None, stripe_id: str | None, instance_status: str
 ) -> None:
     platform.db.tables["subscriptions"].append(
         _subscription("active", trial_ends_at=trial_end, stripe_subscription_id=stripe_id)
     )
-    platform.db.tables["payments"] = [{"subscription_id": stripe_id, "amount": 15, "status": "succeeded"}]
+    platform.db.tables["payments"] = []
+    if stripe_id:
+        platform.db.tables["payments"].append({"subscription_id": stripe_id, "amount": 15, "status": "succeeded"})
     # The live key is capped at $5 out of band, but the row still says $15/monthly.
     platform.db.tables["instances"].append(_instance(instance_status))
     with patch.object(invalidate_openrouter_key_limit, "ensure_supabase", return_value=platform.db):

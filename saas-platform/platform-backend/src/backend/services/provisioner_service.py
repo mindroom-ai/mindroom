@@ -611,18 +611,21 @@ def openrouter_key_policy(
         return monthly
 
     trial_cap = min(budget, PRICING_CONFIG_MODEL.trial.included_ai_budget_usd)
+    capped = OpenRouterKeyPolicy(trial_cap, trial_cap, None)
     status = subscription.get("status")
     if status not in SERVICE_STATUSES:
-        return OpenRouterKeyPolicy(trial_cap, trial_cap, None)
+        return capped
 
     stripe_id = subscription.get("stripe_subscription_id")
+    if not stripe_id:
+        return monthly
+    if not has_paid_subscription_payment(sb, stripe_id):
+        return capped
+
     trial_end = parse_timestamp(subscription.get("trial_ends_at"))
-    if stripe_id and (trial_end is not None or status == "past_due"):
-        if not has_paid_subscription_payment(sb, stripe_id):
-            return OpenRouterKeyPolicy(trial_cap, trial_cap, None)
-        now = (now or datetime.now(UTC)).astimezone(UTC)
-        if status == "active" and trial_end is not None and (trial_end.year, trial_end.month) == (now.year, now.month):
-            return OpenRouterKeyPolicy(budget + trial_cap, 2 * budget, "monthly")
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    if status == "active" and trial_end is not None and (trial_end.year, trial_end.month) == (now.year, now.month):
+        return OpenRouterKeyPolicy(budget + trial_cap, 2 * budget, "monthly")
     return monthly
 
 
