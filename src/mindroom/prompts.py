@@ -654,7 +654,9 @@ Max 3 nested subagent levels (follow-ups do not add depth)."""
 # What a subagent is sent when the runtime continues the turn a restart cut short, after that turn's own messages.
 SUBAGENT_RESTART_CONTINUATION_PROMPT = (
     "[RUNTIME NOTE, NOT A USER MESSAGE] A restart interrupted your previous turn. Continue the task from where it "
-    "stopped. Do not repeat tool calls with side effects that already finished."
+    "stopped. Do not repeat tool calls with side effects that already finished. For any tool call that was still "
+    "running or whose result is missing or interrupted, check whether it already took effect before repeating it, "
+    "and do not report it as succeeded unless verified."
 )
 DELEGATE_BACKGROUND_JOB_INSTRUCTIONS = (
     "Background subagent jobs: child tool approval pauses only the child's job (waiting neither restarts it nor "

@@ -738,6 +738,7 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             assert [call_id for role, _content, call_id in sent if role == "tool"] == []
             prompt = str(sent[-1][1])
             assert SUBAGENT_RESTART_CONTINUATION_PROMPT in prompt
+            assert "and do not report it as succeeded unless verified." in prompt.split("\n\n", 1)[0]
             assert "The `read_file` tool finished with input preview" in prompt
             assert "The `run_shell_command` tool was still running with input preview" in prompt
             assert "check before repeating it" in prompt

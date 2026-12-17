@@ -19,6 +19,7 @@ __all__ = [
     "record_tool_call",
     "save",
     "tool_calls",
+    "tool_calls_by_span",
 ]
 
 _SPAN_COLUMNS = """
@@ -243,15 +244,31 @@ def record_tool_call(
 
 def tool_calls(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[str, ...]:
     """Return the recorded tool calls of these spans, in the order they started."""
+    return tuple(str(row["entry_json"]) for row in _tool_call_rows(transaction, principal_id, span_ids))
+
+
+def tool_calls_by_span(
+    transaction: Transaction,
+    principal_id: str,
+    span_ids: tuple[str, ...],
+) -> dict[str, tuple[str, ...]]:
+    """Return calls keyed by their span, preserving the order within each span."""
+    calls: dict[str, list[str]] = {}
+    for row in _tool_call_rows(transaction, principal_id, span_ids):
+        calls.setdefault(str(row["span_id"]), []).append(str(row["entry_json"]))
+    return {span_id: tuple(entries) for span_id, entries in calls.items()}
+
+
+def _tool_call_rows(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[Row, ...]:
+    """Read tool calls in global start order, including their owning span."""
     if not span_ids:
         return ()
     placeholders = ", ".join("?" for _ in span_ids)
-    rows = transaction.fetchall(
+    return transaction.fetchall(
         f"""
-        SELECT entry_json FROM reply_tool_calls
+        SELECT span_id, entry_json FROM reply_tool_calls
         WHERE principal_id = ? AND span_id IN ({placeholders})
         ORDER BY recorded_at_ns, call_id
         """,  # noqa: S608 - fixed placeholders
         (principal_id, *span_ids),
     )
-    return tuple(str(row["entry_json"]) for row in rows)
