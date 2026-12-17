@@ -136,7 +136,25 @@ def test_fallback_login_notice_names_provider(label: str, provider: str | None, 
         fallback_provider=provider,
         connections_url=None,
     )
-    assert f"I used {expected_label} for this reply." in notice
+    assert notice == (
+        f"Codex isn't connected for your account, so I used {expected_label} for this reply. "
+        "Open your MindRoom Connections page to connect Codex for future replies."
+    )
+
+
+def test_named_codex_fallback_notice_hides_disconnected_connection() -> None:
+    notice = format_fallback_login_notice(
+        FallbackLoginNotice("codex", "personal", connection="work"),
+        fallback_label="Sol (Personal)",
+        fallback_provider="codex",
+        connections_url="https://example.org/connections/#model-accounts",
+    )
+    assert notice == (
+        "The requested Codex sign-in isn't connected for your account, "
+        "so I used Sol (Personal) (OpenAI Codex) for this reply. "
+        "[Connect Codex](https://example.org/connections/#model-accounts) for future replies."
+    )
+    assert "work" not in notice.casefold()
 
 
 @pytest.mark.asyncio

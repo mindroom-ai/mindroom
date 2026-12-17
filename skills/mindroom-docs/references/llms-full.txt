@@ -2576,7 +2576,7 @@ A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/
 For a named Codex summary model, configure any approved fallback login or provider explicitly in its `fallbacks` instead of relying on the active turn's model.
 `budgets.fallback_model` and its chain cannot target a named Codex connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
-Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Unpriced connections do not trigger budget substitution on their own, but you must update any existing budget fallback chain that reaches a named Codex connection.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
@@ -20223,8 +20223,8 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
 This section manages only personal sign-ins, not the [shared Codex connection managed by administrators](https://docs.mindroom.chat/configuration/models/#codex-models-with-chatgpt-login).
-`auth_scope: user` never falls back to either the dashboard-managed shared login or the server's Codex CLI login, and cannot be combined with `extra_kwargs.codex_home`.
-Give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
+`auth_scope: user` never silently uses the dashboard-managed shared login or the server's Codex CLI login, and cannot be combined with `extra_kwargs.codex_home`.
+When a user needs to sign in, an explicitly configured [model fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) can route to another alias, including one configured to use a shared or CLI-backed Codex login.
 
 In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.

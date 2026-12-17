@@ -93,7 +93,7 @@ A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/
 For a named Codex summary model, configure any approved fallback login or provider explicitly in its `fallbacks` instead of relying on the active turn's model.
 `budgets.fallback_model` and its chain cannot target a named Codex connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
-Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Unpriced connections do not trigger budget substitution on their own, but you must update any existing budget fallback chain that reaches a named Codex connection.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
