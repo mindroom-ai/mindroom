@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.attachments.storage import (
+    ATTACHMENT_ANNOTATION_ENRICHMENT_KEY,
     attachment_records_for_visible_message,
     format_attachment_annotation,
     format_omitted_inline_files_note,
@@ -281,7 +282,9 @@ def _context_message_from_visible_message(
     if own and msgtype == "m.audio":
         body = f"[audio message: {body}]"
     if annotation:
-        annotation = render_enrichment_block([EnrichmentItem(key="attachments", text=annotation, persist=False)])
+        annotation = render_enrichment_block(
+            [EnrichmentItem(key=ATTACHMENT_ANNOTATION_ENRICHMENT_KEY, text=annotation, persist=False)],
+        )
         body = f"{body}\n{annotation}" if body else annotation
     hook_source = hook_source_from_content(message.content)
     if hook_source is not None:

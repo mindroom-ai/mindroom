@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
 __all__ = [
+    "ATTACHMENT_ANNOTATION_ENRICHMENT_KEY",
     "OMITTED_INLINE_FILES_HEADING",
     "OMITTED_INLINE_FILES_PATTERN",
     "AttachmentRecord",
@@ -288,6 +289,7 @@ def _attachment_provenance_line(record: AttachmentRecord) -> str:
 # message's inline annotation.
 _CURRENT_ATTACHMENTS_HEADING = "Attachments sent with the current message"
 _ATTACHMENT_ANNOTATION_PREFIX = "[attachments:"
+ATTACHMENT_ANNOTATION_ENRICHMENT_KEY = "attachments"
 
 
 def mentions_attachments(text: str) -> bool:

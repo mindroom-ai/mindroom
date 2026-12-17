@@ -254,11 +254,13 @@ async def test_attachments_keep_the_authored_text_but_not_generated_guidance_as_
         assert attachment_id not in judgment.text
 
 
+@pytest.mark.parametrize("include_filename_line", [False, True], ids=["caption", "filename-line"])
 @pytest.mark.asyncio
 async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     graph_search: AsyncMock,
+    include_filename_line: bool,
 ) -> None:
     """A stored Matrix-context caption is evidence; the annotation that resolves its file is not."""
     config = composed_graph_config("knowledge_graph")
@@ -266,7 +268,7 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
     persist_entity_accounts(config, paths)
     room, thread, sender = "!room:localhost", "$root", "@alice:localhost"
     session = create_session_id(room, thread)
-    file_path = tmp_path / "private-calibration.txt"
+    file_path = tmp_path / "private-&-calibration.txt"
     file_path.write_text("Calibration data", encoding="utf-8")
     attachment_id = "att_unseen_calibration"
     assert (
@@ -281,13 +283,14 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
         is not None
     )
     caption = "The Atlas crew measured a temperature change today."
+    authored = f"{caption}\n{file_path.name}" if include_filename_line else caption
     seen = make_visible_message(
         sender=sender,
-        body=caption,
+        body=authored,
         event_id="$earlier-file",
         room_id=room,
         thread_id=thread,
-        content={"msgtype": "m.file", "filename": file_path.name, ATTACHMENT_IDS_KEY: [attachment_id]},
+        content={"msgtype": "m.text", ATTACHMENT_IDS_KEY: [attachment_id]},
     )
     ctx = make_turn_context(
         "mind",
@@ -313,15 +316,15 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
     [attributed] = [msg for msg in saved.run.messages if caption in msg.get_content_string()]
     [(said_by, _, body)] = parse_msg_tags(attributed.get_content_string(), default_sender="unknown")
     assert said_by == sender
-    assert f'[attachments: {attachment_id} (file, "{file_path.name}")]' in body
+    assert f'[attachments: {attachment_id} (file, "private-&amp;-calibration.txt")]' in body
+    assert attributed.meta.media_msgtype is None
     projection = _project_external_decision_messages([attributed])
     assert not isinstance(projection, str), projection
     [judgment] = projection
-    assert caption in judgment.text
-    assert "[sent a file]" in judgment.text
-    assert all(text not in judgment.text for text in (attachment_id, file_path.name))
+    [(_, _, spoken)] = parse_msg_tags(judgment.text, default_sender="unknown")
+    assert spoken == f"{caption}\n[sent a file]"
     evidence = episode_text(config, [saved], "conversation")
-    assert evidence.splitlines() == [f"alice: {caption}", f"alice: {_PROMPT}"]
+    assert evidence.splitlines() == [f"alice: {' '.join(authored.splitlines())}", f"alice: {_PROMPT}"]
 
 
 @pytest.mark.parametrize(

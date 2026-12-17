@@ -14671,6 +14671,7 @@ depends_on = [
     "mindroom.history.message_content",
     "mindroom.history.summary_message",
     "mindroom.hooks.enrichment",
+    "mindroom.hooks.types",
     "mindroom.json_utils",
     "mindroom.judgment.state",
     "mindroom.llm",

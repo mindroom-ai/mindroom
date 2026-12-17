@@ -10,6 +10,7 @@ the reply's tools and settings so the provider's prompt cache can serve the repl
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from copy import deepcopy
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.model_loop import EndRun, SendRequest
 from mindroom.ai_policy import AIPolicyError
 from mindroom.attachments.storage import (
+    ATTACHMENT_ANNOTATION_ENRICHMENT_KEY,
     OMITTED_INLINE_FILES_HEADING,
     OMITTED_INLINE_FILES_PATTERN,
     mentions_attachments,
@@ -26,7 +28,8 @@ from mindroom.attachments.storage import (
 from mindroom.history.conversation_text import spoken_message
 from mindroom.history.message_content import message_media_entries
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.hooks.enrichment import render_transient_context
+from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.json_utils import object_with_unique_keys
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.media import rendered_label
@@ -82,8 +85,15 @@ def _parse_decision(content: str) -> ParticipationDecision:
 # block. A judge reads only the kinds they name, since a file name can carry private text. An annotation follows its
 # message's body on the line before it, which for a file sent without a caption is the file's name.
 _ANNOTATED_FILE = r'\S+ \((image|audio|video|file)(?:, "([^"\n]*)")?\)'
+# The current wrapper is part of the annotation, not the preceding line the judge checks for a file name.
+_ANNOTATION_OPEN, _, _ANNOTATION_CLOSE = render_enrichment_block(
+    [EnrichmentItem(key=ATTACHMENT_ANNOTATION_ENRICHMENT_KEY, text="{annotation}", persist=False)],
+).partition("{annotation}")
 _ANNOTATION = re.compile(
-    rf"(^|\n|<!\[CDATA\[)(?:((?:(?!<!\[CDATA\[)[^\n])*)\n)?(\[attachments: {_ANNOTATED_FILE}(?:, {_ANNOTATED_FILE})*\])",
+    rf"(^|\n|<!\[CDATA\[)(?:((?:(?!<!\[CDATA\[)[^\n])*)\n)?"
+    rf"(?P<wrapped>{re.escape(_ANNOTATION_OPEN)})?"
+    rf"(?P<annotation>\[attachments: {_ANNOTATED_FILE}(?:, {_ANNOTATED_FILE})*\])"
+    rf"(?(wrapped){re.escape(_ANNOTATION_CLOSE)})",
 )
 _LISTED_FILE = r"- \S+ \((image|audio|video|file)\b[^\n]*\)"
 _CURRENT_FILES = re.compile(
@@ -106,7 +116,7 @@ def _sent(kinds: Sequence[str]) -> str:
 
 
 def _annotation_placeholder(match: re.Match[str]) -> str:
-    files = re.findall(_ANNOTATED_FILE, match[3])
+    files = re.findall(_ANNOTATED_FILE, match["annotation"])
     placeholder = _sent([kind for kind, _ in files])
     body = match[2]
     # LEGACY_COMPAT: Thread context stored without the media msgtype marker.
@@ -118,7 +128,8 @@ def _annotation_placeholder(match: re.Match[str]) -> str:
     line = None if body is None else strip_user_turn_time_prefix(body)
     if line is not None and (audio := _AUDIO_LINE.fullmatch(line)):
         line = audio[1]
-    if line is not None and rendered_label(line) not in {name for _, name in files}:
+    names = {html.unescape(name) if match["wrapped"] else name for _, name in files}
+    if line is not None and rendered_label(line) not in names:
         placeholder = f"{body}\n{placeholder}"
     return match[1] + placeholder
 
