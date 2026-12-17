@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
     from pathlib import Path
 
+    from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.store import CallSource, StoredLine
 
 ROOM = "!room:example.org"
@@ -125,6 +126,10 @@ class FakeRoom:
         """Answer from ``members``, or not at all while the room is unreadable."""
         del room_id
         return user_id in self.members if self.readable else None
+
+    async def membership_with_hints(self, room_id: str, user_id: str) -> tuple[bool | None, None]:
+        """The fake can authorize uploads but has no verified name evidence."""
+        return await self.is_member(room_id, user_id), None
 
     async def may_post(self, room_id: str, user_id: str) -> bool | None:
         """Answer from ``posters``, or not at all while the room is unreadable."""
@@ -287,11 +292,26 @@ class FakeTranscriber:
     gate: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
     requests: list[tuple[str, str, float]] = field(default_factory=list)
+    audio_types: list[str] = field(default_factory=list)
+    prompts: list[str | None] = field(default_factory=list)
 
-    async def transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
+    async def transcribe(
+        self,
+        audio: bytes,
+        *,
+        config: Config,
+        call_id: str,
+        user_id: str,
+        seconds: float,
+        mime_type: str = "audio/wav",
+        prompt: str | None = None,
+    ) -> str | None:
         """Record the request and answer ``text``."""
-        assert audio.startswith(b"RIFF")
+        del config
+        assert audio.startswith({"audio/wav": b"RIFF", "audio/ogg": b"OggS"}[mime_type])
         self.requests.append((call_id, user_id, seconds))
+        self.audio_types.append(mime_type)
+        self.prompts.append(prompt)
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
@@ -336,6 +356,7 @@ class World:
     room: FakeRoom = field(default_factory=FakeRoom)
     transcriber: FakeTranscriber = field(default_factory=FakeTranscriber)
     notes: FakeNotes = field(default_factory=FakeNotes)
+    config: Config = field(default_factory=Config)
     service: CallTranscriptService = field(init=False)
 
     def __post_init__(self) -> None:
@@ -354,6 +375,7 @@ class World:
             self.room,
             self.transcriber,
             self.notes,
+            config_provider=lambda: self.config,
             clock=self.clock,
         )
         return self.service
@@ -550,6 +572,28 @@ async def test_a_restart_does_not_end_a_call_whose_apps_check_in_again(world: Wo
     world.clock.advance(61)
     await world.tick()
     assert (await world.service.live(ROOM, ANN)).call is None
+
+
+@pytest.mark.asyncio
+async def test_restart_grace_excludes_expired_hints(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share only the returning app's name on the first upload, although both people are still in the room."""
+
+    async def membership_with_hints(room_id: str, user_id: str) -> tuple[bool | None, NameLookup]:
+        return await world.room.is_member(room_id, user_id), {ANN: "Ann", BOB: "Bob"}.get
+
+    monkeypatch.setattr(world.room, "membership_with_hints", membership_with_hints)
+    world.config.calls.transcripts.participant_name_hints = True
+    call = await world.service.join(ROOM, ANN)
+    await world.service.join(ROOM, BOB)
+    await world.settled()
+    world.clock.advance(90)
+    world.restart()
+
+    resumed = await world.service.join(ROOM, ANN)
+    assert resumed.id == call.id
+    assert BOB in resumed.members  # Restart grace still applies to call recovery.
+    await world.say(call.id, ANN)
+    assert world.transcriber.prompts == ["Ann"]
 
 
 @pytest.mark.asyncio
@@ -1184,7 +1228,14 @@ async def test_policy_denied_notes_do_not_hold_or_retry_transcript_delivery(worl
         },
     )
     writer = ModelNotesWriter(lambda: config, test_runtime_paths(world.tmp_path))
-    world.service = CallTranscriptService(world.store, world.room, world.transcriber, writer, clock=world.clock)
+    world.service = CallTranscriptService(
+        world.store,
+        world.room,
+        world.transcriber,
+        writer,
+        config_provider=lambda: config,
+        clock=world.clock,
+    )
     call_id = await world.end_by_leaving(ANN)
     world.clock.advance(DELAY)
 
@@ -2568,6 +2619,7 @@ async def test_a_stretch_still_being_let_in_or_written_when_the_message_falls_du
         world.room,
         world.transcriber,
         world.notes,
+        config_provider=lambda: world.config,
         clock=world.clock,
     )
     call = await world.service.join(ROOM, ANN)
@@ -2707,6 +2759,7 @@ async def test_the_store_is_used_off_the_event_loop(world: World) -> None:
         world.room,
         world.transcriber,
         world.notes,
+        config_provider=lambda: world.config,
         clock=world.clock,
     )
     call = await world.service.join(ROOM, ANN)
