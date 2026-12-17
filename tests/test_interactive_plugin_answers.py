@@ -181,7 +181,11 @@ def _set_newcomer_state(
     _set_power(
         client,
         _ROOM,
-        levels={"users": {_REQUESTER: 50}, "events_default": events_default, "events": {"m.reaction": events_default}},
+        levels={
+            "users": {_REQUESTER: 50, bot.matrix_id.full_id: 50},
+            "events_default": events_default,
+            "events": {"m.reaction": events_default},
+        },
         member_events=(
             _member(bot.matrix_id.full_id),
             _member(_REQUESTER),
@@ -391,7 +395,7 @@ async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(t
     bot.config.agents[bot.agent_name].access = ResponderAccessConfig(users=[_REQUESTER])
     client = _serve(bot, _ROOM, _BRIDGE)
     await _prompt(bot)
-    users = {_REQUESTER: 100, _BRIDGE: 0}
+    users = {_REQUESTER: 100, _BRIDGE: 0, bot.matrix_id.full_id: 50}
     levels = {"users": users, "events_default": 50, "events": {"m.reaction": 50, "m.room.encrypted": 50}}
     _set_power(client, _ROOM, levels=levels, encrypted=encrypted)
     with pytest.raises(InteractiveAnswerRefusedError):
