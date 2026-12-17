@@ -150,12 +150,7 @@ def may_send_event(
     event_type: str,
     *,
     creators: frozenset[str] = frozenset(),
-    encrypted: bool = False,
 ) -> bool:
-    """Check non-state event send power, including the encrypted wrapper when used."""
-    sent_as = (event_type, "m.room.encrypted") if encrypted else (event_type,)
-    actual = user_power_level(power_levels_content, user_id, creators)
-    return all(
-        (required := send_power_level(power_levels_content, sent)) is not None and actual >= required
-        for sent in sent_as
-    )
+    """Check send power for the given non-state wire event type."""
+    required = send_power_level(power_levels_content, event_type)
+    return required is not None and user_power_level(power_levels_content, user_id, creators) >= required

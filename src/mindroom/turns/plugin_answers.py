@@ -203,8 +203,8 @@ async def _authorize(
             for user in sorted(eligible)
             if canonical_human_requester_id(user, config, paths) == requester
             and (
-                may_send_event(levels, user, reply_event_type, creators=state.creators, encrypted=False)
-                or may_send_event(levels, user, "m.reaction", creators=state.creators, encrypted=False)
+                may_send_event(levels, user, reply_event_type, creators=state.creators)
+                or may_send_event(levels, user, "m.reaction", creators=state.creators)
             )
         ),
         None,
