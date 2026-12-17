@@ -14,11 +14,18 @@ from mindroom.workers.backend_kinds import worker_backend_kind
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = ["computer_browser_provider", "worker_computer_provider"]
 
 
-def computer_browser_provider(agent_name: str, config: Config, runtime_paths: RuntimePaths) -> str:
+def computer_browser_provider(
+    agent_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    tools: ToolRegistry | None = None,
+) -> str:
     """Return the one browser tool that gives this agent a worker computer, or raise the API's error."""
     if not worker_backend_kind(runtime_paths).dedicated:
         raise ComputerError(503, "Computer requires a dedicated Docker or Kubernetes worker backend.")
@@ -32,7 +39,8 @@ def computer_browser_provider(agent_name: str, config: Config, runtime_paths: Ru
     provider = providers[0]
 
     # Match normal toolkit placement.
-    tools = config_plugins(config, runtime_paths).tools
+    if tools is None:
+        tools = config_plugins(config, runtime_paths).tools
     if not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
         provider,
         tool_placement(runtime_paths, tools),
@@ -41,11 +49,17 @@ def computer_browser_provider(agent_name: str, config: Config, runtime_paths: Ru
     return provider
 
 
-def worker_computer_provider(agent_name: str, config: Config, runtime_paths: RuntimePaths) -> str | None:
+def worker_computer_provider(
+    agent_name: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    tools: ToolRegistry | None = None,
+) -> str | None:
     """Return the browser tool that gives this agent a worker computer, or None when it has none."""
     if agent_name not in config.agents or not runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
         return None
     try:
-        return computer_browser_provider(agent_name, config, runtime_paths)
+        return computer_browser_provider(agent_name, config, runtime_paths, tools=tools)
     except ComputerError:
         return None

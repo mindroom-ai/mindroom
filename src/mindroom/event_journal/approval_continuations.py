@@ -291,8 +291,6 @@ class ApprovalContinuation:
     # The delivery of the run's final answer, which its resume or its settlement writes: its paused span's. Read
     # from that span like ``span_id`` below, so it takes no part in comparing two continuations.
     final_delivery_id: str = field(kw_only=True, compare=False)
-    # A comparison against current routing, never a key to send to a backend.
-    thread_worker_keys: dict[str, str] = field(default_factory=dict)
     runtime_model_name: str | None = None
     # The budget fallback origin belongs to the whole turn, not one resumed provider run.
     budget_fallback_from: str | None = None
@@ -365,7 +363,6 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "requester_id": continuation.requester_id,
         "delegation_storage_bindings": continuation.delegation_storage_bindings,
         "execution_identity": serialize_tool_execution_identity(continuation.execution_identity),
-        **({"thread_worker_keys": continuation.thread_worker_keys} if continuation.thread_worker_keys else {}),
         "runtime_model_name": continuation.runtime_model_name,
         **(
             {"budget_fallback_from": continuation.budget_fallback_from}
@@ -517,7 +514,6 @@ def _from_rows(
             stored["execution_identity"],
             error_prefix="Approval continuation execution_identity",
         ),
-        thread_worker_keys=cast("dict[str, str]", stored.get("thread_worker_keys", {})),
         runtime_model_name=cast("str | None", stored["runtime_model_name"]),
         budget_fallback_from=cast("str | None", stored.get("budget_fallback_from")),
         routing_metadata=cast("dict[str, object] | None", stored.get("routing_metadata")),

@@ -72,7 +72,6 @@ from mindroom.tool_system.worker_proxy_client import (
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
-    computer_worker_tools,
     normal_worker_key,
     placement_worker_key,
     serialize_tool_execution_identity,
@@ -279,13 +278,10 @@ def _worker_route_with_sandbox(
             msg = "Sandboxed subagent requires a worker-scoped tool route."
             raise RuntimeError(msg)
     if isinstance(placement, ThreadWorkerPlacement) and named is None:
-        if tool_name in computer_worker_tools(worker_scope, runtime_paths):
-            # Computer's viewer and its browser tools must address the same room-level worker.
-            placement = None
-        elif not worker_backend_kind(runtime_paths).dedicated:
+        if not worker_backend_kind(runtime_paths).dedicated:
             msg = "Thread worker placement requires a dedicated worker backend."
             raise RuntimeError(msg)
-        elif start and not idle_worker_cleanup_runs(runtime_paths):
+        if start and not idle_worker_cleanup_runs(runtime_paths):
             msg = "Thread workers require idle worker cleanup to be running (MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS)."
             raise RuntimeError(msg)
     spec = _resolve_base_worker_spec(

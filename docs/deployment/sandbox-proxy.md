@@ -330,7 +330,9 @@ Worker-local state, including packages, processes, and credential overrides save
 Self-copies with the same normal key share the thread worker unless explicitly placed elsewhere, and other agents follow their own settings and scopes.
 
 Explicit dedicated or sandboxed subagent workers and named calls still take precedence.
-Calls outside a thread, background script gateway calls, persistent terminals, SSH, and the browser tools that pair with the Computer viewer keep their existing workers.
+Calls outside a thread, background script gateway calls, persistent terminals, and SSH keep their existing workers.
+Agents that provide [Computer](../tools/worker-computer.md) cannot enable `thread_workers`: the browser, viewer, local preview services, and network grants must use the same worker.
+Other agents can use worker-routed browser tools in their thread workers.
 The setting has no effect on a static runner and does not carry over to agents created by `agent_manager`.
 If a configuration change would move a reply awaiting approval onto or off a thread worker, or to a different thread worker, the resume fails and asks the requester to retry.
 

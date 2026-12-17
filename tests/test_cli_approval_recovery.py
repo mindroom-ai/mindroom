@@ -2300,9 +2300,11 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("change_placement", [False, True], ids=["same-route", "changed-route"])
 async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    change_placement: bool,
 ) -> None:
     """Recover the paused switch attempt's own compacted prefix without repeating the source's folded wake."""
     registry = TurnToolRegistry()
@@ -2310,6 +2312,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         tmp_path,
         cli_registry=registry,
         tools=["shell", "matrix_message", "compact_context", "thread_model"],
+        thread_workers=True,
     )
     runtime.config.defaults.compaction = CompactionConfig(model="summary")
     runtime.config.models["default"].context_window = 48_000
@@ -2327,6 +2330,16 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     source = "$job-wake"
     runtime = replace(
         runtime,
+        runtime_paths=replace(
+            runtime.runtime_paths,
+            process_env={
+                **runtime.runtime_paths.process_env,
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_API_KEY": "test-api-key",
+                "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom.example.test:8765",
+            },
+        ),
+        turn_id="cli-turn",
         target=MessageTarget.resolve(runtime.room_id, runtime.resolved_thread_id, None),
         membership_turn_id=source,
         cli_approval_handler=stop_waiting,
@@ -2544,6 +2557,25 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
         orchestrator=SimpleNamespace(config=runtime.config, agent_cli_registry=TurnToolRegistry(), budgets=None),
     )
     restarted = _approval_execution(tmp_path / "second", runtime, monkeypatch, None)
+    if change_placement:
+        saved = store.get_run(second.run_id)
+        assert isinstance(saved, RunRecord)
+        live = runtime.config.model_copy(deep=True)
+        live.agents["helper"].thread_workers = False
+        requests = len(alternate.requests)
+        with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
+            await restarted.continue_run(
+                gen2,
+                paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),
+                tool_context=replace(runtime, config=live),
+                tool_trace_collector=[],
+                quiet=False,
+                progress=None,
+                system_enrichment_items=request.system_enrichment_items,
+            )
+        assert len(alternate.requests) == requests
+        assert store.get_run(second.run_id) == saved
+        return
     result = await restarted.continue_run(
         gen2,
         paused_answer=PausedAnswer(text=second.response_text, tool_trace=second.tool_trace),

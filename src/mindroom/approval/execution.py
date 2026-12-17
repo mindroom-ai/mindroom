@@ -717,18 +717,12 @@ class AgentApprovalExecution:
         reply being continued; the terminal delivery stays with the caller. A
         ``quiet`` turn's fresh attempts may end without an answer.
         """
-        config = tool_context.config
+        config = self.config()
         execution_identity = tool_context.execution_identity
         cli_call = CliApprovalCall.from_dict(continuation.cli_call) if continuation.cli_call is not None else None
         if continuation.entity_name not in config.agents:
             msg = f"Agent {continuation.entity_name!r} is no longer configured"
             raise RuntimeError(msg)
-        knowledge = (
-            await self.knowledge_access.resolve_for_agent_async(
-                continuation.entity_name,
-                execution_identity=execution_identity,
-            )
-        ).knowledge
         storage_factory = partial(
             create_session_storage,
             continuation.entity_name,
@@ -750,6 +744,14 @@ class AgentApprovalExecution:
         ):
             msg = f"Paused run {continuation.run_id!r} is no longer available"
             raise RuntimeError(msg)
+        # Even a paused parent that first needs to resume a delegated child must still belong to this route.
+        persisted.check_thread_worker_key(tool_context.resolve_worker_target().thread_worker_key)
+        knowledge = (
+            await self.knowledge_access.resolve_for_agent_async(
+                continuation.entity_name,
+                execution_identity=execution_identity,
+            )
+        ).knowledge
         approved_calls = own_approved_calls(persisted, continuation.calls)
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
         minimal = cli_call is not None or (

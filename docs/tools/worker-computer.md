@@ -35,6 +35,7 @@ docker build -t mindroom:dev -f local/instances/deploy/Dockerfile.mindroom .
 ```
 
 Give the agent exactly one worker-routed browser provider, `browser` or [`browser_mcp`](#native-playwright-mcp-provider), and an effective `user_agent` worker scope, so the browser and shell share one worker per requester and agent.
+Leave `thread_workers` disabled on this agent so the browser, viewer, and local preview services use the same worker.
 Shared agents set `worker_scope: user_agent` (directly or through `defaults.worker_scope`); [private agents](../configuration/agents.md#private-instances) set `private.per: user_agent` instead, because they cannot also set `worker_scope`:
 
 ```yaml

@@ -37,6 +37,7 @@ class AgentSpec:
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
     max_model_calls_per_turn: int | None = None
+    thread_worker_key: str | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
     model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 

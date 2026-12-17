@@ -2665,6 +2665,7 @@ def create_agent(
         model=provider,
         system_messages=(),
         toolkits=tool_assembly.toolkits,
+        thread_worker_key=agent_runtime.execution.worker_target.thread_worker_key,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )

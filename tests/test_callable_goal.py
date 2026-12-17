@@ -536,7 +536,7 @@ async def test_live_minimal_cli_approval_can_advance_to_native_goal(
                 progress=progress,
                 history_scope=scope,
                 target=target,
-                tool_context=runtime,
+                execution_identity=runtime.execution_identity,
                 show_tool_calls=False,
                 settle_terminal=True,
                 budget_fallback_from=None,

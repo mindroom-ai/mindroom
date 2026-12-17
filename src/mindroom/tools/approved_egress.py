@@ -34,10 +34,9 @@ from mindroom.tool_system.declarations import (
     ToolStatus,
     bool_config_field,
 )
-from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.worker_routing import computer_worker_tools, normal_worker_key, placement_worker_key
-from mindroom.workers.placements import DedicatedWorkerPlacement, ThreadWorkerPlacement
+from mindroom.tool_system.worker_routing import normal_worker_key, placement_worker_key
+from mindroom.workers.placements import DedicatedWorkerPlacement
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -208,20 +207,6 @@ def _grant_subject(context: ToolRuntimeContext) -> EgressGrantSubject:
     target = context.resolve_worker_target()
     scope = target.worker_scope
     placement = target.placement
-    if isinstance(placement, ThreadWorkerPlacement) and (
-        computer_tools := computer_worker_tools(scope, context.runtime_paths)
-    ):
-        tools = context.config.resolve_agent(agent_name).tools
-        placement_policy = tool_placement(context.runtime_paths, context.plugins.tools)
-        if any(
-            placement_policy.runs_in_worker(name, tools.worker_tools)
-            for name in computer_tools.intersection(tools.tool_names)
-        ):
-            msg = (
-                "Computer's browser and this thread use different workers, and this request cannot tell which worker "
-                "needs network access. No grant was created. For Computer, retry from a room-level turn."
-            )
-            raise RuntimeError(msg)
     # The proxy matches a pod's own worker key, not the state scope it borrows. Automatic placement does
     # not make a user-scoped worker agent-private; keep only the existing explicit subagent exception.
     if placement is not None and (scope != "user" or isinstance(placement, DedicatedWorkerPlacement)):

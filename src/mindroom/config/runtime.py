@@ -56,6 +56,7 @@ from mindroom.tool_system.settings import (
     offered_functions,
     validate_authored_tool_entry_overrides,
 )
+from mindroom.worker_computer.provider import worker_computer_provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -218,7 +219,8 @@ def _validate_runtime_data(
     )
     config.record_reserved_created_agent_names(created_agent_names)
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
-    if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
+    runner_mode = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
+    if not runner_mode:
         _validate_model_references(config)
     _validate_model_extra_kwargs(config, runtime_paths)
     # A deployment switch, never authored: it gives agents the approved_egress tool and its approval rule.
@@ -233,6 +235,14 @@ def _validate_runtime_data(
         _validate_tool_registry(config, tools)
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
+    if not runner_mode:
+        for name, agent in config.agents.items():
+            if agent.thread_workers and worker_computer_provider(name, config, runtime_paths, tools=tools) is not None:
+                msg = (
+                    f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "
+                    "for this agent to keep its browser, preview services, and network grants on one worker."
+                )
+                raise ConfigRuntimeValidationError(msg)
     return config, tools, skipped
 
 

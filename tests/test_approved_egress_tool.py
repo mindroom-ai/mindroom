@@ -22,7 +22,6 @@ from mindroom.egress.policy import EgressGrantSubject
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.sandbox_proxy import worker_route
 from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import subagent_worker_key, thread_worker_key
 from mindroom.tools import approved_egress as approved_egress_module
@@ -30,7 +29,6 @@ from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_work
 from tests.agent_tool_helpers import blocking_entrypoint, toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
-from tests.test_named_workers import _FakeBackend
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -523,23 +521,9 @@ def _worker_context(
     )
 
 
-@pytest.mark.parametrize("computer", [False, True], ids=["computer-off", "no-browser-tool"])
-def test_thread_worker_grants_use_the_exact_key_without_allowing_user_scope(tmp_path: Path, computer: bool) -> None:
-    """A grant follows the active thread's compute when no Computer browser splits the agent's tools."""
+def test_thread_worker_grants_use_the_exact_key_without_allowing_user_scope(tmp_path: Path) -> None:
+    """A grant follows the active thread's compute, not the normal key or another thread."""
     context = _worker_context(tmp_path, "user_agent", thread_workers=True)
-    if computer:
-        context = replace(
-            context,
-            runtime_paths=_runtime_paths(
-                tmp_path,
-                {
-                    "MINDROOM_WORKER_BACKEND": "kubernetes",
-                    "MINDROOM_WORKER_COMPUTER_ENABLED": "true",
-                },
-            ),
-        )
-        context.config.agents["assistant"].include_default_tools = False
-        context.config.agents["assistant"].tools = ["shell", "approved_egress"]
 
     assert approved_egress_module._grant_subject(context) == EgressGrantSubject(
         subject_type="worker_key",
@@ -547,53 +531,6 @@ def test_thread_worker_grants_use_the_exact_key_without_allowing_user_scope(tmp_
     )
     with pytest.raises(RuntimeError, match="not supported for worker_scope=user"):
         approved_egress_module._grant_subject(_worker_context(tmp_path, "user", thread_workers=True))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("browser_tool", ["browser", "browser_mcp"])
-async def test_approved_egress_refuses_an_ambiguous_computer_grant(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    browser_tool: str,
-) -> None:
-    """A blocked Computer navigation cannot be unblocked by granting its thread's shell worker."""
-    context = _worker_context(tmp_path, "user_agent", thread_workers=True)
-    paths = _runtime_paths(
-        tmp_path,
-        {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_WORKER_COMPUTER_ENABLED": "true"},
-    )
-    context = replace(context, runtime_paths=paths)
-    context.config.agents["assistant"].tools = [browser_tool, "shell", "approved_egress"]
-    context.config.agents["assistant"].worker_tools = [browser_tool, "shell"]
-    monkeypatch.setattr(approved_egress_module, "get_tool_runtime_context", lambda: context)
-    grants: dict[str, str] = {}
-
-    def post_grant(_paths: RuntimePaths, payload: dict[str, str]) -> dict[str, int]:
-        grants[payload["subject"]] = payload["hostname"]
-        return {"expires_at": 123}
-
-    monkeypatch.setattr(approved_egress_module, "_post_grant", post_grant)
-    backend = _FakeBackend()
-    target = context.resolve_worker_target()
-
-    def navigate() -> bool:
-        route, _ = worker_route(
-            runtime_paths=paths,
-            runtime_config=context.config,
-            tool_name=browser_tool,
-            function_name="navigate",
-            worker_target=target,
-            worker_manager=backend,
-            base_dir=None,
-        )
-        assert route.worker_key == target.worker_key
-        return grants.get(route.worker_key or "") == "blocked.example.test"
-
-    assert not navigate()
-    with pytest.raises(RuntimeError, match="cannot tell which worker needs network access"):
-        await _approved_egress_tool(tmp_path).request_network_access(["blocked.example.test"], 5, "Open the site")
-    assert not grants
-    assert not navigate()
 
 
 def test_request_network_access_posts_one_grant_per_blocked_hostname(

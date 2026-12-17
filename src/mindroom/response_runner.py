@@ -2306,7 +2306,6 @@ class ResponseRunner:
             configured_team_name=configured_team_name,
             response_sender_id=self.deps.matrix_full_id,
             allow_standalone_no_report=request.silent_schedule is not None,
-            turn_config=tool_context.config,
         )
         # Team entries refine entity_label to the materialized team label and
         # append the knowledge-availability enrichment before the turn runs.
@@ -2499,7 +2498,6 @@ class ResponseRunner:
                     request=request,
                     target=dispatched.runtime.tool_context.target,
                     execution_identity=dispatched.execution_identity,
-                    turn_config=dispatched.runtime.tool_context.config,
                     entity_kind="agent" if dispatched.response_kind == "ai" else "team",
                     history_scope=dispatched.history_scope,
                     show_tool_calls=dispatched.runtime.show_tool_calls,

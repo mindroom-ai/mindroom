@@ -100,6 +100,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     if continuation.state != "claimed":
         msg = "CLI recovery requires its native claimed continuation"
         raise ValueError(msg)
+    persisted.check_thread_worker_key(build.spec.thread_worker_key)
     store, session = storage.store, storage.session
     # An approval resumes in the scope store it was saved in.
     assert store is not None

@@ -140,16 +140,13 @@ from mindroom.reply_turn.request import (
 )
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
-from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.worker_routing import normal_worker_key, placement_worker_key
 from mindroom.usage.turn_storage import prior_approval_provider_calls
-from mindroom.workers.placements import ThreadWorkerPlacement
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -157,7 +154,6 @@ if TYPE_CHECKING:
 
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.config.main import Config
-    from mindroom.constants import RuntimePaths
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import MatrixDelivery
@@ -344,28 +340,6 @@ def _read_continuation_run(continuation: ApprovalContinuation, store: Conversati
     return record if isinstance(record, RunRecord) and continuation.entity_kind == "agent" else None
 
 
-def _thread_worker_keys(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    identity: ToolExecutionIdentity,
-    agent_names: tuple[str, ...],
-) -> dict[str, str]:
-    """Derive any thread pins from the turn's identity, using each participating agent's own policy."""
-    keys: dict[str, str] = {}
-    for agent_name in agent_names:
-        agent = config.agents.get(agent_name)
-        if agent is None or not agent.thread_workers:
-            continue
-        execution = resolve_agent_execution(agent_name, config, runtime_paths, identity)
-        target = execution.tool_worker_target(config, runtime_paths, in_turn=True)
-        if (
-            isinstance(target.placement, ThreadWorkerPlacement)
-            and (normal_key := normal_worker_key(target)) is not None
-        ):
-            keys[agent_name] = placement_worker_key(normal_key, target.placement)
-    return keys
-
-
 @dataclass
 class ApprovalContinuationRunner:
     """Pause a response for tool approval, resume its approved run, and recover it after a failure or restart.
@@ -441,7 +415,6 @@ class ApprovalContinuationRunner:
         team_mode: str | None = None,
         budget_fallback_from: str | None = None,
         routing_metadata: dict[str, object] | None = None,
-        turn_config: Config | None = None,
     ) -> FinalDeliveryOutcome:
         """Persist a paused run, expose its cards, and leave the response lock."""
         requester_id = request.user_id or execution_identity.requester_id
@@ -526,12 +499,6 @@ class ApprovalContinuationRunner:
                 delegation_storage_bindings=paused.delegation_storage_bindings,
                 show_tool_calls=show_tool_calls,
                 execution_identity=execution_identity,
-                thread_worker_keys=_thread_worker_keys(
-                    turn_config if turn_config is not None else self.deps.runtime.config,
-                    self.deps.runtime_paths,
-                    execution_identity,
-                    team_member_names if entity_kind == "team" else (self.deps.agent_name,),
-                ),
                 runtime_model_name=paused.runtime_model_name,
                 budget_fallback_from=budget_fallback_from,
                 routing_metadata=routing_metadata,
@@ -945,7 +912,7 @@ class ApprovalContinuationRunner:
             progress=progress,
             history_scope=history_scope,
             target=runtime.tool_context.target,
-            tool_context=runtime.tool_context,
+            execution_identity=runtime.tool_context.execution_identity,
             show_tool_calls=runtime.show_tool_calls,
             settle_terminal=True,
             budget_fallback_from=runtime.budget_fallback_from,
@@ -960,7 +927,7 @@ class ApprovalContinuationRunner:
         progress: TurnProgress,
         history_scope: HistoryScope,
         target: MessageTarget,
-        tool_context: ToolRuntimeContext,
+        execution_identity: ToolExecutionIdentity,
         show_tool_calls: bool,
         settle_terminal: bool,
         budget_fallback_from: str | None,
@@ -975,8 +942,7 @@ class ApprovalContinuationRunner:
                 self.suspend_for_approval,
                 request=request,
                 target=target,
-                execution_identity=tool_context.execution_identity,
-                turn_config=tool_context.config,
+                execution_identity=execution_identity,
                 entity_kind="agent",
                 budget_fallback_from=budget_fallback_from,
                 routing_metadata=routing_metadata,
@@ -1581,18 +1547,6 @@ class ApprovalContinuationRunner:
         if tool_context.execution_identity != execution_identity:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
-        config = tool_context.config
-        agent_names = (
-            continuation.team_member_names if continuation.entity_kind == "team" else (continuation.entity_name,)
-        )
-        if continuation.thread_worker_keys != _thread_worker_keys(
-            config,
-            tool_context.runtime_paths,
-            execution_identity,
-            agent_names,
-        ):
-            msg = "The thread worker placement changed while this reply was awaiting approval; retry the request."
-            raise RuntimeError(msg)
         # The resumed run's calls read as its turn's did: shown only where its reply shows them and the turn is not quiet.
         tool_context = replace(
             tool_context,
@@ -1623,17 +1577,17 @@ class ApprovalContinuationRunner:
             ):
                 if continuation.entity_kind == "team":
                     team_model_name = continuation_model(
-                        config,
+                        self.deps.runtime.config,
                         self.deps.runtime_paths,
                         continuation,
                     ).model_name
                     # A continuation stored without its model learns it here, before the resume shows any progress.
-                    note_reply_model(config, team_model_name)
+                    note_reply_model(self.deps.runtime.config, team_model_name)
                     with tool_runtime_context(tool_context):
                         result = await continue_paused_team_run(
                             member_names=continuation.team_member_names,
                             mode=TeamMode(continuation.team_mode or "coordinate"),
-                            config=config,
+                            config=self.deps.runtime.config,
                             runtime_paths=self.deps.runtime_paths,
                             execution_identity=execution_identity,
                             session_id=continuation.session_id,
@@ -1674,7 +1628,7 @@ class ApprovalContinuationRunner:
                             progress=TurnProgress(),
                             history_scope=continuation.history_scope or self.deps.state_writer.history_scope(),
                             target=target,
-                            tool_context=tool_context,
+                            execution_identity=execution_identity,
                             show_tool_calls=continuation.show_tool_calls,
                             settle_terminal=False,
                             budget_fallback_from=continuation.budget_fallback_from,

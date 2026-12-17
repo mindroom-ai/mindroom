@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -5253,18 +5253,17 @@ def _thread_route(
     identity: ToolExecutionIdentity,
     *,
     thread_workers: bool = True,
+    private_per: Literal["user", "user_agent"] = "user_agent",
     backend: WorkerBackendKind = WorkerBackendKind.KUBERNETES,
-    computer: bool = False,
     tool_name: str = "shell",
     configless: bool = False,
 ) -> tuple[ResolvedWorkerTarget, _SpecRecordingWorkerManager, WorkerRoute]:
     monkeypatch.setenv("MINDROOM_WORKER_BACKEND", backend.value)
     monkeypatch.setenv("MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS", "60")
-    monkeypatch.setenv("MINDROOM_WORKER_COMPUTER_ENABLED", "true" if computer else "false")
     runtime_paths = _configure_proxy_runtime(monkeypatch, proxy_url=None, execution_mode=None)
     agent = AgentConfig(
         display_name="Code",
-        private=AgentPrivateConfig(per="user_agent"),
+        private=AgentPrivateConfig(per=private_per),
         thread_workers=thread_workers,
     )
     config = Config(agents={"code": agent}, models={})
@@ -5355,16 +5354,14 @@ def test_a_dedicated_subagent_placement_wins_over_its_thread_worker(monkeypatch:
     assert manager.specs[0].worker_key == subagent_worker_key(target.worker_key, _PLACED_SUBAGENT_ID)
 
 
-@pytest.mark.parametrize("tool_name", ["browser", "browser_mcp"])
-def test_computer_browser_tools_stay_with_the_room_control_worker(
-    monkeypatch: pytest.MonkeyPatch,
-    tool_name: str,
-) -> None:
-    """The tools still reach the browser that the user can see and control, even without idle cleanup."""
-    target, manager, route = _thread_route(monkeypatch, _thread_identity(), computer=True, tool_name=tool_name)
-
-    assert route.worker_key == target.worker_key
-    assert manager.specs[0].state_scope_worker_key is None
+def test_ordinary_browser_and_shell_share_the_thread_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deployment flag does not split shell and browser on a non-Computer agent."""
+    monkeypatch.setenv("MINDROOM_WORKER_COMPUTER_ENABLED", "true")
+    with workers_runtime_module.idle_worker_cleanup_owner():
+        target, _, shell = _thread_route(monkeypatch, _thread_identity(), private_per="user")
+        _, _, browser = _thread_route(monkeypatch, _thread_identity(), private_per="user", tool_name="browser")
+    assert shell.worker_key == browser.worker_key == target.thread_worker_key
+    assert browser.worker_key != target.worker_key
 
 
 def test_proxy_surfaces_runner_http_detail(monkeypatch: pytest.MonkeyPatch) -> None:
