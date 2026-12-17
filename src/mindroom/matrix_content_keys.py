@@ -143,8 +143,9 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 
 
 def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
-    return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
+    """Omit standalone control lines from a display without changing unfiltered text."""
+    shown = "".join(line for line in text.splitlines(keepends=True) if not is_standalone_no_reply(line))
+    return shown.lstrip("\r\n").rstrip() if shown != text else text
 
 
 type NoReportHold = Literal["prefix", "line-prefix", "line-marker"] | None

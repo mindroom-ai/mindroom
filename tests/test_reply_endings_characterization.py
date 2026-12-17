@@ -3711,6 +3711,7 @@ async def test_a_silent_schedule_whose_answer_ends_with_the_no_report_line_repor
         ),
         pytest.param("Let me check.", "NO_REPLY", None, False, "Let me check.", id="narration-hidden-call"),
         pytest.param("NO_REPLY", "nO_rEpLy", None, False, "Done.", id="repeated-marker"),
+        pytest.param("NO_REPLY", "Let me verify.\n\nno_reply", None, False, "Let me verify.", id="resumed-narration"),
         pytest.param(None, " \t\n", None, False, "Done.", id="provider-whitespace"),
         pytest.param(None, "A finding.", " \t\n", False, "Done.", id="hook-whitespace"),
         pytest.param(
@@ -3756,11 +3757,33 @@ async def test_a_silent_schedule_finishes_a_collected_approval_on_its_reply(
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("during", "terminal", "expected"),
+    [
+        pytest.param("no_reply", "NO_REPLY", "🔧 `echo` [1]\n\n🔧 `calculate` [2]", id="repeated-markers"),
+        pytest.param(
+            "Let me verify.",
+            "NO_REPLY",
+            "🔧 `echo` [1]\n\nLet me verify.\n\n🔧 `calculate` [2]",
+            id="resumed-narration",
+        ),
+        pytest.param(
+            "Let me verify.",
+            "Example:\n\n```text\nNO_REPLY\n```\n\nDisk full.",
+            "NO_REPLY\n\n🔧 `echo` [1]\n\nLet me verify.\n\n🔧 `calculate` [2]\n\n"
+            "Example:\n\n```text\nNO_REPLY\n```\n\nDisk full.",
+            id="finding-keeps-raw-example",
+        ),
+    ],
+)
 async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    during: str,
+    terminal: str,
+    expected: str,
 ) -> None:
-    """Resume the persisted raw pause and keep both calls but neither marker in observed edits."""
+    """Resume the raw pause without flashing markers and settle a finding from the full text."""
     reached, release = asyncio.Event(), asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -3771,8 +3794,8 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
         scripts={
             "default": [
                 calls(tool_call("echo", "first", text="sample"), content="NO_REPLY"),
-                calls(tool_call("calculate", "second", action="multiply", a=6, b=7), content="no_reply"),
-                [_blocks(reached, release), *answer("NO_REPLY")],
+                calls(tool_call("calculate", "second", action="multiply", a=6, b=7), content=during),
+                [_blocks(reached, release), *answer(terminal)],
             ],
         },
     )
@@ -3809,8 +3832,8 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
     reply = await turn.reply()
     assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, paused.event_id)
     assert all("no_reply" not in body.casefold() for body in progress_bodies)
-    assert turn.homeserver.bodies[-1] == "🔧 `echo` [1]\n\n🔧 `calculate` [2]"
-    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies)
+    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies[:-1])
+    assert turn.homeserver.bodies[-1] == expected
     assert [entry.tool_call_id for entry in render_body(await turn.presentation())[1]] == ["first", "second"]
     assert not turn.homeserver.audits
     assert not await turn.pending()

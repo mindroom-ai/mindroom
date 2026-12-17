@@ -1412,13 +1412,11 @@ def project_reply_text(
     if not prose.strip():
         return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
     if hold_no_reply in {"line-prefix", "line-marker"}:
-        partial = hold_no_reply == "line-prefix"
-        shown = without_no_report_tail(text, partial=partial, prose=prose)
+        shown = without_no_report_tail(text, partial=True, prose=prose) if hold_no_reply == "line-prefix" else text
+        shown = without_no_report_lines(shown)
         if shown == text:
             return text, "answer"
-        # An approval can carry an earlier marker into its resume. Keep literal lines when there is real prose.
-        preceding = without_no_report_tail(prose, partial=partial, prose=None)
-        if without_no_report_lines(preceding):
+        if strip_matching_visible_tool_markers(shown, tool_trace).strip():
             return shown, "held"
     elif hold_no_reply != "prefix" or not is_no_reply_prefix(prose):
         return text, "answer"
