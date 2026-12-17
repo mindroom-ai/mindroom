@@ -26,7 +26,11 @@ from mindroom.event_journal.models import DeliveryProjectionPendingError, EventC
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.goal_admission import admit_goal
 from mindroom.hooks.decorators import hook
-from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
+from mindroom.interactive_models import (
+    INTERACTIVE_PROMPT_KEY,
+    interactive_answer_delivery_id,
+    interactive_prompt_from_content,
+)
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, INTERACTIVE_ANSWER_EVENT_TYPE
@@ -1885,6 +1889,53 @@ async def _answered_edit(bot: AgentBot, *, thread_id: str | None = _THREAD) -> J
     ).status == "answered"
     (source,) = await bot.journal_principal().pending()
     return source
+
+
+@_redaction_targets
+@pytest.mark.parametrize("retry", [False, True], ids=["first-send", "retry"])
+async def test_known_prompt_redaction_retires_an_unpublished_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    retry: bool,
+) -> None:
+    """Another managed observer can stop both immediate and recovered publication."""
+    bot, client = _served_bot(tmp_path)
+    observer = bot.orchestrator.event_journal_store().principal("observer")
+    flush = bot.flush_interactive_answer_receipt
+
+    async def record_redaction() -> None:
+        await admit(observer, "$redaction", room_id=_ROOM, kind=EventKind.REDACTION, redacts=target)
+
+    async def redact_then_flush(revision_id: str) -> None:
+        await record_redaction()
+        await flush(revision_id)
+
+    if retry:
+        client.room_send.side_effect = OSError("Matrix response lost")
+    else:
+        monkeypatch.setattr(bot, "flush_interactive_answer_receipt", redact_then_flush)
+    source = await _answered_edit(bot)
+    if retry:
+        client.room_send.assert_awaited_once()
+        client.room_send.side_effect = None
+        client.room_send.reset_mock()
+        await record_redaction()
+
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    recovered = await gateway.recover_deliveries()
+    client.room_send.assert_not_awaited()
+    assert recovered.recovered == 0
+    assert not recovered.unsent
+    principal = bot.journal_principal()
+    receipt = await principal.load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id("$revision"),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert receipt.retired
+    assert receipt.acknowledged_event_id is None
+    assert await principal.stored_selection(source.event_id) is not None
 
 
 async def _redact_sdk_prompt(bot: AgentBot, target: str) -> None:

@@ -30,7 +30,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, INTERACTIVE_ANSWER_EVENT_TYPE
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
@@ -474,7 +474,36 @@ def claim(  # noqa: C901, PLR0911
         (sending_device_id, principal_id, delivery_id, stage.value),
     )
     delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
+    if delivery is not None and _receipt_prompt_redacted(transaction, delivery):
+        retire(
+            transaction,
+            principal_id,
+            delivery_id=delivery_id,
+            stage=stage,
+            room_id=delivery.room_id,
+            membership_epoch=delivery.membership_epoch,
+        )
+        return None
     return None if delivery is None else replace(delivery, attempted=marked is None)
+
+
+def _receipt_prompt_redacted(transaction: Transaction, delivery: MatrixDelivery) -> bool:
+    """A tombstone from any observer blocks publication, without changing the answer turn."""
+    if delivery.event_type != INTERACTIVE_ANSWER_EVENT_TYPE or delivery.resolved:
+        return False
+    payload = delivery.payload or {}
+    relation = payload.get("m.relates_to")
+    question_id = relation.get("event_id") if isinstance(relation, Mapping) else None
+    revision_id = payload.get("revision_event_id")
+    tombstone = transaction.fetchone(
+        "SELECT 1 FROM event_redactions WHERE room_id = ? AND event_id IN (?, ?) LIMIT 1",
+        (
+            delivery.room_id,
+            question_id if isinstance(question_id, str) else None,
+            revision_id if isinstance(revision_id, str) else None,
+        ),
+    )
+    return tombstone is not None
 
 
 def record_matrix_delivery_device(
