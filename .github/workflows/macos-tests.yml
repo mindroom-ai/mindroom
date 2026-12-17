@@ -8,7 +8,10 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_event_source.py"
       - "tests/test_desktop_macos_input.py"
+      - "tests/test_desktop_macos_keycodes.py"
+      - "tests/test_desktop_macos_secure_input.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -20,7 +23,10 @@ on:
       - "src/mindroom/browser/**"
       - "src/mindroom/desktop/**"
       - "src/mindroom/matrix/**"
+      - "tests/test_desktop_macos_event_source.py"
       - "tests/test_desktop_macos_input.py"
+      - "tests/test_desktop_macos_keycodes.py"
+      - "tests/test_desktop_macos_secure_input.py"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/macos-tests.yml"
@@ -54,7 +60,12 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v7
       - name: Test native desktop input
-        run: uv run --extra desktop pytest tests/test_desktop_macos_input.py -q
+        run: >-
+          uv run --extra desktop pytest -q
+          tests/test_desktop_macos_event_source.py
+          tests/test_desktop_macos_input.py
+          tests/test_desktop_macos_keycodes.py
+          tests/test_desktop_macos_secure_input.py
 
   packaging:
     runs-on: macos-latest

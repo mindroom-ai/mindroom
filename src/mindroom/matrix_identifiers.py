@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 from mindroom.constants import RuntimePaths, runtime_matrix_server_name, runtime_mindroom_namespace
 
@@ -29,6 +29,7 @@ __all__ = [
     "storable_matrix_id",
     "storable_text",
     "unnamespaced_agent_name_from_username_localpart",
+    "valid_matrix_mxc_uri",
     "valid_matrix_server_name",
     "validate_matrix_user_id",
 ]
@@ -193,6 +194,14 @@ def validate_matrix_user_id(matrix_id: str, *, allow_historical_localpart: bool 
     if len(encoded_matrix_id) > _MAX_MATRIX_ID_BYTES:
         msg = f"Invalid Matrix ID length: {matrix_id}"
         raise ValueError(msg)
+
+
+def valid_matrix_mxc_uri(value: object) -> TypeGuard[str]:
+    """Return whether a value is a Matrix content URI with a server name and media ID."""
+    if not isinstance(value, str) or not value.startswith("mxc://"):
+        return False
+    server, _, media_id = value.removeprefix("mxc://").partition("/")
+    return valid_matrix_server_name(server) and re.fullmatch(r"[A-Za-z0-9_-]+", media_id) is not None
 
 
 def valid_matrix_server_name(server_name: str) -> bool:

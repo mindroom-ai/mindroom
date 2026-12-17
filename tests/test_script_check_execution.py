@@ -19,13 +19,15 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 from urllib.error import URLError
 
+import aiohttp
 import httpx
 import nio
 import pytest
 from fastapi import FastAPI
+from nio.durable import DurableSync
 from pydantic import TypeAdapter
 from structlog.testing import capture_logs
 
@@ -38,11 +40,21 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths
+from mindroom.event_journal.models import (
+    AdmissionFacts,
+    EventClass,
+    EventKind,
+    InboundEvent,
+    IngestionRecordAdmission,
+    IngestionRecordDisposition,
+)
 from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
+from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import script_checks as sc_mod
 from mindroom.orchestration.script_checks import build_script_check_tick_runner
@@ -100,6 +112,8 @@ from mindroom.workers.backend import WorkerBackendShuttingDownError, WorkerStart
 from mindroom.workers.models import WorkerHandle
 from tests.access_schema_support import joined_member_state_response
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import make_test_agent_bot
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -294,6 +308,7 @@ class _FakeBot:
         self.agent_name, self.running, self.config, self.send_log = ctx.agent_name, True, ctx.config, send_log
         self.conversation_reader, self.orchestrator = ctx.conversation_reader, None
         self.accepting_work = True
+        self.first_sync_complete = True
         client = make_matrix_client_mock(user_id="@mindroom_coder:example.org")
         client.rooms = {
             _ROOM: SimpleNamespace(users={_OWNER: object(), "@mindroom_coder:example.org": object()}, encrypted=False),
@@ -308,8 +323,12 @@ class _FakeBot:
                 agent_name=identity.agent_name,
                 correlation_id=correlation_id,
                 client=self.client,
+                config=self.config,
             ),
         )
+
+    async def is_room_retained(self, room_id: str) -> bool:
+        return room_id == _ROOM  # This double represents a configured source room.
 
     async def _room_send(
         self,
@@ -414,6 +433,19 @@ async def _live_harness(
     finally:
         await service.stop()
         supervisor.shutdown()
+
+
+def _live_script_lifecycle(h: SimpleNamespace) -> ScriptRuntimeLifecycle:
+    return ScriptRuntimeLifecycle(
+        runtime_paths=h.ctx.runtime_paths,
+        store=h.script_store,
+        broker=h.broker,
+        manager=h.manager,
+        resolver=h.resolver,
+        config_provider=lambda: h.bot.config,
+        worker_lease_provider=lambda _loc: None,
+        api_enabled=False,
+    )
 
 
 def _create_live_rule(
@@ -1151,6 +1183,237 @@ async def test_tick_distinguishes_unreadable_from_missing_membership(
         assert (outcome.status, outcome.error_code) == (status, error_code)
         client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
         client.room_get_state.assert_not_awaited()
+        assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retention", "expected"),
+    [
+        ("configured", "ok"),
+        ("invited", "ok"),
+        ("dm", "ok"),
+        ("observed_dm", "ok"),
+        ("removed", "deferred"),
+        ("reload", "deferred"),
+        ("unknown_dm", "deferred"),
+        ("truncated_dm", "deferred"),
+    ],
+)
+async def test_tick_requires_positive_source_room_retention(tmp_path: Path, retention: str, expected: str) -> None:
+    """A first-synced source must not run just because room cleanup has not removed its stale join yet."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        config = h.ctx.config
+        configured = config.agents["coder"].model_copy(update={"accept_invites": True})
+        unconfigured = configured.model_copy(update={"rooms": []})
+        config.agents["coder"] = configured if retention in {"configured", "reload"} else unconfigured
+        user_id = f"@{retention}:example.org"
+        orchestrator = ready_runtime(config, h.ctx.runtime_paths)
+        bot = make_test_agent_bot(
+            AgentMatrixUser(agent_name="coder", user_id=user_id, display_name="Coder", password=None),
+            orchestrator=orchestrator,
+            rooms=list(config.agents["coder"].rooms),
+        )
+        bot.client = client = h.bot.client
+        client.user_id = user_id  # Keep the DM cache independent across cases.
+        room = nio.MatrixRoom(_ROOM, user_id)
+        client.rooms = {_ROOM: room}
+        bot.running = bot._first_sync_done = True
+        if retention == "reload":
+            config = config.model_copy(update={"agents": {"coder": unconfigured}})
+            orchestrator.config = config  # Published, but room setup has not updated bot.rooms.
+        if retention == "invited":
+            remember_invited_room(invited_rooms_path(h.ctx.runtime_paths, "coder"), _ROOM)
+        if retention == "dm":
+            client.room_get_state.return_value = nio.RoomGetStateResponse(
+                [{"type": "m.room.member", "content": {"is_direct": True}}],
+                _ROOM,
+            )
+        if retention == "observed_dm":
+            room.add_member(user_id, "Coder", None)
+            room.add_member(_OWNER, "Alice", None)
+            client.list_direct_rooms.side_effect = asyncio.Event().wait
+            config.triggers.script_check_timeout_seconds = 5
+        if retention == "unknown_dm":
+            client.room_get_state.return_value = nio.RoomGetStateError("Unavailable", "M_FORBIDDEN", room_id=_ROOM)
+        if retention == "truncated_dm":
+            client.list_direct_rooms.side_effect = aiohttp.ClientPayloadError("Truncated m.direct response")
+
+        rule = _create_live_rule(h, "sc_retained_room", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        with patch.object(h.runner, "bots", return_value={"coder": bot}):
+            outcome = await h.runner(rule, cp, config, time.time())
+        assert outcome.status == expected
+        if retention == "observed_dm":
+            client.list_direct_rooms.assert_not_awaited()
+            client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
+        if expected == "deferred":
+            error_code = (
+                "source_room_state_unreadable" if retention == "truncated_dm" else "source_room_retention_unconfirmed"
+            )
+            assert outcome.error_code == error_code
+            assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("membership", ["joined", "invited", "unavailable", "restored_joined", "restored_departed"])
+async def test_sliding_source_requires_current_observation(tmp_path: Path, membership: str) -> None:
+    """Restored and off-list sources must wait for own-join observation even after an unrelated first sync."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        config = h.ctx.config
+        config.matrix_sync.mode = "sliding"
+        config.agents["coder"] = config.agents["coder"].model_copy(update={"rooms": [], "accept_invites": True})
+        client = h.bot.client
+        room = nio.MatrixRoom(_ROOM, client.user_id)
+        client.rooms = {_ROOM: room} if membership.startswith("restored_") else {}
+        joined = membership in {"joined", "restored_joined"}
+        client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM] if joined else [])
+        if membership == "unavailable":
+            client.joined_rooms.side_effect = TimeoutError
+        bot = make_test_agent_bot(
+            AgentMatrixUser(agent_name="coder", user_id=client.user_id, display_name="Coder", password=None),
+            config=config,
+        )
+        bot.client = client
+        bot.running = bot._first_sync_done = True
+        session = create_autospec(DurableSync, instance=True)
+        session.client = client
+        session.wait_for_room_ready.return_value = True  # Even a restored room is ready according to nio.
+        session._sliding = SimpleNamespace(accepted_generation=1)
+        bot._ingestion_session = session
+        remember_invited_room(invited_rooms_path(h.ctx.runtime_paths, "coder"), _ROOM)
+
+        rule = _create_live_rule(h, "sc_sliding", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        with patch.object(h.runner, "bots", return_value={"coder": bot}):
+            outcome = await h.runner(rule, cp, config, time.time())
+            assert (outcome.status, outcome.error_code) == ("deferred", "source_room_state_unreadable")
+            assert h.script_store.list_runs() == []
+            client.room_get_state_event.assert_not_awaited()
+            if joined:
+                session.update_sliding_subscriptions.assert_awaited_once()
+                assert set(session.update_sliding_subscriptions.await_args.args[0]) == {_ROOM}
+                client.rooms[_ROOM] = room
+                own_join = InboundEvent(
+                    event_id="$current_join:example.org",
+                    room_id=_ROOM,
+                    thread_id=None,
+                    kind=EventKind.ROOM_LIFECYCLE,
+                    event_class=EventClass.CONTEXT_ONLY,
+                    sender=client.user_id,
+                    origin_server_ts=1,
+                    source={"state_key": client.user_id, "content": {"membership": "join"}},
+                )
+                await bot._after_ingestion_admission(
+                    IngestionRecordAdmission(IngestionRecordDisposition.ROOM_LIFECYCLE, event=own_join),
+                    AdmissionFacts(receipt_new=True, semantic_event_new=False),
+                    None,
+                )
+                assert (await h.runner(rule, cp, config, time.time())).status == "ok"
+                client.room_get_state_event.assert_awaited_once_with(_ROOM, "m.room.member", _OWNER)
+                client.joined_rooms.assert_awaited_once()
+            else:
+                session.update_sliding_subscriptions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unsynced", "replaced", "quiescing"])
+async def test_tick_defers_until_the_live_source_can_accept_work(tmp_path: Path, change: str) -> None:
+    """The source must be ready both before and after the owner membership lookup."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_readiness", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        live_bots = {"coder": h.bot}
+        read = h.bot.client.room_get_state_event
+
+        async def membership(room_id: str, event_type: str, user_id: str) -> nio.RoomGetStateEventResponse:
+            if change == "replaced":
+                live_bots["coder"] = _FakeBot(h.ctx, send_log=[])
+            else:
+                h.bot.accepting_work = False
+            return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
+
+        h.bot.first_sync_complete = change != "unsynced"
+        read.side_effect = membership
+        with patch.object(h.runner, "bots", return_value=live_bots):
+            outcome = await h.runner(rule, cp, h.ctx.config, time.time())
+        assert (outcome.status, outcome.error_code) == ("deferred", "runtime_unavailable")
+        assert read.await_count == (0 if change == "unsynced" else 1)
+        assert h.script_store.list_runs() == []
+
+
+@pytest.mark.asyncio
+async def test_script_check_defers_when_reload_revokes_access_during_membership_read(tmp_path: Path) -> None:
+    """A same-bot reload cannot leave an already-authorized tick free to launch after the fence reopens."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_reload_access", "def check():\n    return {'changed': True}\n", runtime="monty")
+        lifecycle = _live_script_lifecycle(h)
+        poller = ScriptCheckPoller(
+            store=h.trig_store,
+            config_provider=lambda: h.bot.config,
+            runtime_paths=h.ctx.runtime_paths,
+            tick_runner=h.runner,
+        )
+        lookup_started, release_lookup = asyncio.Event(), asyncio.Event()
+
+        async def membership(room_id: str, event_type: str, user_id: str) -> nio.RoomGetStateEventResponse:
+            lookup_started.set()
+            await release_lookup.wait()
+            return nio.RoomGetStateEventResponse({"membership": "join"}, event_type, user_id, room_id)
+
+        h.bot.client.room_get_state_event.side_effect = membership
+        async with asyncio.TaskGroup() as tasks:
+            tick = tasks.create_task(poller.poll_due_once(now=1000.0))
+            await asyncio.wait_for(lookup_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            new_config = _script_ctx(tmp_path, tools=["triggers"]).config
+            try:
+                await lifecycle._apply_update(
+                    new_config,
+                    removed_entities=frozenset(),
+                    authorization_changed=False,
+                    plugins_changed=False,
+                )
+                h.bot.config = new_config
+            finally:
+                await lifecycle.finish_reload()
+            release_lookup.set()
+
+        assert h.script_store.list_runs() == []
+        assert tick.result() == 0
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        assert cp is not None
+        assert cp.last_run_at is None
+        assert cp.last_error_code == "runtime_unavailable"
+        assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["startup", "reload"])
+async def test_monty_tick_defers_without_creating_a_run_under_launch_fence(tmp_path: Path, fence: str) -> None:
+    """Durable in-process runs cannot slip past the script runtime's startup or reload snapshot."""
+    async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
+        rule = _create_live_rule(h, "sc_fenced", _SRC, runtime="monty")
+        cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
+        manager = h.manager
+        if fence == "startup":
+            await manager.begin_startup_reconciliation()
+            release = manager.end_startup_reconciliation
+        else:
+            lifecycle = _live_script_lifecycle(h)
+            await lifecycle._apply_update(
+                h.ctx.config,
+                removed_entities=frozenset(),
+                authorization_changed=True,
+                plugins_changed=False,
+            )
+            release = lifecycle.finish_reload
+        try:
+            outcome = await h.runner(rule, cp, h.ctx.config, time.time())
+            assert (outcome.status, outcome.error_code) == ("deferred", "runtime_unavailable")
+            assert h.script_store.list_runs() == []
+        finally:
+            await release()
+        assert (await h.runner(rule, cp, h.ctx.config, time.time())).status == "ok"
 
 
 @pytest.mark.parametrize("runtime", ["monty", pytest.param("worker", marks=_LINUX_ONLY)])
@@ -1495,16 +1758,7 @@ async def test_process_shutdown_hands_active_script_check_to_script_runtime(
     monkeypatch.setattr(ScriptToolBroker, "cancel_run", blocked_cancel)
     async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
         _create_live_rule(h, "sc_shutdown", _SRC)
-        lifecycle = ScriptRuntimeLifecycle(
-            runtime_paths=h.ctx.runtime_paths,
-            store=h.script_store,
-            broker=h.broker,
-            manager=h.manager,
-            resolver=h.resolver,
-            config_provider=lambda: h.ctx.config,
-            worker_lease_provider=lambda _loc: None,
-            api_enabled=False,
-        )
+        lifecycle = _live_script_lifecycle(h)
         try:
             await h.service._schedule_script_check_poll()
             await asyncio.wait_for(tick_waiting.wait(), timeout=5.0)
@@ -1840,6 +2094,7 @@ async def test_cold_launch_timeout_releases_slot_immediately_and_execution_timeo
             **{**h.ctx.config.triggers.model_dump(), "script_check_timeout_seconds": 1},
         )
         fast_cfg = h.ctx.config.model_copy(update={"triggers": fast_pol})
+        h.bot.config = fast_cfg
         out_to = await h.runner(r_loop, cp_loop, fast_cfg, 2000.0)
         assert (out_to.status, out_to.error_code, out_to.state) == ("error", "timeout", None)
 

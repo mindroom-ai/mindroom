@@ -225,6 +225,7 @@ Matrix sync callback
 | `egress_broker/ca.py` | Local broker CA, per-host leaf certificates, the SNI check against the CONNECT host, and the worker trust bundle |
 | `api/egress_broker.py` | Dashboard Agent Keys routes: service status, presets, keys, account connect, disconnect, and opt-in, the full request log, and the CA download |
 | `api/client_sessions.py` | `/api/client-sessions`: exchanges a Matrix OpenID token from a web client for an in-memory, one-hour session token, resolves the token a request's `Authorization` header or a websocket's subprotocol presents for plugin routes and call transcript routes, checks a websocket's origin, and revokes it at sign-out, which ends the streams it signed in |
+| `api/verified_room_state.py` | Internal room-state completeness and create-event checks, strict external-capture state indexing, and exact private-assistant room proof |
 | `api/composer.py` | `/api/composer/v1`: authenticated model availability and tool-free draft text edits for MindRoom Chat |
 | `api/plugin_origins.py` | The listener `MINDROOM_PLUGIN_ORIGIN_PORT` turns on, which serves each plugin's `origin_module` router on its hosts `<label>.<plugin>.<domain>` with the API app as `request.app`, adds the frame-ancestors floor to every answer, and answers on-demand TLS `/ask` checks from the plugins' `serves` |
 | `api/plugin_routes.py` | Lists the published plugins to signed-in clients at `/api/plugins`, and serves each one's `routes_module` router under `/api/plugins/<plugin>/` from the app built as the plugin loads, looked up per request so reloads take effect |
@@ -430,10 +431,11 @@ Matrix sync callback
 | `tool_system/atlassian_connections.py` | Additional Atlassian Cloud connection providers and prefixed tool registration |
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
 | `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
+| `scheduling/legacy_schedules.py` | One-way pending schedule publication and guarded legacy-key retirement at the upgrade bridge |
 | `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |
-| `scheduling/ownership.py` | Which agent or team takes over a stored scheduled task the router owned, read from the room's full state |
+| `scheduling/ownership.py` | The room-state view and ordered candidates for inheriting a schedule the router owned |
 | `scheduling/errors.py` | `SchedulingError`, the one failure a scheduling operation reports, with subtypes for a missing task and failed task storage, which chat, the scheduler tool, and the schedules API each render |
 | `scheduling/scheduled_tool_calls.py` | Resolving a scheduled call on the agent's own live tools and running it once by task ID with its approval |
 | `scheduling/executor.py` | Fire one scheduled task: hook emission, visible or silent Matrix delivery, and failure notices |
@@ -615,6 +617,7 @@ Matrix sync callback
 | `matrix/projected_thread_membership.py` | Thread-root proofs for tools and outbound mutations, read from the conversation projection like turns |
 | `matrix/thread_forks.py` | Forked threads: the parent chain's messages up to each fork point in front of a fork's reads, fork-root detection, and the parent threads a fork's attachments may come from |
 | `matrix_identifiers.py` | Matrix ID syntax validation and naming independent of the Matrix runtime |
+| `matrix/thread_links.py` | Matrix thread-link marker encoding and validation |
 | `matrix/identity.py` | Matrix ID parsing and persisted account identity helpers |
 | `matrix/mentions.py` | Matrix mention formatting |
 | `matrix/joined_members.py` | A room's joined members, read again while the durable client refuses a read that a membership change raced |
@@ -630,7 +633,8 @@ Matrix sync callback
 | `call_transcripts/service.py` | The rules of a call between people: who is in it, who may join or act on it, Pause, speech and its limits, its end, and each call's one task posting its row, its transcript message and the row's edits for the end and that message; and a call with an agent read as a live call, after any call between people in its room |
 | `call_transcripts/store.py` | The SQLite store of live and recently ended calls between people, their lines until the transcript message is posted, what each call's row was last edited to say, who paused each call, and when each person's app last checked in to each call |
 | `call_transcripts/call_room.py` | MindRoom's side of calls between people, read through each room's steward and posted through its poster: who is in a room, who may post there, display names, the row, its edits and the transcript message, each at most once per call, and the request that the poster title the row's thread from the notes |
-| `call_transcripts/routes.py` | `/api/call-transcripts/v1` for MindRoom Chat with client sessions: join and heartbeat, leave, Pause, speech read into memory only, and the live call with the lines added since the last poll; 404 while call transcripts are off, except the live call in a room an agent answers calls in |
+| `call_transcripts/external_access.py` | External destination eligibility, pinned private consent, and confirmed revocation at read, write, and delivery boundaries |
+| `call_transcripts/routes.py` | `/api/call-transcripts/v1` over client sessions or Matrix HTTP: exact destination verification, native join, external start or heartbeat, leave, pause, speech, and live lines; 404 while transcripts are off, except live agent calls |
 | `call_transcripts/transcriber.py` | Speech-to-text of one stretch of a call through `transcribe_speech`, recording its usage |
 | `call_transcripts/notes.py` | A finished call's notes from `calls.transcripts.notes_model`: what it was about, decisions, action items, and open questions |
 | `matrix_rtc/realtime_tts.py` | LiveKit TTS for cascaded calls on `gpt-realtime` models |
@@ -732,7 +736,10 @@ Matrix sync callback
 | `desktop/os_safety.py` | Hard-blocked macOS security apps, lock-screen detection, IOKit display-sleep guard, credential redaction, passive physical Esc kill-switch, and per-app hints |
 | `desktop/displays.py` | Maps verified logical display bounds to capture pixel scale |
 | `desktop/input.py` | Defines the allowed application-local keyboard and scroll inputs |
-| `desktop/macos_input.py` | Sends bounded Quartz pointer input in global logical coordinates |
+| `desktop/macos_input.py` | Sends bounded Quartz pointer and keyboard input in global logical coordinates or background PID targets |
+| `desktop/macos_keycodes.py` | Resolves macOS letter keycodes via Carbon on the main thread, with a scoped keycode for worker dispatch and US QWERTY fallback |
+| `desktop/macos_secure_input.py` | Detects macOS Secure Event Input and its owning PID so synthetic keyboard actions fail cleanly instead of dropping silently |
+| `desktop/macos_event_source.py` | Configures Quartz `CGEventSource` local-event suppression and inspects live HID modifier and mouse-button conflicts |
 | `desktop/macos_capture.py` | Captures verified windows and displays through ScreenCaptureKit |
 | `desktop/native_config.py` | Validates and persists private native-helper configuration |
 | `desktop/native_protocol.py` | Parses and bounds requests on the local NDJSON channel |
@@ -818,6 +825,11 @@ Matrix sync callback
 | `custom_tools/stop_reply.py` | Agent tool that stops another agent's reply with a 🛑 reaction relaying the caller's requester |
 | `custom_tools/shared_directories.py` | Agent tool that creates shared directories, invites agents at once on behalf of a user who may use them or as pending invitations otherwise, and accepts or declines invitations through the invited agent |
 | `shared_directories/` | The primary-only membership ledger and storage of shared directories, the paths agents see, and the share roots `filesystem` accepts |
+| `custom_tools/thread_links.py` | Agent tool for listing, adding, and removing thread links |
+| `custom_tools/thread_link_access.py` | Requester and audience authorization for link evidence |
+| `custom_tools/thread_link_delivery.py` | Best-effort links after fresh Matrix message sends |
+| `custom_tools/thread_link_markers.py` | Link marker verification, pairing, and writes |
+| `custom_tools/thread_link_reads.py` | Bounded discovery and pagination of visible thread links |
 | `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |

@@ -8690,7 +8690,7 @@
     "functions": [
       {
         "name": "matrix_message",
-        "description": "Send, read, edit, or react to Matrix messages.\n`send` and `read` default to this conversation; another room never inherits its thread. When a normal Matrix reply is available, use it for text here without a recipient or attachments.\n\nSet recipient to an agent/team name from matrix_room(action=\"agents\") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.\n\nSend text, attachments, or both. attachments is an ordered list of att_* IDs or file paths inside the agent workspace (max 5). Use ./ for a filename starting with att_. Files arrive before recipient dispatch.\n\nedit/react require event_id; react uses message as emoji (default 👍). Interactive prompts require normal response delivery. Use matrix_room for room details and thread discovery.",
+        "description": "Send, read, edit, or react to Matrix messages.\n`send` and `read` default to this conversation; another room never inherits its thread. Read only for missing context or new messages, not to recheck the current request. When a normal Matrix reply is available, use it for text here without a recipient or attachments.\n\nSet recipient to an agent/team name from matrix_room(action=\"agents\"), including yourself for a human requester. Only the named recipient is dispatched; names in the body don't start agents. Room-mode recipients use the timeline, not new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.\n\nSend text, attachments, or both. Use ./ for workspace filenames starting with att_. Files arrive before recipient dispatch.\n\nedit/react require event_id; react uses message as emoji (default 👍). Interactive prompts require normal response delivery. Use matrix_room for room details and thread discovery.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13352,6 +13352,48 @@
     "instructions": "Persistent shells in your workspace that people in the room can watch (and type in where config allows). Use for stateful or visible work (dev servers, REPLs, interactive tools, long builds). terminal_write: `open` starts one, `run` runs one command line, `send` types keys (e.g. <ctrl-c>, exit<enter>). terminal_read: `read` shows recent output, `list` lists all.",
     "guidance": "Persistent shells in your workspace that people in the room can watch (and type in where config allows). Use for stateful or visible work (dev servers, REPLs, interactive tools, long builds). terminal_write: `open` starts one, `run` runs one command line, `send` types keys (e.g. <ctrl-c>, exit<enter>). terminal_read: `read` shows recent output, `list` lists all.",
     "functions": []
+  },
+  "thread_links": {
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "thread_links",
+        "description": "List, add, or remove links from this thread. Unencrypted rooms only. Lists may be partial.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "list",
+                "link",
+                "unlink"
+              ],
+              "description": "Links are two-way."
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "Other thread's root or reply ID. Required for link/unlink; optional list filter."
+            },
+            "room_id": {
+              "type": "string",
+              "description": "Room ID, alias or name. Requires thread_id; defaults to this room."
+            },
+            "result_page": {
+              "type": "integer",
+              "description": "Use next_result_page for unfiltered lists only."
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
   },
   "thread_model": {
     "instructions": null,

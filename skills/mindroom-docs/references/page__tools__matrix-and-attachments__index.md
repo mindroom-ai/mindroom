@@ -8,6 +8,7 @@ This page also covers automatic thread summaries.
 - [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/#matrix-messages) - Send, read, edit, and react in Matrix conversations.
 - [`matrix_room`] - Inspect room metadata, available agents, members, thread roots, and room state.
 - [`matrix_voice_message`] - Generate speech from text and send it as a Matrix voice note.
+- [`thread_links`](#thread_links) - List linked threads, or link and unlink threads.
 - [`thread_tags`] - Add, remove, and list shared tags on Matrix threads.
 - [`thread_resolution`] - Resolve or reopen threads in the current room.
 - [`thread_snooze`] - Snooze a thread until a set time; it returns with a message.
@@ -121,6 +122,24 @@ matrix_voice_message(
     companion_message="The build finished successfully.",
 )
 ```
+
+## thread_links
+
+Enable `thread_links` on an agent to work with links from its current thread.
+The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/) and supports action-scoped grants.
+
+- `thread_links(action="list", thread_id=None, room_id=None, result_page=0)` returns linked pairs as counterpart `room_id` and `thread_id` values.
+  Supply a counterpart to check it directly, or pass `next_result_page` for more results from the same discovery window.
+- `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way link without adding a reply or copying history.
+- `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes links to the counterpart from either end, including links created by [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/).
+
+Select a counterpart by its root or reply event ID.
+`room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
+Lists report `coverage: "partial"`: discovery checks recent markers in the current room and at most eight other rooms, not the full room list or history.
+The original human requester must be joined to both unencrypted rooms.
+The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Contact rooms are excluded.
+Pasted URLs and forks do not create links.
 
 ## [`thread_tags`]
 

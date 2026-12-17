@@ -92,10 +92,11 @@ async def test_matrix_message_read_does_not_advertise_poll_edits(room: _Room) ->
     serve_conversation_reader(room.context.conversation_reader, [poll])
     with tool_runtime_context(room.context):
         result = json.loads(await MatrixMessageTools().matrix_message(action="read"))
-    [option] = result["edit_options"]
-    assert option["event_id"] == _POLL
-    assert option["can_edit"] is False
-    assert "edit_action" not in option
+    [row] = result["messages"]
+    assert row["event_id"] == _POLL
+    assert row["can_edit"] is False
+    assert "Lunch?" in row["body"]
+    assert "Pizza" in row["body"]
 
 
 @pytest.mark.parametrize("visibility", ["clear", "decrypted", "hidden", "no-key"])

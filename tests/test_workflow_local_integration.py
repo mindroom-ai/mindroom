@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-from contextlib import closing
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -85,6 +83,7 @@ def main(args):
 class LocalWorkflowStack(WorkflowStack):
     """The engine harness with the real script manager: an attempt is a real child process of this test."""
 
+    # Publish only URLs from a still-bound listener, never from a port probe.
     gateway_url = ""
     served: FastAPI | None = None
     """The app the listener serves; a restarted primary answers on the same port with its own engine."""
@@ -111,9 +110,6 @@ class LocalWorkflowStack(WorkflowStack):
 @pytest_asyncio.fixture
 async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
     """A local stack whose gateway listens on a real port, as the child process needs."""
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = int(probe.getsockname()[1])
     with (
         workflow_stack(
             tmp_path,
@@ -124,7 +120,6 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
         bound_worker_launch_config(stack.context.config),
     ):
         assert isinstance(stack, LocalWorkflowStack)
-        stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
         stack.served = stack.app()
         stack.served.include_router(script_router)
         bind_script_tool_broker(stack.served, stack.broker)
@@ -134,11 +129,12 @@ async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
             stack.served,
             name="workflow_test_gateway",
             host="127.0.0.1",
-            port=port,
+            port=0,
             log_level="WARNING",
             ws="none",
             access_log=False,
-        ):
+        ) as port:
+            stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
             yield stack
             for run in stack.store.list_runs(include_finished=False):
                 await stack.engine.cancel(run.run_id, reason="The test ended.")

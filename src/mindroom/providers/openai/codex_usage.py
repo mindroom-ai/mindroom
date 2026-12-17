@@ -207,10 +207,10 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
     ):
         return _UNVERIFIED, False
     spend = payload.get("spend_control")
-    denial_type = payload.get("rate_limit_reached_type")
+    denial = payload.get("rate_limit_reached_type")
     if (
         (spend is not None and (not isinstance(spend, dict) or spend.get("reached") is not False))
-        or (denial_type is not None and denial_type != {"type": "rate_limit_reached"})
+        or denial not in (None, {"type": "rate_limit_reached"}, {"type": "rate_limit_reached", "details": "default"})
         or payload.get("rate_limit_upsell") is not None
     ):
         return _UNVERIFIED, False
@@ -233,7 +233,7 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         reset = denied[0]
         note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
         return f"Codex included usage is exhausted. This attempt was not sent.{note}", not primary[0]
-    return (_UNVERIFIED if denial_type is not None else None), False
+    return (_UNVERIFIED if denial is not None else None), False
 
 
 def codex_allowance_scope_key(codex_home: str | Path | None, owner: str | None) -> str | None:

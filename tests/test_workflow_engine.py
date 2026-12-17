@@ -82,7 +82,15 @@ from tests.support.turn_inputs import bound_worker_launch_config
 from tests.test_script_run_manager import _manager
 from tests.test_tool_hooks import _plugin
 from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
-from tests.workflow_helpers import NodeFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import (
+    HeldWrite,
+    NodeFailed,
+    WorkflowStack,
+    maintenance_deadline,
+    set_run,
+    tool_args,
+    workflow_stack,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -161,12 +169,12 @@ async def test_agent_replay_requires_proof_its_tools_did_not_write(
     assert len(list(workspace.glob("mindroom_tool_outputs/read_file-*.txt"))) == (1 if call_kind == "large_read" else 0)
 
 
-def _script_runtime(stack: WorkflowStack, pass_timeout_seconds: float = 30.0) -> SimpleNamespace:
+def _script_runtime(stack: WorkflowStack) -> SimpleNamespace:
     """Return what the workflow lifecycle reads of the script runtime it follows."""
     return SimpleNamespace(
         after_reconcile=None,
         retention_seconds=3600.0,
-        pass_timeout_seconds=pass_timeout_seconds,
+        pass_timeout_seconds=30.0,
         runtime_paths=stack.context.runtime_paths,
         resolver=stack.resolver,
         config_provider=lambda: stack.context.config,
@@ -1838,30 +1846,34 @@ async def test_waiter_returns_when_the_pass_that_ended_its_run_timed_out_at_the_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The pass is cancelled while its last write is in a thread: the run ends there, and nobody is left to wake `wait`."""
-    script_runtime = _script_runtime(stack, pass_timeout_seconds=0.4)
+    script_runtime = _script_runtime(stack)
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
     await lifecycle.start()
-    at_commit, commit = threading.Event(), threading.Event()
-    update_run = stack.store.update_run
+    held = HeldWrite(
+        stack.store,
+        "update_run",
+        monkeypatch,
+        when=lambda *_args, **changes: changes.get("state") is WorkflowRunState.FAILED,
+    )
+    async with asyncio.TaskGroup() as tasks:
+        waiter = tasks.create_task(stack.engine.wait(stack.run_id))
+        await stack.scripts.end(stack.attempt.run_id, ScriptRunState.EXITED)
 
-    def held(*args: Any, **changes: Any) -> WorkflowRun:  # noqa: ANN401
-        if "state" in changes:
-            at_commit.set()
-            commit.wait(SETTLE_TIMEOUT_SECONDS)
-        return update_run(*args, **changes)
+        with maintenance_deadline(monkeypatch) as (deadline, _):
+            passing = tasks.create_task(script_runtime.after_reconcile())
+            try:
+                await held.reached()
+                deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.wait_for(passing, SETTLE_TIMEOUT_SECONDS)
+                assert deadline.expired()
+                assert not held.done.is_set()
+            finally:
+                if held.stands:
+                    await held.release()
 
-    monkeypatch.setattr(stack.store, "update_run", held)
-    waiter = asyncio.create_task(stack.engine.wait(stack.run_id))
-    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.EXITED)
-
-    await script_runtime.after_reconcile()
-    assert at_commit.is_set()
-    commit.set()
-    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.FAILED)
-    await script_runtime.after_reconcile()
-
-    run = await asyncio.wait_for(waiter, SETTLE_TIMEOUT_SECONDS)
-    assert run.state is WorkflowRunState.FAILED
+        assert stack.store.get_run(stack.run_id).state is WorkflowRunState.FAILED
+        await script_runtime.after_reconcile()
+        assert (await asyncio.wait_for(waiter, SETTLE_TIMEOUT_SECONDS)).state is WorkflowRunState.FAILED
 
 
 @pytest.mark.asyncio

@@ -155,6 +155,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
     *,
     execution_identity: ToolExecutionIdentity | None,
     codex_requester_id: str | None,
+    paid_overflow_target: bool,
 ) -> ModelProvider:
     """Return the bare adapter of the family that serves ``model_config.provider``."""
     provider = provider_route(model_config.provider)
@@ -164,6 +165,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
             codex_requester_id=codex_requester_id,
+            paid_overflow_target=paid_overflow_target,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -565,8 +567,6 @@ def _build_single_provider(
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
     model_config = configured_model(config, runtime_paths, model_name)
-    if paid_overflow_target:
-        validate_paid_overflow_endpoint(model_config, runtime_paths)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
@@ -576,6 +576,7 @@ def _build_single_provider(
         runtime_paths,
         execution_identity=execution_identity,
         codex_requester_id=codex_owner,
+        paid_overflow_target=paid_overflow_target,
     )
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):

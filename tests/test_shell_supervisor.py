@@ -49,7 +49,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import toolkit_function
 from tests.api.sandbox_runner_support import execute_call
-from tests.process_helpers import assert_linux_pid_not_running
+from tests.process_helpers import assert_linux_pid_not_running, with_sigterm_wait
 from tests.test_shell_async import _get_toolkit, _make_runtime_paths
 
 if TYPE_CHECKING:
@@ -1236,17 +1236,15 @@ async def test_supervisor_sigterm_preserves_target_graceful_exit(
     socket_path = manager.ensure()
     ready_path = tmp_path / "ready"
     handled_path = tmp_path / "handled"
-    child = (
-        "import pathlib, signal, sys, time\n"
-        "ready = pathlib.Path(sys.argv[1])\n"
-        "handled = pathlib.Path(sys.argv[2])\n"
-        "def stop(_signum, _frame):\n"
-        "    handled.write_text('handled', encoding='utf-8')\n"
-        "    raise SystemExit(0)\n"
-        "signal.signal(signal.SIGTERM, stop)\n"
-        "ready.write_text('ready', encoding='utf-8')\n"
-        "time.sleep(300)\n"
-    )
+    child = with_sigterm_wait("""
+import pathlib, sys
+
+block_sigterm()
+wait = arm_sigterm_timeout(300)
+pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')
+wait()
+pathlib.Path(sys.argv[2]).write_text('handled', encoding='utf-8')
+""")
     result = await _run(
         socket_path,
         [sys.executable, "-c", child, str(ready_path), str(handled_path)],

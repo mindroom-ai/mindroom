@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.process_helpers import with_sigterm_wait
+
 _ROOT = Path(__file__).resolve().parents[1]
 _DOCKERFILES = {
     "platform-frontend": "saas-platform/Dockerfile.platform-frontend",
@@ -18,10 +20,9 @@ _DOCKERFILES = {
     "mindroom-minimal": "local/instances/deploy/Dockerfile.mindroom-minimal",
 }
 _IMAGES = {name: f"ghcr.io/mindroom-ai/{name}:latest" for name in (*_DOCKERFILES, "mindroom-tuwunel")}
-_FAKE_TOOL = """
+_FAKE_TOOL = with_sigterm_wait("""
 import json
 import os
-import signal
 import sys
 import time
 from pathlib import Path
@@ -43,25 +44,22 @@ def model_plugin():
         sys.exit(os.waitstatus_to_exitcode(status))
 
 
-def mark_on_term(name):
-    def stop(*_):
-        (state / f"{name}.stopped").touch()
-        sys.exit(143)
-
-    signal.signal(signal.SIGTERM, stop)
+def stop_job(name):
+    (state / f"{name}.stopped").touch()
+    sys.exit(143)
 
 
-def wait_for_cleanup():
-    signal.alarm(5)  # Don't leave a fake job behind if cleanup regresses.
-    signal.pause()
+def wait_for_cleanup(name):
+    arm_sigterm_timeout(5)()  # Don't leave a fake job behind if cleanup regresses.
+    stop_job(name)
 
 
 def cancel_archive(stage):
     if mode == f"cancel-{stage}":
         model_plugin()
-        mark_on_term(stage)
+        block_sigterm()
         os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
-        wait_for_cleanup()
+        wait_for_cleanup(stage)
 
 
 def await_started(*names):
@@ -162,16 +160,19 @@ else:
     name = image.rsplit("/", 1)[-1].split(":")[0]
     print(f"start {name}", flush=True)
 
-    if mode == "cancel-build" and name == "platform-frontend":
-        model_plugin()
-    mark_on_term(name)
+    if mode == "cancel-build":
+        if name == "platform-frontend":
+            model_plugin()
+        block_sigterm()
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: stop_job(name))
     (state / f"{name}.started").touch()
     # A barrier, not a timing threshold: no job can finish until all five have started.
     await_started(*image_names)
     if mode == "cancel-build":
         if name == "mindroom-tuwunel":
             os.kill(script_pid, int(os.environ["SMOKE_TEST_SIGNAL"]))
-        wait_for_cleanup()
+        wait_for_cleanup(name)
     if in_smoke:
         await_started("kind-create")
     (state / f"{name}.done").touch()
@@ -179,7 +180,7 @@ else:
     if mode == "failure" and name == "platform-backend":
         print("synthetic build failure", file=sys.stderr)
         sys.exit(17)
-"""
+""")
 
 
 def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:
@@ -208,18 +209,44 @@ def _fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> P
 
 def _script_command(*args: str) -> list[str]:
     return [
-        "bash",
+        sys.executable,
         "-c",
-        'export SMOKE_TEST_SCRIPT_PID=$$; exec bash "$@"',
-        "bash",
+        """\
+import os, signal, sys
+
+# Bash cannot trap signals ignored on entry, and exec preserves the signal mask.
+cancel_signals = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+for sig in cancel_signals:
+    signal.signal(sig, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, cancel_signals)
+os.environ['SMOKE_TEST_SCRIPT_PID'] = str(os.getpid())
+os.execvp('bash', ['bash', *sys.argv[1:]])
+""",
         "cluster/k8s/kind/build_load_images.sh",
         *args,
     ]
 
 
-def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_script(*args: str, inherited_hup: str | None = None) -> subprocess.CompletedProcess[str]:
+    command = _script_command(*args)
+    if inherited_hup is not None:
+        command = [
+            sys.executable,
+            "-c",
+            """\
+import os, signal, sys
+
+if sys.argv[1] == 'ignored':
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+else:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP})
+os.execv(sys.argv[2], sys.argv[2:])
+""",
+            inherited_hup,
+            *command,
+        ]
     return subprocess.run(
-        _script_command(*args),
+        command,
         cwd=_ROOT,
         capture_output=True,
         text=True,
@@ -250,23 +277,26 @@ def _expected_image_jobs(mode: str) -> list[list[str]]:
 
 
 @pytest.mark.parametrize(
-    ("mode", "cancel_signal"),
+    ("mode", "cancel_signal", "inherited_hup"),
     [
-        ("build", None),
-        ("buildx", None),
-        ("cache", None),
-        ("buildx-cache", None),
-        ("pull", None),
-        ("failure", None),
-        ("cancel-build", signal.SIGTERM),
-        ("cancel-save", signal.SIGTERM),
-        ("cancel-load", signal.SIGINT),
-        ("cancel-load", signal.SIGHUP),
+        ("build", None, None),
+        ("buildx", None, None),
+        ("cache", None, None),
+        ("buildx-cache", None, None),
+        ("pull", None, None),
+        ("failure", None, None),
+        ("cancel-build", signal.SIGTERM, None),
+        ("cancel-save", signal.SIGTERM, None),
+        pytest.param("cancel-load", signal.SIGINT, None, id="cancel-load-2"),
+        pytest.param("cancel-load", signal.SIGHUP, None, id="cancel-load-1"),
+        ("cancel-load", signal.SIGHUP, "ignored"),
+        ("cancel-load", signal.SIGHUP, "blocked"),
     ],
 )
 def test_build_load_images(
     mode: str,
     cancel_signal: signal.Signals | None,
+    inherited_hup: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -277,7 +307,7 @@ def test_build_load_images(
         monkeypatch.setenv("SMOKE_TEST_SIGNAL", str(int(cancel_signal)))
         expected_status = 128 + cancel_signal
 
-    result = _run_script()
+    result = _run_script(inherited_hup=inherited_hup)
     assert result.returncode == expected_status, result.stdout + result.stderr
     assert not list(scratch.iterdir()), "The temporary logs and archive must be cleaned up"
     stopped = {path.stem for path in tmp_path.glob("*.stopped")}

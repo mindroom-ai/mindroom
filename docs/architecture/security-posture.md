@@ -47,6 +47,11 @@ These checks control event visibility, not the text a sender included: user-auth
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
+The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
+Cross-room links require proof of audience access to the roots and markers. Mirrored unlinks do not disclose markers to people who could not read them.
+Cross-room markers contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation.
+Contact rooms are excluded.
 
 ## Protecting the primary from worker code
 

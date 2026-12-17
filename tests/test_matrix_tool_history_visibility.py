@@ -300,7 +300,7 @@ async def test_thread_search_and_point_actions_respect_membership(visibility: st
         assert json.loads(await api.matrix_api_write("redact", event_id="$before"))["status"] == "error"
 
     assert [msg["event_id"] for msg in thread["messages"]] == visible
-    assert [option["event_id"] for option in thread["edit_options"]] == visible[::-1]
+    assert all(msg["can_edit"] for msg in thread["messages"])
     assert [hit["event_id"] for hit in search["results"]] == visible
     assert search["count"] == len(visible)
     context = search["results"][-1]["context"]

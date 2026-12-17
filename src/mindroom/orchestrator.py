@@ -7,7 +7,6 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import (
-    AbstractAsyncContextManager,
     AsyncExitStack,
     ExitStack,
     asynccontextmanager,
@@ -195,6 +194,7 @@ from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceTh
 if TYPE_CHECKING:
     import socket
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
     from types import FrameType
 
@@ -517,6 +517,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
+            entity_is_disabled=self.fleet.is_disabled,
         )
         self._runtime_binders = (
             self._external_trigger_runtime,
@@ -675,8 +676,10 @@ class _MultiAgentOrchestrator:
             setup_rooms_and_memberships=self._setup_startup_rooms_and_memberships,
             sync_runtime_support=lambda config: self._sync_runtime_support_services(config),
             mark_runtime_support_ready=lambda: self._approval_recovery.mark_startup_runtime_support_ready(),
+            new_first_sync_deadline=self._first_sync_deadline,
             cleanup_orphaned_bots=self._cleanup_orphaned_bots,
             wait_for_first_syncs=self._wait_for_bots_first_sync,
+            sync_script_checks=lambda config: self.reactive_triggers.sync_script_checks(config),
         )
 
     @property
@@ -917,6 +920,15 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
+            if service is self.reactive_triggers:
+                if not self._runtime_ready_event.is_set():
+                    # A reload during the initial first-sync wait must not start reactive work before publication.
+                    continue
+                if self._startup_maintenance.replay_pending and config.triggers.is_reactive_active:
+                    # Replay starts polling after the first-sync wait, and delivery after room setup.
+                    if not config.triggers.script_check_enabled:
+                        await self.reactive_triggers.stop_script_checks()
+                    continue
             await service.sync(config)
         await self._tool_job_runtime.sync()
 
@@ -1039,6 +1051,14 @@ class _MultiAgentOrchestrator:
 
     async def _setup_rooms_after_retry(self, entity_name: str) -> None:
         """Reconcile rooms after a background retry started one entity, and every bot's rooms after the owner started."""
+        if self._startup_maintenance.replay_pending:
+            # A replacement can cancel this retry while it waits for the apply lock.
+            async with self._config_update_lock:
+                if self._startup_maintenance.resume_pending(
+                    self._startup_maintenance_config(),
+                    lambda: self._running_bots_for_entities(self.agent_bots),
+                ):
+                    return
         if entity_name == ROUTER_AGENT_NAME:
             await self._cleanup_orphaned_bots(self.config)
         bots_to_setup = self._running_bots_for_entities(
@@ -1514,7 +1534,6 @@ class _MultiAgentOrchestrator:
                 self.config_reload.startup_published(config)
                 if not self._stopping:
                     bind_tool_approval_decisions(self)
-                    # Room reconciliation may retry indefinitely; reminders and budgets need not wait for it.
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
@@ -1591,10 +1610,8 @@ class _MultiAgentOrchestrator:
     def _first_sync_deadline(self) -> float:
         return time.monotonic() + matrix_sync_startup_timeout_seconds(self.runtime_paths)
 
-    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float | None = None) -> None:
+    async def _wait_for_bots_first_sync(self, bots: list[AgentBot], deadline: float) -> None:
         """Wait until every running bot in *bots* synced once, stopped, or reached the first-sync deadline."""
-        if deadline is None:
-            deadline = self._first_sync_deadline()
         # Polled, because a bot's stop has no event to await.
         while time.monotonic() < deadline and any(  # noqa: ASYNC110
             bot.running and not bot.first_sync_complete for bot in bots
@@ -1606,7 +1623,7 @@ class _MultiAgentOrchestrator:
         runtime_shutdown_event: asyncio.Event,
         started_bots: list[AgentBot],
         *,
-        deadline: float | None = None,
+        deadline: float,
     ) -> bool:
         """Wait for first sync and a bounded room-backed grant refresh; return False if shutdown interrupts either.
 
@@ -1729,10 +1746,13 @@ class _MultiAgentOrchestrator:
                         entities=start_results.permanently_failed_entities,
                     )
 
+    def _startup_maintenance_config(self) -> Config | None:
+        return self.config if self.running and not self.config_reload.shutting_down else None
+
     def _paused_startup_maintenance(self) -> AbstractAsyncContextManager[bool]:
-        """Pause startup maintenance across a runtime replacement, then replay it with the bots running after it."""
+        """Pause maintenance under the apply lock, then replay it with the live fleet."""
         return self._startup_maintenance.paused(
-            config_provider=lambda: self.config if self.running and not self.config_reload.shutting_down else None,
+            config_provider=self._startup_maintenance_config,
             running_bots=lambda: self._running_bots_for_entities(self.agent_bots),
         )
 
@@ -1777,7 +1797,7 @@ class _MultiAgentOrchestrator:
             )
         await self._script_runtime.apply_update_plan(plan)
         try:
-            async with self._paused_startup_maintenance() as will_replay_startup_maintenance:
+            async with self._paused_startup_maintenance() as startup_maintenance_pending:
                 staged = await self._stage_plugins(plan)
                 async with self._plugin_publication(staged):
                     with self._use_incoming_reload_config(plan.new_config):
@@ -1816,16 +1836,17 @@ class _MultiAgentOrchestrator:
                 changed_entities = set(plan.restart | plan.start | catalog_restarts)
                 await self.fleet.create(changed_entities)
                 start_results = await self.fleet.start(changed_entities)
-                if not will_replay_startup_maintenance and any(
+                if not startup_maintenance_pending and any(
                     bot.agent_name == ROUTER_AGENT_NAME for bot in start_results.started_bots
                 ):
                     await self._cleanup_orphaned_bots(plan.new_config)
+                updated_entities = changed_entities | plan.live_updated
                 try:
                     await self._reconcile_post_update_rooms(plan, changed_entities)
                 except Exception:
                     # The new config is published, so what serves it still binds when its rooms could not be settled.
                     try:
-                        await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                        await self._finalize_config_reload(current_config, plan, updated_entities)
                     except Exception:
                         logger.exception("config_reload_finalize_failed_after_room_setup_failed")
                     raise
@@ -1835,7 +1856,7 @@ class _MultiAgentOrchestrator:
                         agent_names=start_results.permanently_failed_entities,
                     )
 
-                await self._finalize_config_reload(current_config, plan, changed_entities | plan.live_updated)
+                await self._finalize_config_reload(current_config, plan, updated_entities)
                 logger.info("configuration_update_complete", affected_bot_count=len(changed_entities))
                 return bool(changed_entities)
         finally:

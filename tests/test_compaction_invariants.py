@@ -1554,8 +1554,10 @@ def test_authored_fallback_reuses_only_the_same_bound_alias(
         *,
         execution_identity: ToolExecutionIdentity | None,
         codex_requester_id: str | None,
+        paid_overflow_target: bool,
     ) -> ModelProvider:
         assert codex_requester_id is None
+        assert not paid_overflow_target
         assert execution_identity is identity
         builds.append(model.api_key)
         return summary_model(provider=model.provider, model_id=model.id)

@@ -117,6 +117,7 @@ _EXTERNAL_WRITE_ACTIONS = {
     "matrix_message": frozenset({"send", "edit", "react"}),
     "polls": frozenset({"create", "edit", "close"}),
     "reminders": frozenset({"create", "update", "cancel"}),
+    "thread_links": frozenset({"link", "unlink"}),
     "thread_tags": frozenset({"tag", "untag"}),
 }
 # Parse only reserved envelopes from known producers. Raw files, commands, database rows, web content,
@@ -193,6 +194,7 @@ _TAGGED_STATUS_TOOLKITS = frozenset(
         "thread_resolution",
         "thread_snooze",
         "thread_summary",
+        "thread_links",
         "thread_tags",
         "triggers",
         "usage_stats",

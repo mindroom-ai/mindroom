@@ -7,14 +7,19 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fastapi import HTTPException
+
+from mindroom.api.verified_room_state import verify_private_personal_destination
 from mindroom.background_tasks import SupervisedLoop
+from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.notes import ModelNotesWriter
 from mindroom.call_transcripts.service import AgentCallRoom, CallTranscriptService
 from mindroom.call_transcripts.store import CallTranscriptStore, database_path
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
 from mindroom.logging_config import get_logger
-from mindroom.room_steward import room_poster, room_steward
+from mindroom.matrix.personal_room_store import is_personal_room
+from mindroom.room_steward import joined_bot, pending_higher_priority_posters, room_poster, room_steward
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -47,6 +52,7 @@ class CallTranscriptsRuntimeCoordinator:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     clock: Callable[[], float] = time.time
     """Wall-clock time, which calls are kept by."""
+    entity_is_disabled: Callable[[str], bool] = lambda _: False
     _bound: bool = field(default=False, init=False)
     _service: CallTranscriptService | None = field(default=None, init=False)
     _agent_rooms: dict[str, CallRoom] = field(default_factory=dict, init=False)
@@ -129,12 +135,63 @@ class CallTranscriptsRuntimeCoordinator:
                     reader=lambda room_id: _synced_client(room_steward(self.bots(), room_id)),
                     poster=lambda room_id: _synced_client(room_poster(self.bots(), room_id)),
                     retitle=self._retitle,
+                    private_assistant=self._private_assistant,
+                    has_personal_record=self._has_personal_record,
+                    pending_posters=lambda poster_id: pending_higher_priority_posters(
+                        self.bots(),
+                        poster_id,
+                        is_disabled=self.entity_is_disabled,
+                    ),
                 ),
                 SpeechTranscriber(self.config_provider, self.runtime_paths),
                 ModelNotesWriter(self.config_provider, self.runtime_paths),
                 clock=self.clock,
             )
         return self._service
+
+    async def _has_personal_record(self, room_id: str) -> bool:
+        """Recognize a recorded personal room even if its assistant is not running and its marker is missing."""
+        try:
+            return await asyncio.to_thread(is_personal_room, self.runtime_paths, room_id)
+        except (OSError, ValueError):
+            raise CallRefusedError(code="unavailable", message="The destination cannot be checked right now.") from None
+
+    async def _private_assistant(self, room_id: str, owner_user_id: str, expected_assistant: str | None) -> str | None:
+        """Check this exact private room against the current runtime and its elected poster."""
+        config = self.config_provider()
+        unavailable = CallRefusedError(
+            code="unavailable",
+            message="The private destination cannot be checked right now.",
+        )
+        if not self._ready(room_id):
+            raise unavailable
+        bots = self.bots()
+        retained_agent = None
+        if config.personal_rooms is None and expected_assistant is not None:
+            # The pinned assistant can prove audience drift even when another bot is elected to post.
+            assistant = joined_bot(bots, room_id, expected_assistant)
+            if assistant is None or not assistant.first_sync_complete:
+                raise unavailable
+            retained_agent = assistant.agent_name
+        try:
+            verified = await verify_private_personal_destination(
+                config,
+                self.runtime_paths,
+                bots,
+                owner_user_id,
+                room_id,
+                retained_agent=retained_agent,
+            )
+        except (HTTPException, OSError, ValueError):
+            raise unavailable from None
+        if not self._ready(room_id) or config is not self.config_provider():
+            raise unavailable
+        if verified is None:
+            return None
+        poster = _synced_client(room_poster(self.bots(), room_id))
+        if poster is None or poster.user_id != verified:
+            raise unavailable
+        return verified
 
     def _ready(self, room_id: str) -> bool:
         """Return whether the room can be read and posted to: bound, call transcripts on, its steward and poster synced.

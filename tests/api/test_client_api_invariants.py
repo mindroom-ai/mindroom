@@ -46,6 +46,7 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("POST", "/api/call-transcripts/v1/calls/{call_id}/pause"),
         ("POST", "/api/call-transcripts/v1/calls/{call_id}/speech"),
         ("GET", "/api/call-transcripts/v1/rooms/{room_id}/call"),
+        ("GET", "/api/call-transcripts/v1/destination"),
         ("GET", "/api/calls/v1/rooms/{room_id}/agents"),
         ("GET", "/api/dictation/v1/status"),
         ("POST", "/api/dictation/v1/transcribe"),

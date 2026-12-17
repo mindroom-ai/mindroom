@@ -42,6 +42,8 @@ from tests.tool_system import agno_parity_support as support
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import pytest_mock
+
     from mindroom.tool_system.tool_function import ToolFunction
 
 ARGUMENTS = json.loads(support.ARGUMENTS_PATH.read_text(encoding="utf-8"))
@@ -675,6 +677,22 @@ def test_parse_tool_arguments_reads_empty_input_as_no_arguments(probe_functions:
     assert parse_tool_arguments("", function) == {}
     assert parse_tool_arguments("[]", function) is None
     assert parse_tool_arguments('{"nested": {"flag": "true"}}', function) == {"nested": {"flag": "true"}}
+
+
+def test_parse_tool_arguments_caps_decode_error_detail(
+    probe_functions: dict[str, ToolFunction],
+    mocker: pytest_mock.MockerFixture,
+) -> None:
+    """A parser exception that quotes the input cannot echo it all in a tool reply."""
+    raw = '{"text": "' + "x" * 50_000
+    mocker.patch("mindroom.tool_system.invocation.ast.literal_eval", side_effect=ValueError(raw))
+
+    error = parse_tool_arguments(raw, probe_functions["probe_no_arguments"])
+
+    assert isinstance(error, ToolArgumentError)
+    assert error.reason == "decode"
+    assert len(error.error_text) < 320
+    assert f"{raw[:197]}...\n\n" in error.error_text
 
 
 @pytest.mark.asyncio

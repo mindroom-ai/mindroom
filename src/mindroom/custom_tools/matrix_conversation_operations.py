@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import nio
 
-from mindroom.attachments.storage import AttachmentRecord
+from mindroom.attachments.storage import AttachmentRecord, parse_attachment_ids_from_event_source
 from mindroom.constants import ATTACHMENT_IDS_KEY, ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY, SOURCE_KIND_KEY
 from mindroom.contacts.policy import ContactVerdict, check_contact_message
 from mindroom.contacts.turns import contact_room
@@ -19,34 +19,39 @@ from mindroom.custom_tools.attachments import (
 )
 from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageIdempotencyError
 from mindroom.custom_tools.room_read_history import read_room_history_window
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.dispatch_source import (
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    automation_origin_from_content,
+    hook_source_from_content,
+)
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
 from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
-    message_preview,
     resolve_latest_visible_messages,
     resolve_latest_visible_polls,
     trusted_visible_sender_ids,
 )
 from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
-from mindroom.matrix.inline_media import strip_inline_media_from_content
+from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.provenance import TurnOutput
+from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
-from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace, strip_visible_tool_markers
+from mindroom.tool_system.events import body_without_tool_markers, has_tool_trace
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -65,24 +70,60 @@ _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal ag
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 
 
+def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessage) -> None:
+    """Keep attachment IDs and the usable fields of native Matrix media."""
+    content = message.content
+    attachment_ids = [
+        attachment_id
+        for attachment_id in parse_attachment_ids_from_event_source({"content": content})
+        if attachment_id.startswith("att_")
+    ]
+    if attachment_ids:
+        payload["attachment_ids"] = attachment_ids
+    if message.event_type != "m.room.message" or not is_matrix_media_msgtype(content.get("msgtype")):
+        return
+    if isinstance(filename := content.get("filename"), str):
+        payload["filename"] = filename
+    if "file" not in content and valid_matrix_mxc_uri(url := content.get("url")) and not sidecar_mxc_url(content):
+        payload["mxc_uri"] = url
+
+
 def _message_payload(
     message: ResolvedVisibleMessage,
     *,
+    trusted_sender_ids: frozenset[str],
     room_id: str | None = None,
+    current_user_id: str | None = None,
 ) -> dict[str, object]:
-    """Return one message for the agent, with its text free of tool display markers."""
+    """Project a visible message for the agent, with editability only for local thread rows."""
     payload = message.to_dict()
-    if room_id is not None and message.room_id not in (None, room_id):
-        payload = {**payload, "room_id": message.room_id}
-    stripped = strip_inline_media_from_content(message.content)
-    if not has_tool_trace(message.content):
-        return {**payload, "content": stripped} if stripped is not message.content else payload
-    body = strip_visible_tool_markers(message.body)
-    # The rendered HTML and the streaming canonical body repeat the markers, and the plain body carries the text.
-    dropped = {"format", "formatted_body", STREAM_VISIBLE_BODY_KEY}
-    content = {key: value for key, value in stripped.items() if key not in dropped}
-    content["body"] = strip_visible_tool_markers(str(content.get("body", "")))
-    return {**payload, "body": body, "content": content}
+    # Matrix ignores relations in m.new_content; only the original revision can establish a reply here.
+    if (
+        message.latest_event_id == message.event_id
+        and (reply_to_event_id := message.reply_to_event_id) is not None
+        and not EventInfo.from_event(payload).is_thread_fallback
+    ):
+        payload["reply_to_event_id"] = reply_to_event_id
+    del payload["content"]
+    content = message.content
+    payload["body"] = body_without_tool_markers(message.body, content)
+    if has_tool_trace(content):
+        payload["has_tool_trace"] = True
+    _add_media_fields(payload, message)
+    if message.sender in trusted_sender_ids:
+        if isinstance(original_sender := content.get(ORIGINAL_SENDER_KEY), str) and original_sender:
+            payload["original_sender"] = original_sender
+        if (automation_origin := automation_origin_from_content(content)) is not None:
+            payload["automation_origin"] = automation_origin
+        if (hook_source := hook_source_from_content(content)) is not None:
+            payload["hook_source"] = hook_source
+    if room_id is not None:
+        if message.room_id not in (None, room_id):
+            payload["room_id"] = message.room_id
+        else:
+            can_edit = not message.is_poll and current_user_id is not None and message.sender == current_user_id
+            payload["can_edit"] = can_edit
+    return payload
 
 
 @dataclass(frozen=True)
@@ -623,10 +664,11 @@ class MatrixMessageOperations:
         # ones. Ordered by the original's timestamp, because an edit corrects a
         # message rather than moving it to the end of the room.
         timeline = list(reversed(response.chunk))
+        trusted_sender_ids = trusted_visible_sender_ids(context.config, context.runtime_paths)
         resolved = await resolve_latest_visible_messages(
             [event for event in timeline if is_visible_room_message(event)],
             context.client,
-            trusted_sender_ids=trusted_visible_sender_ids(context.config, context.runtime_paths),
+            trusted_sender_ids=trusted_sender_ids,
         )
         resolved.update(resolve_latest_visible_polls(timeline, context.client, room_id))
         window = history_window or await read_room_history_window(context, room_id)
@@ -639,34 +681,8 @@ class MatrixMessageOperations:
             action="read",
             room_id=room_id,
             limit=read_limit,
-            messages=[_message_payload(message) for message in messages],
+            messages=[_message_payload(message, trusted_sender_ids=trusted_sender_ids) for message in messages],
         )
-
-    @staticmethod
-    def _build_edit_options(
-        context: ToolRuntimeContext,
-        *,
-        room_id: str | None = None,
-        messages: Sequence[ResolvedVisibleMessage],
-    ) -> list[dict[str, object]]:
-        current_user_id = context.client.user_id
-        options: list[dict[str, object]] = []
-        for message in reversed(messages):
-            if room_id is not None and message.room_id not in (None, room_id):
-                continue
-            event_id = message.event_id
-            sender = message.sender
-            can_edit = not message.is_poll and current_user_id is not None and sender == current_user_id
-            option: dict[str, object] = {
-                "event_id": event_id,
-                "sender": sender,
-                "can_edit": can_edit,
-                "body_preview": message_preview(body_without_tool_markers(message.body, message.content)),
-            }
-            if can_edit:
-                option["edit_action"] = {"action": "edit", "event_id": event_id}
-            options.append(option)
-        return options
 
     async def _thread_read_payload(
         self,
@@ -715,14 +731,23 @@ class MatrixMessageOperations:
                 if len(visible_messages) == read_limit:
                     break
         visible_messages.reverse()
+        trusted_sender_ids = trusted_visible_sender_ids(context.config, context.runtime_paths)
+        current_user_id = context.client.user_id
         return self._result(
             "ok",
             action="read",
             room_id=room_id,
             thread_id=thread_id,
             limit=read_limit,
-            messages=[_message_payload(message, room_id=room_id) for message in visible_messages],
-            edit_options=self._build_edit_options(context, room_id=room_id, messages=visible_messages),
+            messages=[
+                _message_payload(
+                    message,
+                    trusted_sender_ids=trusted_sender_ids,
+                    room_id=room_id,
+                    current_user_id=current_user_id,
+                )
+                for message in visible_messages
+            ],
         )
 
     async def _message_edit(  # noqa: PLR0911

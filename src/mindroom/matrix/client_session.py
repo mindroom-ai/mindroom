@@ -39,7 +39,7 @@ from mindroom.startup_errors import PermanentStartupError
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
     from nio.client.async_client import AsyncDataT
@@ -72,6 +72,7 @@ class _ScopedRoomSend:
     tx_id: str
     authorize: Callable[[], bool] | None
     wire_event_type: str | None
+    validate_send: Callable[[], Awaitable[None]] | None
     active: bool = True
 
 
@@ -366,14 +367,16 @@ class MindRoomAsyncClient(nio.AsyncClient):
         authorize: Callable[[], bool] | None,
         *,
         wire_event_type: str | None = None,
+        validate_send: Callable[[], Awaitable[None]] | None = None,
     ) -> Iterator[None]:
-        """Fence the room-event PUT, not nio's preceding member reads or key sharing."""
+        """Fence each room-event PUT, not nio's preceding member reads or key sharing."""
         scope = _ScopedRoomSend(
             self,
             f"/rooms/{quote(room_id, safe='')}/send",
             quote(tx_id, safe=""),
             authorize,
             wire_event_type,
+            validate_send,
         )
         token = _SCOPED_ROOM_SEND.set(scope)
         try:
@@ -382,7 +385,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             scope.active = False
             _SCOPED_ROOM_SEND.reset(token)
 
-    def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], bool] | None:
+    def _room_send_authorization(self, endpoint: str, tx_id: str) -> Callable[[], Awaitable[bool]] | None:
         scope = _SCOPED_ROOM_SEND.get()
         if scope is None or scope.client is not self or scope.tx_id != tx_id:
             return None
@@ -391,9 +394,25 @@ class MindRoomAsyncClient(nio.AsyncClient):
             return None
         if scope.wire_event_type is not None and event_type != quote(scope.wire_event_type, safe=""):
             raise MatrixRoomSendAbortedError
-        if (authorize := scope.authorize) is None:
+        authorize, validate_send = scope.authorize, scope.validate_send
+        if authorize is None and validate_send is None:
             return None
-        return lambda: scope.active and authorize()
+
+        def allowed() -> bool:
+            return scope.active and (authorize is None or authorize())
+
+        async def check() -> bool:
+            if not allowed():
+                return False
+            if validate_send is None:
+                return True
+            try:
+                await validate_send()
+            except Exception as error:
+                raise MatrixRoomSendAbortedError from error
+            return allowed()
+
+        return check
 
     @contextmanager
     def scoped_to_device_send(
@@ -536,7 +555,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         allow_redirects: bool,
         reject_redirects: bool,
         scoped_tx_id: str | None,
-        room_send_authorize: Callable[[], bool] | None,
+        room_send_authorize: Callable[[], Awaitable[bool]] | None,
     ) -> aiohttp.ClientResponse:
         """Send with explicit timeout and redirect policy rather than nio defaults."""
         session = await self._http_session()
@@ -558,8 +577,10 @@ class MindRoomAsyncClient(nio.AsyncClient):
         ) -> aiohttp.ClientResponse:
             # Recheck live policy after the durability wait, including aiohttp's own redirects and retries.
             self._assert_transport_open()
-            if room_send_authorize is not None and not room_send_authorize():
-                raise MatrixRoomSendAbortedError
+            if room_send_authorize is not None:
+                if not await room_send_authorize():
+                    raise MatrixRoomSendAbortedError
+                self._assert_transport_open()
             if scoped_tx_id is not None:
                 scope = self._scoped_to_device(scoped_tx_id)
                 if scope is None or not scope.authorize():

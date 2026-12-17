@@ -108,12 +108,27 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
+After a fresh successful send from one thread to another, MindRoom tries to [link the two threads](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) when both rooms are verified as unencrypted and the requester and both audiences can read the linked roots.
+This applies to new threads and attachment sends.
+Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.
 [Interactive prompts](https://docs.mindroom.chat/interactive/) cannot be sent or edited through this tool and return `Interactive prompts are only supported in normal agent responses.`; put them in the agent's normal reply instead.
-`read` returns recent messages with their event IDs, and thread reads also list which messages can be edited.
 Room-timeline reads skip encrypted messages the agent cannot decrypt, and `limit` counts fetched events, so edits and unreadable messages can leave fewer visible messages than `limit`.
 Each agent, room, and requester may make 12 calls per 30 seconds, and each attached file counts as one more call.
+
+## Reading messages
+
+`read` returns `messages` with one visible `body` per row, plus the sender, timestamps, `event_id` (the original), and `latest_event_id` (the visible revision).
+Rows retain thread placement (or `thread_id_unknown` if it could not be determined), `room_id` for cross-room history, and `attachment_ids`, `filename`, and `has_tool_trace` when present.
+`reply_to_event_id` identifies a direct reply on an unedited message and is never inferred from a thread fallback or an edit.
+`sender` is the Matrix account that sent the event, while `original_sender` can name the requester behind a trusted send (including an ordinary agent send) or an automation owner without implying they wrote the text.
+`automation_origin` identifies the kind of trusted automation, such as a schedule or trigger, even when relayed; `hook_source` identifies the hook when present.
+Use `event_id` with `action="edit"` when a row has `can_edit: true`; only same-room thread rows have `can_edit`.
+`read` omits raw event content and tool traces.
+For diagnostics, if [`matrix_api_read`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api) is separately available and authorized to read the event, request `matrix_api_read(action="get_event", event_id=latest_event_id, room_id=source_room_id)`, where the source is the row's `room_id` or the result's `room_id` for local rows.
+For an edit, look in the raw event's `content["m.new_content"]` when that content is available; not every encrypted event can be decrypted.
+Native unencrypted Matrix media can include an `mxc_uri` handle without media metadata; `attachment_ids` lists references carried by the message, not IDs inferred from native media, and does not guarantee the attachments are still available.
 
 ## Attachments
 
@@ -146,6 +161,8 @@ Do not retry a definite validation error, such as an instruction to reply normal
 Errors that end in `retry with the same idempotency_key.`, such as the 60-second `Idempotent Matrix send timed out; retry with the same idempotency_key.`, are safe to retry.
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.
+
+Replaying a send with the same key does not create or repair thread links, even if it confirms that the message arrived.
 
 Keys cannot be used with `read`, `edit`, `react`, or attachments.
 They need persistent MindRoom storage and the same Matrix device across retries, so keep the storage across restarts.
