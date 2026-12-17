@@ -1296,31 +1296,50 @@ async def test_concurrent_redeploys_keep_only_the_first_recorded_key() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("recorded_during_publication", "expected_hash"),
+    ("previous_created_at", "replaced_during_publication"),
     [
-        pytest.param(None, None, id="still-ours"),
-        pytest.param("hash_other", "hash_other", id="replaced-by-another-run"),
+        pytest.param(None, False, id="first-trial-retries"),
+        pytest.param("2026-10-01T00:00:00Z", False, id="earlier-grant"),
+        pytest.param("2026-10-01T00:00:00Z", True, id="replaced-by-another-run"),
     ],
 )
 async def test_a_recorded_key_whose_secret_publication_fails_is_deleted_and_forgotten(
-    recorded_during_publication: str | None, expected_hash: str | None
+    previous_created_at: str | None, replaced_during_publication: bool
 ) -> None:
-    db = FakeSupabase({"instances": [_instance("running", tier="byok", openrouter_key_hash=None)]})
+    db = FakeSupabase(
+        {
+            "instances": [
+                _instance("provisioning", openrouter_key_hash=None, openrouter_key_created_at=previous_created_at)
+            ],
+            "subscriptions": [_subscription("active" if previous_created_at else "trialing")],
+            "payments": [{"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}]
+            if previous_created_at
+            else [],
+        }
+    )
     alive: set[str] = set()
+    minted = iter(["ours", "retry"])
+    other_created_at = "2026-11-01T00:00:00Z"
+    published: dict[str, str] = {}
     recorded_at_publication: list[str | None] = []
 
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
-        alive.add("hash_ours")
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
+        suffix = next(minted)
+        alive.add(f"hash_{suffix}")
+        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
 
-    async def apply_secret(_instance_id: str, _namespace: str, _secret_data: dict[str, str]) -> str:
-        recorded_at_publication.append(db.row("instances", instance_id=7)["openrouter_key_hash"])
-        if recorded_during_publication is not None:
+    async def apply_secret(_instance_id: str, _namespace: str, secret_data: dict[str, str]) -> str:
+        if recorded_at_publication:
+            published.update(secret_data)
+            return "hash"
+        row = db.row("instances", instance_id=7)
+        recorded_at_publication.append(row["openrouter_key_hash"])
+        if replaced_during_publication:
             # Another run revoked this key and recorded its own replacement.
-            db.row("instances", instance_id=7)["openrouter_key_hash"] = recorded_during_publication
+            row.update(openrouter_key_hash="hash_other", openrouter_key_created_at=other_created_at)
         msg = "Failed to apply instance Secret mindroom-api-keys-7"
         raise RuntimeError(msg)
 
@@ -1334,14 +1353,27 @@ async def test_a_recorded_key_whose_secret_publication_fails_is_deleted_and_forg
         patch(f"{SERVICE}._apply_instance_secret", apply_secret),
         patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),
         patch(f"{SERVICE}.run_helm", helm),
-        pytest.raises(HTTPException),
+        patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
     ):
-        await provision_instance(db, data=data, background_tasks=None)
+        with pytest.raises(HTTPException, match="Failed to apply instance Secret"):
+            await provision_instance(db, data=data, background_tasks=None)
 
-    assert recorded_at_publication == ["hash_ours"]
-    assert alive == set()
-    assert db.row("instances", instance_id=7)["openrouter_key_hash"] == expected_hash
-    helm.assert_not_awaited()
+        assert recorded_at_publication == ["hash_ours"]
+        assert alive == set()
+        assert not published
+        helm.assert_not_awaited()
+        row = db.row("instances", instance_id=7)
+        assert row["openrouter_key_hash"] == ("hash_other" if replaced_during_publication else None)
+        restored_created_at = row["openrouter_key_created_at"]
+        if previous_created_at is None:
+            await provision_instance(db, data=data, background_tasks=None)
+            assert alive == {"hash_retry"}
+            assert published["openrouter_key"] == "key_retry"
+            assert row["openrouter_key_limit_usd"] == 5
+            assert row["openrouter_key_limit_reset"] == "none"
+            helm.assert_awaited_once()
+
+    assert restored_created_at == (other_created_at if replaced_during_publication else previous_created_at)
 
 
 @pytest.mark.asyncio
@@ -1388,7 +1420,9 @@ async def test_a_recorded_key_whose_secret_publication_fails_stays_recorded_unti
         await provision_instance(db, data=data, background_tasks=None)
 
     # A key that may still be live keeps its record, so disabling or revoking the instance's key can reach it.
-    assert db.row("instances", instance_id=7)["openrouter_key_hash"] == expected_hash
+    row = db.row("instances", instance_id=7)
+    assert row["openrouter_key_hash"] == expected_hash
+    assert bool(row["openrouter_key_created_at"]) == (expected_hash is not None)
 
 
 def test_lifecycle_migration_is_idempotent_and_service_role_only() -> None:

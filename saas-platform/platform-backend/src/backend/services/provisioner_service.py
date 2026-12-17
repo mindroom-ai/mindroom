@@ -873,14 +873,21 @@ async def _discard_openrouter_key(created_key: CreatedOpenRouterKey, instance_id
     return True
 
 
-async def _discard_recorded_openrouter_key(sb: Any, instance_id: str, created_key: CreatedOpenRouterKey) -> None:
-    """Delete a recorded key after Secret publication failed, but retain its issuance timestamp.
+async def _discard_recorded_openrouter_key(
+    sb: Any, instance_id: str, created_key: CreatedOpenRouterKey, *, previous_created_at: str | None
+) -> None:
+    """Roll back recording a key whose Secret publication failed, without erasing any earlier grant.
 
     A key whose deletion fails stays recorded, so a later revocation can still reach it; a key another run recorded
     in the meantime also stays recorded.
     """
     if await _discard_openrouter_key(created_key, instance_id):
-        update_instance(sb, instance_id, CLEARED_OPENROUTER_KEY_METADATA, expected_openrouter_key_hash=created_key.hash)
+        update_instance(
+            sb,
+            instance_id,
+            {**CLEARED_OPENROUTER_KEY_METADATA, "openrouter_key_created_at": previous_created_at},
+            expected_openrouter_key_hash=created_key.hash,
+        )
 
 
 class InstanceClaimLostError(HTTPException):
@@ -1149,6 +1156,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
 
         _append_matrix_oidc_helm_args(helm_args)
         # Record a created key before publishing it, so a run that loses the record never publishes its key.
+        previous_key_created_at = existing_instance_row.get("openrouter_key_created_at")
         if created_openrouter_key is not None:
             await _commit_openrouter_key(sb, customer_id, created_openrouter_key)
         # Apply before Helm so pods restarted by the new secret hash read the new values.
@@ -1156,7 +1164,9 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
             await _apply_instance_secret(customer_id, namespace, instance_secret_data)
         except Exception:
             if created_openrouter_key is not None:
-                await _discard_recorded_openrouter_key(sb, customer_id, created_openrouter_key)
+                await _discard_recorded_openrouter_key(
+                    sb, customer_id, created_openrouter_key, previous_created_at=previous_key_created_at
+                )
             raise
         code, stdout, stderr = await run_helm(helm_args)
         if code != 0:
