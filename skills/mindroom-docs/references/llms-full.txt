@@ -6904,7 +6904,9 @@ The recording is transcribed in the selected Matrix room, so choose a private as
 The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
 External capture posts to unencrypted rooms only.
 Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
-Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Remote audio is labeled **Others** unless it carries an anonymous estimate such as **Speaker 2**.
+These labels apply only within that call and do not identify anyone, including the recorder or a named Matrix account.
+The built-in transcriber does not estimate speakers.
 Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
 Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
 
@@ -6925,6 +6927,8 @@ For clients:
 - The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
 - Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
 - Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Only remote speech may include an optional integer `remoteSpeaker` on live lines or `remote_speaker` on finished turns (`1`–`16`); without it, show **Others**.
+- Speech uploads cannot assign labels, and POST returns only the first persisted `line` (or `null` if none); live polling supplies the rest even when using that first line's ID as a cursor.
 - Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 - A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
 - Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.

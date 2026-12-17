@@ -104,7 +104,9 @@ class ModelNotesWriter:
 def _prompt(transcript: CallTranscript) -> str:
     """Return the request: how long the call lasted, then each turn after its speaker's name, escaped in its tags."""
     attribution = (
-        '"Others" is unidentified remote audio, not the recorder. Do not infer identities; use "Others" for their words and commitments.\n'
+        '"Others" is unidentified remote audio, not the recorder. "Speaker 1" through "Speaker 16" are anonymous '
+        "speaker estimates within this call, not identities or the recorder. Do not infer identities. Keep remote words "
+        "and commitments under their shown label, never the recorder's.\n"
         if transcript.source_kind == "external"
         else ""
     )

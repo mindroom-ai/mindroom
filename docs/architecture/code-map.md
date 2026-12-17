@@ -636,6 +636,7 @@ Matrix sync callback
 | `call_transcripts/external_access.py` | External destination eligibility, pinned private consent, and confirmed revocation at read, write, and delivery boundaries |
 | `call_transcripts/routes.py` | `/api/call-transcripts/v1` over client sessions or Matrix HTTP: exact destination verification, native join, external start or heartbeat, leave, pause, speech, and live lines; 404 while transcripts are off, except live agent calls |
 | `call_transcripts/transcriber.py` | Speech-to-text of one stretch of a call through `transcribe_speech`, recording its usage |
+| `call_transcripts/segments.py` | Upload-relative speech results and validation of optional remote splits without losing transcript text |
 | `call_transcripts/notes.py` | A finished call's notes from `calls.transcripts.notes_model`: what it was about, decisions, action items, and open questions |
 | `matrix_rtc/realtime_tts.py` | LiveKit TTS for cascaded calls on `gpt-realtime` models |
 | `matrix_rtc/audio_process.py` | Main-process side of a GPT-Live call whose media runs in its own process, plus the idle process started ahead of the next call |

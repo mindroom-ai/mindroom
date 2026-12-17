@@ -22,6 +22,7 @@ from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.external_access import ExternalAccess, ExternalRoomReader
 from mindroom.call_transcripts.hints import participant_prompt
 from mindroom.call_transcripts.ogg_opus import InvalidOggOpusError, OggOpusTooLongError, ogg_opus_seconds
+from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER, validated_segments
 from mindroom.call_transcripts.store import StoredLine
 from mindroom.logging_config import get_logger
 from mindroom.voice.wav import WavError, wav_seconds
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from mindroom.call_transcripts.hints import NameLookup
+    from mindroom.call_transcripts.segments import SpeechResult
     from mindroom.call_transcripts.store import CallSource, CallTranscriptStore, RowEdit, SpeakerRole, StoredCall
     from mindroom.config.main import Config
 
@@ -88,6 +90,7 @@ _FORGET_AFTER_SECONDS = 3600.0
 _GIVE_UP_AFTER_SECONDS = 86_400.0
 
 _NOT_IN_CALL = "You are not in this call; join it first."
+_RESERVED_REMOTE_NAMES = frozenset({"others", *(f"speaker {label}" for label in range(1, MAX_REMOTE_SPEAKER + 1))})
 
 
 @dataclass(eq=False, slots=True)
@@ -130,12 +133,13 @@ class LiveCall:
 
 @dataclass(frozen=True, slots=True)
 class _Turn:
-    """What one person said, uninterrupted, in a finished call."""
+    """A run of speech under one attribution in a finished call."""
 
     sender: str
     text: str
     speaker: Literal["self", "others"] = "self"
     offset_seconds: int | None = None
+    remote_speaker: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,9 +160,9 @@ class CallTranscript:
         for turn in self.turns:
             label = " ".join((self.names.get(turn.sender) or turn.sender).split())
             if turn.speaker == "others":
-                label = "Others"
-            elif self.source_kind == "external" and label.casefold() == "others":
-                label = turn.sender  # Keep the reserved remote label unambiguous.
+                label = "Others" if turn.remote_speaker is None else f"Speaker {turn.remote_speaker}"
+            elif self.source_kind == "external" and label.casefold() in _RESERVED_REMOTE_NAMES:
+                label = turn.sender  # Keep the reserved remote labels unambiguous.
             lines.append(f"{label}: {' '.join(turn.text.split())}")
         return "\n".join(lines)
 
@@ -363,7 +367,7 @@ class _Transcriber(Protocol):
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
-    ) -> str | None:
+    ) -> SpeechResult | None:
         """Return what was said in ``audio``, None when it could not be transcribed."""
         ...
 
@@ -531,7 +535,7 @@ class CallTranscriptService:
         started_at: float,
         speaker_role: SpeakerRole = "self",
     ) -> StoredLine | None:
-        """Transcribe one stretch the person said from ``started_at`` into a line, or a gap if speech-to-text fails.
+        """Transcribe one stretch, acknowledging its first persisted line or its gap if speech-to-text fails.
 
         A stretch speech-to-text heard no words in adds nothing, and returns None. The audio is never written to disk.
         A stretch said before its call ended is still taken for the 30 seconds after the end; one said while
@@ -563,7 +567,7 @@ class CallTranscriptService:
                 prompt = participant_prompt(user_id, active, name_for)
             self._speaking.append(call.id)
         try:
-            text = await self._transcribe(
+            result = await self._transcribe(
                 audio,
                 config=config,
                 call_id=call.id,
@@ -572,23 +576,18 @@ class CallTranscriptService:
                 mime_type=mime_type,
                 prompt=prompt,
             )
-            if text == "":
+            if result is not None and result.text == "":
                 # Speech-to-text heard no words: nothing is missing from the transcript, so there is no gap either.
                 return None
+            segments = (
+                validated_segments(result, seconds=seconds)
+                if result is not None and speaker_role == "remote" and call.source_kind == "external"
+                else ()
+            )
             async with self._room_lock(call.room_id):
-                if text is not None:
-                    line = await asyncio.to_thread(
-                        self._store.add_speech,
-                        call.id,
-                        user_id=user_id,
-                        said_at=said_at,
-                        seconds=seconds,
-                        text=text,
-                        speaker_role=speaker_role,
-                    )
-                else:
+                if result is None:
                     logger.warning("call_transcript_stretch_not_transcribed", call_id=call.id, seconds=seconds)
-                    line = await asyncio.to_thread(
+                    write = asyncio.to_thread(
                         self._store.add_gap,
                         call.id,
                         user_id=user_id,
@@ -597,8 +596,27 @@ class CallTranscriptService:
                         reason="not-transcribed",
                         speaker_role=speaker_role,
                     )
+                elif segments:
+                    write = asyncio.to_thread(
+                        self._store.add_remote_segments,
+                        call.id,
+                        user_id=user_id,
+                        said_at=said_at,
+                        segments=segments,
+                    )
+                else:
+                    write = asyncio.to_thread(
+                        self._store.add_speech,
+                        call.id,
+                        user_id=user_id,
+                        said_at=said_at,
+                        seconds=seconds,
+                        text=result.text,
+                        speaker_role=speaker_role,
+                    )
+                line = await run_coroutine_until_complete(write)
         finally:
-            # In flight until its line is written, with no wait between, so the message cannot fall due without it.
+            # In flight through the whole commit, even if the upload request is cancelled during the write.
             self._speaking.remove(call.id)
         if line is None:
             raise CallRefusedError(code="forbidden", message=access.TOO_LATE)
@@ -909,7 +927,7 @@ class CallTranscriptService:
         seconds: float,
         mime_type: str,
         prompt: str | None = None,
-    ) -> str | None:
+    ) -> SpeechResult | None:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT_SECONDS):
@@ -1318,32 +1336,32 @@ def _upload_busy() -> CallRefusedError:
 
 
 def _turns(lines: Sequence[StoredLine], *, started_at: float | None, duration: int) -> tuple[_Turn, ...]:
-    """Return the call's speech in runs of the same sender and speaker role; gaps break a run.
+    """Return speech in runs of the same sender, role, and remote speaker label; gaps break a run.
 
     Lines are taken in the order they were said, ties in the order they were added.
     """
     turns: list[_Turn] = []
-    previous: StoredLine | None = None
+    previous: tuple[str, SpeakerRole, int | None] | None = None
     for line in sorted(lines, key=lambda line: line.said_at):
-        if line.kind == "speech" and line.text is not None:
-            if (
-                previous is not None
-                and previous.kind == "speech"
-                and (previous.user_id, previous.speaker_role) == (line.user_id, line.speaker_role)
-            ):
-                turns[-1] = replace(turns[-1], text=f"{turns[-1].text} {line.text}")
-            else:
-                turns.append(
-                    _Turn(
-                        sender=line.user_id,
-                        text=line.text,
-                        speaker="others" if line.speaker_role == "remote" else "self",
-                        offset_seconds=None
-                        if started_at is None
-                        else min(duration, max(0, int(line.said_at - started_at))),
-                    ),
-                )
-        previous = line
+        if line.kind != "speech" or line.text is None:
+            previous = None
+            continue
+        key = (line.user_id, line.speaker_role, line.remote_speaker)
+        if previous == key:
+            turns[-1] = replace(turns[-1], text=f"{turns[-1].text} {line.text}")
+        else:
+            turns.append(
+                _Turn(
+                    sender=line.user_id,
+                    text=line.text,
+                    speaker="others" if line.speaker_role == "remote" else "self",
+                    offset_seconds=None
+                    if started_at is None
+                    else min(duration, max(0, int(line.said_at - started_at))),
+                    remote_speaker=line.remote_speaker,
+                ),
+            )
+        previous = key
     return tuple(turns)
 
 
