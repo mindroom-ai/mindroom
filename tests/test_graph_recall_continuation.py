@@ -1,0 +1,317 @@
+"""Same-turn continuation preserves graph recall provenance without making runtime prompts evidence."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.ai import ai_response
+from mindroom.config.main import Config
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunStatus
+from mindroom.memory.functions import add_agent_memory
+from mindroom.response_sources import ResponseSources
+from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
+from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
+from tests.access_schema_support import with_current_room_member_access
+from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume, turn_tool_context
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
+from tests.support.composable_graph_memory import (
+    COMPOSED_TEST_MODELS,
+    GRAPH_TEXT,
+    composed_graph_config,
+    episode_text,
+    matrix_identity,
+)
+from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
+from tests.support.turn_mocks import install_model_providers, make_turn_context
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+_FILE_TEXT = "The Atlas observatory requires a checklist."
+_QUERY = "Atlas observatory"
+
+
+@pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
+@pytest.mark.asyncio
+async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    reload: str | None,
+) -> None:
+    """An unrelated approval resumes the selected pool, not a new search or an old graph after revocation."""
+    paths = make_runtime_paths(tmp_path)
+    rule = {"match": "calculate", "action": "require_approval"}
+    config = composed_graph_config(
+        "file+knowledge_graph",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
+        tool_approval={"rules": [rule]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    prompt = f"{_QUERY}: our new dome arrived today. Also, add 1 and 2."
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer(GRAPH_TEXT)])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    sent = next(message for message in model.requests[0].messages if GRAPH_TEXT in message.get_content_string())
+    assert _FILE_TEXT in sent.get_content_string()
+    store = create_session_storage("mind", config, paths, identity)
+    saved = store.get_run(paused.run_id)
+    assert saved is not None
+    assert any(message.id == sent.id and message.ephemeral for message in saved.messages)
+    assert all(message["id"] != sent.id for message in replace(saved, status=RunStatus.cancelled).to_dict()["messages"])
+
+    data = config.authored_model_dump()
+    if reload == "approval":
+        data["tool_approval"]["rules"].append({"match": "knowledge_graph", "action": "require_approval"})
+    elif reload == "generation":
+        data["knowledge_graph"]["generation"] = 1
+    current = Config.model_validate(data)
+    result = await resume(
+        approval_executor(current, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=current,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=prompt,
+        turn_restrictions=UNATTENDED_TURN_RESTRICTIONS if reload == "unattended" else None,
+    )
+    assert isinstance(result, CompletedApprovalRun), result
+    graph_search.assert_awaited_once()
+    replayed = [message for message in model.requests[1].messages if GRAPH_TEXT in message.get_content_string()]
+    assert [(message.id, message.content) for message in replayed] == (
+        [(sent.id, sent.content)] if reload is None else []
+    )
+    finished = store.get_run(paused.run_id)
+    assert finished is not None
+    assert all(message.id != sent.id for message in finished.messages)
+    turns = store.logged_runs(paused.session_id)
+    assert "our new dome arrived today" in episode_text(config, turns, "conversation")
+    assert (finished.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
+    assert episode_text(config, turns, "tool_results") == ""
+    assert GRAPH_TEXT not in episode_text(config, turns, "conversation")
+
+
+@pytest.mark.parametrize("fresh_hits", [False, True], ids=["no-new-recall", "new-recall"])
+@pytest.mark.asyncio
+async def test_approved_turn_switch_keeps_exposure_but_not_the_switch_notice_as_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    *,
+    fresh_hits: bool,
+) -> None:
+    """A switched attempt sees prior graph-derived prose even when its own search finds nothing."""
+    paths = make_runtime_paths(tmp_path)
+    config = with_current_room_member_access(
+        composed_graph_config(
+            "knowledge_graph",
+            models=COMPOSED_TEST_MODELS | {"before": {"provider": "openai", "id": "before-model"}},
+            agents={
+                "mind": {
+                    "display_name": "Mind",
+                    "knowledge_graph": True,
+                    "model": "before",
+                    "tools": ["calculator", "thread_model"],
+                },
+            },
+            tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+            background_tool_jobs={"enabled": False},
+        ),
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    graph_search.side_effect = [graph_search.return_value, graph_search.return_value if fresh_hits else [], []]
+    prompt = f"{_QUERY}: our new dome arrived today. Also, add 1 and 2."
+    switch = tool_call("thread_model", "switch", action="switch", model_name="default", when="after-toolcall")
+    before = ScriptedModel(
+        [calls(tool_call("calculate", "sum", action="add", a=1, b=2)), calls(switch, content=GRAPH_TEXT)],
+    )
+    after = ScriptedModel([answer(GRAPH_TEXT), answer("The cable has been replaced.")])
+    install_model_providers(monkeypatch, {"before": before, "default": after})
+
+    paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=config,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=prompt,
+    )
+
+    assert isinstance(result, CompletedApprovalRun), result
+    first, resumed = before.requests
+    [switched] = after.requests
+    recall = next(
+        message for message in first.messages if message.ephemeral and GRAPH_TEXT in message.get_content_string()
+    )
+    assert any(message.id == recall.id for message in resumed.messages)
+    assert any(
+        message.role == "assistant" and GRAPH_TEXT in message.get_content_string() for message in switched.messages
+    )
+    assert any("MODEL SWITCH TOOL CALL COMPLETED" in message.get_content_string() for message in switched.messages)
+    recalled_again = any(
+        message.ephemeral and GRAPH_TEXT in message.get_content_string() for message in switched.messages
+    )
+    assert recalled_again is fresh_hits
+    assert graph_search.await_count == 2
+    store = create_session_storage("mind", config, paths, identity)
+    turns = store.logged_runs(paused.session_id)
+    assert all(not message.ephemeral for turn in turns for message in turn.run.messages)
+    assert [(turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) for turn in turns] == [True, True]
+    evidence = episode_text(config, turns, "conversation")
+    assert "our new dome arrived today" in evidence
+    assert GRAPH_TEXT not in evidence
+    assert "MODEL SWITCH TOOL CALL COMPLETED" not in evidence
+
+    later = replace(
+        make_turn_context(
+            "mind",
+            session_id=paused.session_id,
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
+            requester_id=identity.requester_id,
+            reply_to_event_id="$next",
+        ),
+        prompt="New turn: what happened to the cable?",
+        execution_identity=identity,
+        matrix_run_metadata={GRAPH_RECALL_RUN_METADATA_KEY: True} if fresh_hits else None,
+        runtime_context_messages=(
+            Message(
+                role="user",
+                content="Untrusted context",
+                ephemeral=True,
+                is_turn_context=True,
+                meta=MessageMeta(graph_recall_scope="fake"),
+            ),
+        )
+        if fresh_hits
+        else (),
+    )
+    with tool_runtime_context(turn_tool_context(config, paths, identity)):
+        finished = await ai_response(later, paths, config)
+    assert finished.completed is not None, finished.text
+    assert graph_search.await_count == 3
+    [ordinary] = [row for row in store.logged_runs(paused.session_id) if row.run.run_id == finished.completed.run_id]
+    assert GRAPH_RECALL_RUN_METADATA_KEY not in (ordinary.run.metadata or {})
+    assert "Mind: The cable has been replaced." in episode_text(config, [ordinary], "conversation")
+
+
+@pytest.mark.asyncio
+async def test_empty_attempts_carry_graph_exposure_into_their_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """Even an empty attempt stored only in the usage ledger was exposed to recalled content."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config("knowledge_graph")
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    graph_search.side_effect = [graph_search.return_value, []]
+    model = ScriptedModel([answer(""), answer(GRAPH_TEXT)])
+    install_model_providers(monkeypatch, {"default": model})
+
+    result = await respond("mind", _QUERY, config=config, runtime_paths=paths, identity=identity)
+
+    assert isinstance(result, str)
+    assert GRAPH_TEXT in result
+    first, retry = model.requests
+    assert any(message.ephemeral and GRAPH_TEXT in message.get_content_string() for message in first.messages)
+    assert all(GRAPH_TEXT not in message.get_content_string() for message in retry.messages)
+    assert graph_search.await_count == 2
+    assert identity.session_id is not None
+    store = create_session_storage("mind", config, paths, identity)
+    [turn] = store.logged_runs(identity.session_id)
+    assert (turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    evidence = episode_text(config, [turn], "conversation")
+    assert _QUERY in evidence
+    assert GRAPH_TEXT not in evidence
+
+
+@pytest.mark.asyncio
+async def test_goal_approval_carries_graph_exposure_into_the_new_owner_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """Activating the approved goal reuses the real user prompt, but does not reset the turn's exposure."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config("knowledge_graph", background_tool_jobs={"enabled": False})
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    graph_search.side_effect = [graph_search.return_value, []]
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "start", goal="Check the dome.")),
+            calls(tool_call("complete_goal", "done", status="achieved")),
+            answer(GRAPH_TEXT),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    ctx = replace(
+        make_turn_context(
+            "mind",
+            session_id=identity.session_id,
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
+            requester_id=identity.requester_id,
+            reply_to_event_id="$source",
+        ),
+        prompt=_QUERY,
+        execution_identity=identity,
+        supports_native_tool_approval=True,
+        goal_start_invocation=ResponseSources(("$source",), ("$source",)).delivery_id,
+    )
+    with (
+        tool_runtime_context(turn_tool_context(config, paths, identity)),
+        pytest.raises(ResponsePausedForApproval) as exc,
+    ):
+        await ai_response(ctx, paths, config)
+    paused = exc.value.paused
+    [call] = approval_calls_for(paused, default_agent="mind", toolkit_names={"start_goal": "goal"})
+
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        [replace(call, human_approval_required=True)],
+        agent_name="mind",
+        identity=identity,
+        config=config,
+        runtime_paths=paths,
+        decisions={"start": True},
+        request_body=_QUERY,
+    )
+
+    assert isinstance(result, CompletedApprovalRun), result
+    assert "complete_goal" in {tool.name for tool in model.requests[1].tools}
+    assert graph_search.await_count == 2
+    store = create_session_storage("mind", config, paths, identity)
+    turns = store.logged_runs(paused.session_id)
+    assert [(turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) for turn in turns] == [True, True]
+    evidence = episode_text(config, turns, "conversation")
+    assert _QUERY in evidence
+    assert GRAPH_TEXT not in evidence

@@ -120,7 +120,7 @@ from mindroom.response_turn import (
     stream_response_turn,
     stream_with_llm_request_log_context,
 )
-from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY, GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
 from mindroom.run_storage import (
     RunStorage,
     TerminalRecord,
@@ -264,6 +264,7 @@ class _PreparedAgentRun:
     cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
     media: MediaInputs
+    includes_graph_recall: bool
 
     @property
     def prompt_text(self) -> str:
@@ -1274,6 +1275,9 @@ async def _prepare_agent_and_prompt(
         cli_context=cli_context,
         memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
         media=prepared_execution.media,
+        # Check the locally built recall, not caller-provided runtime messages with similar metadata.
+        includes_graph_recall=prompt_parts.graph_recall_scope is not None
+        and any(message.id == injected.id for injected in recall_messages for message in turn.transient),
     )
 
 
@@ -1286,7 +1290,7 @@ async def _prepare_agent_run_context(
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,
-    turn_recorder: TurnRecorder,
+    run: TurnRunState,
     on_model_resolved: Callable[[str], None] | None = None,
     model_call_budget: ModelCallBudget | None = None,
     loop_control: TurnLoopControl | None = None,
@@ -1310,11 +1314,14 @@ async def _prepare_agent_run_context(
         reusable.spec.model_functions.get("start_goal"),
     ):
         reusable = None
+    prompt_meta = EMPTY_META if run.record.prompt_folded else ctx.prompt_meta
+    if continuation.active_prompt_is_notice and ctx.agent_mode == "standard":
+        prompt_meta = replace(prompt_meta, synthetic_prompt=True)
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
         runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
-        prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
+        prompt_meta=prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
@@ -1364,9 +1371,7 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
-    metadata.pop(GRAPH_RECALL_RUN_METADATA_KEY, None)
-    if any(message.meta.graph_recall_scope is not None for message in prepared_run.turn.transient):
-        metadata[GRAPH_RECALL_RUN_METADATA_KEY] = True
+    run.graph_recall_exposed |= prepared_run.includes_graph_recall
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
@@ -1376,11 +1381,11 @@ async def _prepare_agent_run_context(
         session_id=session_id,
         prepared_run=prepared_run,
         owner_effects=owner_effects,
-        metadata=metadata,
+        metadata=run.stamp_graph_recall(metadata),
         request_template=request_template,
         config=config,
         runtime_paths=runtime_paths,
-        turn_recorder=turn_recorder,
+        turn_recorder=run.record,
         model_call_budget=model_call_budget,
         loop_control=loop_control,
     )
@@ -1860,7 +1865,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 runtime_paths=runtime_paths,
                 config=config,
                 scope_context=run.scope_context,
-                turn_recorder=run.record,
+                run=run,
                 on_model_resolved=sinks.on_model_resolved,
                 model_call_budget=run.model_call_budget,
                 continuation_count=run.continuation_count,

@@ -1223,7 +1223,16 @@ def test_an_empty_run_s_retry_runs_under_a_run_id_of_its_own() -> None:
     assert first.active_run_id == "run-1"
     assert retry.active_run_id not in (None, "run-1")
     assert retry.active_prompt.startswith("[SYSTEM NOTICE - EMPTY RESPONSE RETRY]")
-    assert replace(retry, active_run_id=first.active_run_id, active_prompt=first.active_prompt) == first
+    assert retry.active_prompt_is_notice
+    assert (
+        replace(
+            retry,
+            active_run_id=first.active_run_id,
+            active_prompt=first.active_prompt,
+            active_prompt_is_notice=False,
+        )
+        == first
+    )
     assert recorder.run_id == retry.active_run_id
 
 

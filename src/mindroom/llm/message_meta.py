@@ -85,6 +85,8 @@ class MessageMeta:
     parent_steering: bool = False
     runtime_event: _RuntimeEvent | None = None
     prompt_update: bool = False
+    # Runtime-authored, but still the attempt's current prompt, not a consumable event.
+    synthetic_prompt: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
     encrypted_replay_reset: str | None = None
     compaction_summary: Literal["scope", "run"] | None = None
@@ -134,6 +136,7 @@ class MessageMeta:
             parent_steering=_pop_true(pd, "mindroom_parent_steering"),
             runtime_event=runtime_event,
             prompt_update=_pop_true(pd, "mindroom_prompt_update"),
+            synthetic_prompt=_pop_true(pd, "mindroom_synthetic_prompt"),
             native_compaction=native,
             encrypted_replay_reset=_pop_str(pd, "mindroom_encrypted_replay_reset"),
             compaction_summary=compaction_summary,
@@ -165,6 +168,7 @@ class MessageMeta:
                 ("mindroom_parent_steering", True if self.parent_steering else None),
                 ("mindroom_runtime_event", self.runtime_event),
                 ("mindroom_prompt_update", True if self.prompt_update else None),
+                ("mindroom_synthetic_prompt", True if self.synthetic_prompt else None),
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),
                 ("mindroom_compaction_summary", self.compaction_summary),
                 ("mindroom_compaction_summary_follows", True if self.compaction_summary_follows else None),

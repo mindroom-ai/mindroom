@@ -161,6 +161,7 @@ def utterances(run: AnyRunRecord, *, agent_work: bool = False) -> list[Utterance
             content = content.removesuffix(note).rstrip()
         mindroom_wrote = (
             runtime_prompt
+            or message.meta.synthetic_prompt
             or is_consumable_runtime_event(message)
             or is_queued_notice_message(message)
             or is_compaction_summary(message)

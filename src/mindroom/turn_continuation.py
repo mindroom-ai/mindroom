@@ -25,6 +25,7 @@ class AttemptContinuation:
     prompt: str
     model_name: str | None = None
     requested_model_name: str | None = None
+    prompt_is_notice: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,5 +131,6 @@ def continuation_decision_from_tools(
             prompt=_model_switch_continuation_prompt(original_prompt, model_name=model_name),
             model_name=model_name,
             requested_model_name=requested_model_name,
+            prompt_is_notice=True,
         ),
     )
