@@ -65,7 +65,7 @@ from mindroom.hooks.enrichment import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
@@ -73,6 +73,7 @@ from mindroom.llm.request_context import RequestAttribution, bind_llm_request_lo
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import (
     MemoryPromptParts,
@@ -82,6 +83,7 @@ from mindroom.memory.functions import (
     prompt_memory_overlap,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
+from mindroom.memory.turn_recall import authorized_turn_memory
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
@@ -943,6 +945,28 @@ async def _prepare_turn_memory(
     )
 
 
+async def _prepare_graph_turn_memory(
+    ctx: ResponseTurnContext,
+    build: AgentBuild,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    conversation: ConversationRef | None,
+) -> MemoryPromptParts:
+    """Recall only after the real tool surface is known and still authorized."""
+    if _skips_turn_memory(ctx) or ctx.tool_function_filter is not None:
+        return MemoryPromptParts()
+    token = authorized_turn_memory(build, config, runtime_paths, ctx.execution_identity)
+    if token is None:
+        return MemoryPromptParts()
+    try:
+        recalled = await _prepare_turn_memory(ctx, config, runtime_paths, conversation)
+    except (MemoryPolicyError, MemoryBackendUnavailableError):
+        return MemoryPromptParts()
+    if token != authorized_turn_memory(build, config, runtime_paths, ctx.execution_identity):
+        return MemoryPromptParts()
+    return replace(recalled, turn_memory_token=token)
+
+
 async def _system_messages_after_compaction(
     system_messages: tuple[Message, ...],
     build: AgentBuild,
@@ -1010,7 +1034,7 @@ async def _turn_model_and_provider(
 
 
 @timed("system_prompt_assembly")
-async def _prepare_agent_and_prompt(
+async def _prepare_agent_and_prompt(  # noqa: PLR0915 - ordered build, prompt and replay assembly
     ctx: ResponseTurnContext,
     *,
     runtime_paths: RuntimePaths,
@@ -1102,7 +1126,14 @@ async def _prepare_agent_and_prompt(
             prompt_branches_serial_reason=serial_reason,
         )
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
-    if parallel_branches:
+    if memory_backend == "graph":
+        _mark_pipeline_timing(pipeline_timing, "agent_build_start")
+        runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
+        _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
+        _mark_pipeline_timing(pipeline_timing, "memory_prepare_start")
+        prompt_parts = await _prepare_graph_turn_memory(ctx, build, config, runtime_paths, memory_conversation)
+        _mark_pipeline_timing(pipeline_timing, "memory_prepare_ready")
+    elif parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
             "system_prompt_assembly.memory_agent_join",
@@ -1137,6 +1168,18 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
+    turn_memory: tuple[Message, ...] = ()
+    if prompt_parts.turn_memory_token is not None and prompt_parts.transient_turn_context:
+        turn_memory = (
+            Message(
+                role="user",
+                content=prompt_parts.transient_turn_context,
+                ephemeral=True,
+                is_turn_context=True,
+                meta=MessageMeta(turn_memory_token=prompt_parts.turn_memory_token),
+            ),
+        )
+        prompt_parts = replace(prompt_parts, transient_turn_context="")
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,
@@ -1167,6 +1210,7 @@ async def _prepare_agent_and_prompt(
         prompt=current_turn_prompt,
         transient_context_messages=(
             *owner_effects.context_messages(),
+            *turn_memory,
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         thread_history=ctx.thread_history,
@@ -1213,7 +1257,9 @@ async def _prepare_agent_and_prompt(
     logger.debug(
         "Prepared agent full prompt",
         agent=agent_name,
-        full_prompt=render_prepared_messages_text(turn.in_request_order()),
+        full_prompt=render_prepared_messages_text(
+            [message for message in turn.in_request_order() if message.meta.turn_memory_token is None],
+        ),
     )
     return _PreparedAgentRun(
         build=build,

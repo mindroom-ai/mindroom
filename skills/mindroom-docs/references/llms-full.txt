@@ -1852,7 +1852,7 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string or null | `null` | `mem0`, `file`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
+| `memory_backend` | string or null | `null` | `mem0`, `file`, `graph`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
 | `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -4177,6 +4177,7 @@ This page covers choosing a memory backend, configuring embeddings and extractio
 |---|---|---|
 | `mem0` (default) | Vector memory: relevant memories are retrieved before each standard-mode reply and new ones are extracted automatically after each turn | You want hands-off semantic memory |
 | `file` | Markdown files (`MEMORY.md` plus dated notes in `memory/`) that are the source of truth | You want memory you can read and edit, or an OpenClaw-style workspace |
+| `graph` | Current facts learned from human messages, plus exact notes and corrections | You want relationship-aware memory using Graphiti |
 | `none` | No memory through MindRoom's memory system | The agent should keep no memories |
 | `plugin:<name>` | Recall, the `memory` tool, and optional conversation saves backed by an enabled [memory plugin](https://docs.mindroom.chat/plugins/#memory-backends) | You want the storage and access rules of a specific provider |
 
@@ -4193,7 +4194,7 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `graph`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](https://docs.mindroom.chat/plugins/#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -4215,10 +4216,10 @@ agents:
 ```
 
 With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
-Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
+Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, Graph, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
-Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
+Except with Graph, memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
@@ -4238,6 +4239,7 @@ A configured team picks one backend from the members' effective backends, includ
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
+- A team cannot include an agent using `graph`.
 - Any other built-in combination, including `file` plus `none`, uses Mem0 with the configured `memory.embedder` and `memory.llm`.
 - If any member uses `plugin:<name>`, all members must resolve to that same selector; mixing it with any built-in (including `none`) or another plugin is invalid.
 
@@ -4245,6 +4247,20 @@ With built-in backends, a member's `none` setting disables only its own memory, 
 A `file` member of a team that uses Mem0 does not see that team's Mem0 memories in its own conversations.
 A plugin controls the visibility of its own records and whether it saves completed conversations.
 Ad hoc teams do not save shared team memory.
+
+## Backend: Graph
+
+Set `memory_backend: graph` for one agent, or `memory.backend: graph` as the default, and set [`knowledge_graph.model`](https://docs.mindroom.chat/knowledge-graph/) to the extraction model alias.
+If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: false` on the agent; using both on one agent is an error.
+The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
+
+Graph learns from new human messages in the background, not old chat history, agent replies, or tool output.
+Use the `memory` tool to save arbitrary notes verbatim, correct a fact, or forget a fact without deleting its neighbors.
+In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
+If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
+
+Restarts retain the graph and notes.
+Raising `knowledge_graph.generation` or changing to an incompatible embedder starts a fresh learned graph without backfill and keeps explicit notes and corrections.
 
 ## Backend: `mem0`
 
@@ -5167,6 +5183,9 @@ Manage knowledge bases, files, reindexing, and Git sync from the dashboard **Kno
 
 # Knowledge Graph
 
+This page describes the graph tool and its settings; see [Graph memory](https://docs.mindroom.chat/memory/#backend-graph) to choose Graphiti as an agent's memory provider instead.
+An agent cannot enable `knowledge_graph: true` and select Graph memory at the same time, but different agents can use each feature.
+
 A knowledge graph gives an agent a model of the people, projects, documents, and events its conversations and tools reveal, with when each fact held and where it came from.
 MindRoom builds it with [Graphiti](https://github.com/getzep/graphiti) in the background from the agent's finished conversations, and the agent looks facts up with the `knowledge_graph` tool.
 To have the agent also explore its data sources on a schedule, add the [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) automation.
@@ -5204,7 +5223,7 @@ Extraction needs a model with reliable structured output; small local models oft
 | `knowledge_graph.ingest.max_sessions_per_cycle` | `10` (min 1) | Conversations each graph adds per pass; the rest wait for the next |
 | `knowledge_graph.ingest.max_episode_chars` | `24000` (1000 to 60000) | Largest piece of a conversation sent for extraction at once; a single longer message is cut to this length |
 | `knowledge_graph.ingest.max_tool_result_chars` | `4000` (min 100, at most half of `max_episode_chars`) | Characters kept from each tool result |
-| `knowledge_graph.ingest.backfill_days` | `7` (min 0) | A new graph starts from conversations active within this many days |
+| `knowledge_graph.ingest.backfill_days` | `7` (min 0) | A new legacy graph starts from conversations active within this many days; Graph memory does not backfill |
 | `knowledge_graph.aliases` | `{}` | The one name the graph uses for a person, agent, or thing, mapped to its other names; see [Names](#names) |
 | `knowledge_graph.generation` | `0` (integer, min 0) | Raise it to start every graph over without restarting MindRoom |
 
@@ -20922,7 +20941,8 @@ OAuth app client configurations (`*_oauth_client`) live in the primary's own sto
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
 The config sent to runners with each request, and the config file projected into each Docker worker, hold only the fields runners resolve; models, MCP servers, plugin settings, and every other section stay in the primary, and a worker-routed call carries only the called tool's own inline overrides.
-The `memory` tool runs in the primary even if listed under `worker_tools`; workers receive backend selectors, not memory-provider settings, connections, live state readers, or reply exposure snapshots.
+The `memory` tool runs in the primary even if listed under `worker_tools`; workers receive backend selectors with Graph disabled, not memory-provider settings, connections, live state readers, or reply exposure snapshots.
+Graph memory keeps its exact notes, corrections and forget markers in primary-only per-agent or requester-private state, separate from its learned graph and from legacy graph storage.
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
@@ -21422,6 +21442,7 @@ Do not report or "fix" these; they are deliberate.
 - Approval rules judge the text of each command an agent runs, not what running it does, so files an earlier approved or allowed command left in the workspace can change what a later allowed command does, such as a [`.mindroom/worker-env.sh`](https://docs.mindroom.chat/deployment/sandbox-proxy/#workspace-env-hook-mindroomworker-envsh) that sets `BASH_ENV`, whose file Bash then reads before each later shell command.
   The terminal toolkit's typing rule above follows from the same limit.
 - A plugin's `tool:environment` hook decides which variables a tool call's `shell` commands receive, in the primary or a worker, including values it passes through from the primary's process environment; plugins already run with the primary's full trust, the variables travel only with that call's request, except that a terminal a `terminal_write(action="open")` call starts keeps them in its shell, and other code in the same worker can read them, as with the CLI grant.
+- Graph memory learns only from redacted, attributed original human input in saved runs; its automatic recall stays turn-local and has no separate reply-delivery authorization.
 - A shared agent's knowledge graph holds facts from every requester's conversations and tool results, and any requester of that agent can query it, like shared-agent memory; private agents get one graph per requester.
 - A shared agent's later turns in a conversation replay each earlier turn's context, including another requester's `persist=False` hook items such as a location, so it can repeat them to anyone in that conversation, like persisted items; private agents keep each requester's conversations apart.
 - Unless `knowledge_graph_edits` is off, any requester of a shared agent, or a tool result that steers it, can have it delete facts and entities from the shared graph, merge its entities, or rewrite their summaries, as with any write tool; the edits reach only that agent's own graph.

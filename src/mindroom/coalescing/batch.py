@@ -30,6 +30,7 @@ from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mod
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
@@ -178,6 +179,7 @@ class PreparedTurn:
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
     # Combined composer mid-turn mode of the batch for lock-race notice registration.
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    original_human_prompts: tuple[tuple[str, str], ...] = ()
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -543,7 +545,19 @@ def build_prepared_turn(
         for pending_event in ordered_pending_events:
             pending_event.notice = None
 
+    # Keep only independently authenticated originals, before wrapping a batch for the model.
+    human_prompts = tuple(
+        (item.event.event_id, source_event_prompts[item.event.event_id])
+        for item in ordered_pending_events
+        if item.facts.physical_sender_is_human
+        and item.facts.physical_sender == item.facts.run_requester_id
+        and item.facts.origin.intent == TurnIntent.USER_MESSAGE
+        and item.facts.automation_origin is None
+        and not item.facts.acts_for_requester
+        and not EventInfo.from_event(item.event.source).is_edit
+    )
     return PreparedTurn(
+        original_human_prompts=human_prompts,
         room=primary_pending_event.room,
         event=replace(primary_pending_event.event, body=prompt_rendering.prompt),
         facts=facts,

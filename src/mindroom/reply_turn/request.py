@@ -131,6 +131,7 @@ class ResponseRequest:
     # The turn's own ID, which its hooks and tool calls carry; unlike the correlation ID, no other turn shares it.
     turn_id: str = field(default_factory=lambda: uuid4().hex)
     matrix_run_metadata: Mapping[str, Any] | None = None
+    original_human_prompts: tuple[tuple[str, str], ...] = ()
     recovered_model_calls: int = 0
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()

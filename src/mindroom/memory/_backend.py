@@ -61,6 +61,10 @@ _BUILTIN_BEHAVIOR = {
         uses_host_similar_lookup=True,
         uses_core_embedder_degradation=True,
     ),
+    "graph": _ProviderBehavior(
+        defers_solo_completed_conversation=True,
+        uses_core_embedder_degradation=True,
+    ),
     "mem0": _ProviderBehavior(
         prompt_overlap=PromptMemoryOverlap.PARALLEL,
         uses_host_similar_lookup=True,
@@ -89,6 +93,10 @@ def resolve_memory_backend(
         return FileMemoryBackend()
     if backend == "mem0":
         return Mem0MemoryBackend(create_memory=create_memory_instance)
+    if backend == "graph":
+        from ._graph_backend import GraphMemoryBackend  # noqa: PLC0415 - keep the graph runtime lazy
+
+        return GraphMemoryBackend()
     if backend.startswith("plugin:"):
         if plugins is None or plugins.runtime_paths != runtime_paths or (owner := plugins.generation.memory) is None:
             raise MemoryBackendUnavailableError

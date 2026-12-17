@@ -469,7 +469,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
     uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
-    graph = bool(config.knowledge_graph_agents())
+    graph = config.memory.backend == "graph" or bool(config.graph_store_agents())
     if semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
     if uses_mem0:

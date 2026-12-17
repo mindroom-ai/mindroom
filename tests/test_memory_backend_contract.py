@@ -361,6 +361,13 @@ def test_resolve_memory_backend_maps_scopes_to_adapters(tmp_path: Path) -> None:
     assert isinstance(resolve(["alpha", "alpha"]), FileMemoryBackend)
     assert isinstance(resolve(["alpha", "beta"]), Mem0MemoryBackend)
 
+    config.agents["gamma"].memory_backend = "graph"
+    grow = resolve("gamma")
+    assert grow is not None
+    assert not grow.capabilities.stores_conversations
+    assert not grow.capabilities.supports_scope_hint
+    assert grow.context_label == "graph"
+
     config.agents["alpha"].memory_backend = "none"
     assert resolve("alpha") is None
     assert resolve(["alpha", "alpha"]) is None

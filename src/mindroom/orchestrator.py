@@ -1211,6 +1211,7 @@ class _MultiAgentOrchestrator:
             msg = "Cannot publish configuration during shutdown."
             raise RuntimeError(msg)
         new_config = plan.new_config
+        self._knowledge_graph.bind_store(new_config)
         if staged is None:
             self.config = new_config
             # Equal plugin entries compose the hooks already live.
@@ -1480,6 +1481,7 @@ class _MultiAgentOrchestrator:
             await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
+        self._knowledge_graph.bind_store(self.config)
         set_runtime_starting("Starting Matrix bot accounts")
         phase_started = log_startup_phase_started("start_bots")
         start_results = await (
@@ -2211,6 +2213,7 @@ async def _run_api_server(  # noqa: PLR0915
     runtime_paths = orchestrator.runtime_paths
     script_runtime = orchestrator.script_runtime
     api_server = _EmbeddedApiServerContext(host=host, port=port)
+    orchestrator._knowledge_graph.bind_store(orchestrator.config)
     embedded_runtime = orchestrator.embedded_runtime()
     api_main.bind_embedded_runtime(api_main.app, embedded_runtime)
     # The reader picks a running bot at each lookup, so restarts and reloads never need to withdraw it.

@@ -20,7 +20,7 @@ from mindroom.automations.threads import automation_threads
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
-from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.entity_resolution import persisted_bot_user_ids, prepared_entity_names_by_user_id
 from mindroom.history.session_runs import (
     Cursor,
     back_off,
@@ -36,6 +36,7 @@ from mindroom.knowledge_graph.episodes import (
     classify_thread,
     newest_display_names,
     render_episodes,
+    render_human_episodes,
 )
 from mindroom.knowledge_graph.legacy_ingestion import has_legacy_ingestion_markers, migrate_ingestion_progress
 from mindroom.knowledge_graph.names import entity_names
@@ -147,13 +148,14 @@ def _progress(
     turns: list[LoggedRun],
     *,
     cutoff: float,
+    kinds: tuple[str, ...] = _EPISODE_KINDS,
 ) -> IngestionSessionState:
     """Return the conversation's progress, with where each kind starts fixed when it is first read."""
     entry = sessions.setdefault(session_id, _new_session_state())
     if not entry["markers"]:
         # A conversation nothing was ingested from yet starts after the backfill window.
         start = start_seq(turns, older=lambda run: run.created_at < cutoff)
-        entry["markers"] = {kind: [start, RUN_DONE] for kind in _EPISODE_KINDS}
+        entry["markers"] = {kind: [start, RUN_DONE] for kind in kinds}
     return entry
 
 
@@ -182,6 +184,7 @@ class KnowledgeGraphIngestionWorker:
     config_provider: Callable[[], Config | None]
     store: GraphStore
     redacted_event_ids: RedactedEventIds
+    started_at: float = field(default_factory=time.time)
     _wake_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_CONCURRENT_GRAPHS), init=False)
     # Whether each maintained graph's last pass was clean, kept only after a pass that tried something, so one graph's
@@ -204,7 +207,7 @@ class KnowledgeGraphIngestionWorker:
                 self._wake_event.clear()
                 config = self.config_provider()
                 interval = _IDLE_POLL_SECONDS
-                if config is not None and config.knowledge_graph_agents():
+                if config is not None and config.graph_store_agents():
                     interval = config.knowledge_graph.ingest.interval_seconds
                     try:
                         scopes = await self._maintained_graphs(config)
@@ -281,7 +284,11 @@ class KnowledgeGraphIngestionWorker:
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
-            state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
+            state = await asyncio.to_thread(
+                self._load_state,
+                scope.graph_name,
+                self.started_at if scope.memory else now,
+            )
             storage = await asyncio.to_thread(
                 create_session_storage,
                 scope.agent_name,
@@ -364,7 +371,7 @@ class KnowledgeGraphIngestionWorker:
             storage,
             sessions,
             agent_name=scope.agent_name,
-            since=int(started_at) - settings.backfill_days * _DAY_SECONDS,
+            since=int(started_at) if scope.memory else int(started_at) - settings.backfill_days * _DAY_SECONDS,
             now=now,
             idle_seconds=settings.idle_seconds,
             limit=limit,
@@ -383,7 +390,7 @@ class KnowledgeGraphIngestionWorker:
             [unreadable.error for unreadable in scan.unreadable],
         )
 
-    async def _ingest(
+    async def _ingest(  # noqa: C901 - both episode kinds share one cursor and retry path
         self,
         config: Config,
         scope: GraphScope,
@@ -410,33 +417,52 @@ class KnowledgeGraphIngestionWorker:
             kept = None
         if kept is None:
             return None
+        kinds = ("memory_human",) if scope.memory else _EPISODE_KINDS
         entry = _progress(
             sessions,
             session.session_id,
             session.turns,
-            cutoff=state["started_at"] - settings.backfill_days * _DAY_SECONDS,
+            cutoff=state["started_at"] - (0 if scope.memory else settings.backfill_days * _DAY_SECONDS),
+            kinds=kinds,
         )
         thread_kind = classify_thread(session.turns, automation_thread_ids)
         # From every finished turn, not only the new ones, so a person keeps their name in a turn stored without it.
         display_names = await asyncio.to_thread(newest_display_names, kept)
         clean = True
         added = 0
-        for kind in _EPISODE_KINDS:
+        for kind in kinds:
             seq, lines = entry["markers"][kind]
             marker = (seq, lines)
             # A run whose pieces are partly done is rendered again, and its done pieces are skipped below.
             new_turns = [turn for turn in kept if (turn.seq, RUN_DONE) > marker]
             # Rendering redacts every tool result of the backlog, which must not stall the event loop.
-            episodes = await asyncio.to_thread(
-                render_episodes,
-                new_turns,
-                thread_kind=thread_kind,
-                episode_kind=kind,
-                agent_name=scope.agent_name,
-                settings=settings,
-                names=names,
-                display_names=display_names,
-            )
+            if scope.memory:
+                bot_ids = await asyncio.to_thread(persisted_bot_user_ids, self.runtime_paths)
+                episodes = (
+                    await asyncio.to_thread(
+                        render_human_episodes,
+                        new_turns,
+                        graph_name=scope.graph_name,
+                        agent_name=scope.agent_name,
+                        settings=settings,
+                        names=names,
+                        display_names=display_names,
+                        bot_ids=bot_ids,
+                    )
+                    if thread_kind == "conversation"
+                    else []
+                )
+            else:
+                episodes = await asyncio.to_thread(
+                    render_episodes,
+                    new_turns,
+                    thread_kind=thread_kind,
+                    episode_kind=kind,
+                    agent_name=scope.agent_name,
+                    settings=settings,
+                    names=names,
+                    display_names=display_names,
+                )
             for rendered in (episode for episode in episodes if episode.progress > marker):
                 if self.config_provider() is not config:
                     return clean if added else None

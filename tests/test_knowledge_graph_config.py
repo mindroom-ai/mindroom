@@ -9,6 +9,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.resolution import edits_knowledge_graph
+from mindroom.config.worker_projection import worker_config_data
 
 _MODELS = {
     "default": ModelConfig(provider="openai", id="gpt-6-astra"),
@@ -39,14 +40,14 @@ def test_agent_inherits_knowledge_graph_from_defaults() -> None:
     )
     assert config.resolve_agent("mind").knowledge_graph
     assert not config.resolve_agent("scratch").knowledge_graph
-    assert config.knowledge_graph_agents() == ["mind"]
+    assert config.graph_store_agents() == ["mind"]
 
 
 def test_knowledge_graph_is_off_by_default() -> None:
     """Without any setting no agent builds a graph, and no model is required."""
     config = Config(agents={"mind": AgentConfig(display_name="Mind")}, models=_MODELS)
     assert not config.resolve_agent("mind").knowledge_graph
-    assert config.knowledge_graph_agents() == []
+    assert config.graph_store_agents() == []
 
 
 def test_graph_edits_are_on_by_default_and_follow_defaults() -> None:
@@ -144,3 +145,80 @@ def test_aliases_give_each_name_one_entry(aliases: dict[str, list[str]], error: 
     """No identity or alias belongs to two entries or is another entry's name, and names are written on one line."""
     with pytest.raises(ValidationError, match=error):
         Config(knowledge_graph={"aliases": aliases})
+
+
+@pytest.mark.parametrize(
+    ("defaults", "memory", "agent"),
+    [
+        ({}, {"backend": "graph"}, {"knowledge_graph": True}),
+        ({"knowledge_graph": True}, {}, {"memory_backend": "graph"}),
+        ({"knowledge_graph": True}, {"backend": "graph"}, {}),
+    ],
+)
+def test_double_ingestion_is_rejected_after_inheritance(defaults: dict, memory: dict, agent: dict) -> None:
+    """Either setting may be inherited, and the error names the agent and the opt-out."""
+    with pytest.raises(ValidationError, match=r"Agent 'mind'.*ingest.*knowledge_graph: false"):
+        _config(defaults=defaults, memory=memory, agents={"mind": {"display_name": "Mind", **agent}})
+
+
+def test_graph_and_legacy_agents_coexist_without_sharing_enablement() -> None:
+    """A legacy agent opts out of the inherited selector; a Graph agent opts out of the legacy flag."""
+    config = _config(
+        memory={"backend": "graph"},
+        defaults={"knowledge_graph": True},
+        agents={
+            "mind": {"display_name": "Mind", "knowledge_graph": False},
+            "legacy": {"display_name": "Legacy", "memory_backend": "file"},
+            "off": {"display_name": "Off", "knowledge_graph": False, "memory_backend": "none"},
+        },
+    )
+    assert config.graph_store_agents() == ["mind", "legacy"]
+    assert config.resolve_agent("mind").memory_backend == "graph"
+    assert not config.resolve_agent("mind").knowledge_graph
+    assert not edits_knowledge_graph(config, "mind")
+    assert config.resolve_agent("legacy").knowledge_graph
+
+
+@pytest.mark.parametrize(
+    ("template", "users", "match"),
+    [
+        ({"memory_backend": "graph", "knowledge_graph": True}, {}, r"personal_agents\.p\.agent"),
+        ({"memory_backend": "graph"}, {"@sam:matrix.test": {"knowledge_graph": "true"}}, r"@sam:matrix\.test"),
+        ({"knowledge_graph": True}, {"@sam:matrix.test": {"memory_backend": "graph"}}, r"@sam:matrix\.test"),
+    ],
+)
+def test_template_conflicts_are_checked_without_a_roster(template: dict, users: dict, match: str) -> None:
+    """Raw user overrides inherit the template field they do not replace, including YAML booleans."""
+    with pytest.raises(ValidationError, match=match + r".*ingest"):
+        _config(personal_agents={"p": {"agent": {"display_name": "P", **template}, "users": users}})
+
+
+@pytest.mark.parametrize("other", ["graph", "file"])
+def test_graph_team_never_falls_back_to_mem0(other: str) -> None:
+    """Graph does not have a team scope, regardless of what other team members select."""
+    with pytest.raises(ValidationError, match=r"Team 'pair'.*memory_backend: graph"):
+        _config(
+            agents={
+                "mind": {"display_name": "Mind", "memory_backend": "graph"},
+                "other": {"display_name": "Other", "memory_backend": other},
+            },
+            teams={"pair": {"display_name": "Pair", "role": "Work together", "agents": ["mind", "other"]}},
+        )
+
+
+def test_empty_global_graph_validates_its_model_and_workers_do_not_inherit_it() -> None:
+    """The primary validates the destination, while the projected config neither names nor needs it."""
+    with pytest.raises(ValidationError, match=r"knowledge_graph.model is required"):
+        Config(memory={"backend": "graph"})
+    config = _config(
+        memory={"backend": "graph"},
+        agents={
+            "mind": {"display_name": "Mind"},
+            "explicit": {"display_name": "Explicit", "memory_backend": "graph"},
+            "file": {"display_name": "File", "memory_backend": "file"},
+        },
+    )
+    worker = Config.model_validate(worker_config_data(config.model_dump(exclude_unset=True)))
+    assert [worker.resolve_agent(name).memory_backend for name in worker.agents] == ["none", "none", "file"]
+    assert worker.knowledge_graph.model is None
+    assert not worker.graph_store_agents()

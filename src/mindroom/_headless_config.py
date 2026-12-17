@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from mindroom._headless_workflow import workflow_problems
 from mindroom.agent_cli.minimal_mode_preflight import minimal_mode_problems
-from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
+from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_graph_store
 from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
@@ -146,7 +146,7 @@ def _agent_problems(
             problems.append(f"agent {name!r}: knowledge bases need a running MindRoom to index them")
         if memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic":
             problems.append(f"agent {name!r}: semantic memory_search needs a running MindRoom to index memory")
-        if uses_knowledge_graph(config, name):
+        if uses_graph_store(config, name):
             problems.append(f"agent {name!r}: the knowledge graph needs a running MindRoom")
         agent_tools = resolve_agent_tools(config, name, tools)
         mcp_tools = {tool: tools.mcp_server_id(tool) for tool in agent_tools.tool_names}

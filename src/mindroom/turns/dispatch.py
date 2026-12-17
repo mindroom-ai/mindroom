@@ -1062,6 +1062,7 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
                 on_participation_approved=publish_voice if response_action.participation is not None else None,
                 human_route=turn.facts.human_route,
+                original_human_prompts=turn.original_human_prompts,
                 mention_names=turn.facts.mention_names,
                 on_model_response_selected=on_model_response_selected
                 if routed and response_action.kind in {"individual", "team"}
@@ -1488,6 +1489,7 @@ class TurnDispatcher:
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
         on_participation_approved: Callable[[], Awaitable[None]] | None = None,
         human_route: bool = False,
+        original_human_prompts: tuple[tuple[str, str], ...] = (),
         mention_names: tuple[str, ...] = (),
         on_model_response_selected: Callable[[], Awaitable[None]] | None = None,
         notices: tuple[QueuedHumanNoticeReservation, ...] = (),
@@ -1529,6 +1531,13 @@ class TurnDispatcher:
                     routed_revision = list(selected)
                 commit_routed_edit = partial(self._commit_routed_edit, handled_turn, route_ids[0])
             too_large = bool(route_ids and event.source["content"].get(ROUTE_TOO_LARGE_KEY))
+            if (
+                human_route
+                and len(route_ids) == 1
+                and not routed_revision
+                and not dispatch.current_prompt_is_structured
+            ):
+                original_human_prompts = ((route_ids[0], prompt),)
             payload_preparation = (
                 None
                 if action.kind == "reject" and (not route_ids or too_large)
@@ -1569,6 +1578,7 @@ class TurnDispatcher:
                 correlation_id=dispatch.correlation_id,
                 turn_id=turn_id,
                 matrix_run_metadata=matrix_run_metadata,
+                original_human_prompts=() if too_large else original_human_prompts,
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,

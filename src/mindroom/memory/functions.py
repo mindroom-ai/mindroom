@@ -89,6 +89,7 @@ class MemoryPromptParts:
 
     session_preamble: str = ""
     transient_turn_context: str = ""
+    turn_memory_token: str | None = None
 
 
 @dataclass(frozen=True)

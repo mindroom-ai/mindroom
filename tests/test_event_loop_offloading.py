@@ -30,13 +30,14 @@ from mindroom.knowledge.registry import PublishedIndexResolution, get_published_
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.memory.file_backend import FileMemoryBackend
-from mindroom.memory.functions import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts, add_agent_memory, build_memory_prompt_parts
 from mindroom.response_shutdown_diagnostics import (
     ResponseShutdownPhase,
     ResponseShutdownPhaseTrace,
     context_with_response_shutdown_trace,
 )
 from mindroom.timing import DispatchPipelineTiming
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.workers.models import WorkerSandboxConfig
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import replay_settings
@@ -768,3 +769,61 @@ async def test_file_memory_keyword_search_runs_off_event_loop(
 
     gate.set()
     assert (await search_task).results == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authority", ["memory", "missing", "approval", "revoked"])
+async def test_graph_recall_requires_built_and_live_search_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    authority: str,
+) -> None:
+    """Build the actual tool surface before Graph search, then isolate recall from other prompt context."""
+    paths = test_runtime_paths(tmp_path)
+    data = {
+        "agents": {
+            "general": {
+                "display_name": "General",
+                "include_default_tools": False,
+                "tools": [] if authority == "missing" else ["memory"],
+                "memory_backend": "graph",
+            },
+        },
+        "models": {"default": {"provider": "openai", "id": "gpt-6-luna"}},
+        "knowledge_graph": {"model": "default"},
+    }
+    config = Config.model_validate(data)
+    live = config
+    if authority == "approval":
+        live = Config.model_validate(
+            {
+                **data,
+                "tool_approval": {
+                    "rules": [
+                        {"match": "memory", "action": "require_approval"},
+                    ],
+                },
+            },
+        )
+    elif authority == "revoked":
+        live = Config.model_validate({**data, "knowledge_graph": {"model": "default", "generation": 1}})
+    persist_entity_accounts(config, paths)
+    await add_agent_memory("The orchard opens at dawn", "general", config, paths)
+    lookup = AsyncMock(wraps=build_memory_prompt_parts)
+    monkeypatch.setattr(ai_module, "build_memory_prompt_parts", lookup)
+    with live_config_context(lambda: live):
+        prepared = await prepare_agent_and_prompt_for_test(
+            make_turn_context("general"),
+            prompt="When does the orchard open?",
+            runtime_paths=paths,
+            config=config,
+        )
+    messages = [message for message in prepared.turn.in_request_order() if message.meta.turn_memory_token is not None]
+    if authority != "memory":
+        lookup.assert_not_awaited()
+        assert not messages
+    else:
+        lookup.assert_awaited_once()
+        [message] = messages
+        assert message.ephemeral
+        assert "The orchard opens at dawn" in message.get_content_string()

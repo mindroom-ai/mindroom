@@ -65,7 +65,8 @@ __all__ = [
     "show_tool_calls",
     "team_memory_backend",
     "team_uses_mem0",
-    "uses_knowledge_graph",
+    "uses_graph_memory",
+    "uses_graph_store",
 ]
 
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
@@ -195,9 +196,14 @@ def memory_plugin_selectors(config: Config) -> dict[str, str]:
 
 
 def team_memory_backend(config: Config, members: Iterable[str], *, team_name: str | None = None) -> MemoryBackend:
-    """Use the shared selector or, for a mixture of built-ins only, Mem0."""
+    """Use the shared selector or the existing built-in team fallback; Graph has no team scope."""
     assignments = {name: memory_backend(config, name) for name in members}
     backends = set(assignments.values())
+    if "graph" in backends:
+        team = f"Team {team_name!r}" if team_name is not None else "Team request"
+        members_using_graph = ", ".join(name for name, backend in assignments.items() if backend == "graph")
+        msg = f"{team} cannot use memory_backend: graph (members: {members_using_graph})."
+        raise ValueError(msg)
     if len(backends) > 1 and (plugin := next((b for b in assignments.values() if b.startswith("plugin:")), None)):
         team = f"Team '{team_name}'" if team_name is not None else "Unnamed team"
         details = ", ".join(f"{name}={backend}" for name, backend in assignments.items())
@@ -261,10 +267,20 @@ def room_activity(config: Config, name: str) -> RoomActivityConfig:
     return config.defaults.room_activity.model_copy(update=update)
 
 
-def uses_knowledge_graph(config: Config, agent_name: str) -> bool:
+def _uses_knowledge_graph(config: Config, agent_name: str) -> bool:
     """Return whether an agent builds and reads a knowledge graph."""
     agent = config.get_agent(agent_name)
     return agent.knowledge_graph if agent.knowledge_graph is not None else config.defaults.knowledge_graph
+
+
+def uses_graph_memory(config: Config, agent_name: str) -> bool:
+    """Return whether this configured agent selects the graph memory provider."""
+    return agent_name in config.agents and memory_backend(config, agent_name) == "graph"
+
+
+def uses_graph_store(config: Config, agent_name: str) -> bool:
+    """Return whether either feature uses the graph store, without enabling the legacy graph tools."""
+    return uses_graph_memory(config, agent_name) or _uses_knowledge_graph(config, agent_name)
 
 
 def edits_knowledge_graph(config: Config, agent_name: str) -> bool:
@@ -275,7 +291,7 @@ def edits_knowledge_graph(config: Config, agent_name: str) -> bool:
         if agent.knowledge_graph_edits is not None
         else config.defaults.knowledge_graph_edits
     )
-    return edits and uses_knowledge_graph(config, agent_name)
+    return edits and _uses_knowledge_graph(config, agent_name)
 
 
 def automation_block_reason(config: Config, agent_name: str, automation: Automation) -> str | None:
@@ -296,7 +312,7 @@ def automation_block_reason(config: Config, agent_name: str, automation: Automat
     if automation.requires_file_memory and memory_backend(config, agent_name) != "file":
         return f"needs memory_backend: file for {automation.name}"
     if isinstance(automation, ExplorationAutomation):
-        if not uses_knowledge_graph(config, agent_name):
+        if not _uses_knowledge_graph(config, agent_name):
             return "needs knowledge_graph: true for exploration"
         # Its prompt lists what every requester's conversations looked up, so the operator picks who sees it.
         if automation.room is None and not private:
@@ -436,7 +452,7 @@ def expanded_tool_names(config: Config, tool_names: list[str], disabled: frozens
 def agent_tool_facts(config: Config, agent_name: str, *, policy: ResolvedAgentPolicy) -> AgentToolFacts:
     """Return what ``agent_name``'s config decides about its toolkits."""
     agent = config.get_agent(agent_name)
-    graph = uses_knowledge_graph(config, agent_name)
+    graph = _uses_knowledge_graph(config, agent_name)
     allow_self_config = (
         agent.allow_self_config if agent.allow_self_config is not None else config.defaults.allow_self_config
     )
@@ -565,5 +581,5 @@ def resolve_agent(config: Config, name: str) -> ResolvedAgent:
         knowledge_base_ids=agent_knowledge_base_ids(config, name),
         automations=agent_automations(config, name),
         markdown=agent.markdown if agent.markdown is not None else config.defaults.markdown,
-        knowledge_graph=uses_knowledge_graph(config, name),
+        knowledge_graph=_uses_knowledge_graph(config, name),
     )

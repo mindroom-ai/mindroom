@@ -22,6 +22,7 @@ from mindroom.history.native import rebase_resumed_native_history, restore_nativ
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import build_resume_request, replayed_history
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.llm.messages import reauthorize_turn_memory
 from mindroom.llm.request_context import RequestAttribution
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
@@ -175,6 +176,22 @@ def resume_from_session(
     stream ends with ``RunFinished`` as ``resume_agent``'s does. ``model_name`` is the configured model the run uses,
     which its tool calls carry.
     """
+    # Recheck the paused prefix before running approved tools, not just before the next model request.
+    token = (
+        hooks.authorize_turn_memory()
+        if hooks.authorize_turn_memory is not None and any(m.meta.turn_memory_token for m in paused.messages)
+        else None
+    )
+    retained = reauthorize_turn_memory(paused.messages, token)
+    if retained is not paused.messages:
+        paused = replace(paused, messages=retained)
+        request_template = replace(
+            request_template,
+            portable_replay=True,
+            strip_encrypted_replay=True,
+            native_compaction=None,
+            compact_on_demand=False,
+        )
     request, context = resume_inputs(
         paused,
         storage,

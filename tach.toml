@@ -1029,6 +1029,8 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
+    "mindroom.memory.contracts",
+    "mindroom.memory.turn_recall",
 ]
 
 [[modules]]
@@ -1887,6 +1889,7 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
     "mindroom.hooks.types",
+    "mindroom.memory.turn_recall",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
 
@@ -2138,6 +2141,7 @@ visibility = [
     "mindroom.script_runs.broker",
     "mindroom._headless_workflow",
     "mindroom.workflow_runs.start",
+    "mindroom.memory.turn_recall",
 ]
 
 [[modules]]
@@ -6920,6 +6924,7 @@ depends_on = [
     "mindroom.tool_jobs.instances",
     "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
+    "mindroom.knowledge_graph.episodes",
 ]
 
 [[modules]]
@@ -7136,6 +7141,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.teams.spec",
     "mindroom.logging_config",
+    "mindroom.config.resolution",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -7428,6 +7434,8 @@ visibility = [
     "mindroom.memory.functions",
     "mindroom.memory.runtime",
     "mindroom.plugin_api",
+    "mindroom.ai",
+    "mindroom.memory._graph_backend",
 ]
 
 [[modules]]
@@ -7473,12 +7481,49 @@ depends_on = [
 visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
+path = "mindroom.memory._graph_backend"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.background_tasks",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.knowledge_graph.store",
+    "mindroom.memory._graph_ledger",
+    "mindroom.memory.contracts",
+    "mindroom.memory.shared",
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.runtime_context",
+]
+visibility = ["mindroom.memory._backend"]
+
+[[modules]]
+path = "mindroom.memory._graph_ledger"
+depends_on = ["mindroom.memory.shared", "mindroom.sqlite_utils"]
+visibility = ["mindroom.memory._graph_backend"]
+
+[[modules]]
+path = "mindroom.memory.turn_recall"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.approval.tool_approval",
+    "mindroom.config.resolution",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.tool_function",
+    "mindroom.tool_system.tool_hooks",
+]
+visibility = ["mindroom.ai", "mindroom.loop_hooks"]
+
+[[modules]]
 path = "mindroom.memory._backend"
 depends_on = [
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory.config",
     "mindroom.memory.contracts",
+    "mindroom.memory._graph_backend",
 ]
 visibility = ["mindroom.memory.functions"]
 
@@ -7567,6 +7612,8 @@ visibility = [
     "mindroom.memory.functions",
     "mindroom.memory.legacy_team_memory",
     "mindroom.custom_tools.memory",
+    "mindroom.memory._graph_backend",
+    "mindroom.memory._graph_ledger",
 ]
 
 [[modules]]
@@ -7676,6 +7723,7 @@ visibility = [
     "mindroom.participation_hook",
     "mindroom.reply_turn.enrichment",
     "mindroom.user_turn_time",
+    "mindroom.knowledge_graph.episodes",
 ]
 
 [[modules]]
@@ -8981,6 +9029,7 @@ visibility = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.message_content",
     "mindroom.thread_utils",
+    "mindroom.knowledge_graph.episodes",
 ]
 
 [[modules]]
@@ -9556,6 +9605,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
+    "mindroom.knowledge_graph.scope",
 ]
 
 [[modules]]
@@ -10609,6 +10659,7 @@ visibility = [
     "mindroom.knowledge.index_reader",
     "mindroom.tool_jobs.detached",
     "mindroom.tool_jobs.settings",
+    "mindroom.memory.turn_recall",
 ]
 
 [[modules]]
@@ -11857,6 +11908,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turns.facts",
     "mindroom.turn_restrictions",
+    "mindroom.turn_origin",
 ]
 
 [[modules]]
@@ -13683,7 +13735,7 @@ visibility = ["mindroom.custom_tools.code_mode", "mindroom.tool_jobs.execution"]
 [[interfaces]]
 expose = ["implicit_tool_read_allowed"]
 from = ["mindroom.tool_system.tool_hooks"]
-visibility = ["mindroom.workflow_runs.peer_delivery"]
+visibility = ["mindroom.memory.turn_recall", "mindroom.workflow_runs.peer_delivery"]
 
 [[interfaces]]
 expose = ["given_secret_masker"]
@@ -18062,6 +18114,8 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.embeddings.signatures",
     "mindroom.requester_identity",
+    "mindroom.config.resolution",
+    "mindroom.workspaces",
 ]
 
 [[modules]]
@@ -18080,6 +18134,7 @@ depends_on = [
     "mindroom.knowledge_graph.usage",
     "mindroom.tool_system.dependencies",
     "mindroom.providers.model_http_client",
+    "mindroom.config.resolution",
 ]
 
 [[modules]]
@@ -18094,6 +18149,9 @@ depends_on = [
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",
     "mindroom.redaction",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.matrix.visible_body",
+    "mindroom.memory.prompting",
 ]
 
 [[modules]]

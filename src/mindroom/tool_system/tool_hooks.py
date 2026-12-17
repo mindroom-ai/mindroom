@@ -461,7 +461,7 @@ def implicit_tool_read_allowed(
     if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
         return False
     # Without pinned context hooks, also honor policies added since the tools were assembled.
-    if resolved.hooks is fallback:
+    if resolved.hooks is fallback or (provider_facing and live is not None and live is not config):
         return not any(map(config_plugins(live or config, runtime_paths).hooks.has_hooks, events))
     return True
 

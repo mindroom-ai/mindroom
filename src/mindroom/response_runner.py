@@ -29,7 +29,7 @@ from mindroom.background_tasks import run_blocking_until_complete, run_coroutine
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
-from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
+from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls, uses_graph_memory
 from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_turn_instructions, contact_turn_tools
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
@@ -59,6 +59,7 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
+from mindroom.knowledge_graph.episodes import human_input_record
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
@@ -135,6 +136,7 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
+    GRAPH_MEMORY_INPUT_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
@@ -3032,6 +3034,29 @@ class ResponseRunner:
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
+        if (
+            request.original_human_prompts
+            and request.contact is None
+            and request.interactive_span_id is None
+            and not request.edit_regeneration
+            and request.rerun_of_event_id is None
+            and uses_graph_memory(config, self.deps.agent_name)
+            and _requested_by_a_person(request.response_envelope.origin, config, self.deps.runtime_paths)
+        ):
+            request = replace(
+                request,
+                matrix_run_metadata={
+                    **(request.matrix_run_metadata or {}),
+                    GRAPH_MEMORY_INPUT_KEY: human_input_record(
+                        request.original_human_prompts,
+                        agent=self.deps.agent_name,
+                        requester=request.response_envelope.origin.requester_id,
+                        config=config,
+                        runtime_paths=self.deps.runtime_paths,
+                        identity=execution_identity,
+                    ),
+                },
+            )
         kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
         if kickoff is not None:
             request = replace(request, transient_enrichment_items=(*request.transient_enrichment_items, kickoff))

@@ -1,5 +1,8 @@
 # Knowledge Graph
 
+This page describes the graph tool and its settings; see [Graph memory](https://docs.mindroom.chat/memory/#backend-graph) to choose Graphiti as an agent's memory provider instead.
+An agent cannot enable `knowledge_graph: true` and select Graph memory at the same time, but different agents can use each feature.
+
 A knowledge graph gives an agent a model of the people, projects, documents, and events its conversations and tools reveal, with when each fact held and where it came from.
 MindRoom builds it with [Graphiti](https://github.com/getzep/graphiti) in the background from the agent's finished conversations, and the agent looks facts up with the `knowledge_graph` tool.
 To have the agent also explore its data sources on a schedule, add the [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) automation.
@@ -37,7 +40,7 @@ Extraction needs a model with reliable structured output; small local models oft
 | `knowledge_graph.ingest.max_sessions_per_cycle` | `10` (min 1) | Conversations each graph adds per pass; the rest wait for the next |
 | `knowledge_graph.ingest.max_episode_chars` | `24000` (1000 to 60000) | Largest piece of a conversation sent for extraction at once; a single longer message is cut to this length |
 | `knowledge_graph.ingest.max_tool_result_chars` | `4000` (min 100, at most half of `max_episode_chars`) | Characters kept from each tool result |
-| `knowledge_graph.ingest.backfill_days` | `7` (min 0) | A new graph starts from conversations active within this many days |
+| `knowledge_graph.ingest.backfill_days` | `7` (min 0) | A new legacy graph starts from conversations active within this many days; Graph memory does not backfill |
 | `knowledge_graph.aliases` | `{}` | The one name the graph uses for a person, agent, or thing, mapped to its other names; see [Names](#names) |
 | `knowledge_graph.generation` | `0` (integer, min 0) | Raise it to start every graph over without restarting MindRoom |
 

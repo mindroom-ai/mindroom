@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -22,25 +22,34 @@ from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
+from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
+from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, HOOK_SOURCE_RUN_METADATA_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
     from mindroom.config.knowledge_graph import KnowledgeGraphIngestConfig
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.knowledge_graph.names import EntityNames, KnownEntity
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import LoggedRun
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
     "RUN_DONE",
     "RenderedEpisode",
     "classify_thread",
+    "human_input_record",
     "is_evidence",
     "newest_display_names",
     "render_episodes",
+    "render_human_episodes",
     "tool_arguments",
 ]
 
@@ -244,6 +253,76 @@ def render_episodes(
         progress = (seq, RUN_DONE)
     flush()
     return rendered
+
+
+def human_input_record(
+    sources: Sequence[tuple[str, str]],
+    *,
+    agent: str,
+    requester: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+) -> dict[str, object]:
+    """Bind already authenticated originals to this graph and keep only bounded, redacted input."""
+    cap = config.knowledge_graph.ingest.max_episode_chars
+    return {
+        "graph": graph_scope(agent, config, runtime_paths, identity).graph_name,
+        "sender": requester,
+        "sources": [
+            [event_id, redact_memory_text(strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text)))[:cap]]
+            for event_id, text in sources
+        ],
+    }
+
+
+def render_human_episodes(
+    turns: Sequence[LoggedRun],
+    *,
+    graph_name: str,
+    agent_name: str,
+    settings: KnowledgeGraphIngestConfig,
+    names: EntityNames,
+    display_names: Mapping[str, str],
+    bot_ids: AbstractSet[str],
+) -> list[RenderedEpisode]:
+    """Read positively stamped originals, never model prompts, wrappers, replies, or tool records."""
+    episodes: list[RenderedEpisode] = []
+    for seq, run in turns:
+        requester = run_requester(run)
+        if requester is None or requester in bot_ids or is_draft_run(run):
+            continue
+        proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
+        if not isinstance(proof, dict) or proof.get("graph") != graph_name or proof.get("sender") != requester:
+            continue
+        sources = proof.get("sources")
+        if not isinstance(sources, list):
+            continue
+        by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
+        known = names.known_entities(agent_name, [by])
+        for index, source in enumerate(sources, 1):
+            if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
+                continue
+            event_id, text = source
+            if not event_id.startswith("$") or not text.strip():
+                continue
+            episode = _episode(
+                "memory_human",
+                [f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}"],
+                run,
+                settings,
+                (),
+                known,
+            )
+            # A source is one stable episode, independent of batches, run IDs and ingestion settings.
+            episodes.append(
+                RenderedEpisode(
+                    replace(episode, name=f"memory_human {event_id}"),
+                    (seq, index),
+                    requester,
+                ),
+            )
+    return episodes
 
 
 def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:

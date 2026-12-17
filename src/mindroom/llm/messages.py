@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, UNSET, MessageMeta
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -111,6 +111,34 @@ def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
 def is_standing_turn_context(message: Message) -> bool:
     """Return whether the context should stay verbatim for the whole turn."""
     return message.is_turn_context and not is_consumable_runtime_event(message)
+
+
+def reauthorize_turn_memory(messages: list[Message], allowed_token: str | None = None) -> list[Message]:
+    """Drop unauthorized ephemeral memory and any opaque replay state derived from the changed prefix."""
+    if not any(m.meta.turn_memory_token is not None and m.meta.turn_memory_token != allowed_token for m in messages):
+        return messages
+    result: list[Message] = []
+    changed = False
+    for original in messages:
+        message = original
+        if (token := message.meta.turn_memory_token) is not None and token != allowed_token:
+            changed = True
+            continue
+        if changed and message.role == "assistant":
+            message = replace(
+                message,
+                reasoning_content=None,
+                redacted_reasoning_content=None,
+                provider_data=None,
+                tool_calls=[
+                    {k: v for k, v in call.items() if k in {"id", "type", "function"}} for call in message.tool_calls
+                ]
+                if message.tool_calls is not None
+                else None,
+                meta=replace(message.meta, native_compaction=UNSET),
+            )
+        result.append(message)
+    return result
 
 
 def included_in_summary_input(message: Message) -> bool:
@@ -343,6 +371,7 @@ class Message:
             created_at=created_at if isinstance(created_at, int) else _now(),
             from_history=data.get("from_history", False),
             is_turn_context=not data.get("add_to_agent_memory", True),
+            ephemeral=meta.turn_memory_token is not None,
         )
 
 
@@ -492,6 +521,7 @@ __all__ = [
     "is_queued_notice_message",
     "is_standing_turn_context",
     "media_items",
+    "reauthorize_turn_memory",
     "stable_serialize",
     "stored_tool_call",
     "system_text",

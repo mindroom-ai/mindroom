@@ -29,7 +29,7 @@ def _validate_plugin_selector(selector: str) -> str:
 
 
 MemoryBackend = (
-    Literal["mem0", "file", "none"]
+    Literal["mem0", "file", "graph", "none"]
     | Annotated[
         str,
         Field(
@@ -332,7 +332,7 @@ class MemoryConfig(BaseModel):
     backend: MemoryBackend = Field(
         default="mem0",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
+            "Memory backend: 'mem0' (vector memory), 'file' (markdown files), 'graph' (Graphiti), 'none' (disabled), "
             "or 'plugin:<name>' (enabled memory plugin)"
         ),
     )

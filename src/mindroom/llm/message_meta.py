@@ -85,7 +85,7 @@ class MessageMeta:
     parent_steering: bool = False
     runtime_event: _RuntimeEvent | None = None
     prompt_update: bool = False
-    native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
+    native_compaction: dict[str, Any] | InvalidStamp | Unset | None = UNSET
     encrypted_replay_reset: str | None = None
     compaction_summary: Literal["scope", "run"] | None = None
     compaction_summary_follows: bool = False
@@ -94,6 +94,7 @@ class MessageMeta:
     request_identity: str | None = None
     cache_routing: str | None = None
     portable_replay: bool | None = None
+    turn_memory_token: str | None = None
 
     @classmethod
     def from_provider_data(cls, raw: Mapping[str, Any]) -> tuple[dict[str, Any] | None, MessageMeta]:
@@ -117,7 +118,7 @@ class MessageMeta:
         if raw_event in _RUNTIME_EVENTS:
             del pd["mindroom_runtime_event"]
             runtime_event = cast("_RuntimeEvent", raw_event)
-        native: dict[str, Any] | InvalidStamp | None | Unset = UNSET
+        native: dict[str, Any] | InvalidStamp | Unset | None = UNSET
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
@@ -142,6 +143,7 @@ class MessageMeta:
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
             portable_replay=_pop_bool(pd, "mindroom_portable_replay"),
+            turn_memory_token=_pop_str(pd, "mindroom_turn_memory"),
         )
         return pd or None, EMPTY_META if meta == EMPTY_META else meta
 
@@ -171,6 +173,7 @@ class MessageMeta:
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
                 ("mindroom_portable_replay", self.portable_replay),
+                ("mindroom_turn_memory", self.turn_memory_token),
             )
             if value is not None
         }

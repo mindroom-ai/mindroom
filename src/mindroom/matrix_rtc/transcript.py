@@ -27,6 +27,7 @@ from mindroom.ai_policy import (
     retained_destination,
 )
 from mindroom.config.resolution import memory_backend as agent_memory_backend
+from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
 from mindroom.memory.functions import MemorySource, add_agent_memory
@@ -324,6 +325,18 @@ class CallTranscript:
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
             effective_config = policy_config_provider() if policy_config_provider is not None else config
+            if (
+                memory_backend == "graph"
+                and authorized_graph_memory_scope(
+                    self.agent_name,
+                    config,
+                    runtime_paths,
+                    self.execution_identity,
+                    effective_config,
+                )
+                is None
+            ):
+                return
             with agent_ai_policy_scope(effective_config, self.agent_name):
                 if memory_backend == "mem0" and not is_mem0_extraction_allowed(config, effective_config):
                     _report_mem0_extraction_denial(config, effective_config)

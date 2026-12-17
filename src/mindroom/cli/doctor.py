@@ -836,7 +836,7 @@ def _check_memory_config(config: Config, runtime_paths: RuntimePaths) -> tuple[i
         console.print(f"[green]✓[/green] Memory backend: mixed (per-agent {labels})")
     elif "mem0" not in backends:
         backend = next(iter(backends))
-        label = {"none": "disabled", "file": "file (markdown)"}.get(backend, backend)
+        label = {"none": "disabled", "file": "file (markdown)", "graph": "graph (Graphiti)"}.get(backend, backend)
         console.print(f"[green]✓[/green] Memory backend: {label}")
     uses_mem0 = "mem0" in backends
     passed, failed, warnings = _check_memory_llm(config, runtime_paths=runtime_paths) if uses_mem0 else (1, 0, 0)
