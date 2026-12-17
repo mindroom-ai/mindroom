@@ -63,7 +63,6 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.media_inputs import MediaInputs
-from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
@@ -77,6 +76,7 @@ from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence

@@ -82,7 +82,6 @@ from mindroom.memory.functions import (
     conversation_entrypoint_preamble,
     memory_capabilities,
 )
-from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
@@ -148,6 +147,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.usage.turn import with_prior_usage
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence

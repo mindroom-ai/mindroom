@@ -1011,7 +1011,7 @@ depends_on = [
     "mindroom.history.tool_output_lookup",
     "mindroom.memory.functions",
     "mindroom.memory.entrypoint_snapshots",
-    "mindroom.memory.prompting",
+    "mindroom.user_turn_time",
     "mindroom.graph_recall_policy",
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.enrichment",
@@ -5495,7 +5495,7 @@ depends_on = [
     "mindroom.timing",
     "mindroom.history.tool_pruning",
     "mindroom.reply_presentation",
-    "mindroom.memory.prompting",
+    "mindroom.user_turn_time",
     "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
 ]
@@ -6559,7 +6559,6 @@ depends_on = [
     "mindroom.teams.presentation",
     "mindroom.tool_system.events",
     "mindroom.user_turn_time",
-    "mindroom.memory.prompting",
     "mindroom.hooks.enrichment",
     "mindroom.hooks.types",
 ]
@@ -7226,8 +7225,14 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.user_turn_time"
-depends_on = ["mindroom.timestamp_formatting", "mindroom.memory.prompting"]
-visibility = ["mindroom.reply_turn.enrichment"]
+depends_on = ["mindroom.timestamp_formatting"]
+visibility = [
+    "mindroom.ai",
+    "mindroom.execution_preparation",
+    "mindroom.knowledge_graph.episodes",
+    "mindroom.participation_hook",
+    "mindroom.reply_turn.enrichment",
+]
 
 [[modules]]
 path = "mindroom.timestamp_formatting"
@@ -7560,12 +7565,7 @@ depends_on = ["mindroom.prompt_templates", "mindroom.tool_system.events", "mindr
 visibility = [
     "mindroom.memory.auto_flush",
     "mindroom.memory.functions",
-    "mindroom.ai",
-    "mindroom.execution_preparation",
     "mindroom.matrix_rtc.transcript",
-    "mindroom.participation_hook",
-    "mindroom.reply_turn.enrichment",
-    "mindroom.user_turn_time",
 ]
 
 [[modules]]
@@ -8855,6 +8855,7 @@ depends_on = [
     "mindroom.matrix_content_keys",
 ]
 visibility = [
+    "mindroom.knowledge_graph.episodes",
     "mindroom.dispatch_handoff",
     "mindroom.approval.inbound",
     "mindroom.custom_tools.matrix_user_reads",
@@ -14678,7 +14679,7 @@ depends_on = [
     "mindroom.participation",
     "mindroom.attachments.storage",
     "mindroom.logging_config",
-    "mindroom.memory.prompting",
+    "mindroom.user_turn_time",
 ]
 visibility = ["mindroom.loop_hooks"]
 
@@ -17813,6 +17814,8 @@ depends_on = [
     "mindroom.history.session_runs",
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",
+    "mindroom.matrix.visible_body",
+    "mindroom.user_turn_time",
     "mindroom.redaction",
 ]
 

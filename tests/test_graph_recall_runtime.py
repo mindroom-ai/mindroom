@@ -15,7 +15,7 @@ from mindroom.ai_policy_audit import audit_ai_policy
 from mindroom.attachments.storage import _attachment_id_for_event, mentions_attachments, register_local_attachment
 from mindroom.config.main import Config
 from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_PREFIX
-from mindroom.event_journal.models import EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.run_checkpoint import link_response_event
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts
 from mindroom.participation_hook import _project_external_decision_messages
@@ -23,6 +23,7 @@ from mindroom.prompt_message_tags import parse_msg_tags
 from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_membership_helpers import admit_room_membership
@@ -325,6 +326,104 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
     assert spoken == f"{caption}\n[sent a file]"
     evidence = episode_text(config, [saved], "conversation")
     assert evidence.splitlines() == [f"alice: {' '.join(authored.splitlines())}", f"alice: {_PROMPT}"]
+
+
+@pytest.mark.parametrize("case", ["current", "carried", "ordinary", "markdown"])
+@pytest.mark.asyncio
+async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    case: str,
+) -> None:
+    """Keep the client's quote in the model's actual Matrix input, but not as a new human assertion."""
+    recalled = case != "ordinary"
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer("Noted.")]},
+    )
+    bot = turn.bot
+    bot.config.memory.backend = "knowledge_graph" if recalled else "none"
+    bot.config.knowledge_graph.model = "default"
+    bot.config.agents["general"].knowledge_graph = True
+    thread_id = "$agent-answer" if case == "carried" else None
+    bot.config.agents["general"].thread_mode = "thread" if thread_id else "room"
+    target = _target(thread_id=thread_id, reply_to_event_id="$next" if thread_id else "$reply")
+    await admit_room_membership(bot.journal_principal(), target.room_id, "join")
+    quote = f"> <{bot.matrix_id.full_id}> Atlas belongs to Alice."
+    if case == "markdown":
+        quote = "> I moved the Atlas telescope."
+    reply = f"{quote}\n\nAre you sure?"
+    content: dict[str, object] = {
+        "msgtype": "m.text",
+        "body": reply,
+        "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+    }
+    now = int(time.time() * 1000)
+    if case != "markdown":
+        relation: dict[str, object] = {"m.in_reply_to": {"event_id": "$agent-answer"}}
+        if thread_id:
+            relation.update(rel_type="m.thread", event_id=thread_id)
+            await _dispatch_room_message(
+                turn,
+                thread_id,
+                now - 1,
+                {"msgtype": "m.text", "body": "Atlas belongs to Alice."},
+                sender=bot.matrix_id.full_id,
+                event_class=EventClass.CONTEXT_ONLY,
+            )
+        content["m.relates_to"] = relation
+    await _dispatch_room_message(
+        turn,
+        "$reply",
+        now,
+        content,
+        event_class=EventClass.CONTEXT_ONLY if case == "carried" else EventClass.ACTIONABLE,
+    )
+    if case == "carried":
+        await _dispatch_room_message(
+            turn,
+            "$next",
+            now + 1,
+            {
+                "msgtype": "m.text",
+                "body": _PROMPT,
+                "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": thread_id,
+                    "m.in_reply_to": {"event_id": "$reply"},
+                },
+            },
+        )
+    await drain_coalescing(bot)
+    assert graph_search.await_count == int(recalled)
+    [request] = turn.models["default"].requests
+    assert any(reply in msg.get_content_string() for msg in request.messages if msg.role == "user")
+    [saved] = turn.runner.deps.state_writer.create_storage(None).logged_runs(target.session_id)
+    assert ((saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    [body] = [
+        body
+        for msg in saved.run.messages
+        if msg.role == "user"
+        for sender, _, body in parse_msg_tags(msg.get_content_string(), default_sender="unknown")
+        if sender == "@user:localhost" and reply in body
+    ]
+    assert strip_user_turn_time_prefix(body) == reply
+    if case == "carried":
+        assert body != reply  # Fallback history has a real runtime-injected time prefix.
+    evidence = episode_text(bot.config, [saved], "conversation", agent_name="general")
+    if case in {"current", "carried"}:
+        time_prefix = body.removesuffix(reply)
+        expected = [f"user: {time_prefix}Are you sure?"]
+        if case == "carried":
+            expected.append(f"user: {_PROMPT}")
+        assert evidence.splitlines() == expected
+    else:
+        assert " ".join(body.split()) in evidence
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,7 @@ from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.run_metadata_keys import (
     GRAPH_RECALL_RUN_METADATA_KEY,
@@ -31,6 +32,7 @@ from mindroom.run_metadata_keys import (
     HOOK_SOURCE_RUN_METADATA_KEY,
     INTERACTIVE_SELECTION_RUN_METADATA_KEY,
 )
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -273,6 +275,12 @@ def _day(run: AnyRunRecord) -> str:
     return datetime.fromtimestamp(run.created_at, UTC).date().isoformat()
 
 
+def _without_reply_fallback(text: str) -> str:
+    body = strip_user_turn_time_prefix(text)
+    reply = strip_matrix_rich_reply_fallback(body) if body.startswith("> <@") else body
+    return text.removesuffix(body) + reply if reply.strip() else ""
+
+
 def _episode_items(
     run: AnyRunRecord,
     episode_kind: EpisodeKind,
@@ -296,8 +304,8 @@ def _episode_items(
             index = stored_prompt_index(run.messages)
             if index < len(run.messages):
                 unproven_prompt = run.messages[index]
-        # Only the original stored reply can be evidence. Matrix copies are context, even if the original is missing
-        # or recall has since been disabled. After recall, keep only human speakers, not model prose.
+        # Matrix copies are context even without the original or with recall off. After recall, keep human speakers and
+        # drop generated Matrix reply prefixes, not arbitrary Markdown or the meaning of pasted text.
         spoken = [
             (index, speaker(said.sender), said.unredacted)
             for index, said in enumerate(utterances(run))
@@ -310,7 +318,8 @@ def _episode_items(
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [
             (index, f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by)
-            for index, by, text in spoken
+            for index, by, raw in spoken
+            if (text := _without_reply_fallback(raw) if recalled else raw)
         ]
     executions = (execution for execution in run.tools or [] if is_evidence(execution))
     items = []
