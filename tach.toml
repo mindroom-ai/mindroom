@@ -11953,6 +11953,7 @@ depends_on = [
     "mindroom.matrix.joined_members",
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
+    "mindroom.matrix_content_keys",
     "mindroom.matrix_identifiers",
     "mindroom.tool_system.plugin_actions",
     "mindroom.requester_identity",
