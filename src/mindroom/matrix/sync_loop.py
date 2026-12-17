@@ -5,16 +5,20 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from nio.durable import DurableSyncConfig, SlidingSyncConfig
+from nio.durable import DurableSync, DurableSyncConfig, SlidingSyncConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from nio.durable import DurableSync
-
     from mindroom.config.main import Config
 
-__all__ = ["bot_ingestion_config", "has_received_sliding_input", "probe_initial_room_state", "subscribe_sliding_rooms"]
+__all__ = [
+    "bot_ingestion_config",
+    "has_received_sliding_input",
+    "has_retained_classic_sync_work",
+    "probe_initial_room_state",
+    "subscribe_sliding_rooms",
+]
 
 _SLIDING_SYNC_REQUIRED_STATE: tuple[tuple[str, str], ...] = (
     ("m.room.create", ""),
@@ -45,6 +49,16 @@ def has_received_sliding_input(session: DurableSync | None) -> bool:
     source = session._sliding if session is not None else None
     # Pinned nio sets this only when accepting a network response, not when draining its WAL.
     return source is not None and source.accepted_generation is not None
+
+
+def has_retained_classic_sync_work(session: DurableSync) -> bool:
+    """Snapshot possible Classic WAL replay before starting the owned session's receive loop."""
+    # Only inspect the pinned concrete nio session, not a stand-in.
+    if type(session) is not DurableSync or session._sliding is not None:
+        return False
+    # nio 1.4.13 drains batches and stored input before polling again, so at most one
+    # retained sync completion can precede the first network response of this session.
+    return session._store.has_batches() or session._store.has_input()
 
 
 async def probe_initial_room_state(session: DurableSync, room_id: str) -> bool | None:

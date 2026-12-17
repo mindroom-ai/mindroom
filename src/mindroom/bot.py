@@ -45,6 +45,7 @@ from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
     bot_ingestion_config,
     has_received_sliding_input,
+    has_retained_classic_sync_work,
     probe_initial_room_state,
     subscribe_sliding_rooms,
 )
@@ -265,6 +266,7 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
+    _interactive_sync_completions_needed: int
     _kept_rooms: set[str]
     _sliding_room_demand: dict[str, Literal["requested", "observed"]]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
@@ -334,6 +336,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._interactive_sync_completions_needed = 0
         self._kept_rooms = set()
         self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
@@ -489,7 +492,9 @@ class AgentBot:
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
                 interactive_projection_ready=lambda room_id: (
-                    self.first_sync_complete and self._sliding_room_is_observed(room_id)
+                    self.first_sync_complete
+                    and self._interactive_sync_completions_needed == 0
+                    and self._sliding_room_is_observed(room_id)
                 ),
             ),
         )
@@ -1981,6 +1986,11 @@ class AgentBot:
         if client is not None:
             await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
+        needed = self._interactive_sync_completions_needed
+        # Retained work may have a new or replayed receipt. Only a new receipt can
+        # finish the countdown: a retry of the same completion is not another frame.
+        if needed == 2 or (needed == 1 and receipt_new):
+            self._interactive_sync_completions_needed -= 1
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
@@ -2034,6 +2044,7 @@ class AgentBot:
         )
         self.client = opened.client
         self._ingestion_session = opened.session
+        self._interactive_sync_completions_needed = 2 if has_retained_classic_sync_work(opened.session) else 0
         self._sliding_room_demand.clear()
         return opened.client
 
