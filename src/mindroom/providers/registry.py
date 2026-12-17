@@ -94,7 +94,7 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
-    "model_policy_prerequisite",
+    "model_policy_prerequisites",
     "model_token_counter",
     "require_model_allowed",
     "supports_tool_free_requests",
@@ -102,7 +102,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_REQUIRED_MODEL: ContextVar[str | None] = ContextVar("required_model", default=None)
+_REQUIRED_MODELS: ContextVar[tuple[str, ...]] = ContextVar("required_models", default=())
 
 _CLAUDE_PROVIDERS = frozenset(get_args(ClaudeRouteKind.__value__))
 _COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude") | {"google": "gemini"}
@@ -244,29 +244,33 @@ def _model_denial(
 
 
 @contextmanager
-def model_policy_prerequisite(model_name: str) -> Iterator[None]:
-    """Keep the substituted primary's policy in force through every provider attempt."""
-    token = _REQUIRED_MODEL.set(model_name)
+def model_policy_prerequisites(*model_names: str) -> Iterator[None]:
+    """Keep all required models' policy in force through every provider attempt."""
+    token = _REQUIRED_MODELS.set(model_names)
     try:
         yield
     finally:
-        _REQUIRED_MODEL.reset(token)
+        _REQUIRED_MODELS.reset(token)
 
 
-def _require_prerequisite(config: Config, live: Config, purpose: AIPurpose) -> None:
-    if (required := _REQUIRED_MODEL.get()) is not None and (
-        denial := _model_denial(config, required, purpose, site="model_provider", live=live)
-    ):
-        denial.is_prerequisite = True
-        raise denial
+def _require_prerequisites(config: Config, live: Config, purpose: AIPurpose) -> tuple[str, ...]:
+    """Require the chain-wide models and return their checked references."""
+    required_models = _REQUIRED_MODELS.get()
+    for required in required_models:
+        if denial := _model_denial(config, required, purpose, site="model_provider", live=live):
+            denial.is_prerequisite = True
+            raise denial
+    return required_models
 
 
 def require_model_allowed(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
     """Apply live policy to a configured model without building its provider."""
     live = live_runtime_config() or config
     with refresh_active_ai_policy_scope(live):
-        _require_prerequisite(config, live, purpose)
-        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+        required_models = _require_prerequisites(config, live, purpose)
+        if model_name not in required_models and (
+            denial := _model_denial(config, model_name, purpose, site="model_provider", live=live)
+        ):
             raise denial
 
 
@@ -472,8 +476,8 @@ def fallback_eligibility(
     def allowed(candidate: str) -> bool:
         live = live_runtime_config() or config
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            _require_prerequisite(config, live, purpose)
-            if _model_denial(
+            required_models = _require_prerequisites(config, live, purpose)
+            if candidate not in required_models and _model_denial(
                 config,
                 candidate,
                 purpose,

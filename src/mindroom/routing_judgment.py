@@ -16,7 +16,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
-from mindroom.providers.registry import model_policy_prerequisite, require_model_allowed
+from mindroom.providers.registry import model_policy_prerequisites, require_model_allowed
 from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -58,8 +58,8 @@ def resolve_router_model(
             # Retain the refused alias for judgment observers. The provider owns enforcement.
             pass
         else:
-            # Substitution changes the route, never the primary's authorization, even across retries or reloads.
-            with model_policy_prerequisite(turn.model_name):
+            # The original override and its replacement both gate the whole substituted chain.
+            with model_policy_prerequisites(turn.model_name, replacement):
                 yield replacement
             return
     yield turn.model_name

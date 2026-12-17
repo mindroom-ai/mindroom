@@ -308,6 +308,8 @@ async def test_router_refreshes_deferred_fork_only_for_ai_selection(tmp_path: Pa
         ("dispatch", "personal"),
         ("dispatch", "operator"),
         ("fallback", "personal"),
+        ("fallback", "operator"),
+        ("failure", "operator"),
     ],
 )
 async def test_router_does_not_dispatch_after_ai_policy_publication(
@@ -319,13 +321,14 @@ async def test_router_does_not_dispatch_after_ai_policy_publication(
     """A policy-only reload can revoke either route after history refresh starts or after provider entry."""
     config = _config(tmp_path, "general", "calculator")
     config.router = RouterConfig(model="operator", judgment="disabled")
+    failover = phase in {"failure", "fallback"}
     config.models["operator"] = ModelConfig(
         provider="openai",
         id="operator",
         tags=["operator"],
-        fallbacks=["backup"] if phase == "fallback" else [],
+        fallbacks=["backup"] if failover else [],
     )
-    config.models["backup"] = ModelConfig(provider="openai", id="backup", tags=["operator"])
+    config.models["backup"] = ModelConfig(provider="openai", id="backup", tags=["backup"])
     config.models["personal"] = ModelConfig(
         provider="codex",
         id="personal",
@@ -333,9 +336,9 @@ async def test_router_does_not_dispatch_after_ai_policy_publication(
         extra_kwargs={"auth_scope": "user"},
     )
     config.room_models["!test:localhost"] = "personal"
-    config.ai_policy = AIPolicyConfig(default=[], purposes={purpose: ["personal", "operator"]})
-    paths = runtime_paths_for(config)
-    runtime = ready_runtime(config, paths)
+    tags = ["personal", "operator", "backup"]
+    config.ai_policy = AIPolicyConfig(default=[], purposes={purpose: tags})
+    runtime = ready_runtime(config, runtime_paths_for(config))
     owner = _owner_user()
     bot = make_test_agent_bot(owner, orchestrator=runtime)
     client = make_matrix_client_mock(user_id=owner.user_id)
@@ -343,17 +346,20 @@ async def test_router_does_not_dispatch_after_ai_policy_publication(
     room = _router_room(owner.user_id)
     client.rooms = {room.room_id: room}
     client.room_send.return_value = _room_send_response("$route")
-    ids = entity_ids(config, paths)
+    ids = entity_ids(config, runtime.runtime_paths)
     for name in config.agents:
         user = replace(make_mock_agent_user(), agent_name=name, user_id=ids[name].full_id)
         make_test_agent_bot(user, orchestrator=runtime)
-    history = [make_visible_message(sender="@user:localhost", body="context", event_id="$fork")]
-    if purpose == "judgment":
-        history.extend(
-            make_visible_message(sender=ids[name].full_id, body="answer") for name in ("general", "calculator")
-        )
+    history = [
+        make_visible_message(sender="@user:localhost", body="context", event_id="$fork"),
+        *(
+            make_visible_message(sender=ids[name].full_id, body="answer")
+            for name in ("general", "calculator")
+            if purpose == "judgment"
+        ),
+    ]
     event = PreparedIngress("@user:localhost", "$current", "go on", {"content": {"msgtype": "m.text", "body": "go on"}})
-    policy = AIPolicyConfig(default=[], purposes={purpose: [tag for tag in ["personal", "operator"] if tag != revoked]})
+    policy = AIPolicyConfig(default=[], purposes={purpose: [tag for tag in tags if tag != revoked]})
     plan = build_config_update_plan(
         current_config=config,
         new_config=config.model_copy(update={"ai_policy": policy}),
@@ -361,21 +367,24 @@ async def test_router_does_not_dispatch_after_ai_policy_publication(
     )
     assert not plan.requires_response_drain
 
-    async def refresh(*_args: object, **_kwargs: object) -> list[ResolvedVisibleMessage]:
-        if phase == "refresh":
+    def publish_at(stage: str) -> None:
+        if phase == stage:
             runtime._publish_config(plan, staged=None)
+
+    async def refresh(*_args: object, **_kwargs: object) -> list[ResolvedVisibleMessage]:
+        publish_at("refresh")
         return history
 
     def dispatch(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        if phase == "dispatch" or request.fallback_model == "backup":
-            runtime._publish_config(plan, staged=None)
+        publish_at("fallback" if request.fallback_model else "dispatch")
         return remote_media_stream(inner, request)
 
     async def refuse() -> None:
+        publish_at("failure")
         raise ModelSafeguardRefusal(provider="Synthetic")
 
     output = '{"choice":"candidate_0"}' if purpose == "judgment" else '{"entity_name":"general","reasoning":"fit"}'
-    model = ScriptedModel([[Await(refuse)], answer(output)] if phase == "fallback" else [answer(output)])
+    model = ScriptedModel([[Await(refuse)], answer(output)] if failover else [answer(output)])
     summaries = []
     with (
         patch.object(
@@ -402,7 +411,7 @@ async def test_router_does_not_dispatch_after_ai_policy_publication(
         )
 
     assert runtime.config is plan.new_config
-    assert [req.fallback_model for req in model.requests] == ([None] if phase == "fallback" else [])
+    assert [req.fallback_model for req in model.requests] == ([None] if failover else [])
     [sent] = client.room_send.await_args_list
     assert sent.kwargs["content"][ROUTE_EVENT_TYPE]["entity"] == ids["calculator"].full_id
     assert any(
