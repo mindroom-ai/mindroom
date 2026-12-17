@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from mindroom.ai import ai_response
@@ -13,6 +15,8 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
 from mindroom.memory.functions import add_agent_memory
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
@@ -39,6 +43,8 @@ from tests.support.turn_mocks import install_model_providers, make_turn_context
 if TYPE_CHECKING:
     from pathlib import Path
     from unittest.mock import AsyncMock
+
+    from mindroom.llm.provider import ModelProvider
 
 _FILE_TEXT = "The Atlas observatory requires a checklist."
 _QUERY = "Atlas observatory"
@@ -114,7 +120,15 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
 
 @pytest.mark.parametrize(
     ("mode", "revoked"),
-    [("strict", True), ("strict", False), ("drop_block", True), ("manual", True)],
+    [
+        ("strict", True),
+        ("strict", False),
+        ("fallback", True),
+        ("fallback", False),
+        ("fallback-again", True),
+        ("drop_block", True),
+        ("manual", True),
+    ],
 )
 @pytest.mark.asyncio
 async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
@@ -140,7 +154,13 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
         {"type": "redacted_thinking", "data": "opaque-before-approval"},
     ]
     call = {"type": "tool_use", "name": "calculate", "id": "toolu_sum", "input": {"action": "add", "a": 1, "b": 2}}
-    wire = Wire(sse_reply([*thinking, call], stop_reason="tool_use"), sse_reply([{"type": "text", "text": "Done."}]))
+    again = mode == "fallback-again"
+    next_call = {**call, "id": "toolu_next", "input": {"action": "add", "a": 3, "b": 4}}
+    fresh_thinking = {"type": "thinking", "thinking": "Calculate again.", "signature": "sig-after-revocation"}
+    replies = [sse_reply([*thinking, call], stop_reason="tool_use")]
+    if again:
+        replies.append(sse_reply([fresh_thinking, next_call], stop_reason="tool_use"))
+    wire = Wire(*replies, sse_reply([{"type": "text", "text": "Done."}]))
     route = "anthropic" if mode == "drop_block" else "bedrock_claude"
     settings = (
         {"id": "anthropic.claude-sonnet-4-5", "extra_kwargs": {"thinking": {"type": "enabled", "budget_tokens": 1024}}}
@@ -148,7 +168,10 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
         else {}
     )
     with isolated_provider_environment():
-        provider = route_provider(route, tmp_path / "claude", wire, **settings)
+        provider: ModelProvider = route_provider(route, tmp_path / "claude", wire, **settings)
+        primary_wire = None
+        if mode.startswith("fallback"):
+            provider, primary_wire = _with_unavailable_claude_primary(provider, tmp_path)
         install_model_providers(monkeypatch, {"default": provider})
         paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
         assert isinstance(paused, PausedAttempt), paused
@@ -158,21 +181,34 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
         if revoked:
             data["memory"]["backend"] = "none"
         current = Config.model_validate(data)
-        result = await resume(
+        approve = partial(
+            resume,
             approval_executor(current, paths),
-            paused,
-            approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
             agent_name="mind",
             identity=identity,
             config=current,
             runtime_paths=paths,
-            decisions={"toolu_sum": True},
             request_body=prompt,
         )
+        result = await approve(
+            paused,
+            approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+            decisions={"toolu_sum": True},
+        )
+        if again:
+            assert isinstance(result, PausedAttempt), result
+            result = await approve(
+                result,
+                approval_calls_for(result, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+                decisions={"toolu_next": True},
+                approval_id="next-approval",
+            )
 
     assert isinstance(result, CompletedApprovalRun), result
     graph_search.assert_awaited_once()
-    assert len(wire.requests) == 2
+    assert len(wire.requests) == (3 if again else 2)
+    if primary_wire is not None:
+        assert len(primary_wire.requests) == 1
     resumed = wire.body()["messages"]
     assert (GRAPH_TEXT in str(resumed)) is not revoked
     blocks = [
@@ -180,13 +216,36 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
         for message in resumed
         for block in message["content"]
     ]
-    assert [block for block in blocks if block["type"] == "tool_use"] == [call]
-    [result_block] = [block for block in blocks if block["type"] == "tool_result"]
-    assert result_block["tool_use_id"] == call["id"]
-    assert '"result": 3.0' in str(result_block["content"])
-    assert [block for block in blocks if block["type"] in {"thinking", "redacted_thinking"}] == (
-        [] if mode == "strict" and revoked else thinking
-    )
+    _assert_claude_tool_exchange(blocks, [call, next_call] if again else [call])
+    expected = [] if revoked and (mode == "strict" or primary_wire is not None) else thinking
+    if again:
+        expected = [fresh_thinking]
+    assert [block for block in blocks if block["type"] in {"thinking", "redacted_thinking"}] == expected
+
+
+def _assert_claude_tool_exchange(blocks: list[dict[str, object]], calls: list[dict[str, object]]) -> None:
+    """Every retained tool call is paired with its own result once and in order."""
+    assert [block for block in blocks if block["type"] == "tool_use"] == calls
+    results = [block for block in blocks if block["type"] == "tool_result"]
+    assert [block["tool_use_id"] for block in results] == [call["id"] for call in calls]
+    for block, amount in zip(results, (3.0, 7.0), strict=False):
+        assert f'"result": {amount}' in str(block["content"])
+
+
+def _with_unavailable_claude_primary(provider: ModelProvider, root: Path) -> tuple[ModelProvider, Wire]:
+    """Exercise the real fallback pipeline over two SDK transports."""
+    busy = {"type": "error", "error": {"type": "overloaded_error", "message": "Busy"}}
+    wire = Wire(httpx.Response(503, json=busy))
+    primary = route_provider("anthropic", root / "primary", wire)
+    return WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="default",
+            cooldown_key=str(root / "primary"),
+            chain=[ChainModel("backup", None, lambda: provider, str(root / "backup"))],
+        ),
+    ), wire
 
 
 @pytest.mark.parametrize("fresh_hits", [False, True], ids=["no-new-recall", "new-recall"])

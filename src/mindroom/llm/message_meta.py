@@ -94,6 +94,7 @@ class MessageMeta:
     thread_context_note: bool = False
     own_thread_message: bool = False
     graph_recall_scope: str | None = None
+    replay_prefix_invalidated: bool = False
     request_identity: str | None = None
     cache_routing: str | None = None
     portable_replay: bool | None = None
@@ -144,6 +145,7 @@ class MessageMeta:
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
             graph_recall_scope=_pop_str(pd, "mindroom_graph_recall_scope"),
+            replay_prefix_invalidated=_pop_true(pd, "mindroom_replay_prefix_invalidated"),
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
             portable_replay=_pop_bool(pd, "mindroom_portable_replay"),
@@ -175,6 +177,7 @@ class MessageMeta:
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
                 ("mindroom_graph_recall_scope", self.graph_recall_scope),
+                ("mindroom_replay_prefix_invalidated", True if self.replay_prefix_invalidated else None),
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
                 ("mindroom_portable_replay", self.portable_replay),

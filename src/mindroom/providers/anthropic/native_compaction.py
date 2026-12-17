@@ -136,7 +136,7 @@ def native_replay_messages_for_route(
     *,
     route: str | None,
     manual_thinking: bool,
-    prefix_changed: bool = False,
+    strict_thinking_prefix: bool = False,
 ) -> tuple[list[Message], bool]:
     """Project the conversation for one request: the latest checkpoint plus its tail, with replayable thinking.
 
@@ -144,7 +144,7 @@ def native_replay_messages_for_route(
     checkpoint is signed against a different prefix, so its whole later chain is dropped on routes that do not
     replay that checkpoint; a response produced after fallback starts a new valid chain. Legacy manual thinking
     requires unchanged thinking inside a tool turn and predates prefix binding, so it keeps every block.
-    A known prefix change also drops the affected thinking from canonical replay. Unsigned thinking never replays.
+    Strict routes also drop thinking whose canonical prefix was invalidated. Unsigned thinking never replays.
     Each change is to a turn's stored blocks, the only part of a stored Claude turn
     that replays. The input messages are not mutated.
     """
@@ -170,7 +170,9 @@ def native_replay_messages_for_route(
         elif (matches := native_replay_route_matches(message, thinking_route)) is not None:
             stale_thinking = not matches
         dropped_types = {"compaction"}
-        if (stale_thinking or prefix_changed) and not manual_thinking:
+        if not manual_thinking and (
+            stale_thinking or (strict_thinking_prefix and message.meta.replay_prefix_invalidated)
+        ):
             dropped_types.update({"thinking", "redacted_thinking"})
         if items:
             replayed = [item for item in items if not _is_unsigned_thinking(item)]
