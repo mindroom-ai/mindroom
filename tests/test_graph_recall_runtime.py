@@ -353,7 +353,8 @@ async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
     bot.config.agents["general"].thread_mode = "thread" if thread_id else "room"
     target = _target(thread_id=thread_id, reply_to_event_id="$next" if thread_id else "$reply")
     await admit_room_membership(bot.journal_principal(), target.room_id, "join")
-    quote = f"> <{bot.matrix_id.full_id}> Atlas belongs to Alice."
+    # The carried reply quotes an emote, whose fallback adds "* " before the sender.
+    quote = f"> {'* ' if thread_id else ''}<{bot.matrix_id.full_id}> Atlas belongs to Alice."
     if case == "markdown":
         quote = "> I moved the Atlas telescope."
     reply = f"{quote}\n\nAre you sure?"
@@ -371,7 +372,7 @@ async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
                 turn,
                 thread_id,
                 now - 1,
-                {"msgtype": "m.text", "body": "Atlas belongs to Alice."},
+                {"msgtype": "m.emote", "body": "Atlas belongs to Alice."},
                 sender=bot.matrix_id.full_id,
                 event_class=EventClass.CONTEXT_ONLY,
             )

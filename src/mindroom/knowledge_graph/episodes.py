@@ -277,7 +277,7 @@ def _day(run: AnyRunRecord) -> str:
 
 def _without_reply_fallback(text: str) -> str:
     body = strip_user_turn_time_prefix(text)
-    reply = strip_matrix_rich_reply_fallback(body) if body.startswith("> <@") else body
+    reply = strip_matrix_rich_reply_fallback(body) if body.startswith(("> <@", "> * <@")) else body
     return text.removesuffix(body) + reply if reply.strip() else ""
 
 
