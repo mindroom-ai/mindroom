@@ -491,11 +491,7 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
-                interactive_projection_ready=lambda room_id: (
-                    self.first_sync_complete
-                    and self._interactive_sync_completions_needed == 0
-                    and self._sliding_room_is_observed(room_id)
-                ),
+                interactive_projection_ready=self.interactive_projection_ready,
             ),
         )
         self._conversation_resolver = ConversationResolver(
@@ -1864,6 +1860,14 @@ class AgentBot:
     async def is_room_retained(self, room_id: str) -> bool:
         """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
         return await self._room_lifecycle.is_room_retained(room_id)
+
+    def interactive_projection_ready(self, room_id: str) -> bool:
+        """Return whether this session has observed the room past any startup replay."""
+        return (
+            self.first_sync_complete
+            and self._interactive_sync_completions_needed == 0
+            and self._sliding_room_is_observed(room_id)
+        )
 
     def _sliding_room_is_observed(self, room_id: str) -> bool:
         """Require fresh per-room observation in Sliding mode, not just a restored nio room."""

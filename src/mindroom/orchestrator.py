@@ -1936,12 +1936,17 @@ class _MultiAgentOrchestrator:
         return masked
 
     async def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[], Awaitable[bool]]) -> bool:
-        """Allow exact approval evidence to establish visibility despite an exhausted history gap."""
+        """Require exact evidence if a joined bot is still catching up or a gap was truncated."""
         journal = self._open_journal
         masked, truncated_only = await self._audit_redactions((ref,))
-        if ref not in masked:
+        if journal is None or (ref in masked and ref not in truncated_only):
+            return False
+        joined = self._joined_audit_bots(ref[0])
+        if not joined or not all(bot.first_sync_complete for bot in joined):
+            return False
+        if ref not in masked and all(bot.interactive_projection_ready(ref[0]) for bot in joined):
             return True
-        if journal is None or ref not in truncated_only or not await prove_card():
+        if not await prove_card():
             return False
         _, repairable, redacted = await journal.store.audit_redactions_snapshot((ref[0],), (ref,))
         joined = self._joined_audit_bots(ref[0])

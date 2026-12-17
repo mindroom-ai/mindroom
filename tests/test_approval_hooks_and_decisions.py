@@ -1299,6 +1299,7 @@ def _approval_gap_bot(runtime: _MultiAgentOrchestrator, name: str, client: Simpl
         pending_response_owner_count=0,
     )
     bot.journal_principal.return_value = principal
+    bot.interactive_projection_ready.return_value = True
     install_bots(runtime, {name: bot})
     return bot
 
@@ -1479,6 +1480,63 @@ def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.Roo
     response = _RoomStateResponse.from_dict(events, room_id)
     assert isinstance(response, nio.RoomGetStateResponse)
     return response
+
+
+@pytest.mark.parametrize(
+    ("readiness", "deleted"),
+    [("classic-wal", True), ("unobserved-sliding", True), ("unobserved-sliding", False), ("healthy", False)],
+)
+async def test_approval_arguments_require_fresh_room_evidence_even_without_a_gap(
+    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
+    approval_client: SimpleNamespace,
+    sidecar_download: AsyncMock,
+    readiness: str,
+    deleted: bool,
+) -> None:
+    """A joined but not yet caught-up bot cannot vouch for the pending card's evidence."""
+    runtime, manager = journal_approval_runtime
+    room_id, event_id = "!room:test", "$card-sidecar"
+    journal = runtime.event_journal_store()
+    poster = _approval_gap_bot(runtime, "code", approval_client)
+    if readiness == "classic-wal":
+        poster.interactive_projection_ready.return_value = False
+    elif readiness == "unobserved-sliding":
+        observer_client = SimpleNamespace(rooms={room_id: nio.MatrixRoom(room_id, "@observer:localhost")})
+        observer = _approval_gap_bot(runtime, "observer", observer_client)
+        observer.interactive_projection_ready.return_value = False
+
+    sidecar = await _publish_sidecar_card((journal, manager, _Heard()), b'{"command":"full"}', mode="encrypted")
+    assert manager.cards is not None
+    delivery = await manager.cards.load_matrix_delivery(delivery_id="card-sidecar", stage=WriteStage.INITIAL)
+    assert delivery is not None
+    response = _approval_point_read(
+        {
+            "room_id": room_id,
+            "event_id": event_id,
+            "sender": approval_client.user_id,
+            "origin_server_ts": 4000,
+            "type": "io.mindroom.tool_approval",
+            "content": delivery.payload,
+        },
+        "redacted" if deleted else "sidecar",
+    )
+    approval_client.room_get_event = AsyncMock(return_value=response)
+    approval_client.room_get_state = AsyncMock(return_value=_approval_proof_state(room_id, approval_client.user_id, ""))
+
+    async def download(*_args: object, **_kwargs: object) -> bytes:
+        assert approval_client.room_get_event.await_count == (0 if readiness == "healthy" else 2)
+        return sidecar
+
+    sidecar_download.return_value = sidecar
+    if not deleted:
+        sidecar_download.side_effect = download
+
+    assert not await runtime.audit_redactions(((room_id, event_id),))
+    arguments = await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+    assert arguments == (None if deleted else {"command": "full"})
+    assert sidecar_download.await_count == (0 if deleted else 1)
+    if readiness == "healthy":
+        approval_client.room_get_event.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
