@@ -10,6 +10,7 @@ import pytest
 from mindroom.ai import ai_response
 from mindroom.config.main import Config
 from mindroom.knowledge.retrieval import Candidate
+from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
@@ -91,7 +92,7 @@ async def test_third_reader_contributes_and_reauthorizes_through_approval(
     assert _FILE_TEXT in sent.get_content_string()
     assert sent.get_content_string().count(GRAPH_TEXT) == 1
     assert isinstance(sent.meta.recall_scopes, tuple)
-    assert [source for source, _ in sent.meta.recall_scopes] == ["knowledge_graph", "directory"]
+    assert [source for source, _ in sent.meta.recall_scopes] == ["knowledge_graph", "directory", "file"]
 
     if revocation == "scope":
         scope = "changed"
@@ -126,7 +127,7 @@ async def test_third_reader_contributes_and_reauthorizes_through_approval(
     assert (finished.metadata or {})[RECALL_SOURCES_RUN_METADATA_KEY] == ["directory", "file", "knowledge_graph"]
 
 
-@pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
+@pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended", "writer", "writer-without-hits"])
 @pytest.mark.asyncio
 async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
     tmp_path: Path,
@@ -145,14 +146,15 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     )
     persist_entity_accounts(config, paths)
     identity = matrix_identity()
-    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    if reload != "writer-without-hits":
+        await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
     prompt = f"{_QUERY}: our new dome arrived today. Also, add 1 and 2."
     model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer(GRAPH_TEXT)])
     install_model_providers(monkeypatch, {"default": model})
     paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
     assert isinstance(paused, PausedAttempt), paused
     sent = next(message for message in model.requests[0].messages if GRAPH_TEXT in message.get_content_string())
-    assert _FILE_TEXT in sent.get_content_string()
+    assert (_FILE_TEXT in sent.get_content_string()) is (reload != "writer-without-hits")
     store = create_session_storage("mind", config, paths, identity)
     saved = store.get_run(paused.run_id)
     assert saved is not None
@@ -167,7 +169,13 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
         data["tool_approval"]["rules"].append({"match": "knowledge_graph", "action": "require_approval"})
     elif reload == "generation":
         data["knowledge_graph"]["generation"] = 1
+    elif reload in {"writer", "writer-without-hits"}:
+        data["memory"].update(backend="none", recall=["knowledge_graph"])
     current = Config.model_validate(data)
+    if reload in {"writer", "writer-without-hits"}:
+        assert current.agents["mind"].memory_backend is None
+        assert current.memory.backend == "none"
+        assert graph_scope("mind", current, paths, identity) == graph_scope("mind", config, paths, identity)
     result = await resume(
         approval_executor(current, paths),
         paused,
@@ -182,16 +190,17 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     )
     assert isinstance(result, CompletedApprovalRun), result
     graph_search.assert_awaited_once()
-    replayed = [message for message in model.requests[1].messages if GRAPH_TEXT in message.get_content_string()]
+    replayed = [message for message in model.requests[1].messages if message.id == sent.id]
     assert [(message.id, message.content) for message in replayed] == (
-        [(sent.id, sent.content)] if reload is None else []
+        [(sent.id, sent.content)] if reload in {None, "writer-without-hits"} else []
     )
     finished = store.get_run(paused.run_id)
     assert finished is not None
     assert all(message.id != sent.id for message in finished.messages)
     turns = store.logged_runs(paused.session_id)
     assert "our new dome arrived today" in episode_text(config, turns, "conversation")
-    assert (finished.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["file", "knowledge_graph"]
+    sources = ["knowledge_graph"] if reload == "writer-without-hits" else ["file", "knowledge_graph"]
+    assert (finished.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == sources
     assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
     assert episode_text(config, turns, "tool_results") == ""
     assert GRAPH_TEXT not in episode_text(config, turns, "conversation")

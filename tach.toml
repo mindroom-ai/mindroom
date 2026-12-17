@@ -7466,6 +7466,7 @@ depends_on = [
     "mindroom.memory.contracts",
     "mindroom.memory.file_backend",
     "mindroom.prompt_templates",
+    "mindroom.tool_system.runtime_context",
     "mindroom.workspaces",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.memory.functions"]

@@ -7,12 +7,13 @@ from itertools import chain, zip_longest
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope
-from mindroom.config.resolution import memory_recall, memory_reranker
+from mindroom.config.resolution import memory_backend, memory_recall, memory_reranker
 from mindroom.graph_recall_policy import GRAPH_RECALL
 from mindroom.knowledge.retrieval import Candidate, o200k_tokens, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.messages import without_scoped_recall
 from mindroom.prompt_templates import prompt_template_field_names, render_prompt_template
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.workspaces import runs_in_sandbox_runner
 
 from .contracts import RecallBatch, RecallContext
@@ -36,6 +37,9 @@ __all__ = [
     "render_pooled_recall",
     "turn_recall_sources",
 ]
+
+
+_BUILTIN_WRITERS = frozenset({"file", "mem0"})
 
 
 def _configured_scoped_sources(config: Config, agent_name: str) -> tuple[RecallSource, ...]:
@@ -95,11 +99,20 @@ def reauthorize_paused_recall(
     if not any(message.meta.recall_scopes for message in paused.messages):
         return paused
     ctx = RecallContext(build, config, runtime_paths, identity)
+    agent = build.spec.id
     allowed = {
         source.name: scope
-        for source in _configured_scoped_sources(config, build.spec.id)
+        for source in _configured_scoped_sources(config, agent)
         if (scope := source.authorize(ctx)) is not None
     }
+    writer = memory_backend(config, agent)
+    if writer in _BUILTIN_WRITERS and any(
+        isinstance(scopes := message.meta.recall_scopes, tuple) and (writer, writer) in scopes
+        for message in paused.messages
+    ):
+        live = live_runtime_config()
+        if live is None or (agent in live.agents and memory_backend(live, agent) == writer):
+            allowed[writer] = writer
     return replace(paused, messages=list(without_scoped_recall(paused.messages, allowed)))
 
 
@@ -168,4 +181,9 @@ async def render_pooled_recall(
     )
     if "memory_lines" not in prompt_template_field_names(template):
         return rendered, frozenset(), ()
-    return rendered, exposed, tuple((source, scope) for source, scope in scopes.items() if source in exposed)
+    selected_scopes = tuple((source, scope) for source, scope in scopes.items() if source in exposed)
+    writer = memory_backend(config, agent_name)
+    # A mixed block replays atomically: every selected contributor must still be authorized.
+    if selected_scopes and writer in exposed and writer in _BUILTIN_WRITERS:
+        selected_scopes += ((writer, writer),)
+    return rendered, exposed, selected_scopes
