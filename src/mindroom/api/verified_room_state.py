@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, cast
 
 import nio
 from fastapi import HTTPException
@@ -25,7 +25,7 @@ from mindroom.matrix.room_power import (
     user_power_level,
     valid_power_levels,
 )
-from mindroom.matrix_filtered_state import read_filtered_room_state
+from mindroom.matrix_filtered_state import read_filtered_room_state, room_state_complete
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -60,14 +60,6 @@ _PERSONAL_ROOM_STATE_TYPES = (
 _KNOWN_ROOM_VERSIONS = {str(version) for version in range(1, 13)} | {"org.matrix.hydra.11"}
 
 
-@runtime_checkable
-class _RoomStateDropReport(Protocol):
-    """The completeness metadata present when the Matrix decoder filters invalid events."""
-
-    has_dropped_untyped_state_event: bool
-    dropped_state_event_types: frozenset[str]
-
-
 def verified_room_state_events(
     response: nio.RoomGetStateResponse | nio.RoomGetStateError,
     room_id: str,
@@ -75,23 +67,7 @@ def verified_room_state_events(
     failed: str,
 ) -> list[dict[str, object]]:
     """Require the requested room and a complete read of the relevant event types."""
-    if (
-        not isinstance(response, nio.RoomGetStateResponse)
-        or response.room_id != room_id
-        or not isinstance(response.events, list)
-        or any(isinstance(event, dict) and event.get("room_id", room_id) != room_id for event in response.events)
-    ):
-        raise HTTPException(503, failed)
-    # Nio's base response does not drop events; a filtering response must attest completeness.
-    if type(response) is not nio.RoomGetStateResponse and (
-        not isinstance(response, _RoomStateDropReport)
-        or response.has_dropped_untyped_state_event is not False
-        or not isinstance(response.dropped_state_event_types, frozenset)
-        or any(
-            not isinstance(kind, str) or not kind or kind in relevant_types
-            for kind in response.dropped_state_event_types
-        )
-    ):
+    if not isinstance(response, nio.RoomGetStateResponse) or not room_state_complete(response, room_id, relevant_types):
         raise HTTPException(503, failed)
     return response.events
 

@@ -162,7 +162,10 @@ calls:
 
 ### Showing the agent a screen
 
-In a private, encrypted MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+In a private, invite-only MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+Sharing uses the call room's existing encryption mode.
+In a call without end-to-end encryption the media server can read or alter audio and screen video, so share only if you trust it.
+[Live desktop actions](tools/desktop.md#live-window-assistance-in-a-private-call) require separate consent and stay end-to-end encrypted in either mode.
 Wait for the agent to confirm that it is receiving the share, then ask a question aloud.
 This confirmation means the agent received a frame, not that any particular reply used it.
 Stop sharing to keep talking without sending more frames.
@@ -175,11 +178,14 @@ For example, point the profile's `agent_model` at an OpenAI model with `api: res
 A custom endpoint, a text-only model or a client that sends only a generic screen track is not sufficient.
 Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a live image.
 Only the caller and agent may be joined to the call room, with one device each in the call.
-A change of participants, failed encryption, a muted or stalled screen, or a disconnect ends the share; start a new share to resume.
+A change of participants or encryption mode, failed encryption, a muted or stalled screen, or a disconnect ends the share.
+If your screen stalls, start sharing again once the connection is stable.
+Joining from a second device can disable sharing for the rest of the call, even after that device leaves.
+To resume sharing in that case, leave the private call on all devices and rejoin on just one.
 
 Once MindRoom admits a screen image for an answer, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
-Joining from a second device ends sharing, but the original device can keep talking.
-If only the second device remains, the agent leaves rather than continuing there. End the call and start a new one to switch devices.
+If only the second device remains, the agent leaves rather than continuing there.
+End the call and start a new one to switch devices.
 
 The speech model does not watch a live video feed. Silence alone never sends an image to the agent model.
 For a delegated request, MindRoom can send one recent still to the selected agent model when it can attribute speech to the sharing device.

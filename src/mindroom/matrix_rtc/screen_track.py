@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from livekit import rtc
     from livekit.rtc.room import EventTypes
 
-__all__ = ["LatestScreenFrame", "ScreenTrack"]
+__all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches"]
 
 _PENDING_MS = 15_000
 _MAX_AGE_MS = 5000
@@ -42,6 +42,16 @@ class _Consent:
     identity: str
     share_id: str
     track_sid: str
+
+
+def media_mode_matches(room: rtc.Room, *, media_e2ee: bool) -> bool:
+    """LiveKit supplies a manager even for plain rooms; a disabled encrypted manager is not plain."""
+    with suppress(Exception):
+        manager = room.e2ee_manager
+        if media_e2ee is True:
+            return manager.enabled is True
+        return media_e2ee is False and manager.enabled is False and manager.options is None
+    return False
 
 
 def _now_ms() -> int:
@@ -95,18 +105,19 @@ def _encode(
 
 
 class ScreenTrack:
-    """Follow a single encrypted publication in a manually subscribed LiveKit room.
+    """Follow a single consent-bound publication in a manually subscribed LiveKit room.
 
     The caller owns the authenticated Matrix roster, consent and key lifetime.
     Every authorization is a distinct generation, including across a rapid Stop/Start.
     All methods and LiveKit callbacks run on the room's event loop.
     """
 
-    def __init__(self, room: rtc.Room, on_frame: Callable[[str, int], None]) -> None:
+    def __init__(self, room: rtc.Room, on_frame: Callable[[str, int], None], *, media_e2ee: bool) -> None:
         from livekit import rtc  # noqa: PLC0415
 
         self._rtc = rtc
         self._room = room
+        self._media_e2ee = media_e2ee
         self._on_frame = on_frame
         self._consent: _Consent | None = None
         self._publication: rtc.RemoteTrackPublication | None = None
@@ -138,7 +149,7 @@ class ScreenTrack:
             room.on(name, handler)
 
     def authorize(self, identity: str, share_id: str, track_sid: str) -> None:
-        """Accept only a caller-validated Olm opt-in for the current encrypted call."""
+        """Accept only a caller-validated Olm opt-in for the current call."""
         if self._closed:
             return
         consent = _Consent(identity, share_id, track_sid)
@@ -170,7 +181,6 @@ class ScreenTrack:
             and pub.name == f"mindroom.screen.v1:{consent.share_id}"
             and pub.kind == self._rtc.TrackKind.KIND_VIDEO
             and pub.source == self._rtc.TrackSource.SOURCE_SCREENSHARE
-            and pub.encryption_type == self._rtc.EncryptionType.GCM
             and not pub.muted
         )
 
@@ -234,12 +244,18 @@ class ScreenTrack:
         participant = participants.get(consent.identity)
         if (
             self._room.connection_state != self._rtc.ConnectionState.CONN_CONNECTED
-            or not self._room.e2ee_manager.enabled
+            or not media_mode_matches(self._room, media_e2ee=self._media_e2ee)
             or len(participants) != 1
             or participant is None
             or participant.identity != consent.identity
         ):
             return False
+        expected = self._rtc.EncryptionType.GCM if self._media_e2ee else self._rtc.EncryptionType.NONE
+        # NONE is the SDK integer zero, not a missing value or a boolean flag.
+        for publication in participant.track_publications.values():
+            kind = publication.encryption_type
+            if type(kind) is not int or kind != expected:
+                return False
         pub = self._publication
         if pub is None:
             return True
@@ -248,19 +264,23 @@ class ScreenTrack:
         track = self._track
         if track is None:
             return not pub.subscribed and pub.track is None
-        if (
-            not pub.subscribed
-            or pub.track is not track
-            or track.sid != pub.sid
-            or track.name != pub.name
-            or track.kind != pub.kind
-            or track.muted
-        ):
-            return False
-        # e2ee_state_changed identifies only the participant, not the track. A
-        # working microphone and the SFU's encryption flag are not sufficient.
-        cryptors = [c for c in self._room.e2ee_manager.frame_cryptors() if c.track_sid == pub.sid]
-        return len(cryptors) == 1 and cryptors[0].participant_identity == consent.identity and cryptors[0].enabled
+        return (
+            pub.subscribed
+            and pub.track is track
+            and track.sid == pub.sid
+            and track.name == pub.name
+            and track.kind == pub.kind
+            and not track.muted
+            and self.receiver_enabled(consent.identity, pub.sid)
+        )
+
+    def receiver_enabled(self, identity: str, sid: str) -> bool:
+        """After checking the peer's publications, require each encrypted receiver's own cryptor."""
+        if not self._media_e2ee:
+            return True
+        # e2ee_state_changed identifies only the participant, not the track.
+        cryptors = [c for c in self._room.e2ee_manager.frame_cryptors() if c.track_sid == sid]
+        return len(cryptors) == 1 and cryptors[0].participant_identity == identity and cryptors[0].enabled
 
     async def _read(self, consent: _Consent, track: rtc.RemoteTrack) -> None:
         stream = None
@@ -304,12 +324,14 @@ class ScreenTrack:
             self.clear()
 
     def _participant_encryption_changed(self, _participant: rtc.Participant, encrypted: bool) -> None:
-        if not encrypted:
+        if encrypted is not self._media_e2ee:
             self.clear()
 
     def _encryption_changed(self, _participant: rtc.Participant | None, state: int) -> None:
         states = self._rtc.EncryptionState
-        if state not in (states.OK, states.KEY_RATCHETED) and not (state == states.NEW and self._latest is None):
+        if not self._media_e2ee or (
+            state not in (states.OK, states.KEY_RATCHETED) and not (state == states.NEW and self._latest is None)
+        ):
             self.clear()
 
     def latest(self) -> LatestScreenFrame | None:

@@ -1,4 +1,4 @@
-"""An encrypted call from authenticated consent through GPT-Live delegation to paired window dispatch."""
+"""A private call from authenticated consent through GPT-Live delegation to paired window dispatch."""
 
 from __future__ import annotations
 
@@ -197,11 +197,13 @@ def _call_config(backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("mode", ["paired", "stop", "read_only"])
 async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_desktop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    encrypted: bool,
 ) -> None:
     """Only the first authorized model step gets a picture; replay and post-Stop turns get no authority."""
     paths = test_runtime_paths(tmp_path)
@@ -212,7 +214,12 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
     monkeypatch.setattr(desktop_client, "send_encrypted_to_device", ordinary)
     client = calls._client()
     sink = CommentarySink()
-    async with audio.proxy_bridge() as (bridge, children, _):
+
+    def consent(*, active: bool) -> AuthenticatedToDeviceEvent:
+        mode_fields = {} if encrypted else {"media_e2ee": False}
+        return _event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=active, **mode_fields)
+
+    async with audio.proxy_bridge(encrypted=encrypted) as (bridge, children, _):
         sent = _install_delegate(monkeypatch, tmp_path, bridge, mode)
         support = tools._tool_support(config, paths)
         manager = calls._manager(client, cast("calls.FakeBridge", bridge), tmp_path, config, support)
@@ -220,14 +227,14 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
             await calls._reconcile_roster(
                 manager,
                 client,
-                calls._room(encrypted=True),
+                calls._room(encrypted=encrypted),
                 calls._remote_member_event(),
                 calls._remote_member_event(calls.BOT_USER, calls.BOT_DEVICE),
                 calls._agent_call_state_event(),
                 calls._join_rule_event(),
             )
             media = cast("_Media", children[0])
-            await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=True))
+            await manager.on_to_device_event(consent(active=True))
             await audio._until(lambda: media.matched is not None)
             media.sample()
             await audio._until(lambda: bridge.current_screen_share() == _CALL)
@@ -238,8 +245,8 @@ async def test_screen_call_never_replays_pixels_or_falls_back_to_ordinary_deskto
                 runner.user_spoke()
                 runner.submit(GPTLiveDelegation("one", "Where is it?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
-                await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=False))
-                await manager.on_to_device_event(_event(SCREEN_SHARE_EVENT, _CALL.device_id, v=1, active=True))
+                await manager.on_to_device_event(consent(active=False))
+                await manager.on_to_device_event(consent(active=True))
                 runner.submit(GPTLiveDelegation("two", "And now?"), ChatContext.empty())
                 await asyncio.gather(*runner._tasks)
                 assert not media.closed

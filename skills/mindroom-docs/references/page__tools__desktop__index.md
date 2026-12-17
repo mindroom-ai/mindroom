@@ -300,15 +300,33 @@ For app-level control of the browser window, or for Safari and other browsers, a
 
 ### Live Window Assistance in a Private Call
 
-Screen sharing by itself is read-only. For live actions, use a supported encrypted GPT-Live call in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent. The agent must already be allowed to use both Desktop tools in the call. A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
+Screen sharing by itself is read-only.
+For live actions, use a supported [private GPT-Live call](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent.
+The agent must already be allowed to use both Desktop tools in the call.
+A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
 
-1. Grant local control of the application as usual, then share **one application window** with the agent. A shared display cannot be controlled this way.
-2. Separately request live actions and confirm at the Mac within ten seconds. This does not grant Full Access or extend an existing lease. If the local prompt or either encrypted route is unavailable, continue by voice.
-3. Ask the agent to point something out, clear its guidance, click, or drag. Each delegated response can use at most one action against a fresh image of that exact window. Clicks and drags require an additional physical confirmation. The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail. Check the window before giving a new instruction; an interrupted action may already have started.
+1. Grant local control of the application as usual, then share **one application window** with the agent.
+   A shared display cannot be controlled this way.
+2. Separately request live actions and confirm at the Mac within ten seconds.
+   This does not grant Full Access or extend an existing lease.
+   If the local prompt or either encrypted route is unavailable, continue by voice.
+3. Ask the agent to point something out, clear its guidance, click, or drag.
+   Each delegated response can use at most one action against a fresh image of that exact window.
+   Clicks and drags require an additional physical confirmation.
+   The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail.
+   Check the window before giving a new instruction; an interrupted action may already have started.
 
-Speaking over a pending action interrupts it and dismisses its prompt. Press **Escape**, revoke control, or stop sharing to end live actions without hanging up. Losing the participant, share, helper, or grant requires a fresh opt-in. Once authenticated sharing or live-control negotiation starts, ordinary Desktop commands (including desktop browser, file, and shell commands) stay unavailable for the rest of that call, even if you decline live control or stop sharing. A separate text chat is not affected.
+Speaking over a pending action interrupts it and dismisses its prompt.
+Press **Escape**, revoke control, or stop sharing to end live actions without hanging up.
+Losing the participant, share, helper, or grant requires a fresh opt-in.
+Once authenticated sharing or live-control negotiation starts, ordinary Desktop commands (including desktop browser, file, and shell commands) stay unavailable for the rest of that call, even if you decline live control or stop sharing.
+A separate text chat is not affected.
 
-For live actions, the paired devices exchange ephemeral public keys through encrypted Matrix messages. The Mac sends a fresh window image over a separately authenticated, encrypted LiveKit data channel, not as a Matrix attachment. The delegated model provider receives that image. MindRoom does not save the live image in the desktop journal, call transcript, or tool history. The model may describe what it sees in ordinary responses, and tool arguments and outcomes may appear in history; do not share secrets.
+For live actions, the paired devices exchange ephemeral public keys through encrypted Matrix messages.
+Even when the media server can read or alter call audio and screen video, the paired devices separately authenticate and end-to-end encrypt commands, replies, cancellations and fresh window images sent through LiveKit.
+The delegated model provider receives the image, not a Matrix attachment.
+MindRoom does not save the live image in the desktop journal, call transcript, or tool history.
+The model may describe what it sees in ordinary responses, and tool arguments and outcomes may appear in history; do not share secrets.
 
 ## Security Model
 
@@ -617,6 +635,9 @@ The agent can report setup status, but it cannot start, confirm, rotate, or disc
 
 ## Current Limits
 
-Ordinary Desktop requests return individual observations, not a continuous screen stream. On a Mac, `desktop_read` can select a display only while whole-computer control is active. Live screen sharing requires a supported private, encrypted GPT-Live call in MindRoom Chat and a separate sharing decision. Sharing alone never grants control.
+Ordinary Desktop requests return individual observations, not a continuous screen stream.
+On a Mac, `desktop_read` can select a display only while whole-computer control is active.
+Live screen sharing requires a supported private GPT-Live call in MindRoom Chat and a separate sharing decision.
+Sharing alone never grants control.
 
 There is no unattended service installer.

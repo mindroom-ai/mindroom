@@ -51,17 +51,25 @@ class ScreenShare:
         """The exact LiveKit participant, constructed only from authenticated fields."""
         return f"{self.user_id}:{self.device_id}"
 
+    def ack_content(self, device_id: str, *, active: bool) -> dict[str, object]:
+        """Acknowledge the publication from the agent's device without echoing the media mode."""
+        return {
+            "v": 1,
+            "room_id": self.room_id,
+            "device_id": device_id,
+            "share_id": self.share_id,
+            "track_sid": self.track_sid,
+            "active": active,
+        }
 
-def parse_screen_share(content: object, sender: str, device_id: str) -> tuple[ScreenShare, bool] | None:
-    """Parse only the narrow v1 event carried by the caller's authenticated device."""
-    if not isinstance(content, dict) or content.keys() != {
-        "v",
-        "room_id",
-        "device_id",
-        "share_id",
-        "track_sid",
-        "active",
-    }:
+
+def parse_screen_share(content: object, sender: str, device_id: str) -> tuple[ScreenShare, bool, bool] | None:
+    """Return the authenticated publication, active flag and required media encryption mode."""
+    if not isinstance(content, dict):
+        return None
+    fields = {"v", "room_id", "device_id", "share_id", "track_sid", "active"}
+    media_e2ee = content.keys() == fields
+    if not media_e2ee and (content.keys() != fields | {"media_e2ee"} or content["media_e2ee"] is not False):
         return None
     room, share, sid = content["room_id"], content["share_id"], content["track_sid"]
     if (
@@ -81,7 +89,7 @@ def parse_screen_share(content: object, sender: str, device_id: str) -> tuple[Sc
             return None
     except ValueError:
         return None
-    return ScreenShare(room, sender, device_id, share, sid), content["active"]
+    return ScreenShare(room, sender, device_id, share, sid), content["active"], media_e2ee
 
 
 @dataclass(slots=True)
