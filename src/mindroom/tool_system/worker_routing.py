@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
 from mindroom.constants import AGENT_NAME_PATTERN, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, normalize_worker_dir_part
+from mindroom.runtime_env_policy import WORKER_COMPUTER_ENABLED_ENV
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, ThreadWorkerPlacement, WorkerPlacement
 
@@ -39,6 +40,7 @@ __all__ = [
     "build_requester_execution_identity",
     "build_tool_execution_identity",
     "build_worker_target_from_runtime_env",
+    "computer_worker_tools",
     "detached_execution_identity",
     "dump_worker_target",
     "durable_conversation_scope",
@@ -742,6 +744,13 @@ def pinned_worker_state_scope_key(worker_key: str) -> str | None:
         return None
     parts = worker_key.split(":")
     return ":".join((*parts[:-2], parts[-1]))
+
+
+def computer_worker_tools(worker_scope: WorkerScope | None, runtime_paths: RuntimePaths) -> frozenset[str]:
+    """The toolkits that stay with the normal worker for Computer's room viewer and controls."""
+    if worker_scope == "user_agent" and runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
+        return frozenset({"browser", "browser_mcp"})
+    return frozenset()
 
 
 def normal_worker_key(worker_target: ResolvedWorkerTarget) -> str | None:

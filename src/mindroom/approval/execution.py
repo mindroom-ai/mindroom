@@ -717,7 +717,7 @@ class AgentApprovalExecution:
         reply being continued; the terminal delivery stays with the caller. A
         ``quiet`` turn's fresh attempts may end without an answer.
         """
-        config = self.config()
+        config = tool_context.config
         execution_identity = tool_context.execution_identity
         cli_call = CliApprovalCall.from_dict(continuation.cli_call) if continuation.cli_call is not None else None
         if continuation.entity_name not in config.agents:

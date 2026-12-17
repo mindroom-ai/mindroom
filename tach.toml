@@ -1955,6 +1955,9 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.continuation_runner"
 depends_on = [
+    "mindroom.runtime_resolution",
+    "mindroom.tool_system.worker_routing",
+    "mindroom.workers.placements",
     "mindroom.memory.contracts",
     "mindroom.tool_system.plugins",
     "mindroom.ai_policy",
@@ -10685,7 +10688,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.worker_routing"
-depends_on = ["mindroom.constants", "mindroom.workers.models", "mindroom.workers.placements"]
+depends_on = ["mindroom.constants", "mindroom.runtime_env_policy", "mindroom.workers.models", "mindroom.workers.placements"]
 
 # Local worker egress policy resolution (static allowlist + grant subjects).
 # The egress proxy enforces grants server-side; this module stays a thin,
@@ -13291,6 +13294,11 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
 expose = ["placement_worker_key"]
+visibility = ["mindroom.approval.continuation_runner", "mindroom.tool_system.sandbox_proxy", "mindroom.tools.approved_egress"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.worker_routing"]
+expose = ["computer_worker_tools"]
 visibility = ["mindroom.tool_system.sandbox_proxy", "mindroom.tools.approved_egress"]
 
 [[interfaces]]
@@ -18882,6 +18890,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.approved_egress"
 depends_on = [
+    "mindroom.tool_system.placement",
     "mindroom.egress",
     "mindroom.tool_system.approval_exemptions",
     "mindroom.tool_system.authoring",

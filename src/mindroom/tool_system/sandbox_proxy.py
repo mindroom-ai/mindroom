@@ -30,7 +30,6 @@ from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.runtime_env_policy import (
     KUBERNETES_POD_LIMIT_ENV_NAMES,
-    WORKER_COMPUTER_ENABLED_ENV,
     scrub_active_service_venv_env,
     scrub_active_service_venv_path_prepends,
 )
@@ -73,6 +72,7 @@ from mindroom.tool_system.worker_proxy_client import (
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
+    computer_worker_tools,
     normal_worker_key,
     placement_worker_key,
     serialize_tool_execution_identity,
@@ -279,11 +279,7 @@ def _worker_route_with_sandbox(
             msg = "Sandboxed subagent requires a worker-scoped tool route."
             raise RuntimeError(msg)
     if isinstance(placement, ThreadWorkerPlacement) and named is None:
-        if (
-            tool_name in {"browser", "browser_mcp"}
-            and worker_scope == "user_agent"
-            and runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV)
-        ):
+        if tool_name in computer_worker_tools(worker_scope, runtime_paths):
             # Computer's viewer and its browser tools must address the same room-level worker.
             placement = None
         elif not worker_backend_kind(runtime_paths).dedicated:

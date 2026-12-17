@@ -67,6 +67,9 @@ Who a grant covers depends on the agent's effective [worker scope](sandbox-proxy
 A grant that a subagent running in a [dedicated worker](../tools/agent-orchestration.md#dedicated-workers) requests applies to that dedicated worker alone, whatever its agent's scope, and grants made for the agent or its normal worker do not apply there, so the subagent requests its own.
 For a [thread worker](sandbox-proxy.md#thread-workers), request the grant from the same thread and worker scope; it applies only to that exact worker, and `user` scope is still unsupported.
 A grant on the normal worker or agent does not carry over to its thread workers.
+When an agent's worker-routed browser uses Computer, it stays on the normal `user_agent` worker while other tools can use the thread worker.
+A blocked-host request made in that thread cannot identify which worker needs access, so it refuses without creating a grant.
+To grant access to Computer's browser, ask from a room-level turn instead.
 No grant applies to a [named worker](../tools/execution-and-coding.md#named-workers), which reaches only the hostnames the static allowlist allows.
 
 ### Temporary Full Access

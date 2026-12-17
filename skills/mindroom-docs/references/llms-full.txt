@@ -23546,6 +23546,8 @@ A plugin that uses the bridge states `"mindroom_plugin_api": "1.21"` in its mani
 
 A route reaches a worker service of its own plugin, or a server the agent runs in its worker, such as a web app it started from its shell, through `await worker_relay(connection, target)` from `mindroom.plugin_http`.
 `target` is the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` returned, so the caller's room and agent checks have run, or one a tool of the plugin recorded, also [across restarts](#keeping-a-target-across-restarts).
+An `AgentWorkspace` obtained by room and agent reaches the normal worker.
+To relay to a server started in a [thread worker](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers), use the target captured by a tool in that turn rather than rebuilding it from the room and agent.
 A tool with `requires_primary_runtime=True` passes its plugin's [context](#plugin-context) instead of `connection`, and only its own agent's `resolve_worker_target()`, since the relay checks no caller.
 It never starts the worker: it answers 503 with `The agent's worker is not running.` until the agent's first tool call there or an `ensure_worker_service` starts it, and after idle cleanup stops it, and 503 without a dedicated worker backend.
 
@@ -28036,17 +28038,20 @@ A `user`-scope tool call whose `base_dir` points at an agent on another scope fa
 
 Set `thread_workers: true` on an agent to run concurrent conversations on separate Docker or Kubernetes workers so a failed worker cannot stop another thread.
 The first worker-tool call starts the thread's worker, and later turns use it while they resolve to the same thread and normal worker key.
-Thread workers mount the workspaces and credentials their normal worker can already access under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Thread workers use the same workspace mounts and shared credential scope as the normal worker under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Worker-local state, including packages, processes, and credential overrides saved only inside one worker, is not shared with the others.
 Self-copies with the same normal key share the thread worker unless explicitly placed elsewhere, and other agents follow their own settings and scopes.
 
 Explicit dedicated or sandboxed subagent workers and named calls still take precedence.
 Calls outside a thread, background script gateway calls, persistent terminals, SSH, and the browser tools that pair with the Computer viewer keep their existing workers.
 The setting has no effect on a static runner and does not carry over to agents created by `agent_manager`.
+If a configuration change would move a reply awaiting approval onto or off a thread worker, or to a different thread worker, the resume fails and asks the requester to retry.
 
-Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` before opting in: thread calls that need to start a worker fail while cleanup is disabled.
+Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and make sure the cleanup loop is running before opting in: thread calls that need to start a worker fail while cleanup is disabled.
 As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
 Budget backend capacity for active threads: the named-worker quota does not limit them.
 Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
+Before rolling back to a release without thread workers, disable the option and let idle cleanup retire the existing thread workers.
 For network access, see [approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access).
 
 ### Filesystem isolation and agent data
@@ -29467,6 +29472,9 @@ Who a grant covers depends on the agent's effective [worker scope](https://docs.
 A grant that a subagent running in a [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) requests applies to that dedicated worker alone, whatever its agent's scope, and grants made for the agent or its normal worker do not apply there, so the subagent requests its own.
 For a [thread worker](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers), request the grant from the same thread and worker scope; it applies only to that exact worker, and `user` scope is still unsupported.
 A grant on the normal worker or agent does not carry over to its thread workers.
+When an agent's worker-routed browser uses Computer, it stays on the normal `user_agent` worker while other tools can use the thread worker.
+A blocked-host request made in that thread cannot identify which worker needs access, so it refuses without creating a grant.
+To grant access to Computer's browser, ask from a room-level turn instead.
 No grant applies to a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), which reaches only the hostnames the static allowlist allows.
 
 ### Temporary Full Access
@@ -30645,7 +30653,7 @@ A call to a ready worker logs nothing, and calls that wait for the same start sh
 |-------|---------|
 | `worker` | The worker's log ID, the hash other worker logs name it by and the end of its state directory name |
 | `backend` | `kubernetes` or `docker` |
-| `kind` | `script` for the worker of one [background script](https://docs.mindroom.chat/tools/background-scripts/) run, `subagent` for the [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) of one subagent, `named` for a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), otherwise `tool` |
+| `kind` | `script` for the worker of one [background script](https://docs.mindroom.chat/tools/background-scripts/) run, `subagent` for the [dedicated worker](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) of one subagent, `named` for a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), `thread` for a [thread worker](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers), otherwise `tool` |
 | `scope` | The worker's [scope](https://docs.mindroom.chat/deployment/sandbox-proxy/#worker-scopes): `shared`, `user`, `user_agent`, or `unscoped` for an agent without `worker_scope` |
 | `agent_name` | Agent the worker serves, as its worker key spells it, or `null` for a `user` worker, which serves every agent on that scope |
 | `outcome` | `ready`, `timeout` for a worker that did not become ready within the backend's ready timeout, or `error` |

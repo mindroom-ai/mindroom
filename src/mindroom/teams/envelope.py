@@ -578,6 +578,8 @@ class TeamTurnSpec:
     response_sender_id: str | None = None
     # A visible automated check can end with an explicit marker, but still retries empty answers.
     allow_standalone_no_report: bool = False
+    # The prepared reply and member builds use the same worker policy across a reload.
+    turn_config: Config | None = None
 
 
 @dataclass
@@ -1127,7 +1129,7 @@ def team_response_stream(
     inputs (``prompt`` is the team's message); this entry refines its ``entity_label`` to the materialized team label
     and appends the knowledge-availability enrichment before the turn runs.
     """
-    config = spec.orchestrator.config
+    config = spec.turn_config if spec.turn_config is not None else spec.orchestrator.config
     assert config is not None
 
     @contextmanager

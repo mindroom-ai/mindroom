@@ -325,17 +325,20 @@ A `user`-scope tool call whose `base_dir` points at an agent on another scope fa
 
 Set `thread_workers: true` on an agent to run concurrent conversations on separate Docker or Kubernetes workers so a failed worker cannot stop another thread.
 The first worker-tool call starts the thread's worker, and later turns use it while they resolve to the same thread and normal worker key.
-Thread workers mount the workspaces and credentials their normal worker can already access under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Thread workers use the same workspace mounts and shared credential scope as the normal worker under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Worker-local state, including packages, processes, and credential overrides saved only inside one worker, is not shared with the others.
 Self-copies with the same normal key share the thread worker unless explicitly placed elsewhere, and other agents follow their own settings and scopes.
 
 Explicit dedicated or sandboxed subagent workers and named calls still take precedence.
 Calls outside a thread, background script gateway calls, persistent terminals, SSH, and the browser tools that pair with the Computer viewer keep their existing workers.
 The setting has no effect on a static runner and does not carry over to agents created by `agent_manager`.
+If a configuration change would move a reply awaiting approval onto or off a thread worker, or to a different thread worker, the resume fails and asks the requester to retry.
 
-Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` before opting in: thread calls that need to start a worker fail while cleanup is disabled.
+Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and make sure the cleanup loop is running before opting in: thread calls that need to start a worker fail while cleanup is disabled.
 As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
 Budget backend capacity for active threads: the named-worker quota does not limit them.
 Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
+Before rolling back to a release without thread workers, disable the option and let idle cleanup retire the existing thread workers.
 For network access, see [approved egress](approved-egress.md#requesting-access).
 
 ### Filesystem isolation and agent data
