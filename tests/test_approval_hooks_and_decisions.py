@@ -170,14 +170,16 @@ async def approvals(
     """Bind the approval manager and observe the journal's approval events through a plugin."""
     manager = _manager(journal_store, tmp_path)
     manager.transport.sender_bot = lambda _sender, _room_id: SimpleNamespace(client=approval_client)
+    # Most tests here isolate plugin lifecycle and argument decoding; the real-runtime fixture tests Matrix proof.
+    manager.transport.prove_pending_card = AsyncMock(return_value=True)
     monkeypatch.setattr(approval_manager, "_MANAGER", manager)
     heard = _Heard()
     registry = heard.registry()
     approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
     approval_runtime.event_journal_store = lambda: journal_store
 
-    async def card_visible(ref: tuple[str, str], _prove: Callable[[], Awaitable[bool]]) -> bool:
-        return ref not in await journal_store.redacted_event_ids((ref,))
+    async def card_visible(ref: tuple[str, str], prove: Callable[[bool], Awaitable[bool]]) -> bool:
+        return ref not in await journal_store.redacted_event_ids((ref,)) and await prove(False)
 
     approval_runtime.approval_card_visible = card_visible
     runtime = cast("OrchestratorRuntime", approval_runtime)
@@ -940,13 +942,10 @@ async def test_approval_arguments_hide_a_card_decided_during_redaction_audit(
     """A decision that finishes during the last history check must hide inline arguments."""
     journal, manager, _heard = approvals
     event_id = await _card(journal, manager, "first")
-    checks = 0
 
-    async def audit(ref: tuple[str, str], _prove: Callable[[], Awaitable[bool]]) -> bool:
-        nonlocal checks
-        checks += 1
-        if checks == 2:
-            assert (await _approve(manager, event_id, seconds=None)).consumed
+    async def audit(ref: tuple[str, str], prove: Callable[[bool], Awaitable[bool]]) -> bool:
+        assert await prove(False)
+        assert (await _approve(manager, event_id, seconds=None)).consumed
         return ref not in await journal.redacted_event_ids((ref,))
 
     approval_runtime.approval_card_visible = audit
@@ -1158,6 +1157,7 @@ async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
     await manager.shutdown()
     replacement = _manager(journal, tmp_path)
     replacement.transport.sender_bot = manager.transport.sender_bot
+    replacement.transport.prove_pending_card = manager.transport.prove_pending_card
     monkeypatch.setattr(approval_manager, "_MANAGER", replacement)
     sidecar_download.return_value = body
     assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == expected
@@ -1393,6 +1393,13 @@ async def test_approval_arguments_hide_evidence_until_room_history_is_repaired(
         affected.client.room_messages.side_effect = TimeoutError
     else:
         affected.client.room_messages.return_value = nio.RoomMessagesResponse(room_id, events, "start", None)
+    if gap == "clean":
+        approval_client.room_get_event = AsyncMock(
+            return_value=await _pending_card_point_read(manager, approval_client, event_id),
+        )
+        approval_client.room_get_state = AsyncMock(
+            return_value=_approval_proof_state(room_id, approval_client.user_id, ""),
+        )
 
     result = await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER)
     assert result == ({"command": "exact"} if gap == "clean" else None)
@@ -1438,6 +1445,32 @@ def _approval_point_read(source: dict[str, Any], visibility: str) -> nio.RoomGet
     )
 
 
+async def _pending_card_point_read(
+    manager: ApprovalManager,
+    client: SimpleNamespace,
+    event_id: str,
+    visibility: str = "inline",
+) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+    assert manager.cards is not None
+    delivery = await manager.cards.load_matrix_delivery(
+        delivery_id=event_id.removeprefix("$"),
+        stage=WriteStage.INITIAL,
+    )
+    assert delivery is not None
+    assert delivery.payload is not None
+    return _approval_point_read(
+        {
+            "room_id": delivery.room_id,
+            "event_id": event_id,
+            "sender": client.user_id,
+            "origin_server_ts": 4000,
+            "type": "io.mindroom.tool_approval",
+            "content": delivery.payload.copy(),
+        },
+        visibility,
+    )
+
+
 def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.RoomGetStateResponse:
     events: list[dict[str, Any]] = [
         {
@@ -1470,6 +1503,16 @@ def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.Roo
         "content": {"algorithm": "m.megolm.v1.aes-sha2"},
     }
     match visibility:
+        case "joined-history":
+            events.append(
+                {
+                    **encryption,
+                    "type": "m.room.history_visibility",
+                    "event_id": "$joined-history",
+                    "state_key": "",
+                    "content": {"history_visibility": "joined"},
+                },
+            )
         case "nonempty-encryption":
             events.append(encryption)
         case "invalid-encryption":
@@ -1480,6 +1523,49 @@ def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.Roo
     response = _RoomStateResponse.from_dict(events, room_id)
     assert isinstance(response, nio.RoomGetStateResponse)
     return response
+
+
+@pytest.mark.parametrize("form", ["inline", "before-download", "during-download", "old-shared"])
+async def test_ready_approval_arguments_follow_current_join_history(
+    journal_approval_runtime: tuple[_MultiAgentOrchestrator, ApprovalManager],
+    approval_client: SimpleNamespace,
+    sidecar_download: AsyncMock,
+    form: str,
+) -> None:
+    """A leave and rejoin can hide a card even though both live rosters still list the requester."""
+    runtime, manager = journal_approval_runtime
+    journal = runtime.event_journal_store()
+    room_id = "!room:test"
+    _approval_gap_bot(runtime, "code", approval_client)
+    if form in {"inline", "old-shared"}:
+        event_id = await _card(journal, manager, "inline", command="exact")
+    else:
+        body = await _publish_sidecar_card((journal, manager, _Heard()), b'{"command":"exact"}', mode="encrypted")
+        sidecar_download.return_value = body
+        event_id = "$card-sidecar"
+    approval_id = event_id.removeprefix("$")
+    sender = approval_client.user_id
+    approval_client.room_get_event = AsyncMock(
+        return_value=await _pending_card_point_read(manager, approval_client, event_id),
+    )
+    before = _approval_proof_state(room_id, sender, "" if form == "old-shared" else "joined-history")
+    after = nio.RoomGetStateResponse(
+        [{**event, "origin_server_ts": 5000} if event["state_key"] == _REQUESTER else event for event in before.events],
+        room_id,
+    )
+    approval_client.room_get_state = AsyncMock(return_value=before if form == "during-download" else after)
+
+    async def download(*_args: object, **_kwargs: object) -> bytes:
+        approval_client.room_get_state.return_value = after
+        return body
+
+    if form == "during-download":
+        sidecar_download.side_effect = download
+    assert not await runtime.audit_redactions(((room_id, event_id),))
+    assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) == (
+        {"command": "exact"} if form == "old-shared" else None
+    )
+    assert sidecar_download.await_count == (1 if form == "during-download" else 0)
 
 
 @pytest.mark.parametrize(
@@ -1506,25 +1592,17 @@ async def test_approval_arguments_require_fresh_room_evidence_even_without_a_gap
         observer.interactive_projection_ready.return_value = False
 
     sidecar = await _publish_sidecar_card((journal, manager, _Heard()), b'{"command":"full"}', mode="encrypted")
-    assert manager.cards is not None
-    delivery = await manager.cards.load_matrix_delivery(delivery_id="card-sidecar", stage=WriteStage.INITIAL)
-    assert delivery is not None
-    response = _approval_point_read(
-        {
-            "room_id": room_id,
-            "event_id": event_id,
-            "sender": approval_client.user_id,
-            "origin_server_ts": 4000,
-            "type": "io.mindroom.tool_approval",
-            "content": delivery.payload,
-        },
+    response = await _pending_card_point_read(
+        manager,
+        approval_client,
+        event_id,
         "redacted" if deleted else "sidecar",
     )
     approval_client.room_get_event = AsyncMock(return_value=response)
     approval_client.room_get_state = AsyncMock(return_value=_approval_proof_state(room_id, approval_client.user_id, ""))
 
     async def download(*_args: object, **_kwargs: object) -> bytes:
-        assert approval_client.room_get_event.await_count == (0 if readiness == "healthy" else 2)
+        assert approval_client.room_get_event.await_count == 1
         return sidecar
 
     sidecar_download.return_value = sidecar
@@ -1535,8 +1613,8 @@ async def test_approval_arguments_require_fresh_room_evidence_even_without_a_gap
     arguments = await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
     assert arguments == (None if deleted else {"command": "full"})
     assert sidecar_download.await_count == (0 if deleted else 1)
-    if readiness == "healthy":
-        approval_client.room_get_event.assert_not_awaited()
+    if not deleted:
+        assert approval_client.room_get_event.await_count == 2
 
 
 @pytest.mark.parametrize(
@@ -1593,19 +1671,7 @@ async def test_approval_arguments_require_exact_card_proof_after_an_exhausted_ga
         event_id = "$card-sidecar"
         expected = {"command": "full"}
     approval_id = event_id.removeprefix("$")
-    assert manager.cards is not None
-    delivery = await manager.cards.load_matrix_delivery(delivery_id=approval_id, stage=WriteStage.INITIAL)
-    assert delivery is not None
-    assert delivery.payload is not None
-    source: dict[str, Any] = {
-        "room_id": room_id,
-        "event_id": event_id,
-        "sender": approval_client.user_id,
-        "origin_server_ts": 4000,
-        "type": "io.mindroom.tool_approval",
-        "content": delivery.payload.copy(),
-    }
-    response = _approval_point_read(source, visibility)
+    response = await _pending_card_point_read(manager, approval_client, event_id, visibility)
     if visibility in {"sidecar", "late-join", "plaintext-in-encrypted", "invalid-encryption"}:
         approval_client.rooms[room_id].encrypted = True
         assert isinstance(response, nio.RoomGetEventResponse)

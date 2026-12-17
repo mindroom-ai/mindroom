@@ -74,6 +74,7 @@ Any lookup should refer to the relations the SDK already holds, with the same li
    Retain contact admission and owner attribution with no receipt, and exercise atomic claim, independent outbox replay and retry, and the frozen send endpoint without duplicate turns or receipts.
    Test loss of access during an await, malformed or newly encrypted state, and exact original/revision proof for a click, pending turn and receipt with truncated history or an unready Classic/Sliding projection.
    An authorized requester can still read a fresh pending approval after an unrelated exhausted gap; deleted, unverifiable or other users' cards disclose nothing, including on the attachment path.
+   Even when sync is caught up, prove the exact approval card and the requester's current access before reading its arguments and again after attachment I/O.
 
 Use journey fixtures around the real owning seams, not fewer assertions; show a meaningful red before green for new behavior and retain coverage of the recheck fixes on both branches.
 The parent owns the paired live journey with a real out-of-Chat prompt and the integrated review.

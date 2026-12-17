@@ -239,29 +239,20 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     if not pending():
         return None
     delivery = await session.argument_delivery(card)
-    if delivery is None or (payload := delivery.payload) is None or payload.get("approval_id") != approval_id:
+    if (
+        delivery is None
+        or delivery.acknowledged_event_id != event_id
+        or (payload := delivery.payload) is None
+        or payload.get("approval_id") != approval_id
+    ):
         return None
     evidence = approval_argument_evidence(payload)
-    requester_ids = session.requester_ids(requester_id)
-
-    async def prove_truncated() -> bool:
-        cards = session.require_live()
-        return delivery.acknowledged_event_id == event_id and await session.manager.transport.prove_pending_card(
-            delivery,
-            card.sender_principal_id or cards.principal_id,
-            requester_ids,
-        )
-
-    async def card_visible() -> bool:
-        visible = await session.runtime.approval_card_visible((card.room_id, event_id), prove_truncated)
-        session.require_live()
-        return visible
-
-    if evidence is None or not await card_visible():
+    if evidence is None:
         return None
-    client, _room = session.sender_room(card)
+    requester_ids = session.requester_ids(requester_id)
+    client: nio.AsyncClient | None = None
 
-    def arguments_allowed(members: set[str]) -> bool:
+    def arguments_allowed() -> bool:
         from mindroom.authorization import is_sender_allowed_for_responder  # noqa: PLC0415 - keep plugin_api slim
 
         requester = session.requester_id(acting_user_id)
@@ -270,7 +261,6 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
             requester == card.approver_user_id
             and (responder == ROUTER_AGENT_NAME or responder in config.agents or responder in config.teams)
             and session.requester_ids(requester) == requester_ids
-            and not requester_ids.isdisjoint(members)
             and is_sender_allowed_for_responder(
                 requester,
                 responder,
@@ -282,28 +272,45 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
             )
         )
 
-    members = await _joined_members(client, card.room_id)
-    session.require_live()
-    if not arguments_allowed(members):
-        return None
-
-    async def still_visible(members: set[str]) -> bool:
-        # The journal and the sender can change while awaiting membership or argument evidence.
-        if not await card_visible() or await session.request_card(approval_id) != card or not pending():
-            return False
-        current_client, _ = session.sender_room(card)
-        if current_client is not client:
+    def pinned_client() -> nio.AsyncClient:
+        current, _ = session.sender_room(card)
+        if client is not None and current is not client:
             raise RuntimeError(_SENDER_UNAVAILABLE)
-        return arguments_allowed(members)
+        return current
 
-    if not await still_visible(members):
+    async def prove_card(require_current_join: bool) -> bool:
+        nonlocal client
+        client = pinned_client()
+        members = await _joined_members(client, card.room_id)
+        cards = session.require_live()
+        eligible = requester_ids & members
+        if not eligible or not arguments_allowed():
+            return False
+        return await session.manager.transport.prove_pending_card(
+            client,
+            delivery,
+            card.sender_principal_id or cards.principal_id,
+            eligible,
+            require_current_join=require_current_join,
+        )
+
+    async def still_visible() -> bool:
+        # The journal and the sender can change while awaiting membership or argument evidence.
+        visible = await session.runtime.approval_card_visible((card.room_id, event_id), prove_card)
+        session.require_live()
+        if not visible or await session.request_card(approval_id) != card or not pending():
+            return False
+        pinned_client()
+        return arguments_allowed()
+
+    if not await still_visible():
         return None
     if isinstance(evidence, dict):
         return deepcopy(evidence)
+    assert client is not None  # The visibility audit called prove_card on this session.
     arguments = await evidence.read(client)
     session.require_live()
-    members = await _joined_members(client, card.room_id)
-    if not await still_visible(members):
+    if not await still_visible():
         return None
     if arguments is None:
         msg = "Could not read the full arguments for this approval"

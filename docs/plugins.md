@@ -2628,10 +2628,14 @@ A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 
 Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
 It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
-It never returns the truncated preview. It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
-It also returns `None` if MindRoom cannot rule out a card redaction because room history is incomplete.
+It never returns the truncated preview.
+It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
+MindRoom verifies the exact card and checks that a currently joined identity of the requester can see it under the room's history policy, both before and after reading any attachment.
+In encrypted rooms or when sync coverage is incomplete, the card must be from the requester's current membership.
+MindRoom returns `None` when it cannot verify the card or rule out a redaction.
 If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
-The plugin must authenticate the requester and show these arguments only to them. Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
+The plugin must authenticate the requester and show these arguments only to them.
+Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
 
 ## Answering interactive questions
 

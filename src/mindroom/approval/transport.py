@@ -341,16 +341,17 @@ class ApprovalMatrixTransport:
 
     async def prove_pending_card(
         self,
+        client: nio.AsyncClient,
         delivery: MatrixDelivery,
         sender_principal_id: str,
         requester_ids: set[str],
+        *,
+        require_current_join: bool,
     ) -> bool:
-        """Prove the exact frozen pending evidence is intact and within a requester's current join."""
+        """Prove the exact frozen pending evidence is intact and within a requester's readable history."""
         room_id, event_id = delivery.room_id, delivery.acknowledged_event_id
         sender = matrix_user_of_principal(sender_principal_id)
-        bot = self.sender_bot(sender_principal_id, room_id)
-        client = None if bot is None else bot.client
-        if event_id is None or not sender or client is None or client.user_id != sender:
+        if event_id is None or not sender or not requester_ids or client.user_id != sender:
             return False
         # Missing transport or authorization evidence cannot stand in for the audit.
         with suppress(Exception):
@@ -379,20 +380,22 @@ class ApprovalMatrixTransport:
                 encrypted = room_state_encrypted(state)
                 if (
                     snapshot.create_event is None
+                    or sender not in snapshot.joined_members
                     or room is None
                     or encrypted is None
                     or ((room.encrypted or encrypted) and not event.decrypted)
                 ):
                     return False
-                # The current join is a conservative floor for every policy, including encrypted history.
+                # Neither incomplete coverage nor a bot's keys prove access to pre-join history.
+                require_current_join |= room.encrypted or encrypted
                 for requester in requester_ids & snapshot.joined_members.keys():
                     history = await snapshot.history_for(client, room_id, requester)
-                    if (
-                        history is not None
-                        and (floor := history.since("joined")) is not None
-                        and event.server_timestamp >= floor
+                    if history is not None and (
+                        ((floor := history.since("joined")) is not None and event.server_timestamp >= floor)
+                        if require_current_join
+                        else history.allows_timestamp(event.server_timestamp)
                     ):
-                        return sender in snapshot.joined_members
+                        return True
         return False
 
     async def resolve_approval_action_delivery(self, room_id: str, card_event_id: str) -> str | None:

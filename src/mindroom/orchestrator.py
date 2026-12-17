@@ -1935,8 +1935,8 @@ class _MultiAgentOrchestrator:
         masked, _ = await self._audit_redactions(refs)
         return masked
 
-    async def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[], Awaitable[bool]]) -> bool:
-        """Require exact evidence if a joined bot is still catching up or a gap was truncated."""
+    async def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[bool], Awaitable[bool]]) -> bool:
+        """Audit redactions and require exact evidence, with a join floor when coverage is incomplete."""
         journal = self._open_journal
         masked, truncated_only = await self._audit_redactions((ref,))
         if journal is None or (ref in masked and ref not in truncated_only):
@@ -1944,13 +1944,18 @@ class _MultiAgentOrchestrator:
         joined = self._joined_audit_bots(ref[0])
         if not joined or not all(bot.first_sync_complete for bot in joined):
             return False
-        if ref not in masked and all(bot.interactive_projection_ready(ref[0]) for bot in joined):
-            return True
-        if not await prove_card():
+        require_current_join = ref in truncated_only or not all(
+            bot.interactive_projection_ready(ref[0]) for bot in joined
+        )
+        if not await prove_card(require_current_join):
             return False
-        _, repairable, redacted = await journal.store.audit_redactions_snapshot((ref[0],), (ref,))
+        unfinished, repairable, redacted = await journal.store.audit_redactions_snapshot((ref[0],), (ref,))
         joined = self._joined_audit_bots(ref[0])
-        return not (repairable or redacted) and bool(joined) and all(bot.first_sync_complete for bot in joined)
+        if repairable or redacted or not joined or not all(bot.first_sync_complete for bot in joined):
+            return False
+        return require_current_join or (
+            not unfinished and all(bot.interactive_projection_ready(ref[0]) for bot in joined)
+        )
 
     def _joined_audit_bots(self, room_id: str) -> list[AgentBot]:
         return [

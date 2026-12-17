@@ -130,8 +130,12 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
         """Return the one event-journal store every bot of this runtime borrows."""
         ...
 
-    def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[], Awaitable[bool]]) -> Awaitable[bool]:
-        """Check for redactions, requiring exact card proof when only exhausted history gaps remain."""
+    def approval_card_visible(
+        self,
+        ref: tuple[str, str],
+        prove_card: Callable[[bool], Awaitable[bool]],
+    ) -> Awaitable[bool]:
+        """Audit redactions and check exact card access, requiring a current join floor if coverage is incomplete."""
         ...
 
     def observe_room_activity(self, room_id: str) -> None:
