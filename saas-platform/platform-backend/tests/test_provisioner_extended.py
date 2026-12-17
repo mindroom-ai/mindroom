@@ -330,6 +330,7 @@ class TestProvisionerExtended:
             # Should still succeed despite background task failure
             assert result["success"] is True
 
+    @pytest.mark.usefixtures("byok_start_db")
     def test_start_instance_status_update_failure(self, client: TestClient, mock_kubectl: Mock, valid_auth: dict):
         """Test start instance handles status update failure."""
         with patch("backend.services.provisioner_service.check_deployment_exists") as mock_check:

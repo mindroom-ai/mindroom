@@ -163,6 +163,14 @@ app.state.limiter = _mock_limiter
 # Add pytest fixture to reset limiter between tests
 import backend.auth_monitor  # noqa: E402
 import pytest  # noqa: E402
+from tests.fake_supabase import FakeSupabase  # noqa: E402
+
+
+@pytest.fixture
+def byok_start_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give route tests stopped deployments without platform-paid keys."""
+    db = FakeSupabase({"instances": [{"instance_id": number, "tier": "byok"} for number in (1, 2, 123, 555)]})
+    monkeypatch.setattr("backend.services.provisioner_service.ensure_supabase", lambda: db)
 
 
 @pytest.fixture(autouse=True)

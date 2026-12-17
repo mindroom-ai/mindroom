@@ -283,7 +283,9 @@ A 100%-off coupon leaves the included AI allowance at the trial cap until Stripe
 Before deploying the cap, check that each active Stripe subscription that has paid has a `payments` row with `status = 'succeeded'` and `amount > 0` on their current Stripe subscription ID; preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
 The lifecycle also checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
-If an instance's OpenRouter key was deleted in OpenRouter or is missing from its instance Secret, re-provisioning replaces it.
+Reprovisioning reuses a usable OpenRouter key, and a paid instance can recover a lost key or missing Secret by reprovisioning.
+An unpaid instance whose issued key or Secret was lost must recover the original key or pay before it can get a replacement; do not clear its issuance metadata to grant more trial credit.
+Starting an instance with an over-budget trial key applies the cap before scaling, and a failed limit update blocks the start.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
 
 ### Trial cap rollout: manually capped keys
@@ -297,7 +299,7 @@ Run this once per affected key in the platform backend container:
 python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
 ```
 
-The command checks the instance ID and current key hash before clearing the cached limit and reset schedule; it does not change the live key or its usage.
+The command checks the instance ID and current key hash before clearing the cached limit and reset schedule; it does not change the live key, its usage, or its issuance record.
 Before closing the rollout, verify after lifecycle reconciliation that the live and cached limits for affected entitled instances agree with their subscription policy.
 
 ### Changing a Plan Price

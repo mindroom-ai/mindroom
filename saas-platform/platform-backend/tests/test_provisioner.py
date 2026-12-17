@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
+from backend.openrouter import CreatedOpenRouterKey, OpenRouterError, OpenRouterKeyNotFoundError
 from backend.pricing import get_plan_details
 from backend.services import provisioner_service
 from backend.services.provisioner_service import (
@@ -135,8 +136,13 @@ def _stored_key_db(limit_usd: int) -> FakeSupabase:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old_limit", [10, 150])
-async def test_a_stored_key_limit_changes_without_replacing_the_key(old_limit: int) -> None:
+@pytest.mark.parametrize(
+    ("old_limit", "subscription", "limit", "reset"),
+    [(10, None, 15, "monthly"), (150, None, 15, "monthly"), (150, {"status": "trialing"}, 5, None)],
+)
+async def test_a_stored_key_limit_changes_without_replacing_the_key(
+    old_limit: int, subscription: dict[str, str] | None, limit: int, reset: str | None
+) -> None:
     from backend.services.provisioner_service import _provision_openrouter_key
 
     db = _stored_key_db(old_limit)
@@ -154,13 +160,14 @@ async def test_a_stored_key_limit_changes_without_replacing_the_key(old_limit: i
             tier="hobby",
             existing_instance_row=db.row("instances", instance_id="123"),
             namespace="test",
+            subscription=subscription,
         )
     assert (key, created) == ("same-key", None)
     set_limit.assert_called_once_with(
-        management_api_key="test-management", key_hash="old_hash", limit_usd=15, limit_reset="monthly"
+        management_api_key="test-management", key_hash="old_hash", limit_usd=limit, limit_reset=reset
     )
     assert db.row("instances", instance_id="123")["openrouter_key_hash"] == "old_hash"
-    assert db.row("instances", instance_id="123")["openrouter_key_limit_usd"] == 15
+    assert db.row("instances", instance_id="123")["openrouter_key_limit_usd"] == limit
 
 
 @pytest.mark.asyncio
@@ -1108,6 +1115,7 @@ class TestProvisionerEndpoints:
         assert data["success"] is True
         assert "getting ready" in data["message"]
 
+    @pytest.mark.usefixtures("byok_start_db")
     def test_start_instance_success(
         self,
         client: TestClient,
@@ -1150,6 +1158,7 @@ class TestProvisionerEndpoints:
         assert response.status_code == 404
         assert "not found" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("byok_start_db")
     def test_start_instance_kubectl_failure(
         self, client: TestClient, mock_kubectl: AsyncMock, mock_check_deployment: AsyncMock, valid_auth_header: dict
     ):
@@ -1164,6 +1173,7 @@ class TestProvisionerEndpoints:
         assert response.status_code == 500
         assert "Failed to start instance" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("byok_start_db")
     def test_start_instance_requires_full_stack_scale_success(
         self,
         client: TestClient,
@@ -1577,3 +1587,81 @@ async def test_sync_only_stamps_running_instance_with_oidc_and_live_rooms_ready(
     else:
         ready_request.assert_not_called()
     assert (row.get("multi_user_ready_at") is not None) is (rooms_ready and oidc_enabled == "true")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["provider-key", "secret", "revoked-key"])
+async def test_unpaid_reprovision_cannot_reissue_a_trial_key(missing: str) -> None:
+    db = _stored_key_db(15)
+    row = db.row("instances", instance_id="123")
+    row["openrouter_key_created_at"] = "2026-11-01T00:00:00Z"
+    with (
+        patch.object(
+            provisioner_service,
+            "set_openrouter_key_limit",
+            side_effect=OpenRouterKeyNotFoundError("missing") if missing == "provider-key" else None,
+        ),
+        patch.object(provisioner_service, "_existing_instance_secret_value", AsyncMock(return_value="")),
+        patch.object(provisioner_service, "delete_openrouter_key") as delete_key,
+        patch.object(provisioner_service, "create_openrouter_key") as create_key,
+    ):
+        if missing == "revoked-key":
+            await provisioner_service.revoke_instance_openrouter_key(db, "123")
+            delete_key.reset_mock()
+        for _ in range(2):
+            with pytest.raises(HTTPException, match="cannot replace"):
+                await provisioner_service._provision_openrouter_key(
+                    sb=db,
+                    account_id="owner",
+                    instance_id="123",
+                    tier="hobby",
+                    existing_instance_row=row,
+                    namespace="test",
+                    subscription={"status": "active", "stripe_subscription_id": "sub_recheckout"},
+                )
+    create_key.assert_not_called()
+    delete_key.assert_not_called()
+    assert row["openrouter_key_hash"] == (None if missing == "revoked-key" else "old_hash")
+    assert row["openrouter_key_created_at"] == "2026-11-01T00:00:00Z"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "old_limit", "amount", "fails"),
+    [("trialing", 150, 0, False), ("active", 15, 0, False), ("active", 15, 0, True), ("active", 15, 15, False)],
+)
+async def test_start_lowers_an_unpaid_key_before_it_can_scale(
+    status: str, old_limit: int, amount: int, fails: bool
+) -> None:
+    db = _stored_key_db(old_limit)
+    row = db.row("instances", instance_id="123")
+    row.update(subscription_id="local_1", status="stopped", tier="hobby")
+    db.tables["subscriptions"] = [
+        {"id": "local_1", "stripe_subscription_id": "sub_1", "status": status, "tier": "hobby"}
+    ]
+    db.tables["payments"] = [{"subscription_id": "sub_1", "amount": amount, "status": "succeeded"}]
+    calls = Mock()
+    scale = AsyncMock(wraps=calls.scale)
+    with (
+        patch.object(provisioner_service, "ensure_supabase", return_value=db),
+        patch.object(provisioner_service, "_require_deployment", AsyncMock()),
+        patch.object(provisioner_service, "_scale_tenant_deployments", scale),
+        patch.object(provisioner_service, "_background_mark_running_when_ready", AsyncMock()),
+        patch.object(provisioner_service, "set_openrouter_key_limit", calls.limit),
+    ):
+        if fails:
+            calls.limit.side_effect = OpenRouterError("PATCH failed")
+            with pytest.raises(HTTPException, match="PATCH failed"):
+                await provisioner_service.start_instance(123)
+            scale.assert_not_awaited()
+            assert row["status"] == "stopped"
+        else:
+            await provisioner_service.start_instance(123)
+            assert [c[0] for c in calls.mock_calls] == (["scale"] if amount else ["limit", "scale"])
+            assert row["openrouter_key_limit_usd"] == (old_limit if amount else 5)
+            assert row["openrouter_key_limit_reset"] == ("monthly" if amount else "none")
+    if amount:
+        calls.limit.assert_not_called()
+    else:
+        assert calls.limit.call_args.kwargs["limit_usd"] == 5
+        assert calls.limit.call_args.kwargs["limit_reset"] is None

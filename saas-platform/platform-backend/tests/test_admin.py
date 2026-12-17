@@ -81,6 +81,7 @@ class TestAdminEndpoints:
             assert "started" in data["message"]
             mock_start.assert_called_once_with(123, background_tasks=ANY)
 
+    @pytest.mark.usefixtures("byok_start_db")
     def test_admin_start_instance_reaches_kubernetes(self, client: TestClient, mock_verify_admin: Mock):
         """Admin start should drive the service down to kubectl without any provisioner bearer token."""
         from unittest.mock import call  # noqa: PLC0415

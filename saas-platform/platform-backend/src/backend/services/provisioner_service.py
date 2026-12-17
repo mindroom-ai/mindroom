@@ -577,12 +577,12 @@ def _stored_openrouter_key_hash(row: Mapping[str, Any] | None) -> str | None:
     return None
 
 
+# Keep openrouter_key_created_at as evidence of issuance when the key is revoked or lost.
 CLEARED_OPENROUTER_KEY_METADATA = {
     "openrouter_key_hash": None,
     "openrouter_key_label": None,
     "openrouter_key_limit_usd": None,
     "openrouter_key_limit_reset": None,
-    "openrouter_key_created_at": None,
 }
 
 
@@ -656,7 +656,7 @@ def openrouter_key_exceeds_plan(instance_row: Mapping[str, Any], policy: OpenRou
     return (
         limit is None
         or limit > policy.max_limit_usd
-        or (policy.limit_reset is None and instance_row.get("openrouter_key_limit_reset") == "monthly")
+        or (policy.limit_reset is None and instance_row.get("openrouter_key_limit_reset") != "none")
     )
 
 
@@ -749,7 +749,7 @@ def _subscription_row(sb: Any, subscription_id: Any) -> dict[str, Any] | None:
         return None
     rows = (
         sb.table("subscriptions")
-        .select("status,trial_ends_at,stripe_subscription_id")
+        .select("tier,status,trial_ends_at,stripe_subscription_id")
         .eq("id", subscription_id)
         .limit(1)
         .execute()
@@ -801,7 +801,8 @@ async def _provision_openrouter_key(
     publishes its key; the key is discarded when it cannot be recorded or its publication fails.
     """
     policy = openrouter_key_policy(sb, tier, subscription, now=now)
-    if existing_instance_row and _stored_openrouter_key_hash(existing_instance_row) is not None:
+    key_hash = _stored_openrouter_key_hash(existing_instance_row)
+    if existing_instance_row and key_hash is not None:
         try:
             if not openrouter_key_matches_plan(existing_instance_row, policy):
                 await set_instance_openrouter_key_limit(sb, existing_instance_row, policy)
@@ -811,6 +812,13 @@ async def _provision_openrouter_key(
         else:
             if existing_key:
                 return existing_key, None
+    if (
+        policy.limit_reset is None
+        and existing_instance_row
+        and (key_hash or existing_instance_row.get("openrouter_key_created_at"))
+    ):
+        raise HTTPException(status_code=409, detail="MindRoom cannot replace a lost included AI key before payment")
+    if key_hash is not None:
         await revoke_instance_openrouter_key(sb, instance_id)
     if policy.min_limit_usd <= 0:
         return "", None
@@ -866,7 +874,7 @@ async def _discard_openrouter_key(created_key: CreatedOpenRouterKey, instance_id
 
 
 async def _discard_recorded_openrouter_key(sb: Any, instance_id: str, created_key: CreatedOpenRouterKey) -> None:
-    """Delete a recorded key whose Secret was not published, and forget it once it is gone.
+    """Delete a recorded key after Secret publication failed, but retain its issuance timestamp.
 
     A key whose deletion fails stays recorded, so a later revocation can still reach it; a key another run recorded
     in the meantime also stays recorded.
@@ -1272,6 +1280,14 @@ async def start_instance(instance_id: int, *, background_tasks: BackgroundTasks 
     await _require_deployment(instance_id)
 
     try:
+        sb = ensure_supabase()
+        instance = get_instance(sb, instance_id)
+        if instance and _stored_openrouter_key_hash(instance):
+            subscription = _subscription_row(sb, instance.get("subscription_id"))
+            tier = (subscription or instance).get("tier") or "free"
+            policy = openrouter_key_policy(sb, tier, subscription)
+            if policy.limit_reset is None and openrouter_key_exceeds_plan(instance, policy):
+                await set_instance_openrouter_key_limit(sb, instance, policy)
         out = await _scale_tenant_deployments(
             tenant_start_deployment_refs(instance_id), replicas=1, namespace=INSTANCES_NAMESPACE
         )

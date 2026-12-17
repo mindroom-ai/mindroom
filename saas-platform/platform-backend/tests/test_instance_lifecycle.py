@@ -2537,6 +2537,27 @@ async def test_a_missing_key_never_clears_the_replacement_another_run_recorded(p
     delete.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["alignment", "resume"])
+async def test_missing_trial_key_cannot_be_forgotten_and_replaced(platform: Platform, held: bool) -> None:
+    now = datetime(2026, 11, 1, tzinfo=UTC)
+    platform.db.tables["subscriptions"].append(_subscription("trialing", trial_ends_at="2026-11-03T00:00:00Z"))
+    if held:
+        platform.db.tables["instances"].append(
+            _instance("stopped", **_held(now), openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+        )
+        platform.set_key_disabled.side_effect = OpenRouterKeyNotFoundError("key gone")
+    else:
+        platform.db.tables["instances"].append(_instance("running"))
+        platform.limit_key.side_effect = OpenRouterKeyNotFoundError("key gone")
+
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+
+    assert summary.errors
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    platform.provision.assert_not_awaited()
+
+
 _UTC_MONTH_START = datetime(2026, 11, 1, tzinfo=UTC)
 
 
