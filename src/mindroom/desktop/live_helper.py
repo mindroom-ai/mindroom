@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = ["LiveHelper"]
 _DENIED = "Live desktop negotiation failed."
+_OBSERVATION_WAIT_SECONDS = 3.0  # The agent's request timeout still applies end to end.
 
 
 class LiveHelper:
@@ -66,6 +67,8 @@ class LiveHelper:
         self._ready = asyncio.Event()
         self._monitor: asyncio.Task[None] | None = None
         self._work: asyncio.Task[None] | None = None
+        self._work_generation = 0
+        self._waiting_observation: tuple[str, int, float] | None = None
         self._challenge: tuple[str, float] | None = None
         self._until = time.monotonic() + 10
         self.closed = False
@@ -171,6 +174,7 @@ class LiveHelper:
                     self._send({"ready": True})
                     self._ready.set()
             elif body == {"cancel": True}:
+                self._waiting_observation = None
                 self._live.interrupt()
             elif body == {"close": True}:
                 self.close()
@@ -179,18 +183,45 @@ class LiveHelper:
                 and isinstance(request := body.get("id"), str)
                 and isinstance(command := body.get("command"), dict)
             ):
-                if self._work is not None and not self._work.done():
-                    self._send({"id": request, "result": {"ok": False, "error": "busy"}})
-                else:
-                    self._work = asyncio.create_task(self._reply(request, command, self._live.generation))
+                self._admit(request, command)
             else:
                 self.close()
         except Exception:
             self.close()
 
+    def _admit(self, request: str, command: dict[str, object]) -> None:
+        generation = self._live.generation
+        if self._work is None or self._work.done():
+            self._work_generation = generation
+            self._work = asyncio.create_task(self._run(request, command, generation))
+        elif (
+            generation != self._work_generation
+            and self._waiting_observation is None
+            and command == {"action": "observe"}
+        ):
+            self._waiting_observation = request, generation, time.monotonic() + _OBSERVATION_WAIT_SECONDS
+        else:
+            self._send({"id": request, "result": {"ok": False, "error": "busy"}})
+
+    async def _run(self, request: str, command: dict[str, object], generation: int) -> None:
+        while True:
+            await self._reply(request, command, generation)
+            # execute() has released serialization, including any input worker's cleanup.
+            waiting, self._waiting_observation = self._waiting_observation, None
+            if waiting is None:
+                return
+            request, generation, deadline = waiting
+            if time.monotonic() >= deadline:
+                return
+            self._work_generation = generation
+            command = {"action": "observe"}
+
     async def _reply(self, request: str, command: dict[str, object], generation: int) -> None:
         try:
             if generation != self._live.generation:
+                return
+            if not self._live.valid():
+                self.close()
                 return
             result = await self._live.execute(command)
             if generation != self._live.generation:
@@ -210,6 +241,7 @@ class LiveHelper:
         if self.closed:
             return
         self.closed = True
+        self._waiting_observation = None
         self._bridge.live_answer = None
         self._answered.set()
         self._ready.set()

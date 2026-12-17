@@ -36,11 +36,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
+    from mindroom.matrix_rtc.live_desktop import Observation
     from mindroom.tool_system.invocation import ToolCall, ToolNext
 
 pytestmark = pytest.mark.asyncio
 _MAC = PinnedMatrixDevice(ALICE, "HELPER", "helper-key")
 _JPEG = b"\xff\xd8\xff" + b"private-sentinel" * 3000 + b"\xff\xd9"
+_CLICK = {"action": "click", "x": 100, "y": 120}
 
 
 _SHARE = ScreenShare("!call:example.org", ALICE, "CHAT", "8cb9e89d-da5a-48cc-bf64-7838631332c5", "TR_sid")
@@ -133,6 +135,18 @@ def link(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Link]:
         pair.host.bridge.close()
 
 
+async def _interrupt_click(link: _Link, monkeypatch: pytest.MonkeyPatch, image: Observation) -> None:
+    shown = asyncio.Event()
+    link.host.approve(monkeypatch, shown)
+    task = asyncio.create_task(link.agent.act(image, _CLICK))
+    await asyncio.wait_for(shown.wait(), 2)
+    link.agent.interrupt()
+    assert (await asyncio.wait_for(task, 1))["error"] == "interrupted"
+    link.host.dismiss.assert_called_once()
+    link.host.click.assert_not_called()
+    assert not link.agent.fresh(image)
+
+
 async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real bridge and cipher round trip, interrupt confirmation, then steer a fresh delegation."""
     await asyncio.wait_for(link.helper.open(), 2)
@@ -142,19 +156,86 @@ async def test_paired_encrypted_window_and_barge_in(link: _Link, monkeypatch: py
     assert len(link.messages) > 5
     assert "sentinel" not in repr(link.messages)
     assert "sentinel" not in str(link.olm.await_args_list)
-    shown = asyncio.Event()
-    link.host.approve(monkeypatch, shown)
-    click = {"action": "click", "x": 100, "y": 120}
-    task = asyncio.create_task(link.agent.act(image, click))
-    await asyncio.wait_for(shown.wait(), 2)
-    link.agent.interrupt()
-    await asyncio.wait_for(task, 1)
-    link.host.dismiss.assert_called_once()
-    link.host.click.assert_not_called()
-    assert not link.agent.fresh(image)
+    await _interrupt_click(link, monkeypatch, image)
     assert await link.agent.observe()
     assert link.olm.await_count == 2
     assert not link.host.bridge._journal.has_pending_responses()
+
+
+def _watch_observation_arrival(link: _Link, monkeypatch: pytest.MonkeyPatch) -> asyncio.Future[object]:
+    arrived: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+    transmit = link.agent._transmit
+
+    def notify(body: dict[str, object]) -> None:
+        transmit(body)  # _Link delivers the encrypted packet to the helper synchronously.
+        if not arrived.done() and body.get("command") == {"action": "observe"}:
+            arrived.set_result(body["id"])
+
+    monkeypatch.setattr(link.agent, "_transmit", notify)
+    return arrived
+
+
+@pytest.mark.parametrize("end", ["resume", "interrupt", "revoke", "stop"])
+async def test_observe_while_interrupted_dispatch_cleans_up(
+    link: _Link,
+    monkeypatch: pytest.MonkeyPatch,
+    end: str,
+) -> None:
+    """A fresh observation may wait, but never outlive its turn or authorization."""
+    await asyncio.wait_for(link.helper.open(), 2)
+    image = await link.agent.observe()
+    assert image
+    cleaning, release = asyncio.Event(), asyncio.Event()
+    dispatch = link.helper._live._dispatch
+
+    async def hold_cleanup(command: dict[str, object], generation: int) -> dict[str, object]:
+        result = await dispatch(command, generation)
+        if command.get("action") == "click":
+            cleaning.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(link.helper._live, "_dispatch", hold_cleanup)
+    replies = Mock(wraps=link.helper._send)
+    monkeypatch.setattr(link.helper, "_send", replies)
+    try:
+        await _interrupt_click(link, monkeypatch, image)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        work = link.helper._work
+        assert work is not None
+        # Neither a mutation nor a second observation may enter the waiting slot.
+        busy = {"ok": False, "error": "busy"}
+        link.agent._transmit({"id": "mutation", "command": {**_CLICK, "state_id": image.state_id}})
+        replies.assert_any_call({"id": "mutation", "result": busy})
+        arrived = _watch_observation_arrival(link, monkeypatch)
+        observing = asyncio.create_task(link.agent.observe())
+        request = await asyncio.wait_for(arrived, 1)
+        assert not work.done()
+        early = [args[0].get("result") for args, _ in replies.call_args_list if args[0].get("id") == request]
+        link.agent._transmit({"id": "concurrent", "command": {"action": "observe"}})
+        replies.assert_any_call({"id": "concurrent", "result": busy})
+        if end != "resume":
+            assert not early
+            cancel = {
+                "interrupt": link.agent.interrupt,
+                "revoke": link.host.bridge.revoke_local_control,
+                "stop": link.helper.close,
+            }
+            cancel[end]()
+    finally:
+        release.set()
+    await asyncio.wait_for(work, 1)
+    fresh = await asyncio.wait_for(observing, 1)
+    link.host.click.assert_not_called()
+    if end == "resume":
+        assert fresh is not None, f"Fresh observation's replies before cleanup: {early}"
+        assert fresh.state_id != image.state_id
+        assert fresh.jpeg == _JPEG
+        assert link.agent.fresh(fresh)
+    else:
+        assert fresh is None
+        assert link.agent.closed == (end != "interrupt")
+        link.host.ax.get_app_state.assert_called_once()
 
 
 @pytest.mark.parametrize("loss", ["replay", "roster", "pin", "grant", "escape", "stop"])
