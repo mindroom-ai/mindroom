@@ -919,14 +919,9 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
     unless the lifecycle itself is resuming it (`resume_lifecycle_hold`) and its account is not pending deletion.
     With `keep_stopped` in `data`, as the release script sends for an instance a customer or admin stopped, the
     instance is redeployed onto the current chart and scaled back to zero.
-    A re-provision with `expected_status` claims the instance only while it still has that status, so concurrent
-    requests on several backend replicas cannot each deploy it and mint an OpenRouter key; the losers get
-    `InstanceClaimLostError`.
-    Runs that claim the instance without a condition may each create a key, but only the first one recorded is
-    kept; the others delete theirs and get `InstanceClaimLostError` before publishing it or deploying. Such a run can
-    still revoke a key that another run recorded but has not published yet. The lifecycle claims with the status it
-    read to avoid that, but a claim expecting `provisioning` still succeeds while another run holds the instance, so a
-    lifecycle resume that read the instance as `provisioning` can overlap that run the same way.
+    A re-provision claims the instance only if its status matches `expected_status` or the status it reads when
+    none is supplied. A failed claim raises `InstanceClaimLostError`. A claim expecting `provisioning` can still
+    overlap another run, including one that has recorded but not yet published its key.
     """
     subscription_id = data.get("subscription_id")
     account_id = data.get("account_id")
@@ -938,12 +933,15 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
     if existing_instance_id:
         customer_id = str(existing_instance_id)
         try:
+            if expected_status is None:
+                previous = get_instance(sb, customer_id, columns="status")
+                if previous is None:
+                    msg = f"Instance {customer_id} not found"
+                    raise HTTPException(status_code=404, detail=msg)  # noqa: TRY301
+                expected_status = previous["status"]
             updated_rows = update_instance(sb, customer_id, {"status": "provisioning"}, expected_status=expected_status)
-            if not updated_rows and expected_status is not None:
-                raise InstanceClaimLostError  # noqa: TRY301
             if not updated_rows:
-                msg = f"Instance {customer_id} not found"
-                raise HTTPException(status_code=404, detail=msg)  # noqa: TRY301
+                raise InstanceClaimLostError  # noqa: TRY301
             existing_instance_row = updated_rows[0]
             subscription_id = existing_instance_row.get("subscription_id")
             logger.info("Re-provisioning existing instance %s", customer_id)

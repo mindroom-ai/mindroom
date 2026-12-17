@@ -68,8 +68,10 @@ class TestProvisionerExtended:
             mock_db = MagicMock()
             mock_sb.return_value = mock_db
 
-            # Make update fail
-            mock_db.table().update().eq().execute.side_effect = Exception("Update failed")
+            mock_db.table().select("status").eq("instance_id", "123").execute.return_value = Mock(
+                data=[{"status": "running"}]
+            )
+            mock_db.table().update().eq().eq().execute.side_effect = Exception("Update failed")
 
             with pytest.raises(HTTPException) as exc_info:
                 await provision_instance(

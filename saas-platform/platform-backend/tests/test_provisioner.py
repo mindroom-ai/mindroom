@@ -328,9 +328,9 @@ class TestProvisionerEndpoints:
         """Mock Supabase client."""
         with patch("backend.routes.provisioner.ensure_supabase") as mock:
             sb = MagicMock()
-            # Instance lookups by id find no lifecycle hold unless a test says otherwise.
+            # Instance lookups by id find a running instance with no lifecycle hold unless a test says otherwise.
             sb.table.return_value.select.return_value.eq.return_value.execute.return_value = Mock(
-                data=[{"lifecycle_stopped_at": None}]
+                data=[{"status": "running", "lifecycle_stopped_at": None}]
             )
             mock.return_value = sb
             yield sb
@@ -795,7 +795,7 @@ class TestProvisionerEndpoints:
     ):
         """Test re-provisioning an existing instance."""
         # Setup
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
+        mock_supabase.table().update().eq().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
         mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
 
         provision_data = {
@@ -905,7 +905,7 @@ class TestProvisionerEndpoints:
         opt_in: dict,
     ):
         """Re-provisioning an encrypted instance keeps the stable credential key, even with an explicit opt-in."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
+        mock_supabase.table().update().eq().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
         mock_kubectl.side_effect = _kubectl_with_credentials_encryption_secret
 
         response = client.post(
@@ -938,7 +938,7 @@ class TestProvisionerEndpoints:
         mock_config,
     ):
         """An existing keyless instance can opt into credential encryption explicitly."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
+        mock_supabase.table().update().eq().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
         mock_kubectl.side_effect = _kubectl_without_credentials_encryption_secret
 
         response = client.post(
@@ -978,7 +978,7 @@ class TestProvisionerEndpoints:
         keyless: bool,  # noqa: FBT001
     ):
         """A torn-down instance rebuilt on new volumes gets its derived key; only an old volume may stay keyless."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
+        mock_supabase.table().update().eq().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
 
         async def kubectl(args: list[str], namespace: str | None = None) -> tuple[int, str, str]:
             if args[:2] == ["get", "pvc"]:
@@ -1015,7 +1015,7 @@ class TestProvisionerEndpoints:
         mock_config,
     ):
         """A real kubectl failure while reading the existing key must not rotate it."""
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
+        mock_supabase.table().update().eq().eq().execute.return_value = Mock(data=[{"instance_id": "456"}])
         mock_kubectl.side_effect = _kubectl_credentials_encryption_secret_lookup_fails
 
         response = client.post(
@@ -1033,21 +1033,37 @@ class TestProvisionerEndpoints:
         assert "Failed to inspect existing Secret value credentials_encryption_key" in response.json()["detail"]
         mock_helm.assert_not_called()
 
-    def test_provision_instance_not_found_for_reprovision(
-        self, client: TestClient, mock_supabase: MagicMock, valid_auth_header: dict
-    ):
-        """Test re-provisioning with non-existent instance."""
-        # Setup
-        mock_supabase.table().update().eq().execute.return_value = Mock(data=[])
+    @pytest.mark.parametrize(
+        ("exists", "status", "detail"),
+        [(False, 404, "Instance 999 not found"), (True, 409, "Instance is already being provisioned")],
+        ids=["not-found", "implicit-claim-lost"],
+    )
+    def test_provision_instance_cannot_claim_existing_id(
+        self,
+        client: TestClient,
+        mock_supabase: MagicMock,
+        valid_auth_header: dict,
+        *,
+        exists: bool,
+        status: int,
+        detail: str,
+    ) -> None:
+        """An instance missing before the read is a 404, but a state change before the claim is a 409."""
+        mock_supabase.table().select("status").eq("instance_id", "999").execute.return_value = Mock(
+            data=[{"status": "deprovisioned"}] if exists else []
+        )
+        claim = mock_supabase.table().update().eq()
+        claim.eq("status", "deprovisioned").execute.return_value = Mock(data=[])
+        claim.eq.reset_mock()
 
-        provision_data = {"instance_id": "999"}  # Non-existent
+        response = client.post("/system/provision", json={"instance_id": "999"}, headers=valid_auth_header)
 
-        # Make request
-        response = client.post("/system/provision", json=provision_data, headers=valid_auth_header)
-
-        # Verify
-        assert response.status_code == 404
-        assert response.json()["detail"] == "Instance 999 not found"
+        assert response.status_code == status
+        assert response.json()["detail"] == detail
+        if exists:
+            claim.eq.assert_called_once_with("status", "deprovisioned")
+        else:
+            claim.eq.assert_not_called()
 
     def test_provision_kubectl_not_found(
         self, client: TestClient, mock_supabase: MagicMock, mock_kubectl: AsyncMock, valid_auth_header: dict

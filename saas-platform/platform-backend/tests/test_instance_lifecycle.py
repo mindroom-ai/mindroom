@@ -664,7 +664,12 @@ def test_admin_lifecycle_overview_reports_last_run_pending_and_stuck(platform: P
     ]
 
 
-def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platform) -> None:
+@pytest.mark.parametrize(
+    "refusal_path",
+    ["/my/instances/provision", "/admin/instances/7/provision", "/system/provision"],
+    ids=["self-service", "admin", "system"],
+)
+def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platform, refusal_path: str) -> None:
     now = datetime.now(UTC)
     trial_end = now + timedelta(days=1)
     issued_at = (trial_end - timedelta(days=3)).isoformat()
@@ -685,9 +690,13 @@ def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platfo
     helm = AsyncMock(return_value=(0, "deployed", ""))
     publish_secret = AsyncMock(return_value="hash")
     app.dependency_overrides[verify_user] = lambda: {"account_id": ACCOUNT_ID, "email": "customer@example.com"}
+    app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin", "email": "admin@example.com"}
     try:
         with (
             patch("backend.routes.instances.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.admin.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.provisioner.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.provisioner.PROVISIONER_API_KEY", "test-api-key"),
             patch(f"{SERVICE}.ensure_supabase", return_value=platform.db),
             patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
             patch(f"{SERVICE}._apply_instance_secret", publish_secret),
@@ -700,7 +709,14 @@ def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platfo
             ) as create_key,
         ):
             client = TestClient(app)
-            refused = client.post("/my/instances/provision")
+            if refusal_path == "/system/provision":
+                refused = client.post(
+                    refusal_path,
+                    json={"instance_id": 7, "account_id": ACCOUNT_ID, "tier": "hobby", "keep_stopped": True},
+                    headers={"Authorization": "Bearer test-api-key"},
+                )
+            else:
+                refused = client.post(refusal_path)
             assert refused.status_code == 409
             assert "cannot replace" in refused.json()["detail"]
             create_key.assert_not_called()

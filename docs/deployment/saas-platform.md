@@ -296,18 +296,20 @@ Apply the new key policy in place to every key in that inventory, not just keys 
 Before changing a key, recheck its binding to the instance and confirm the instance's current subscription binding and eligibility.
 Use lifecycle reconciliation only for a confirmed limit-only change on an already entitled, running or customer-stopped instance whose deployed tier matches its subscription, with no lifecycle hold, lifecycle error, or pending account deletion.
 Never run lifecycle reconciliation on a held instance during this rollout.
-For held keys and other keys that reconciliation cannot safely cap in place, update only the limit and reset schedule on the existing key and leave any lifecycle hold and the disabled flag unchanged.
+For an unpaid held key or another unpaid key that reconciliation cannot safely cap in place, use `backend.services.provisioner_service.set_instance_openrouter_key_limit` with the verified instance row and its confirmed policy.
+This helper updates only the live limit and reset schedule and writes the matching cache entry for the same key hash, without changing the disabled flag or the lifecycle hold.
 Do not start, restart, or reprovision customer instances for this rollout.
 
 Compare the recorded limit and reset schedule with OpenRouter for any keys changed directly, including on instances that have since paid or checked out again.
 A stale cached monthly limit can otherwise hide a live key that is still capped at the trial allowance after payment.
-Run this once per key with stale metadata in the platform backend container:
+For keys eligible for limit-only lifecycle reconciliation, run this once per key with stale metadata in the platform backend container:
 
 ```bash
 python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
 ```
 
 The command checks the instance ID and current key hash before clearing the cached limit and reset schedule, without changing the live key, its usage, or its issuance record.
+Cache invalidation alone does not repair a held key.
 Before closing the rollout, read back every unpaid live key from OpenRouter and verify its policy limit and non-resetting schedule, or a zero limit for BYOK.
 Confirm that stopped instances stayed stopped, held keys stayed disabled, and keys on subscriptions with verified positive payment have the expected paid allowance.
 
