@@ -48,6 +48,8 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
 - Silent progress uses an ordinary notice and streaming edits, with live quiet markers and no public Stop control.
+  Both projected history and model-facing room reads match quiet markers only on the effective clear revision from the reading account or an exact runtime-managed sender.
+  Room tool reads keep their raw event limit, while mention and contact loop guards can look past drafts so quiet work does not buy another public reply.
   Its checkpoints are drafts, not retained answer segments: a replay reuses the parent without quoting the drafts, and interruption alone never publishes a note.
   Its first finding, error, or visible approval uses a new event so quiet notice receipts and polling cursors do not swallow a public result.
   The first public write detaches the notice and records its redaction debt in the same transaction; further writes to the public reply remain in place.

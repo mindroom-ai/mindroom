@@ -5286,6 +5286,7 @@ path = "mindroom.custom_tools.matrix_conversation_operations"
 depends_on = [
     "mindroom.custom_tools.room_read_history",
     "mindroom.constants",
+    "mindroom.entity_resolution",
     "mindroom.matrix_content_keys",
     "mindroom.matrix_identifiers",
     "mindroom.contacts.policy",

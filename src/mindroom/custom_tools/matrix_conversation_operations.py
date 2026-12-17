@@ -24,6 +24,7 @@ from mindroom.dispatch_source import (
     automation_origin_from_content,
     hook_source_from_content,
 )
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result, send_room_event_result
@@ -33,7 +34,7 @@ from mindroom.matrix.client_visible_messages import (
     resolve_latest_visible_polls,
     trusted_visible_sender_ids,
 )
-from mindroom.matrix.conversation_reads import complete_thread_history
+from mindroom.matrix.conversation_reads import complete_thread_history, is_trusted_quiet_progress
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES, VISIBLE_MESSAGE_EVENT_TYPES
 from mindroom.matrix.guarded_rooms import allowed_send
@@ -672,8 +673,17 @@ class MatrixMessageOperations:
         )
         resolved.update(resolve_latest_visible_polls(timeline, context.client, room_id))
         window = history_window or await read_room_history_window(context, room_id)
+        identities = entity_identity_registry(context.current_config, context.runtime_paths)
+
+        def trusted(sender: str) -> bool:
+            return sender == context.client.user_id or identities.is_managed_user_id(sender)
+
         messages = sorted(
-            [message for message in resolved.values() if await window.allows_message(message)],
+            [
+                message
+                for message in resolved.values()
+                if not is_trusted_quiet_progress(message, trusted) and await window.allows_message(message)
+            ],
             key=lambda message: message.timestamp,
         )[-read_limit:]
         return self._result(

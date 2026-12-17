@@ -35,18 +35,22 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
-from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.conversation_reads import ConversationReader, consecutive_agent_messages
+from mindroom.matrix.event_types import STABLE_POLL_START_TYPE
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
 from mindroom.matrix.relation_lookup import RelationLookup
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, stamp_quiet_progress
 from mindroom.message_target import MessageTarget
 from mindroom.thread_utils import get_agents_in_thread
 from mindroom.turn_origin import TurnTrust
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import room_state_from_room
+from tests.polls.conftest import admit_live, wire_event
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_matrix_client_mock,
@@ -801,6 +805,59 @@ async def _resolver_on_a_cold_journal(
         )
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("trail", "expected"), [("aqa", 2), ("aaqq", 2), ("ahaqq", 1), ("aaaqqqq", 2)])
+async def test_quiet_drafts_do_not_spend_the_reply_guard_budget(
+    config: Config,
+    tmp_path: Path,
+    trail: str,
+    expected: int,
+) -> None:
+    """Mention wakes and contact sends count older public replies, stopping at people and ignoring polls."""
+    async with _resolver_on_a_cold_journal(config, tmp_path) as resolver:
+        reader = resolver.deps.conversation_reader
+        principal = cast("PrincipalStore", reader.store)
+        agent = resolver.deps.matrix_id.full_id
+        quiet = {"body": "Unfinished check", STREAM_STATUS_KEY: "pending"}
+        stamp_quiet_progress(quiet)
+        poll = PollStart("A poll?", (PollAnswer("a", "Yes"), PollAnswer("b", "No")), event_type=STABLE_POLL_START_TYPE)
+        await admit_live(
+            principal,
+            *(
+                wire_event(
+                    f"${ts}",
+                    quiet if kind == "q" else {"msgtype": "m.text", "body": "Hello"},
+                    sender=_HUMAN_USER_ID if kind == "h" else agent,
+                    ts=ts,
+                    event_type="m.room.message",
+                )
+                for ts, kind in enumerate(trail, 2_000_000)
+            ),
+            wire_event(
+                "$poll",
+                build_poll_start_content(poll),
+                sender=_HUMAN_USER_ID,
+                ts=3_000_000,
+                event_type=STABLE_POLL_START_TYPE,
+            ),
+            room_id=_ROOM_ID,
+            self_sender=agent,
+        )
+
+        assert await resolver.consecutive_agent_messages(_ROOM_ID, None, limit=2) == expected
+        assert (
+            await consecutive_agent_messages(
+                reader,
+                config,
+                runtime_paths_for(config),
+                room_id=_ROOM_ID,
+                thread_id=None,
+                limit=2,
+            )
+            == expected
+        )
 
 
 @pytest.mark.asyncio

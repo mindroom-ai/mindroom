@@ -145,7 +145,7 @@ class _WakeReadLane:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     started: int = 0
-    senders: tuple[str, ...] | None = None
+    senders: tuple[str | None, ...] | None = None
 
 
 @dataclass
@@ -769,7 +769,7 @@ class ConversationResolver:
 
         # The read already in flight is too old, even if it succeeds while this check waits.
         started_on_arrival = lane.started
-        senders: Iterable[str]
+        senders: Iterable[str | None]
         async with lane.lock:
             if lane.started > started_on_arrival and lane.senders is not None:
                 senders = lane.senders

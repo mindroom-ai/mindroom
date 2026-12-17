@@ -292,6 +292,7 @@ async def test_send_is_denied_once_the_thread_ends_with_too_many_agent_messages(
         thread_id=THREAD_ID,
         limit=3,
         exclude_event_types=POLL_START_EVENT_TYPES,
+        include_quiet_progress=True,
     )
 
     serve_conversation_reader(context.conversation_reader, trail[:-1], room_id=CONTACT_ROOM, thread_id=THREAD_ID)
@@ -320,6 +321,7 @@ async def test_new_thread_send_counts_the_room_conversation_its_root_joins(tmp_p
         thread_id=None,
         limit=3,
         exclude_event_types=POLL_START_EVENT_TYPES,
+        include_quiet_progress=True,
     )
 
 

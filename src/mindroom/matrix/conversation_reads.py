@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
+from functools import partial
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -47,6 +48,7 @@ __all__ = [
     "complete_thread_history",
     "consecutive_agent_messages",
     "count_consecutive_agent_senders",
+    "is_trusted_quiet_progress",
     "latest_agent_message_snapshot",
     "projected_thread_history",
     "projected_visible_message",
@@ -230,6 +232,25 @@ def _homeserver_failure_fails_the_read(room_id: str, thread_id: str | None) -> I
         raise ConversationReadError(msg) from error
 
 
+def is_trusted_quiet_progress(
+    message: VisibleMessage | ResolvedVisibleMessage,
+    sender_is_trusted: Callable[[str], bool],
+) -> bool:
+    """Recognize quiet progress only in effective clear content from an exact trusted Matrix sender."""
+    return is_quiet_progress(message.content) and sender_is_trusted(message.sender)
+
+
+def _public_page(reader: ConversationReader, page: ConversationPage) -> ConversationPage:
+    """Keep quiet drafts out of history while preserving the storage cursor and any refetches."""
+
+    def trusted(sender: str) -> bool:
+        return sender == reader.hydrator.self_sender or (
+            reader.sender_is_managed is not None and reader.sender_is_managed(sender)
+        )
+
+    return replace(page, messages=tuple(m for m in page.messages if not is_trusted_quiet_progress(m, trusted)))
+
+
 @dataclass(frozen=True, slots=True)
 class ConversationReader:
     """Bounded conversation reads, hydrated on first use."""
@@ -237,23 +258,6 @@ class ConversationReader:
     store: ConversationReadView
     hydrator: ConversationHydrator
     sender_is_managed: Callable[[str], bool] | None = None
-
-    def _public_page(self, page: ConversationPage) -> ConversationPage:
-        """Keep quiet drafts out of history while preserving the storage cursor and any refetches."""
-        return replace(
-            page,
-            messages=tuple(
-                message
-                for message in page.messages
-                if not (
-                    is_quiet_progress(message.content)
-                    and (
-                        message.sender == self.hydrator.self_sender
-                        or (self.sender_is_managed is not None and self.sender_is_managed(message.sender))
-                    )
-                )
-            ),
-        )
 
     async def may_have_unread_history(self, *, room_id: str, thread_id: str | None) -> bool:
         """Return whether local absence cannot prove this conversation is fresh.
@@ -323,6 +327,7 @@ class ConversationReader:
         limit: int,
         before: ConversationCursor | None = None,
         exclude_event_types: tuple[str, ...] = (),
+        include_quiet_progress: bool = False,
     ) -> ConversationPage:
         """Return a bounded page without waiting for anything.
 
@@ -336,7 +341,7 @@ class ConversationReader:
             before=before,
             exclude_event_types=exclude_event_types,
         )
-        return self._public_page(page)
+        return page if include_quiet_progress else _public_page(self, page)
 
     async def read_room_after(
         self,
@@ -426,7 +431,7 @@ class ConversationReader:
         )
         for _ in range(_MAX_STRICT_READ_REFRESH_PASSES):
             if not page.refresh_pending:
-                return self._public_page(page)
+                return _public_page(self, page)
             pending = page.refresh_pending
             with _homeserver_failure_fails_the_read(room_id, thread_id):
                 await self.hydrator.resolve_refreshes(pending)
@@ -444,7 +449,7 @@ class ConversationReader:
                 f"{len(page.refresh_pending)} message(s) awaiting a server refetch"
             )
             raise ConversationReadError(msg)
-        return self._public_page(page)
+        return _public_page(self, page)
 
 
 async def latest_agent_message_snapshot(
@@ -501,19 +506,37 @@ async def read_reply_senders(
     room_id: str,
     thread_id: str | None,
     limit: int,
-) -> Iterator[str]:
-    """Read a bounded page of reply senders, newest first. Passive polls are not replies."""
-    page = await reader.read(
+) -> Iterator[str | None]:
+    """Read reply senders newest first; ``None`` marks a quiet-obscured slot beyond the lookback."""
+    read_page = partial(
+        reader.read,
         room_id=room_id,
         thread_id=thread_id,
-        limit=limit,
         exclude_event_types=POLL_START_EVENT_TYPES,
+        include_quiet_progress=True,
     )
-    return (message.sender for message in reversed(page.messages))
+    page = await read_page(limit=limit)
+    slots = len(page.messages)
+    budget = limit  # Read at most one more window's worth of rows, only to replace known quiet drafts.
+    senders: list[str | None] = []
+    while True:
+        public = _public_page(reader, page).messages
+        senders.extend(message.sender for message in reversed(public))
+        slots -= len(public)
+        if not slots or page.next_cursor is None:
+            return iter(senders)
+        if not budget:
+            # Do not grant another wake or contact send just because quiet work obscures older replies.
+            senders.extend([None] * slots)
+            return iter(senders)
+        size = min(slots, budget)
+        budget -= size
+        page = await read_page(limit=size, before=page.next_cursor)
+        slots -= len(page.refresh_pending)  # Refetch debt still consumes a slot and never blocks this read.
 
 
 def count_consecutive_agent_senders(
-    newest_first_senders: Iterable[str],
+    newest_first_senders: Iterable[str | None],
     config: Config,
     runtime_paths: RuntimePaths,
     *,
@@ -526,7 +549,11 @@ def count_consecutive_agent_senders(
     registry = entity_identity_registry(config, runtime_paths)
     count = 0
     for sender in newest_first_senders:
-        if sender not in agent_ids and registry.current_entity_name_for_user_id(sender, include_router=False) is None:
+        if (
+            sender is not None
+            and sender not in agent_ids
+            and not registry.is_managed_user_id(sender, include_router=False)
+        ):
             break
         count += 1
     return count

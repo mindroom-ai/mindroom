@@ -14,12 +14,15 @@ import pytest_asyncio
 from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig
 
+from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, stamp_quiet_progress
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from tests.identity_helpers import entity_ids
 from tests.polls.conftest import wire_event
 from tests.support.delivery import serve_conversation_reader
 from tests.support.turn_mocks import make_visible_message
@@ -55,6 +58,7 @@ class _RoomHistory:
         content: dict[str, Any],
         *,
         with_key: bool = True,
+        sender: str = "@alice:localhost",
     ) -> dict[str, Any]:
         """Build real Megolm ciphertext and optionally retain its decryption key."""
         peer = OlmAccount()
@@ -78,7 +82,7 @@ class _RoomHistory:
             "type": "m.room.encrypted",
             "room_id": self.context.room_id,
             "event_id": event_id,
-            "sender": "@alice:localhost",
+            "sender": sender,
             "origin_server_ts": timestamp,
             "content": {
                 "algorithm": "m.megolm.v1.aes-sha2",
@@ -89,9 +93,11 @@ class _RoomHistory:
             },
         }
 
-    async def read(self, thread_id: str = "room") -> dict[str, Any]:
+    async def read(self, thread_id: str = "room", *, limit: int = 5) -> dict[str, Any]:
         with tool_runtime_context(self.context):
-            return json.loads(await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=5))
+            return json.loads(
+                await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=limit),
+            )
 
 
 @pytest_asyncio.fixture
@@ -185,6 +191,44 @@ async def test_owned_room_read_decrypts_wire_history(history: _RoomHistory, scen
         assert payload["messages"][0]["timestamp"] == 2
         assert payload["messages"][0]["latest_event_id"] == "$edit"
     history.context.conversation_reader.read_strict.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True], ids=["clear", "encrypted"])
+async def test_room_read_hides_only_effective_trusted_quiet_progress(history: _RoomHistory, encrypted: bool) -> None:
+    """Filter after folding edits; a quiet marker isn't authority, and the raw limit isn't refilled."""
+    context = history.context
+    context.config.mindroom_user = MindRoomUserConfig()
+    managed = entity_ids(context.config, context.runtime_paths, usernames={"general": "actual_general"})["general"]
+    draft = {"body": "Private draft", STREAM_STATUS_KEY: "streaming"}
+    stamp_quiet_progress(draft)
+    public = {"body": "Public result", "msgtype": "m.text"}
+    edit = {**public, "m.relates_to": {"rel_type": "m.replace", "event_id": "$finished"}, "m.new_content": public}
+    checkpoint = {**draft, "m.relates_to": {"rel_type": "m.replace", "event_id": "$managed"}, "m.new_content": draft}
+
+    def event(event_id: str, ts: int, content: dict[str, Any], sender: str) -> dict[str, Any]:
+        if encrypted:
+            return history.encrypted(event_id, ts, content, sender=sender)
+        return wire_event(event_id, content, sender=sender, ts=ts, event_type="m.room.message")
+
+    history.wire = [
+        event("$checkpoint", 8, checkpoint, managed.full_id),
+        event("$edit", 6, edit, managed.full_id),
+        event("$lookalike", 5, draft, "@actual_general:other.example"),
+        event("$self", 4, draft, context.client.user_id),
+        event("$internal-human", 3, draft, "@mindroom_user:localhost"),
+        event("$finished", 2, draft, managed.full_id),
+        event("$managed", 1, draft, managed.full_id),
+        _plaintext(),
+    ]
+    result = await history.read(limit=7)
+
+    assert [(row["event_id"], row["body"]) for row in result["messages"]] == [
+        ("$finished", "Public result"),
+        ("$internal-human", "Private draft"),
+        ("$lookalike", "Private draft"),
+    ]
+    assert history.delivered == [[event["event_id"] for event in history.wire[:-1]]]
 
 
 @pytest.mark.asyncio
