@@ -203,7 +203,7 @@ class ScheduledTaskRuntime:
         snapshot: nio.RoomGetStateResponse | None = None,
         admitted: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
-        """Upgrade from a joined room's snooze snapshot or discover tags off the schedule restore path."""
+        """Queue upgrade after inline watcher restoration, or reconcile watchers in detached recovery."""
         client = bot.client
         if client is None or self._stopping or bot in self._fenced or not bot.accepting_work:
             return
@@ -217,8 +217,8 @@ class ScheduledTaskRuntime:
         reactive = bot.orchestrator.reactive_triggers
 
         async def reconcile() -> bool:
-            # Retained rooms outside the sync window are not picked up by ordinary trigger restoration.
-            if admitted is None or room_id in client.rooms:
+            # Inline callers already restored watchers. A detached client's room cache is not proof.
+            if admitted is None:
                 return True
             return await still_admitted() and await reactive.restore_room(bot, room_id)
 
