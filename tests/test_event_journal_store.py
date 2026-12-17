@@ -4596,6 +4596,7 @@ class TestInteractiveQuestionClaims:
     async def test_concurrent_text_answers_cannot_both_claim_one_question(
         self,
         alice: PrincipalStore,
+        journal_store: EventJournalStore,
     ) -> None:
         """The journal chooses one source owner when two numeric answers race."""
         await admit(alice, "$turn")
@@ -4612,11 +4613,46 @@ class TestInteractiveQuestionClaims:
             ),
         )
 
-        assert sum(selection is not None for selection in claims) == 1
+        assert sum(isinstance(selection, InteractiveSelection) for selection in claims) == 1
+        (loser,) = [
+            event_id
+            for event_id, claim in zip(("$first-answer", "$second-answer"), claims, strict=True)
+            if claim == "lost"
+        ]
+        assert await alice.claim_interactive_text(source_event_id=loser) == "lost"
+        assert await alice.stored_selection(loser) is None
+        assert await alice.stored_selection_revision(loser) is None
+        assert any(row["source_event_id"] == loser for row in await _interactive_selection_rows(journal_store))
+        await alice.settle(loser)
+        assert all(row["source_event_id"] != loser for row in await _interactive_selection_rows(journal_store))
+        assert await journal_store.has_open_interactive_text_prompt(
+            room_id=ROOM,
+            thread_id="$thread",
+            selection_key="1",
+            source_event_id=loser,
+            eligible_principal_ids=(),
+        )
 
 
 class TestInteractiveQuestionConsumption:
     """Terminal sources and membership changes retire derived interactive state."""
+
+    async def test_redacting_a_competing_digit_releases_its_snapshot(
+        self,
+        alice: PrincipalStore,
+        journal_store: EventJournalStore,
+    ) -> None:
+        """Redacting a losing digit before dispatch cannot leave a stale routing witness."""
+        await admit(alice, "$turn")
+        await _activate_interactive_question(alice, "$question")
+        for event_id in ("$winner", "$loser"):
+            await admit(alice, event_id, thread_id="$thread", content=text("1"), ts=2_500)
+        assert isinstance(await alice.claim_interactive_text(source_event_id="$winner"), InteractiveSelection)
+        snapshots = await _interactive_selection_rows(journal_store)
+        assert {row["source_event_id"] for row in snapshots} == {"$winner", "$loser"}
+        await admit(alice, "$redaction", kind=EventKind.REDACTION, redacts="$loser", ts=3_000)
+        assert await alice.is_settled("$loser")
+        assert [row["source_event_id"] for row in await _interactive_selection_rows(journal_store)] == ["$winner"]
 
     async def test_settling_a_selected_source_consumes_only_its_selection(
         self,

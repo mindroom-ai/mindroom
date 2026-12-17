@@ -151,6 +151,7 @@ class SemanticConsumer(StrEnum):
     TOOL_APPROVAL_REACTION = "tool_approval_reaction"
     STOP_REACTION = "stop_reaction"
     INTERACTIVE_REACTION = "interactive_reaction"
+    INTERACTIVE_TEXT_LOST = "interactive_text_lost"
     REACTION_HOOKS = "reaction_hooks"
 
 

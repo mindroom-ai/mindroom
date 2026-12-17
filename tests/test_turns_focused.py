@@ -7729,12 +7729,11 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_answered", [False, True], ids=["open", "owner-finished"])
+@pytest.mark.parametrize("disposition", ["open", "won", "lost-pending", "lost-settled"])
 async def test_steward_does_not_route_another_bots_numeric_selection(
     tmp_path: Path,
     journal_store: EventJournalStore,
-    *,
-    already_answered: bool,
+    disposition: str,
 ) -> None:
     """A two-agent thread's steward leaves a matching digit to the bot that asked the question."""
     config = _two_agent_config(tmp_path)
@@ -7776,22 +7775,33 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
         )
 
     answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
+    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    lost = disposition.startswith("lost")
+    if lost:
+        winner = _text_event("1", event_id="$winner", thread_id=_THREAD_ROOT, origin_server_ts=1_000_003)
+        await principal.admit(_inbound_event(room.room_id, winner, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        assert isinstance(await principal.claim_interactive_text(source_event_id=winner.event_id), InteractiveSelection)
+        await principal.settle(winner.event_id)
 
     async def answer_on_owner() -> None:
-        await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
-        await owner.deliver(room, answer)
+        if lost:
+            assert await owner.ingress.handle_text_event(room, answer) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+            assert not owner.runner.requests
+        else:
+            await owner.deliver(room, answer)
+            [request] = owner.runner.requests
+            assert request.response_envelope.target.reply_to_event_id == question.event_id
         await principal.settle(answer.event_id)
-        [request] = owner.runner.requests
-        assert request.response_envelope.target.reply_to_event_id == question.event_id
 
-    if already_answered:
+    owner_first = disposition in {"won", "lost-settled"}
+    if owner_first:
         await answer_on_owner()
     await steward.deliver(room, answer)
     assert steward.policy.plan_turn_calls == 1
     assert steward.ignored_dispatch_sources == [(answer.event_id,)]
     assert steward.gateway.routes == []
     assert steward.runner.requests == []
-    if not already_answered:
+    if not owner_first:
         await answer_on_owner()
 
 

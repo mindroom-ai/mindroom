@@ -61,6 +61,7 @@ from tests.test_event_journal_store import (
     admit,
     interactive_edit,
     interactive_prompt,
+    message,
     projection,
     reaction_content,
     sidecar,
@@ -1211,7 +1212,7 @@ async def test_answer_waits_for_edit_and_contends_with_native_answer(tmp_path: P
         claim_native(source_event_id="$native-answer"),
         _click(revision="$revision"),
     )
-    if native is not None:
+    if native is not None and native != "lost":
         assert native.selected_value == "circle"
         assert plugin.status == "already_answered"
         client.room_send.assert_not_awaited()
@@ -1219,6 +1220,52 @@ async def test_answer_waits_for_edit_and_contends_with_native_answer(tmp_path: P
         assert plugin.status == "answered"
         assert plugin.selected_value == "circle"
         _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
+
+
+async def test_digit_admitted_before_plugin_winner_does_not_dispatch_as_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real ingress drains one answer and still sends unbound digits through ordinary ingress."""
+    bot, client = _served_bot(tmp_path)
+    await _prompt(bot, thread_id=None)
+    principal = bot.journal_principal()
+
+    async def admit_digit(event_id: str, ts: int) -> None:
+        digit, projected = message(
+            event_id,
+            room_id=_ROOM,
+            sender=_REQUESTER,
+            ts=ts,
+            content={"msgtype": "m.text", "body": "1"},
+        )
+        source = digit.source | {"type": "m.room.message", "sender": _REQUESTER, "origin_server_ts": ts}
+        await principal.admit(replace(digit, source=source), projected)
+
+    await admit_digit("$digit", 3000)
+    assert await principal.stored_selection_revision("$digit") == _QUESTION
+    assert (await _click(2)).status == "answered"
+    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="2")
+    assert await principal.is_pending("$digit")
+    assert await principal.stored_selection("$digit") is None
+    assert await principal.stored_selection_revision("$digit") is None
+
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    generated = AsyncMock(return_value=Unclaimed(UnclaimedReason.DECLINED))
+    monkeypatch.setattr(runner, "generate_response", generated)
+    for _ in range(2):
+        await bot._journal_dispatcher.drain_once()
+        await _drain_selections(bot)
+    requests: list[ResponseRequest] = [call.args[0] for call in generated.await_args_list]
+    assert [request.interactive_prompt_source_event_id for request in requests] == ["$turn"]
+    assert await principal.is_settled("$digit")
+    assert not await principal.pending()
+    sent_types = [call.kwargs.get("message_type") for call in client.room_send.await_args_list]
+    assert sent_types.count(INTERACTIVE_ANSWER_EVENT_TYPE) == 1
+    await admit_digit("$unbound", 4000)
+    await bot._journal_dispatcher.drain_once()
+    await _drain_selections(bot)
+    assert [call.args[0].response_envelope.body for call in generated.await_args_list[1:]] == ["1"]
 
 
 async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: Path) -> None:

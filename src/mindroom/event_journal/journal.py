@@ -1159,7 +1159,7 @@ def _settle_redacted_turn_source(
     Approval continuations dispatch before event-kind ingress, so preserving
     one cannot replay its source through a message or media callback.
     """
-    transaction.execute(
+    retired = transaction.fetchone(
         f"""
         UPDATE journal_events
         SET state = ?, source_json = '', semantic_consumer = NULL
@@ -1169,6 +1169,7 @@ def _settle_redacted_turn_source(
               SELECT 1 FROM {approval_continuations.HELD_SOURCES}
               WHERE held_source.principal_id = ? AND held_source.event_id = ?
           )
+        RETURNING event_id
         """,  # noqa: S608 - placeholders are generated, values are still bound
         (
             SETTLED_STATE,
@@ -1181,6 +1182,8 @@ def _settle_redacted_turn_source(
             event_id,
         ),
     )
+    if retired is not None:
+        _discard_selection(transaction, principal_id, event_id)
 
 
 def admitted_thread_id(
@@ -1635,17 +1638,21 @@ def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
 
     Settled is the whole source fact. Why ordinary work ended -- answered, or
     deliberately not answered -- was recorded for a while and never once read
-    back. An interactive prompt revision is different: its consumed-by source
-    remains on that immutable revision so projection repair cannot revive it.
+    back. An exact text loss stays classified so a later steward cannot route it.
+    A prompt revision's consumed-by source also remains so projection repair cannot revive it.
     """
     transaction.execute(
         """
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
         WHERE principal_id = ? AND event_id = ? AND state = 'pending'
         """,
-        (SETTLED_STATE, principal_id, event_id),
+        (SETTLED_STATE, SemanticConsumer.INTERACTIVE_TEXT_LOST.value, principal_id, event_id),
     )
+    _discard_selection(transaction, principal_id, event_id)
+
+
+def _discard_selection(transaction: Transaction, principal_id: str, event_id: str) -> None:
     transaction.execute(
         "DELETE FROM interactive_selections WHERE principal_id = ? AND source_event_id = ?",
         (principal_id, event_id),

@@ -175,8 +175,8 @@ class PrincipalStore(
         self,
         *,
         source_event_id: str,
-    ) -> InteractiveSelection | None:
-        """Atomically transfer the oldest eligible selection to one text source."""
+    ) -> interactive_questions.TextAnswerClaimResult:
+        """Claim the frozen selection, distinguish an exact loss, or leave an unbound digit alone."""
         return await self._write(interactive_questions.claim_text, source_event_id=source_event_id)
 
     async def stored_selection(self, source_event_id: str) -> InteractiveSelection | None:
@@ -298,7 +298,7 @@ class EventJournalStore:
         source_event_id: str,
         eligible_principal_ids: tuple[str, ...],
     ) -> bool:
-        """Return whether an eligible owner expects this answer or any owner has already consumed it."""
+        """Return whether an eligible owner expects this answer or any owner already classified it."""
         return await self.backend.read(
             partial(
                 interactive_questions.has_open_text_prompt,
