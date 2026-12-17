@@ -8,6 +8,7 @@
     "dev:docker": "vite --host",
     "preview:docker": "vite preview --host 0.0.0.0",
     "prebuild": "node scripts/generate-icon-imports.cjs",
+    "pack:connections": "node scripts/pack-connections.mjs",
     "build": "tsc && vite build && vite build --config vite.connections.config.ts",
     "preview": "vite preview",
     "lint": "eslint . --report-unused-disable-directives --max-warnings 0",

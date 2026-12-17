@@ -8,6 +8,14 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## External call transcription
+
+Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.
+Before upgrading, close call transcript ingress over both direct HTTP and Matrix HTTP, stop all writers, and take a coordinated offline backup of configuration and persistent volumes, including `call_transcripts/` with its SQLite companion files.
+Reopen ingress only after all Core processes serving the deployment are on the new version.
+Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
+To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
+
 ## Room Files, share queue, and standing sharing rules removal
 
 Before upgrading or recovering data, stop all writers and make offline copies of the full `tracking/room_files/` and `sharing/` directories from the storage root, including the index, blobs, and any SQLite companion files.

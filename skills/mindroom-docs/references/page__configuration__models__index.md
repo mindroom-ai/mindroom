@@ -14,7 +14,7 @@ Choose a task or match the URL fragment:
   `#openai-api-models` `#orcarouter-via-the-openai-compatible-endpoint`
 
 - Codex with ChatGPT login: `page__configuration__models__codex-with-chatgpt-login.md`
-  `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits` `#use-a-paid-api-after-verified-codex-exhaustion`
+  `#codex-models-with-chatgpt-login` `#separate-work-and-personal-codex-sign-ins` `#stop-codex-before-continuing-on-paid-credits`
 
 - Kimi with Kimi Code login: `page__configuration__models__kimi-with-kimi-code-login.md`
   `#kimi-models-with-kimi-code-login`

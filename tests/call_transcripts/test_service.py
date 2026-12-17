@@ -14,11 +14,11 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.call_transcripts import service as service_module
+from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
 from mindroom.call_transcripts.notes import ModelNotesWriter
 from mindroom.call_transcripts.service import (
     AgentCallRoom,
     Call,
-    CallRefusedError,
     CallTranscript,
     CallTranscriptService,
     EndedRow,
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection
     from pathlib import Path
 
-    from mindroom.call_transcripts.store import StoredLine
+    from mindroom.call_transcripts.store import CallSource, StoredLine
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"
@@ -82,6 +82,10 @@ class FakeRoom:
     posters: set[str] = field(default_factory=lambda: {ANN, BOB, CAROL})
     names: dict[str, str] = field(default_factory=lambda: {ANN: "Ann", BOB: "Bob"})
     readable: bool = True
+    personal_assistant: str = AGENT
+    known_personal: bool = False
+    pending_invite: bool = False
+    encrypted: bool = False
     ready: bool = True
     router_in_room: bool = True
     router_posts: bool = True  # While False, the homeserver refuses the router's rows, edits and messages.
@@ -96,7 +100,11 @@ class FakeRoom:
     row_started: asyncio.Event = field(default_factory=asyncio.Event)
     row_attempts: int = 0
     rows: list[tuple[str, str]] = field(default_factory=list)
+    names_gate: asyncio.Event | None = None
+    names_started: asyncio.Event = field(default_factory=asyncio.Event)
     transcript_gate: asyncio.Event | None = None
+    transcript_answer_gate: asyncio.Event | None = None
+    transcript_sent: asyncio.Event = field(default_factory=asyncio.Event)
     transcript_started: asyncio.Event = field(default_factory=asyncio.Event)
     transcripts: list[TranscriptMessage] = field(default_factory=list)
     edit_gate: asyncio.Event | None = None
@@ -124,9 +132,28 @@ class FakeRoom:
         self._read()
         return user_id in self.posters if self.readable else None
 
+    async def private_assistant(
+        self,
+        room_id: str,
+        owner_user_id: str,
+        _expected_assistant: str | None,
+        /,
+    ) -> str | None:
+        """Recognize only the intact personal pair; unreadable rooms are not evidence of drift."""
+        if not self.readable:
+            raise CallRefusedError(code="unavailable", message="Private room unavailable.")
+        return (
+            self.personal_assistant
+            if room_id == ROOM and not self.pending_invite and self.members == {owner_user_id, self.personal_assistant}
+            else None
+        )
+
     async def display_names(self, room_id: str, user_ids: Collection[str]) -> dict[str, str | None] | None:
         """Return the names known for ``user_ids``, or nothing while the room cannot be read or the router is away."""
         del room_id
+        self.names_started.set()
+        if self.names_gate is not None:
+            await self.names_gate.wait()
         if not (self.readable and self.ready):
             return None
         return {user_id: self.names.get(user_id) for user_id in user_ids}
@@ -136,14 +163,36 @@ class FakeRoom:
         del room_id
         return self.router_posts if self.readable and self.ready else None
 
+    async def external_room(self, room_id: str, user_id: str, *, viewer_id: str | None = None) -> ExternalRoom | None:
+        """Fake the authoritative room snapshot used at external permission checks."""
+        if not self.readable or not self.ready:
+            return None
+        return ExternalRoom(
+            joined=user_id in self.members,
+            may_post=user_id in self.posters,
+            poster_may_post=self.router_posts and self.router_in_room,
+            encrypted=self.encrypted,
+            personal=room_id == ROOM and self.known_personal,
+            viewer_joined=viewer_id is not None and viewer_id in self.members,
+        )
+
     def _gated(self, room_id: str) -> bool:
         return self.gated_rooms is None or room_id in self.gated_rooms
 
-    async def post_row(self, room_id: str, call_id: str) -> str | None:
+    async def post_row(
+        self,
+        room_id: str,
+        call_id: str,
+        *,
+        source_kind: CallSource = "native",
+        app_name: str | None = None,
+        validate_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str | None:
         """Post a row while the router is ready and may post, after ``row_gate`` opens; posting again finds the one posted.
 
         The first ``lost_row_answers`` posts reach the room, but their answers are lost.
         """
+        del source_kind, app_name
         self.row_attempts += 1
         self.row_started.set()
         await asyncio.sleep(0)
@@ -151,6 +200,8 @@ class FakeRoom:
             await self.row_gate.wait()
         if not self.ready or not self.router_posts:
             return None
+        if validate_send is not None:
+            await validate_send()
         if (room_id, call_id) not in self.rows:
             self.rows.append((room_id, call_id))
         if self.lost_row_answers:
@@ -158,7 +209,12 @@ class FakeRoom:
             return None
         return f"$row-{self.rows.index((room_id, call_id)) + 1}"
 
-    async def post_transcript(self, message: TranscriptMessage) -> str | None:
+    async def post_transcript(
+        self,
+        message: TranscriptMessage,
+        *,
+        validate_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str | None:
         """Post the message while the router is ready and may post, after ``transcript_gate`` opens and failures asked for.
 
         Crash for ``crashing_rooms``.
@@ -175,14 +231,25 @@ class FakeRoom:
         if self.failed_transcript_posts:
             self.failed_transcript_posts -= 1
             return None
+        if validate_send is not None:
+            await validate_send()
         self.transcripts.append(message)
-        return f"$transcript-{len(self.transcripts)}"
+        event_id = f"$transcript-{len(self.transcripts)}"
+        self.transcript_sent.set()
+        if self.transcript_answer_gate is not None:
+            await self.transcript_answer_gate.wait()
+        return event_id
 
     def title_thread(self, message: TranscriptMessage, event_id: str) -> None:
         """Record the posted message the row's thread is to be titled from."""
         self.titled.append((message, event_id))
 
-    async def edit_row(self, row: EndedRow) -> str | None:
+    async def edit_row(
+        self,
+        row: EndedRow,
+        *,
+        validate_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> str | None:
         """Edit the row while the router is ready and may post, after ``edit_gate`` opens; the first ``crashing_edits`` crash."""
         self.edit_started.set()
         await asyncio.sleep(0)
@@ -194,6 +261,8 @@ class FakeRoom:
             await self.edit_gate.wait()
         if not self.ready or not self.router_posts or self.failing_edits:
             return None
+        if validate_send is not None:
+            await validate_send()
         self.row_edits.append(row)
         return f"$edit-{len(self.row_edits)}"
 
@@ -481,6 +550,87 @@ async def test_a_restart_does_not_end_a_call_whose_apps_check_in_again(world: Wo
     world.clock.advance(61)
     await world.tick()
     assert (await world.service.live(ROOM, ANN)).call is None
+
+
+@pytest.mark.asyncio
+async def test_external_presence_expires_from_persisted_heartbeat_across_restart(world: World) -> None:
+    """Restarting shortly before the recorder's deadline gives the app no new time to check in."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    await world.settled()
+    world.clock.advance(59)
+    world.restart()
+    world.clock.advance(2)
+
+    world.room.readable = False
+    await _refused("not-found", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+    world.room.readable = True
+    replacement = await world.service.join(ROOM, ANN, source_kind="external")
+    assert replacement.id != call.id
+    assert replacement.members == (ANN,)
+    await world.settled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_only", [False, True], ids=["shared", "private"])
+@pytest.mark.parametrize("last_activity", ["speech", "pause"])
+async def test_interrupted_external_capture_keeps_turn_offsets_after_expiry(
+    world: World,
+    *,
+    personal_only: bool,
+    last_activity: str,
+) -> None:
+    """Only authorized, active app requests advance the persisted end time used for turn offsets."""
+    if personal_only:
+        world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=personal_only)
+    await world.settled()
+    world.clock.advance(10)
+    await world.say(call.id, ANN)
+    world.clock.advance(10)
+    await world.service.speech(call.id, ANN, audio=_wav(), started_at=world.clock() - 3, speaker_role="remote")
+    if last_activity == "pause":
+        world.clock.advance(5)
+        await world.service.pause(call.id, ANN, paused=True)
+    last_heard = world.clock()
+
+    world.clock.advance(1)
+    await _refused(
+        "not-found" if personal_only else "forbidden",
+        lambda: world.service.pause(call.id, BOB, paused=True),
+    )
+    world.restart()
+    world.clock.advance(60)
+    await _refused("forbidden", lambda: world.service.pause(call.id, ANN, paused=False))
+    await world.tick()
+
+    [message] = world.room.transcripts
+    assert [turn.offset_seconds for turn in message.transcript.turns] == [7, 17]
+    assert message.transcript.duration_seconds == last_heard - START
+    assert (ended := world.store.call(call.id)) is not None
+    assert ended.ended_at == last_heard
+    assert set(world.store.presence(call.id)) == {ANN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked", [False, True], ids=["left", "revoked"])
+async def test_inactive_private_capture_cannot_refresh_presence(world: World, *, revoked: bool) -> None:
+    """Leaving ends the owner's presence, and a failing privacy check does not renew it."""
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=True)
+    await world.settled()
+    world.clock.advance(5)
+    if revoked:
+        world.room.pending_invite = True
+        await _refused("forbidden", lambda: world.service.pause(call.id, ANN, paused=True))
+        assert world.store.presence(call.id)[ANN].present_at == START
+    else:
+        await world.service.leave(call.id, ANN)
+        assert world.store.presence(call.id)[ANN].left
+    presence = world.store.presence(call.id)
+    world.clock.advance(5)
+    await _refused("not-found" if revoked else "forbidden", lambda: world.service.pause(call.id, ANN, paused=True))
+    assert world.store.presence(call.id) == presence
+    await world.settled()
 
 
 @pytest.mark.asyncio
@@ -843,6 +993,33 @@ async def test_a_row_says_its_call_ended_before_the_message_is_written(world: Wo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("early_edit", [False, True], ids=["restart-when-due", "early-edit-rejected"])
+async def test_due_external_transcript_is_not_blocked_by_a_rejected_end_edit(world: World, *, early_edit: bool) -> None:
+    """A successor that cannot edit the root can still deliver speech in its thread, on time."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.settled()
+    world.room.failing_edits = True
+    # No poster is available to attempt an early edit in the restart case.
+    world.room.ready = early_edit
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    assert world.room.edit_started.is_set() is early_edit
+    world.room.ready = True
+    world.restart()
+    world.clock.advance(DELAY)
+    await world.tick()
+
+    [message] = world.room.transcripts
+    assert (message.call_id, message.row_event_id) == (call.id, "$row-1")
+    assert world.room.row_edits == []
+    world.clock.advance(61)
+    await world.tick()
+    assert world.room.transcripts == [message]
+
+
+@pytest.mark.asyncio
 async def test_a_slow_row_write_holds_up_no_other_call_or_the_loop(world: World) -> None:
     """While one call's row takes minutes to post, checks go on and other calls get their rows and edits."""
     world.room.ready = False
@@ -1047,21 +1224,32 @@ async def test_a_call_with_no_speech_posts_nothing(world: World) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_call_whose_every_stretch_failed_to_transcribe_says_so(world: World) -> None:
-    """People spoke but none of it could be transcribed: the message says so, with no turns and no notes."""
+@pytest.mark.parametrize("source", ["native", "external"])
+async def test_a_call_whose_every_stretch_failed_to_transcribe_says_so(world: World, source: CallSource) -> None:
+    """The diagnostic goes out once, but doesn't mark an external recording as saved."""
     world.transcriber.text = None
-    call_id = await world.end_by_leaving(ANN, BOB)
+    call = await world.service.join(ROOM, ANN, source_kind=source)
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
     world.clock.advance(DELAY)
-
+    await world.tick()
+    world.restart()
     await world.tick()
 
     [message] = world.room.transcripts
-    assert message.body == "Call · 1 min. Nothing could be transcribed."
+    expected_title = "Call" if source == "native" else "External call"
+    assert message.body == f"{expected_title} · 1 min. Nothing could be transcribed."
     assert message.transcript.turns == ()
-    assert world.notes.transcripts == []
-    assert world.room.titled == []
-    assert world.store.lines(call_id) == []
-    assert [edit.transcript_event_id for edit in world.room.row_edits] == [None, "$transcript-1"]
+    assert world.notes.transcripts == world.room.titled == []
+    assert world.store.lines(call.id) == []
+    stored = world.store.call(call.id)
+    assert stored is not None
+    assert stored.transcript_done_at is not None
+    expected = [None, "$transcript-1"] if source == "native" else [None]
+    assert [edit.transcript_event_id for edit in world.room.row_edits] == expected
+    assert stored.transcript_event_id == expected[-1]
 
 
 @pytest.mark.asyncio
@@ -1417,11 +1605,18 @@ async def test_while_off_a_call_that_cannot_be_checked_holds_up_no_other(
     world.clock.advance(86_400)
     real_finish = CallTranscriptStore.finish_transcript
 
-    def finish(store: CallTranscriptStore, call_id: str, *, at: float, event_id: str | None = None) -> float | None:
+    def finish(
+        store: CallTranscriptStore,
+        call_id: str,
+        *,
+        at: float,
+        event_id: str | None = None,
+        revoke_privacy: bool = False,
+    ) -> float | None:
         if call_id == first:
             msg = "disk I/O error"
             raise OSError(msg)
-        return real_finish(store, call_id, at=at, event_id=event_id)
+        return real_finish(store, call_id, at=at, event_id=event_id, revoke_privacy=revoke_privacy)
 
     monkeypatch.setattr(CallTranscriptStore, "finish_transcript", finish)
     with capture_logs() as logs:
@@ -1583,6 +1778,329 @@ async def test_a_transcript_due_before_a_restart_is_posted_after_it(world: World
     [message] = world.room.transcripts
     assert message.call_id == call_id
     assert message.transcript.turns == (_Turn(sender=ANN, text="Hello there"),)
+
+
+@pytest.mark.asyncio
+async def test_destination_personal_audience_change_is_not_an_explicit_shared_choice(world: World) -> None:
+    """An invited third party cannot turn a recognized personal destination into a shared one."""
+    world.room.known_personal = True
+    world.room.members = {ANN, AGENT}
+    assert await world.service.destination(ROOM, ANN) is True
+    world.room.members.add(BOB)
+
+    await _refused("forbidden", lambda: world.service.destination(ROOM, ANN))
+    await _refused("forbidden", lambda: world.service.join(ROOM, ANN, source_kind="external", personal_only=True))
+    await _refused("forbidden", lambda: world.service.join(ROOM, ANN, source_kind="external"))
+    assert world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+async def test_destination_does_not_admit_a_call_after_the_room_changes(world: World) -> None:
+    """Enabling encryption after a successful preflight is still caught at admission."""
+    assert await world.service.destination(ROOM, ANN) is False
+    world.room.encrypted = True
+    await _refused("forbidden", lambda: world.service.destination(ROOM, ANN))
+    await _refused("forbidden", lambda: world.service.join(ROOM, ANN, source_kind="external"))
+    assert world.store.live_call(ROOM) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["reserve", "heartbeat", "live", "delivery"])
+@pytest.mark.parametrize("change", ["encrypted", "owner-post", "poster-post", "personal", "owner-left"])
+async def test_shared_capture_requires_ongoing_eligibility(world: World, entry: str, change: str) -> None:
+    """A confirmed loss at any boundary ends capture and discards its text, even if access is restored."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    if entry == "delivery":
+        await world.service.leave(call.id, ANN)
+    await world.settled()
+    original_room = replace(world.room)
+    if change == "encrypted":
+        world.room.encrypted = True
+    elif change == "owner-post":
+        world.room.posters = {BOB}
+    elif change == "poster-post":
+        world.room.router_posts = False
+    elif change == "personal":
+        world.room.known_personal = True
+    else:
+        world.room.members = {BOB}
+
+    refusal = "not-found" if change == "owner-left" else "forbidden"
+    if entry == "reserve":
+        await _refused(refusal, lambda: world.service.reserve_upload(call.id, ANN))
+    elif entry == "heartbeat":
+        await _refused(refusal, lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+    elif entry == "live":
+        await _refused(refusal, lambda: world.service.live(ROOM, ANN))
+    else:
+        world.clock.advance(DELAY)
+        await world.tick()
+
+    stored = world.store.call(call.id)
+    assert stored is not None
+    assert stored.privacy_revoked
+    assert stored.ended_at is not None
+    assert world.store.lines(call.id) == []
+    world.room = original_room
+    world.restart()
+    world.clock.advance(DELAY)
+    await world.tick()
+    assert world.room.transcripts == world.room.titled == []
+    assert world.notes.transcripts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["guest", "replacement", "unavailable", "shared-unavailable"])
+async def test_external_delivery_revalidates_destination_after_restart(world: World, change: str) -> None:
+    """A restart cannot turn personal consent into shared consent, even with an otherwise valid new assistant."""
+    unavailable = change.endswith("unavailable")
+    personal = change != "shared-unavailable"
+    if not personal:
+        world.notes.markdown = None  # Without notes, unreadable names alone cannot delay a shared transcript.
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=personal)
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.restart()
+    if change == "guest":
+        world.room.members.add(BOB)
+    elif change == "replacement":
+        world.room.personal_assistant = CAROL
+        world.room.members = {ANN, CAROL}
+    else:
+        world.room.readable = False
+    world.clock.advance(DELAY)
+    await world.tick()
+
+    assert world.room.transcripts == world.room.titled == []
+    assert world.notes.transcripts == []
+    assert bool(world.store.lines(call.id)) == unavailable
+    world.room.members = {ANN, AGENT}
+    world.room.personal_assistant = AGENT
+    world.room.readable = True
+    world.clock.advance(61)
+    await world.tick()
+    assert [message.call_id for message in world.room.transcripts] == ([call.id] if unavailable else [])
+    assert [edit.transcript_event_id for edit in world.room.row_edits if edit.transcript_event_id] == (
+        ["$transcript-1"] if unavailable else []
+    )
+    assert world.room.titled == []  # A delayed retitle must not expose private notes.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["guest", "guest-seen-by-heartbeat", "unavailable"])
+async def test_personal_row_retry_requires_the_original_private_audience(world: World, change: str) -> None:
+    """A failed row send retries after an outage, never after the private audience is known to have changed."""
+    world.room.members = {ANN, AGENT}
+    world.room.row_gate = asyncio.Event()
+    call = await world.service.join(ROOM, ANN, source_kind="external", app_name="Example Call", personal_only=True)
+    await world.room.row_started.wait()
+    world.room.router_posts = False
+    world.room.row_gate.set()
+    await world.settled()
+    assert world.room.row_attempts == 1
+    assert world.room.rows == []
+    world.room.router_posts = True
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+
+    if change == "unavailable":
+        world.room.readable = False
+    else:
+        world.room.members.add(BOB)
+        if change == "guest-seen-by-heartbeat":
+            await _refused("forbidden", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+            assert world.store.lines(call.id) == []
+            world.room.members.remove(BOB)  # Consent does not return with the original audience.
+    world.restart()
+    world.clock.advance(55)
+    await world.tick()
+
+    assert world.room.rows == []
+    assert bool(world.store.lines(call.id)) == (change == "unavailable")
+    world.room.readable = True
+    world.room.members = {ANN, AGENT}
+    world.restart()
+    world.clock.advance(61)
+    await world.tick()
+    assert world.room.rows == ([(ROOM, call.id)] if change == "unavailable" else [])
+
+
+@pytest.mark.asyncio
+async def test_personal_row_edit_rechecks_after_post_preparation(world: World) -> None:
+    """A row already posted to the private pair isn't edited into a wider audience."""
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", app_name="Example Call", personal_only=True)
+    await world.settled()
+    assert world.room.rows == [(ROOM, call.id)]
+    world.room.edit_gate = asyncio.Event()
+    await world.service.leave(call.id, ANN)
+    await world.room.edit_started.wait()
+    world.room.members.add(BOB)
+    world.room.edit_gate.set()
+    await world.settled()
+
+    assert world.room.row_edits == []
+    world.room.members.remove(BOB)
+    world.restart()
+    world.clock.advance(61)
+    await world.tick()
+    assert world.room.row_edits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["posting-power", "private-guest", "unavailable"])
+async def test_external_delivery_rechecks_before_preparation_after_notes(world: World, change: str) -> None:
+    """A change during notes must not hand content to Matrix, even without another API request."""
+    private = change == "private-guest"
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=private)
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    release = world.notes.gate = asyncio.Event()
+    world.clock.advance(DELAY)
+    await world.service.tick()
+    try:
+        async with asyncio.timeout(5):
+            await world.notes.started.wait()
+        if private:
+            world.room.members.add(BOB)
+        elif change == "posting-power":
+            world.room.posters.remove(ANN)
+        else:
+            world.room.readable = False
+    finally:
+        release.set()
+        await world.settled()
+
+    assert not world.room.transcript_started.is_set()  # The Matrix adapter can upload media as soon as it starts.
+    assert world.room.transcripts == world.room.titled == []
+    stored = world.store.call(call.id)
+    assert stored is not None
+    assert stored.transcript_event_id is None
+    assert [edit.transcript_event_id for edit in world.room.row_edits] == [None]
+    unavailable = change == "unavailable"
+    assert stored.privacy_revoked is not unavailable
+    assert (stored.retry_at is not None) is unavailable
+    assert bool(world.store.lines(call.id)) is unavailable
+
+    world.room.members = {ANN, AGENT}
+    world.room.posters.add(ANN)
+    world.room.readable = True
+    world.clock.advance(61)
+    await world.tick()
+    assert [message.call_id for message in world.room.transcripts] == ([call.id] if unavailable else [])
+    assert [edit.transcript_event_id for edit in world.room.row_edits] == (
+        [None, "$transcript-1"] if unavailable else [None]
+    )
+    assert [event_id for _, event_id in world.room.titled] == (["$transcript-1"] if unavailable else [])
+    assert len(world.notes.transcripts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal", [True, False])
+async def test_external_delivery_rechecks_after_post_preparation(world: World, personal: bool) -> None:
+    """Changing the room while a message is prepared must prevent sending the prepared speech and notes."""
+    world.room.members = {ANN, AGENT}
+    call = await world.service.join(ROOM, ANN, source_kind="external", personal_only=personal)
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.room.transcript_gate = asyncio.Event()
+    world.clock.advance(DELAY)
+    await world.service.tick()
+    await world.room.transcript_started.wait()
+    if personal:
+        world.room.members.add(BOB)
+    else:
+        world.room.encrypted = True
+    world.room.transcript_gate.set()
+    await world.settled()
+
+    assert world.room.transcripts == world.room.titled == []
+    assert world.store.lines(call.id) == []
+
+
+@pytest.mark.asyncio
+async def test_revoked_capture_restarts_without_repairing_its_already_posted_row(world: World) -> None:
+    """Losing only the recorder's write power ends capture without authorizing a Matrix close, even after restart."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    await world.settled()
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    assert world.room.rows == [(ROOM, call.id)]
+
+    world.room.posters.remove(ANN)
+    await _refused("forbidden", lambda: world.service.heartbeat_external(ROOM, ANN, call.id))
+    world.room.posters.add(ANN)
+    world.restart()
+    await _refused("not-found", lambda: world.service.reserve_upload(call.id, ANN))
+    world.clock.advance(2 * DELAY + 1)
+    await world.tick()
+
+    stored = world.store.call(call.id)
+    assert stored is not None
+    assert stored.privacy_revoked
+    assert stored.ended_at == stored.transcript_done_at == START + 5
+    assert stored.row_event_id == "$row-1"
+    assert (stored.row_edit, stored.transcript_event_id, stored.retry_at) == (None, None, None)
+    assert world.room.row_attempts == 1
+    assert not world.room.edit_started.is_set()
+    assert not world.room.transcript_started.is_set()
+    assert world.room.transcripts == world.room.titled == world.notes.transcripts == []
+    assert world.store.lines(call.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", ["names", "notes", "send-answer"])
+async def test_revocation_blocks_deferred_content_after_an_await(world: World, pending: str) -> None:
+    """A late upload request observes revocation even when Stop has already started the final transcript."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(5)
+    await world.say(call.id, ANN)
+    await world.service.leave(call.id, ANN)
+    await world.settled()
+    world.clock.advance(DELAY)
+    release = asyncio.Event()
+    if pending == "names":
+        world.room.names_gate = release
+        started = world.room.names_started
+    elif pending == "notes":
+        world.notes.gate = release
+        started = world.notes.started
+    else:
+        world.room.transcript_answer_gate = release
+        started = world.room.transcript_sent
+
+    await world.service.tick()
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            world.room.posters.remove(ANN)
+            await _refused("forbidden", lambda: world.service.reserve_upload(call.id, ANN))
+            world.room.posters.add(ANN)  # Only the durable decision can deny the next action.
+    finally:
+        release.set()
+        await world.settled()
+
+    stored = world.store.call(call.id)
+    assert stored is not None
+    assert stored.privacy_revoked
+    assert (stored.row_edit, stored.transcript_event_id, stored.retry_at) == ("ended", None, None)
+    assert world.store.lines(call.id) == []
+    assert bool(world.notes.transcripts) == (pending != "names")
+    # No call to the Matrix adapter means it cannot prepare or upload a sidecar.
+    assert world.room.transcript_started.is_set() == (pending == "send-answer")
+    assert [message.call_id for message in world.room.transcripts] == ([call.id] if pending == "send-answer" else [])
+    assert world.room.titled == []
+    assert [edit.transcript_event_id for edit in world.room.row_edits] == [None]
 
 
 # Pause
@@ -2561,3 +3079,24 @@ async def test_a_live_call_between_people_comes_before_an_agent_call(world: Worl
     assert people.call.id == call.id
     assert agent.call is not None
     assert agent.call.id == "agentcall"
+
+
+@pytest.mark.asyncio
+async def test_external_roles_share_one_speech_budget(world: World) -> None:
+    """Source-specific slots don't double the recorder's transcriptions per minute."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(10)
+    audio = _wav(0.25)
+    for n in range(240):
+        await world.service.speech(
+            call.id,
+            ANN,
+            audio=audio,
+            started_at=world.clock.now - 1,
+            speaker_role="remote" if n % 2 else "self",
+        )
+    for role in ("self", "remote"):
+        with pytest.raises(CallRefusedError) as refused:
+            await world.service.speech(call.id, ANN, audio=audio, started_at=world.clock.now - 1, speaker_role=role)
+        assert refused.value.code == "too-many-requests"
+    assert len(world.transcriber.requests) == 240

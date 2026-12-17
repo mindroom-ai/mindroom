@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentConnections } from "./types";
-import { requestConnection } from "./request";
+import { useConnectionsHost } from "./connectionsHost";
 
 interface McpSelection {
   enabled: boolean;
@@ -12,6 +12,7 @@ const selectionPath = "/api/connections/mcp/selection";
 
 /** Keep one saved selection for every client, independently of service status. */
 export function useMcpSelection() {
+  const { request: requestConnection } = useConnectionsHost();
   const [selection, setSelection] = useState<McpSelection | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -37,7 +38,7 @@ export function useMcpSelection() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, []);
+  }, [requestConnection]);
 
   useEffect(() => {
     void reload();

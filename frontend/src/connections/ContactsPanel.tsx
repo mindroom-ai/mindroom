@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
-import { ConnectionsHeader } from "./ConnectionsHeader";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { ConnectionsLink } from "./ConnectionsLink";
+import { useConnectionsHost } from "./connectionsHost";
 import { ContactCard, type ContactAction } from "./ContactCard";
-import { errorText, requestConnection } from "./request";
+import { errorText } from "./request";
 import type {
   AgentState,
   ContactTerms,
@@ -38,6 +40,7 @@ const SECTIONS: readonly {
  * agent's state loads once, not again after every change to a contact.
  */
 function useConnectedAccounts(page: ContactsPage | null) {
+  const { request: requestConnection } = useConnectionsHost();
   const [connected, setConnected] = useState<
     Record<string, Record<string, boolean>>
   >({});
@@ -60,11 +63,13 @@ function useConnectedAccounts(page: ContactsPage | null) {
         })
         .catch(() => undefined);
     return () => controller.abort();
-  }, [agentNames]);
+  }, [agentNames, requestConnection]);
   return connected;
 }
 
-export function Contacts() {
+export function ContactsPanel({ agentName }: { agentName?: string }) {
+  const { request: requestConnection } = useConnectionsHost();
+  const [retry, setRetry] = useState(0);
   const [page, setPage] = useState<ContactsPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<{
@@ -99,7 +104,7 @@ export function Contacts() {
       controller.abort();
       operation.current?.abort();
     };
-  }, []);
+  }, [requestConnection, retry]);
 
   const act = async (
     contact: ContactView,
@@ -136,76 +141,106 @@ export function Contacts() {
   const agents = new Map(
     page?.agents.map((agent) => [agent.agent_name, agent]) ?? [],
   );
+  const listed = page?.contacts.filter(
+    (contact) =>
+      !agentName ||
+      (contact.you.kind === "agent" && contact.you.id === agentName),
+  );
   return (
-    <main className="min-h-screen bg-muted/20 px-4 py-8 sm:px-6 sm:py-12">
-      <div className="mx-auto max-w-6xl space-y-6">
-        <ConnectionsHeader
-          current="contacts"
-          title="Your contacts"
-          howItWorks="A contact lets the other side start turns of your agent that run with your authority, limited to the tools you choose for that contact. Anything those tools can reach, the other side can ask for. Rules and the judge reduce accidental sharing, but they are not a security boundary."
-        >
-          See who your agents are in touch with, and the rules and tools they
-          use there.
-        </ConnectionsHeader>
-        {error && (
-          <Alert ref={alert} tabIndex={-1} variant="destructive" role="alert">
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        )}
-        {!page && !error && <p role="status">Loading your contacts…</p>}
-        {page && page.contacts.length === 0 && (
-          <Card>
-            <CardContent className="pt-6 text-muted-foreground">
-              No contacts yet. Ask your agent in your personal room to get in
-              touch with someone.
-            </CardContent>
-          </Card>
-        )}
-        {page &&
-          SECTIONS.map(({ title, holds }) => {
-            const contacts = page.contacts.filter(holds);
-            if (contacts.length === 0) return null;
-            const headingId = `contacts-${title.toLowerCase().replace(/ /g, "-")}`;
-            return (
-              <section
-                key={title}
-                aria-labelledby={headingId}
-                className="space-y-3"
+    <div className="space-y-6">
+      <details className="rounded-2xl border bg-card px-4 py-3 text-sm">
+        <summary className="cursor-pointer font-medium">
+          How contacts work
+        </summary>
+        <p className="mt-2 text-muted-foreground">
+          Contacts can ask your agent to act with your authority using the tools
+          you approve. Rules and the judge reduce accidental sharing but are not
+          a security boundary.
+        </p>
+      </details>
+      {page && agentName && (
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          {agents.has(agentName)
+            ? `Contacts for ${listed?.[0]?.you.display_name ?? agentName}`
+            : "This agent is unavailable."}
+          <ConnectionsLink
+            view="contacts"
+            className={buttonVariants({ size: "sm", variant: "ghost" })}
+          >
+            Show all contacts
+          </ConnectionsLink>
+        </div>
+      )}
+      {error && (
+        <Alert ref={alert} tabIndex={-1} variant="destructive" role="alert">
+          <AlertDescription>{error}</AlertDescription>
+          {!page && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="mt-3"
+              onClick={() => {
+                setError(null);
+                setRetry((value) => value + 1);
+              }}
+            >
+              Retry contacts
+            </Button>
+          )}
+        </Alert>
+      )}
+      {!page && !error && <p role="status">Loading your contacts…</p>}
+      {listed?.length === 0 && (
+        <Card>
+          <CardContent className="pt-6 text-muted-foreground">
+            {agentName
+              ? "No contacts for this agent."
+              : "No contacts yet. Ask your agent in your personal room to get in touch with someone."}
+          </CardContent>
+        </Card>
+      )}
+      {listed &&
+        SECTIONS.map(({ title, holds }) => {
+          const contacts = listed.filter(holds);
+          if (contacts.length === 0) return null;
+          const headingId = `contacts-${title.toLowerCase().replace(/ /g, "-")}`;
+          return (
+            <section
+              key={title}
+              aria-labelledby={headingId}
+              className="space-y-3"
+            >
+              <h2
+                id={headingId}
+                className="text-lg font-semibold tracking-tight"
               >
-                <h2
-                  id={headingId}
-                  className="text-lg font-semibold tracking-tight"
-                >
-                  {title}
-                </h2>
-                {contacts.map((contact) => (
-                  <ContactCard
-                    key={contact.id}
-                    contact={contact}
-                    agent={
-                      contact.you.kind === "agent"
-                        ? agents.get(contact.you.id)
-                        : undefined
-                    }
-                    connected={
-                      contact.you.kind === "agent"
-                        ? connected[contact.you.id]
-                        : undefined
-                    }
-                    busy={busy !== null}
-                    // A refused change says so above while the contacts reload.
-                    working={
-                      busy?.id === contact.id && !error ? busy.action : null
-                    }
-                    onAction={(action, terms) =>
-                      void act(contact, action, terms)
-                    }
-                  />
-                ))}
-              </section>
-            );
-          })}
-      </div>
-    </main>
+                {title}
+              </h2>
+              {contacts.map((contact) => (
+                <ContactCard
+                  key={contact.id}
+                  contact={contact}
+                  agent={
+                    contact.you.kind === "agent"
+                      ? agents.get(contact.you.id)
+                      : undefined
+                  }
+                  connected={
+                    contact.you.kind === "agent"
+                      ? connected[contact.you.id]
+                      : undefined
+                  }
+                  busy={busy !== null}
+                  // A refused change says so above while the contacts reload.
+                  working={
+                    busy?.id === contact.id && !error ? busy.action : null
+                  }
+                  onAction={(action, terms) => void act(contact, action, terms)}
+                />
+              ))}
+            </section>
+          );
+        })}
+    </div>
   );
 }

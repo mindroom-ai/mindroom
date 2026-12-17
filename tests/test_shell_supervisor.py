@@ -1240,9 +1240,9 @@ async def test_supervisor_sigterm_preserves_target_graceful_exit(
 import pathlib, sys
 
 block_sigterm()
-signal.alarm(300)
+wait = arm_sigterm_timeout(300)
 pathlib.Path(sys.argv[1]).write_text('ready', encoding='utf-8')
-wait_for_sigterm()
+wait()
 pathlib.Path(sys.argv[2]).write_text('handled', encoding='utf-8')
 """)
     result = await _run(

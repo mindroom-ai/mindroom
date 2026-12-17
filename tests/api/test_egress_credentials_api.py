@@ -1037,6 +1037,7 @@ def test_services_without_an_oauth_provider_report_no_oauth(oauth_egress_portal:
     """Plain key services keep their status and carry a null oauth block."""
     row = _egress_row(oauth_egress_portal, "alice", "personal", "github")
     assert row["oauth"] is None
+    assert row["account_scope"] is None
     assert row["active_source"] is None
     assert row["key_configured"] is False
 
@@ -2397,10 +2398,20 @@ def test_connecting_a_service_with_its_own_account_stores_only_that_account(
     alice = "@alice:example.org"
     _put_own_account_service(portal)
 
-    _connect_account(portal, "alice", "personal", "mine", "google_drive")
+    path = "/api/connections/egress/agents/personal/mine/connect"
+    client, headers = portal["client"], portal["headers"]["alice"]
+    account = {"provider": "google_drive", "scope": "user_agent", "separate_account": True, "agent_scope": "user_agent"}
+    for change in ({"provider": "github"}, {"separate_account": False}, {"scope": "user"}):
+        refused = client.post(path, headers=headers, json={"expected_account": {**account, **change}})
+        assert refused.status_code == 412, refused.text
+    unknown = client.post(path, headers=headers, json={"expected_account": {**account, "target": "elsewhere"}})
+    assert unknown.status_code == 422, unknown.text
+    started = client.post(path, headers=headers, json={"expected_account": account})
+    _finish_oauth(client, started, "google_drive", headers)
 
     own = oauth_source.separate_account_provider(portal["providers"]["google_drive"], "mine")
     listed = _egress_row(portal, "alice", "personal", "mine")
+    assert listed["account_scope"] == "user_agent"
     row = listed["oauth"]
     assert (listed["separate_account"], _egress_row(portal, "alice", "personal", "drive")["separate_account"]) == (
         True,

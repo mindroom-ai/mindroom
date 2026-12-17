@@ -66,7 +66,6 @@ __all__ = [
     "TOOL_PRESETS",
     "BackgroundToolJobsConfig",
     "CoalescingConfig",
-    "CodexPaidOverflowConfig",
     "CompactionConfig",
     "CompactionOverrideConfig",
     "DebugConfig",
@@ -86,7 +85,6 @@ __all__ = [
     "ToolConfigEntry",
     "ToolDeferMode",
     "ToolTracePreviewConfig",
-    "allows_connection_fallback",
     "effective_model_reference",
     "fallback_references",
     "lazy_loading_prohibited_reason",
@@ -1140,21 +1138,6 @@ class ReasoningConfig(BaseModel):
         return f"levels: {', '.join(self.levels)}; default {self.default}"
 
 
-class CodexPaidOverflowConfig(BaseModel, extra="forbid"):
-    """Exact model aliases for paid routes after verified subscription exhaustion."""
-
-    openai: str | None = None
-    openrouter: str | None = None
-
-    @model_validator(mode="after")
-    def _validate_paid_aliases(self) -> Self:
-        # Omitting direct OpenAI is allowed; an authored null must not silently drop that route.
-        if self.openai is None and (self.openrouter is None or "openai" in self.model_fields_set):
-            msg = "Specify an openai or openrouter alias; omit openai when unused"
-            raise ValueError(msg)
-        return self
-
-
 class ModelConfig(BaseModel):
     """Configuration for an AI model."""
 
@@ -1365,21 +1348,12 @@ class ModelConfig(BaseModel):
         ):
             msg = "extra_kwargs.require_included_usage requires a named Codex connection on the official endpoint without codex_home"
             raise ValueError(msg)
-        if self.fallbacks:
-            msg = "A Codex model that requires included usage cannot configure fallbacks"
-            raise ValueError(msg)
         return self
 
     @property
     def requires_included_usage(self) -> bool:
         """Whether this Codex model may send only when its included allowance is verified."""
         return (self.extra_kwargs or {}).get("require_included_usage") is True
-
-    @property
-    def codex_paid_overflow(self) -> CodexPaidOverflowConfig | None:
-        """The explicit paid-overflow destinations, if enabled for this model."""
-        raw = (self.extra_kwargs or {}).get("paid_overflow")
-        return CodexPaidOverflowConfig.model_validate(raw) if raw is not None else None
 
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
@@ -1423,26 +1397,13 @@ def valid_codex_connection(value: object) -> bool:
     )
 
 
-def allows_connection_fallback(primary: ModelConfig, candidate: ModelConfig) -> bool:
-    """Keep named login routes scoped to their connection, with no substitution for guarded models."""
-    if primary.requires_included_usage:
-        return False
-    if provider_route(candidate.provider) != "codex":
-        return True
-    return primary.codex_connection == candidate.codex_connection
-
-
 def _fallback_order(models: Mapping[str, ModelConfig], name: str) -> list[str]:
     """Return the models ``name`` falls back to, in order: each fallback followed by its own chain, once each."""
     order: list[str] = []
 
     def visit(current: str) -> None:
         for fallback in models[current].fallbacks:
-            if (
-                fallback != name
-                and fallback not in order
-                and allows_connection_fallback(models[name], models[fallback])
-            ):
+            if fallback != name and fallback not in order:
                 order.append(fallback)
                 visit(fallback)
 

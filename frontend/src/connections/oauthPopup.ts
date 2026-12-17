@@ -1,10 +1,16 @@
-import { watchOAuthCompletion } from "@/lib/oauthCompletion";
+import {
+  subscribeOAuthConnected,
+  watchOAuthCompletion,
+} from "@/lib/oauthCompletion";
+import { requestConnection } from "./request";
 
 export interface OAuthAuthorization {
   provider: string;
   auth_url: string;
   completion_origin: string;
   flow_id?: string | null;
+  /** Private proof for the Chat return-code flow, never part of the browser link. */
+  completion_secret?: string;
 }
 
 /** Loopback names and addresses, or a literal private address, where MindRoom serves the portal over plain HTTP. */
@@ -51,10 +57,11 @@ function isAllowedOAuthUrl(url: URL, allowLocalHttp: boolean): boolean {
 export async function connectWithPopup(
   provider: string | null,
   authorize: () => Promise<OAuthAuthorization>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   confirmConnected?: (provider: string) => Promise<boolean>,
 ): Promise<void> {
-  if (signal.aborted) throw new Error("Authorization was cancelled.");
+  if (!signal || signal.aborted)
+    throw new Error("Authorization was cancelled.");
   const pageUrl = new URL(window.location.href);
   const allowLocalHttp =
     pageUrl.protocol === "http:" && isLocalHostname(pageUrl.hostname);
@@ -122,3 +129,11 @@ export async function connectWithPopup(
       );
   });
 }
+
+/** Browser-session transport shared by the portal and dashboard account popups. */
+export const popupConnections = {
+  request: requestConnection,
+  connect: connectWithPopup,
+  authFlow: "popup" as const,
+  subscribeConnected: subscribeOAuthConnected,
+};

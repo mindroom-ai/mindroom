@@ -1,4 +1,9 @@
-import { personalAccountRefusal, personalSandboxRefusal } from "./accountCopy";
+import {
+  accountAudience,
+  personalAccountRefusal,
+  personalSandboxRefusal,
+  SHARED_WORKER_WARNING,
+} from "./accountCopy";
 import {
   refusedReadOnly,
   type RowAgent,
@@ -49,11 +54,13 @@ export function ServiceStatus({
             {oauth?.reuse_access === "read" ? "Read only" : "Read and write"}
           </span>
         )}
-      {service.active_source === "oauth" && sharesAccount(agent, oauth) && (
-        <span className="text-xs text-muted-foreground">
-          Shared with everyone using {agent.displayName}
-        </span>
-      )}
+      {service.active_source === "oauth" &&
+        (service.account_scope || sharesAccount(agent, oauth)) && (
+          <span className="text-xs text-muted-foreground">
+            {accountAudience(service.account_scope, agent.displayName) ??
+              `Shared with everyone using ${agent.displayName}`}
+          </span>
+        )}
       {service.active_source === "key" && oauth?.connected && (
         <span className="text-xs text-muted-foreground">
           Your connected {oauth.display_name} account is kept for other
@@ -87,8 +94,7 @@ export function ServiceStatus({
       )}
       {oauth?.shared_worker_opt_in && (
         <span className="text-xs text-amber-600 dark:text-amber-400">
-          Everyone using this agent can act with the connected account until its
-          access expires
+          {SHARED_WORKER_WARNING}
         </span>
       )}
     </>

@@ -14,16 +14,17 @@ from mindroom import orchestrator
 from mindroom.api import main
 from mindroom.api.app_state import app_state
 from mindroom.runtime_state import get_api_server_address, set_api_server_address
-from mindroom.usage import codex_connections, provider_usage_scan
+from mindroom.usage import codex_connections, codex_quota, provider_usage_scan
 from mindroom.usage.codex_quota import CodexQuota
 from tests.api.conftest import publish_api_payload
-from tests.api.test_client_codex_usage import _bearer, _retain_usage
-from tests.api.test_connections_model_accounts import _ALICE, _CLIENT_PATH, _CODEX, _ORIGIN
+from tests.api.test_client_codex_usage import _bearer, _retain_usage, _sign_in
+from tests.api.test_connections_model_accounts import _ALICE, _CLIENT_PATH, _CODEX, _ORIGIN, _PATH
 from tests.api.test_connections_model_accounts import portal as portal  # noqa: PLC0414 - pytest fixture
 from tests.test_orchestrator_runtime import _serving_runtime
 
 if TYPE_CHECKING:
     from datetime import datetime
+    from pathlib import Path
 
     from pydantic import TypeAdapter
 
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", ["scan", "quota"])
+@pytest.mark.parametrize("blocked", ["scan", "quota", "status"])
 @pytest.mark.parametrize("cancel_during_drain", [False, True], ids=["graceful", "grace-expired"])
 async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercise both drain paths through API shutdown
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
@@ -41,10 +42,12 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
     cancel_during_drain: bool,
 ) -> None:
     """Join accounting and withdraw the bindings even if cancellation interrupts shutdown."""
-    paths, _ = portal
+    paths, headers = portal
     publish_api_payload(main.app, {"models": {"default": _CODEX}, "agents": {"research": {"display_name": "Research"}}})
+    _sign_in(paths, None)
     _retain_usage(paths, "research", tokens=13)
-    started, draining, scan_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started, draining, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    scan_cancelled = asyncio.Event()
     release_scan, release_quota, quota_finished = asyncio.Event(), Event(), Event()
     scan_task: asyncio.Task[object] | None = None
     loop = asyncio.get_running_loop()
@@ -63,8 +66,7 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
 
     def read_quota(
         _paths: RuntimePaths,
-        _user: str,
-        _connection: str | None,
+        _home: Path,
         _now: datetime,
         **_kwargs: bool,
     ) -> CodexQuota:
@@ -83,7 +85,8 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
                 assert response.json()["pending"] is True
                 await asyncio.wait_for(started.wait(), timeout=5)
             else:
-                task = asyncio.create_task(client.get(_CLIENT_PATH, headers=_bearer(_ALICE)))
+                path, auth = (_PATH, headers["alice"]) if blocked == "status" else (_CLIENT_PATH, _bearer(_ALICE))
+                task = asyncio.create_task(client.get(path, headers=auth))
                 try:
                     await asyncio.wait_for(started.wait(), timeout=5)
                 finally:
@@ -96,12 +99,13 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
     async def close_reader(reader: codex_connections.CodexUsageReader) -> None:
         draining.set()
         await close(reader)
+        drained.set()
 
     if blocked == "scan":
         monkeypatch.setattr(provider_usage_scan, "_scan_sqlite", scan)
         monkeypatch.setattr(codex_connections, "_WAIT_SECONDS", 0)
     else:
-        monkeypatch.setattr(codex_connections, "read_codex_quota", read_quota)
+        monkeypatch.setattr(codex_quota, "_read_quota", read_quota)
     monkeypatch.setattr(orchestrator._SignalAwareUvicornServer, "serve", serve)
     monkeypatch.setattr(codex_connections.CodexUsageReader, "close", close_reader)
     runtime = _serving_runtime(paths)
@@ -115,6 +119,7 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
         if cancel_during_drain:
             api.cancel()  # The grace deadline cancels the API task, not the accepted storage work.
             await asyncio.sleep(0)
+        assert not drained.is_set(), "reader closed before the accepted storage work finished"
         assert not api.done()
         assert state.embedded is not None
         assert state.room_members is not None
@@ -140,3 +145,28 @@ async def test_api_shutdown_joins_private_accounting(  # noqa: PLR0915 - exercis
     assert main.app.state.script_tool_broker is None
     assert main.app.state.workflow_engine is None
     assert get_api_server_address() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader_missing", [False, True], ids=["closed", "absent"])
+async def test_status_omits_allowance_when_quota_reader_is_unavailable(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reader_missing: bool,
+) -> None:
+    """Status still reports the login without claiming to have read its allowance."""
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    _sign_in(paths, None)
+    state = app_state(main.app)
+    assert state.codex_usage is not None
+    await state.codex_usage.close()
+    if reader_missing:
+        monkeypatch.setattr(state, "codex_usage", None)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        response = await client.get(_PATH, headers=headers["alice"])
+    assert response.status_code == 200
+    [account] = response.json()["accounts"]
+    assert account["connected"]
+    assert "allowance" not in account

@@ -994,6 +994,25 @@ def test_a_retired_max_retries_fails_config_load_with_its_reason(tmp_path: Path,
     )
 
 
+@pytest.mark.parametrize("provider", ["codex", "openrouter", "anthropic", "synthetic"])
+@pytest.mark.parametrize("value", [["api"], {"openai": "api"}, None], ids=["list", "legacy-mapping", "null"])
+def test_a_retired_paid_overflow_fails_config_load_with_its_reason(
+    tmp_path: Path,
+    provider: str,
+    value: object,
+) -> None:
+    """Never silently normalize or pass the retired setting through to a provider."""
+    data = {"models": {"default": {"provider": provider, "id": "m", "extra_kwargs": {"paid_overflow": value}}}}
+
+    with pytest.raises(ConfigRuntimeValidationError) as exc_info:
+        validate_config_with_runtime(data, _runtime_paths(tmp_path))
+
+    assert str(exc_info.value) == (
+        f"models.default: Unsupported extra_kwargs for provider '{provider}': paid_overflow was removed; "
+        "remove the setting and configure any intended fallback routes in `models.<name>.fallbacks:`."
+    )
+
+
 @pytest.mark.parametrize("provider", ["openai", "openrouter", "llama_cpp", "groq"])
 def test_a_retired_role_map_fails_config_load_with_its_reason(tmp_path: Path, provider: str) -> None:
     """The role map is gone, so a model that sets it is told how requests name the system prompt and what to do."""

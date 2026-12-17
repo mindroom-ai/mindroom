@@ -24,6 +24,8 @@ from mindroom.usage.provider_usage_scan import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -82,7 +84,7 @@ class CodexUsageReader:
             WeakKeyDictionary()
         )
         self._cache: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
-        self._quota_reads: set[asyncio.Task[tuple[CodexConnectionUsage, ...]]] = set()
+        self._quota_reads: set[asyncio.Task[dict[str | None, CodexQuota]]] = set()
         self._closed = False
 
     async def close(self) -> None:
@@ -94,10 +96,32 @@ class CodexUsageReader:
         await asyncio.gather(*scans, *self._quota_reads, return_exceptions=True)
         self._cache.clear()
 
-    def _quota_finished(self, task: asyncio.Task[tuple[CodexConnectionUsage, ...]]) -> None:
+    def _quota_finished(self, task: asyncio.Task[dict[str | None, CodexQuota]]) -> None:
         self._quota_reads.discard(task)
         if not task.cancelled():
             task.exception()
+
+    async def read_quotas(
+        self,
+        paths: RuntimePaths,
+        user_id: str,
+        slots: Collection[str | None],
+        *,
+        checkpoint: bool,
+    ) -> dict[str | None, CodexQuota]:
+        """Read the selected slots' observed quota without scanning sessions."""
+        if self._closed or not slots:
+            return {}
+
+        def read_all() -> dict[str | None, CodexQuota]:
+            now = datetime.now(UTC)
+            return {slot: read_codex_quota(paths, user_id, slot, now, checkpoint=checkpoint) for slot in slots}
+
+        # HTTP cancellation cannot stop to_thread. Status and reports register here so close can join their workers.
+        task = asyncio.create_task(asyncio.to_thread(read_all))
+        self._quota_reads.add(task)
+        task.add_done_callback(self._quota_finished)
+        return await asyncio.shield(task)
 
     async def _resolve_scan(
         self,
@@ -165,27 +189,20 @@ class CodexUsageReader:
         ordered_slots = slots if portal else sorted(slots, key=lambda slot: (slot is None, slot or ""))
         scopes = {user_codex_usage_scope(user_id, slot): slot for slot in ordered_slots}
         scanned, pending = await self._resolve_scan(config, paths, user_id, tuple(scopes), wait=portal)
-        if self._closed:
+        quotas = await self.read_quotas(paths, user_id, scopes.values(), checkpoint=not portal)
+        if not quotas:
             return CodexReport(None, True, ())
         report = scanned.report if scanned is not None else None
-
-        def read_accounts() -> tuple[CodexConnectionUsage, ...]:
-            now = datetime.now(UTC)
-            accounts = []
-            for scope, slot in scopes.items():
-                quota = read_codex_quota(paths, user_id, slot, now, checkpoint=not portal)
-                if pending:
-                    quota = replace(quota, history=())
-                spend = report.rows.get(scope, CodexSlotSpend()) if report is not None else CodexSlotSpend()
-                accounts.append(CodexConnectionUsage(slot, spend, quota))
-            return tuple(accounts)
-
-        quota_task = asyncio.create_task(asyncio.to_thread(read_accounts))
-        self._quota_reads.add(quota_task)
-        quota_task.add_done_callback(self._quota_finished)
+        accounts = []
+        for scope, slot in scopes.items():
+            quota = quotas[slot]
+            if pending:
+                quota = replace(quota, history=())
+            spend = report.rows.get(scope, CodexSlotSpend()) if report is not None else CodexSlotSpend()
+            accounts.append(CodexConnectionUsage(slot, spend, quota))
         return CodexReport(
             report.as_of if report is not None else None,
             pending,
-            await asyncio.shield(quota_task),
+            tuple(accounts),
             report is None or report.incomplete,
         )
