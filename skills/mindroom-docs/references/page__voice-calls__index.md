@@ -354,8 +354,11 @@ calls:
 | `calls.transcripts.enabled` | bool | `false` | Transcribes calls between people. |
 | `calls.transcripts.notes_model` | string | none | Name of a top-level `models` entry that writes each call's notes; without one, a call gets no notes. |
 | `calls.transcripts.languages` | list of language codes | `[]` | Hints for speech-to-text; only the first is sent. |
+| `calls.transcripts.ogg_opus_uploads` | bool | `false` | Accept the mono Ogg/Opus upload profile as well as WAV. Enable only after verifying that your configured STT endpoint accepts it. |
+| `calls.transcripts.participant_name_hints` | bool | `false` | Send eligible native-call participant display names as vocabulary hints to the speech-to-text provider. |
 
 Speech-to-text uses the voice-message settings under [`voice.stt`](https://docs.mindroom.chat/voice/#configuration-reference), by default OpenAI's `gpt-transcribe` with the `openai` credential, whether or not `voice.enabled` is on.
+When name hints are enabled, MindRoom combines them with any operator vocabulary in `voice.stt.extra_kwargs.prompt` using the same voice STT prompt support. Models without prompt support, such as `gpt-4o-transcribe-diarize`, do not receive it.
 Changes to these settings apply to the next stretch of speech or call, without a restart.
 Turning `calls.transcripts.enabled` off stops all reading and posting in Matrix for calls at once and changes nothing else, except that a call not heard from for a day ends then, and a message still not posted a day after its call's end is dropped along with the call's lines.
 Turned back on within that day, calls carry on as usual: a call nobody checked in to for a minute, as nobody can while it is off, ends at its last check-in and posts its message.
@@ -383,7 +386,7 @@ The rules:
 - A call ends when nobody is in it, checked when someone joins or leaves and every 15 seconds; after MindRoom starts, apps get a full minute to check in again.
 - A call's length runs to the last check-in or leave MindRoom recorded from anyone in it, not to when MindRoom notices it is empty, so a call that ended while MindRoom was down shows as shorter than it really was.
 - A pause lasts until someone in the call resumes it or the call ends, and a stretch said during any part of a pause is never transcribed.
-- A stretch of speech is a 16-bit PCM mono WAV of at most 30 seconds and 1 MB, sent by someone in the call; each person sends one stretch at a time, until it is transcribed or, once all of it has arrived, until 25 seconds after its upload began, and at most 240 a minute.
+- A stretch of speech is a 16-bit PCM mono WAV, or negotiated mono Ogg/Opus, of at most 30 seconds and 1,000,000 bytes, sent by someone in the call; each person sends one stretch at a time, until it is transcribed or, once all of it has arrived, until 25 seconds after its upload began, and at most 240 a minute.
 - A stretch that fails to transcribe shows as a `Not transcribed` gap, and the call goes on.
 - A stretch said before the call ended is still added when it arrives within 30 seconds of the end, and refused after that, so the posted message and its notes cover everything that was added.
 - Notes that fail are tried once more a minute later; after that, the message is posted without notes.
@@ -393,6 +396,7 @@ The rules:
 Privacy:
 
 - Each stretch of speech goes to the speech-to-text provider, in encrypted rooms too, the transcript goes to the `notes_model` provider when notes are on, and the notes go to the thread summary model that titles the thread.
+- Optional name hints contain only display names of active participants whose joined membership was verified by the upload's authorization read, with the recorder first (at most eight names and 360 characters). MindRoom sends no room title, topic, nonparticipant names, or Matrix IDs as hints. It omits hints when the necessary state is unavailable and for external, ended, or encrypted calls. In a native call in a private assistant room, only the recorder's name can be hinted.
 - MindRoom keeps a call's lines only until its message is posted; the finished transcript lives in the room as that message, encrypted where the room is, readable by whoever the room's history visibility allows, and removed by redacting it.
 - Redacting the message removes it from the room, but a transcript too large for one event leaves its sidecar file in the homeserver's media store until the homeserver's operator purges it, and clients may keep copies they already loaded.
 - A message that cannot be posted, because no agent is in the room any more or MindRoom may not post in it, or for a day after the call, is dropped along with the call's lines, also when MindRoom was down for longer than that.
@@ -401,25 +405,77 @@ Privacy:
 ### Routes for clients
 
 Clients reach the transcripts under `/api/call-transcripts/v1` with a client session, `Authorization: Bearer <session_token>` from `POST /api/client-sessions` (see [Plugin HTTP routes](https://docs.mindroom.chat/plugins/#http-routes)).
+URL-encode IDs in path and query parameters, for example `/destination?roomId=%21room%3Aexample.org`.
 
 | Route | Answer |
 |-------|--------|
-| `POST /rooms/{room_id}/call` | `{"call": Call}`: the room's live call, started if there is none; also the heartbeat |
+| `GET /destination?roomId=<room ID>` | `{"id": string, "label": string, "isPersonalAssistant": boolean}` for that exact recording destination only |
+| `POST /rooms/{room_id}/call` | `{"call": Call}` with optional top-level `acceptedAudioTypes`: join or renew a native call, or start or renew [external capture](#recording-calls-from-another-app) |
 | `POST /calls/{call_id}/leave` | `{}` |
 | `POST /calls/{call_id}/pause` with `{"paused": true}` or `{"paused": false}` | `{"call": Call}` |
-| `POST /calls/{call_id}/speech`, multipart form data with `audio` (WAV) and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
-| `GET /rooms/{room_id}/call`, optionally with `?after=<line ID>` | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
+| `POST /calls/{call_id}/speech`, multipart form data with `audio` and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
+| `GET /rooms/{room_id}/call`, with optional `after` and `agentOnly` query parameters | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
 
 A `Call` has `id`, `roomId`, `rowEventId` (null until the row is posted), `startedAt`, `endedAt` (null while live), `members` (whose apps are in the call now), and `pausedBy` (who paused, or null while not paused), with times in ISO 8601 UTC.
 A `Line` has `id`, `callId`, `userId`, `saidAt`, `seconds`, `kind` (`speech` or `gap`), and either `text` or, for a gap, `reason` (`paused` or `not-transcribed`).
-`GET /rooms/{room_id}/call` asks for a client session first in every room (401 without one), so nobody without one learns which rooms an agent answers calls in. Every route answers 404 while `calls.transcripts.enabled` is off, except that read in a room an agent answers calls in; the other routes answer 404 before they ask for a session.
+On well-formed requests both GET routes check the client session first; the POST routes return 404 before checking the session when `calls.transcripts.enabled` is off.
+With transcripts off, authenticated destination checks return 404, and live reads return 404 except in rooms an agent answers calls in.
+The destination response uses `Cache-Control: no-store`; `id` and `label` are both the requested Matrix room ID, and `isPersonalAssistant` is true only for the caller's verified private assistant room.
+Destination preflight checks eligibility without starting or reserving a call or authorizing later writes; start independently checks the destination and consent mode.
+A destination check can return 403 for ineligible destinations such as encrypted rooms, 404 for unavailable call transcripts or missing room access, 503 when verification is unavailable, or 422 for a missing or malformed `roomId`.
 In such a room without a live call between people, `GET /rooms/{room_id}/call` answers its caller with the agent's call while it runs (other members of the room read no call): `members` are the caller and the agent, `rowEventId` and `pausedBy` are null, each line is a `speech` line with `seconds` 0 in the order it was heard, and the agent's name is its configured `display_name`.
-A call's routes take the room from the call and answer 404 to anyone not in that room.
-Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
+Routes with `{call_id}` take the room from the call itself and answer 404 to anyone not in that room.
+Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused` or `call-in-progress`, 413 `too-large`, 415 `unsupported-audio`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
 A missing, unknown, or expired session answers 401 with `{"detail": "<sentence>"}` instead, as other errors from outside these rules do.
 Clients poll `GET /rooms/{room_id}/call` for new lines and the paused state: `lines` come in the order they were added, so the last one's ID is the next `after`, and an `after` that is not one of the live call's lines answers all of them.
-The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the message is posted, `transcript_event_id`.
+To read only the caller's live agent call, pass `agentOnly=true`; this works even during an external capture or when call transcripts are off.
+With that flag, the read returns an empty call if the agent is idle or the signed-in room member is not its caller, and 404 if no agent answers calls in the room.
+The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the transcript is posted, `transcript_event_id`.
+If external speech could not be transcribed at all, its thread gets a diagnostic instead, without a transcript link on the row.
 The message carries `io.mindroom.call_transcript` (see [Calling an agent about a thread](#calling-an-agent-about-a-thread)) and `io.mindroom.call_notes: {"call_id"}`.
+
+#### Speech upload formats
+
+Use WAV when `acceptedAudioTypes` is absent. If enabled, the join/heartbeat response adds `"acceptedAudioTypes": ["audio/wav", "audio/ogg"]` at the top level, not inside `call` or on destination preflight. WAV remains valid either way, and need not be sampled at 16 kHz.
+MindRoom detects the format from the bytes and forwards it as `audio/wav` or `audio/ogg`, without transcoding. `audio/ogg` means only this Ogg/Opus profile, not generic Ogg audio or WebM:
+
+- Every upload is a complete standalone Ogg v0 clip, one logical stream with sequence numbers starting at zero, valid page checksums, BOS and EOS, and no trailing bytes.
+- It starts with an isolated OpusHead v1 packet with one channel and mapping family zero. OpusTags ends its page. Packets including headers and padding are limited to 64 KiB; audio packets are mono and decode to at most 120 ms each.
+- Granules count from zero at 48 kHz, with pre-skip at most 3,840 samples and trimming only from the last packet. Playable samples (`final granule − pre-skip`) must be positive and at most 1,440,000. Decoded samples have a separate bound, so a small final granule cannot hide a long clip.
+
+If Ogg is disabled, an otherwise valid Ogg/Opus upload returns **415 `unsupported-audio` before speech admission or transcription**; a client can submit that clip as WAV instead. Malformed audio is 400 `invalid` and over-limit audio is 413 `too-large`. Do not retry timeouts, lost responses, or a transcription gap as WAV: uploads are not idempotent and the server may already have accepted the clip.
+
+### Recording calls from another app
+
+A client that supports external capture can send microphone and remote app audio separately without starting a MatrixRTC call or inviting a bot into the external meeting.
+The recording is transcribed in the selected Matrix room, so choose a private assistant DM unless you want that room's members to see it.
+The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
+External capture posts to unencrypted rooms only.
+Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
+Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
+Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
+
+MindRoom processes uploaded audio in memory and does not store direct HTTP audio; uploads carried over Matrix HTTP can leave encrypted audio in the homeserver's media store.
+A large transcript can leave an unencrypted attachment in the homeserver's media store even if the final room post is refused, until the homeserver's operator purges it.
+
+For clients:
+
+- Start with `POST /rooms/{room_id}/call` and `{"source":"external","appName":"…"}` (at most 1 KiB; `appName` optional).
+- For a private assistant destination, include `"personalOnly":true` on the initial request; only the recorder can read live, and the same assistant must still be verified.
+  Omit the flag for an explicitly shared room.
+  Either way, the destination and recorder must remain eligible through upload, heartbeat, live reads, and delivery.
+  Confirmed loss discards unsent speech with no fallback; unavailable verification blocks access and delays delivery.
+- Starting external capture in a room with an active transcript call returns `409 call-in-progress`, even for the same recorder.
+- An active external call also blocks a native transcript in the same room, but does not control MatrixRTC media.
+- Every 30 seconds, heartbeat on the same route with `{"source":"external","callId":"<id from start>"}` to renew that call.
+- If the ID does not match the room's live external call or the recorder's 60-second presence expires, the heartbeat returns `404 not-found`; stop capture rather than retrying as a new start.
+- The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
+- Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
+- Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
+- A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
+- Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.
 
 ## Server requirements
 

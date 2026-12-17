@@ -216,6 +216,7 @@ class RefusedCall:
     execution: ToolExecution
     answer: Message
     counts: bool
+    malformed_arguments: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -315,6 +316,11 @@ def _service_refusal(
     return None
 
 
+def clear_tool_call_arguments(call: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a call for replay with empty arguments, keeping its identity and provider metadata."""
+    return {**call, "function": {**(call.get("function") or {}), "arguments": "{}"}}
+
+
 def plan_tool_batch(
     tool_calls: Sequence[Mapping[str, Any]],
     functions: Mapping[str, ToolFunction],
@@ -352,7 +358,8 @@ def plan_tool_batch(
         arguments = parse_tool_arguments(function_data.get("arguments"), function)
         if isinstance(arguments, ToolArgumentError):
             logger.warning("invalid_tool_arguments", entity=entity, tool_name=name, reason=arguments.reason)
-            calls.append(_refused(call_id, function.name, arguments.error_text, None, counts=False))
+            refused = _refused(call_id, function.name, arguments.error_text, None, counts=False)
+            calls.append(replace(refused, malformed_arguments=True))
             continue
         if service_error := _service_refusal(function, arguments, definitions):
             calls.append(_refused(call_id, function.name, service_error, arguments, counts=False))
@@ -614,6 +621,7 @@ __all__ = [
     "RefusedCall",
     "ToolBatch",
     "answered_tool_batch",
+    "clear_tool_call_arguments",
     "count_tool_failures",
     "count_tool_refusals",
     "decline_planned_call",

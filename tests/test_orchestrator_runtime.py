@@ -48,7 +48,6 @@ from mindroom.approval.manager import (
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
-from mindroom.budgets.monitor import budget_allows_model_fallback
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.budgets import BudgetsConfig
@@ -7060,7 +7059,7 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
 
 @pytest.mark.asyncio
 async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(tmp_path: Path) -> None:
-    """A capped requester can use a priced paid route before unrelated room setup completes."""
+    """Monthly spend is ready before unrelated room setup completes."""
     paths = orchestrator_runtime_paths(tmp_path, config_path=tmp_path / "config.yaml")
     config = Config.model_validate(
         {
@@ -7078,7 +7077,7 @@ async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(
         rooms_blocked.set()
         await asyncio.Future()
 
-    assert not budget_allows_model_fallback(config, config, paths, monitor, requester, "default", paid_overflow=True)
+    assert not monitor.spend_ready_for(config)
     with (
         _matrix_free_startup(orchestrator),
         patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", side_effect=block_room_setup),
@@ -7087,15 +7086,6 @@ async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(
         try:
             await asyncio.wait_for(rooms_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             await _await_until(lambda: monitor.spend_ready_for(config))
-            assert budget_allows_model_fallback(
-                config,
-                config,
-                paths,
-                monitor,
-                requester,
-                "default",
-                paid_overflow=True,
-            )
         finally:
             await orchestrator.stop()
             await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)

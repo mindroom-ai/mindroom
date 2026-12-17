@@ -20,7 +20,7 @@ export function ItemName({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex min-w-0 items-center gap-3">
       <ConnectionIcon
         names={names}
         iconName={iconName}
@@ -81,10 +81,12 @@ export function ToolName({ tool }: { tool: ConnectionTool }) {
 
 export function ToolExposure({
   agent,
+  agentLabel = agent.agent_display_name,
   tool,
   mcp,
 }: {
   agent: AgentConnections;
+  agentLabel?: string;
   tool: ConnectionTool;
   mcp: McpSelectionState;
 }) {
@@ -94,17 +96,50 @@ export function ToolExposure({
     );
   if (!agent.mcp_available || !tool.mcp_available)
     return <span className="text-xs text-muted-foreground">MindRoom only</span>;
-  if (!mcp.selection?.enabled)
-    return <span className="text-muted-foreground">—</span>;
+  if (!mcp.selection?.enabled) return null;
   const selected = mcp.selectedTools(agent.agent_name);
   return (
     <Checkbox
-      aria-label={`Expose ${tool.display_name} for ${agent.agent_display_name} through MCP`}
+      aria-label={`Expose ${tool.display_name} for ${agentLabel} through MCP`}
       checked={selected === null || selected?.includes(tool.name) === true}
       disabled={mcp.loading || mcp.saving || mcp.error !== null}
       onCheckedChange={(checked) =>
         void mcp.toggleTool(agent, tool.name, checked === true)
       }
     />
+  );
+}
+
+/** Select all gateway tools for an agent or summarize a subset. */
+export function McpAgentChoice({
+  agent,
+  agentLabel = agent.agent_display_name,
+  mcp,
+}: {
+  agent: AgentConnections;
+  agentLabel?: string;
+  mcp: McpSelectionState;
+}) {
+  const choice = mcp.selectedTools(agent.agent_name);
+  return (
+    <label className="inline-flex items-center gap-2.5 whitespace-nowrap">
+      <Checkbox
+        aria-label={`Expose ${agentLabel} through MCP`}
+        checked={
+          choice === null ? true : choice?.length ? "indeterminate" : false
+        }
+        disabled={mcp.loading || mcp.saving || mcp.error !== null}
+        onCheckedChange={(checked) =>
+          void mcp.toggle(agent.agent_name, checked === true)
+        }
+      />
+      <span className="text-xs text-muted-foreground">
+        {choice === null
+          ? "All tools"
+          : choice?.length
+            ? `${choice.length} selected`
+            : "Off"}
+      </span>
+    </label>
   );
 }

@@ -360,3 +360,26 @@ def test_an_edit_for_the_end_never_replaces_one_for_the_transcript(tmp_path: Pat
     finished = CallTranscriptStore(tmp_path).call(call.id)
     assert finished is not None
     assert (finished.row_edit, finished.transcript_event_id) == ("transcript", "$transcript")
+
+
+def test_opening_an_old_database_preserves_native_calls(tmp_path: Path) -> None:
+    """The previous schema opens twice without losing in-progress calls or re-attributing their speech."""
+    store = CallTranscriptStore(tmp_path)
+    call, _ = store.ensure_live_call(ROOM, at=100)
+    store.record_presence(call.id, ANN, at=101)
+    line = store.add_speech(call.id, user_id=ANN, said_at=102, seconds=2, text="Hello")
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.executescript(
+            "ALTER TABLE calls DROP COLUMN source_kind;"
+            "ALTER TABLE calls DROP COLUMN app_name;"
+            "ALTER TABLE calls DROP COLUMN owner_user_id;"
+            "ALTER TABLE calls DROP COLUMN private_assistant_user_id;"
+            "ALTER TABLE calls DROP COLUMN privacy_revoked;"
+            "ALTER TABLE lines DROP COLUMN speaker_role;",
+        )
+
+    for _ in range(2):
+        reopened = CallTranscriptStore(tmp_path)
+        assert reopened.live_call(ROOM) == call
+        assert reopened.presence(call.id) == {ANN: _AppPresence(present_at=101, left=False)}
+        assert reopened.lines(call.id) == [line]

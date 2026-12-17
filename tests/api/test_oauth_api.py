@@ -33,7 +33,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import auth, main
 from mindroom.api import oauth as oauth_api
 from mindroom.api.credentials import router as credentials_router
-from mindroom.api.credentials_oauth_flows import _PendingOAuthState
+from mindroom.api.credentials_oauth_flows import PendingOAuthState
 from mindroom.api.credentials_oauth_flows import (
     issue_pending_oauth_state as credentials_oauth_flows_issue_pending_oauth_state,
 )
@@ -4806,7 +4806,7 @@ async def test_callback_saves_exchanged_credentials_before_propagating_cancellat
         agent_name=None,
         execution_identity=None,
     )
-    pending = _PendingOAuthState(
+    pending = PendingOAuthState(
         agent_name=None,
         execution_scope_override_provided=False,
         execution_scope_override=None,
@@ -4885,7 +4885,7 @@ async def test_callback_finishes_target_verification_after_state_consumption_bef
         agent_name=None,
         execution_identity=None,
     )
-    pending = _PendingOAuthState(
+    pending = PendingOAuthState(
         agent_name=None,
         execution_scope_override_provided=False,
         execution_scope_override=None,

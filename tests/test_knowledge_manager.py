@@ -7102,8 +7102,7 @@ if child_pid == 0:
     os._exit(0)
 
 os.close({ready_write_fd})
-signal.alarm(60)
-wait_for_sigterm()
+arm_sigterm_timeout(60)()
 os._exit(0)
 """)
     process = await asyncio.create_subprocess_exec(

@@ -3,7 +3,7 @@ import type { MouseEvent } from "react";
 /**
  * Open a link to another Connections page in this page, which keeps its
  * sign-in: a full load would run MindRoom Chat's sign-in handshake again.
- * `main.tsx` renders the page for the new address on `popstate`.
+ * The standalone host reads the new address on `popstate`.
  * Clicks meant for a new tab or window are left to the browser.
  */
 export function openInPage(event: MouseEvent<HTMLAnchorElement>) {
@@ -16,10 +16,19 @@ export function openInPage(event: MouseEvent<HTMLAnchorElement>) {
   )
     return;
   event.preventDefault();
-  // A second entry for the open page would only make Back seem to do nothing once.
-  if (new URL(event.currentTarget.href).pathname === window.location.pathname)
+  openConnectionsAddress(event.currentTarget.href);
+}
+
+export function openConnectionsAddress(href: string) {
+  const { pathname, hash } = new URL(href, window.location.origin);
+  // The query can carry a sign-in notice; don't add history just to remove it.
+  const path = (value: string) => value.replace(/\/+$/, "");
+  if (
+    path(pathname) === path(window.location.pathname) &&
+    hash === window.location.hash
+  )
     return;
-  window.history.pushState(null, "", event.currentTarget.href);
+  window.history.pushState(null, "", href);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 

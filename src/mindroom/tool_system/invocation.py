@@ -297,7 +297,10 @@ def parse_tool_arguments(
         except Exception:
             decoded = ast.literal_eval(raw_arguments)
     except Exception as error:
-        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=error), "decode")
+        detail = str(error)
+        if len(detail) > 200:
+            detail = f"{detail[:197]}..."
+        return ToolArgumentError(_DECODE_ERROR_TEXT.format(error=detail), "decode")
     if isinstance(decoded, list) and not decoded:
         return None
     if not isinstance(decoded, dict):

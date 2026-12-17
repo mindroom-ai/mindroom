@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.dispatch_source import (
@@ -21,8 +22,9 @@ from mindroom.matrix.conversation_reads import (
     ConversationReader,
     ThreadReadMode,
     complete_thread_history,
-    consecutive_agent_messages,
+    count_consecutive_agent_senders,
     projected_thread_history,
+    read_reply_senders,
 )
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.message_content import resolve_event_source_content
@@ -45,7 +47,7 @@ from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.thread_utils import analyze_message_mentions, local_thread_history, merge_mention_analyses
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 
     import nio
     import structlog
@@ -137,11 +139,26 @@ class ConversationResolverDeps:
     claimed_command_events: Callable[[str, tuple[str, ...]], Awaitable[frozenset[str]]]
 
 
+@dataclass(slots=True, weakref_slot=True)
+class _WakeReadLane:
+    """Track the latest bounded sender read while checks for this scope are active."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    started: int = 0
+    senders: tuple[str, ...] | None = None
+
+
 @dataclass
 class ConversationResolver:
     """Resolve explicit thread context, history, mentions, and ingress envelopes."""
 
     deps: ConversationResolverDeps
+    _wake_reads: WeakValueDictionary[tuple[int, str, str | None, int], _WakeReadLane] = field(
+        default_factory=WeakValueDictionary,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def room_is_one_conversation(self, room_id: str) -> bool:
         """Return whether this agent treats the whole room as one conversation, threads included."""
@@ -741,14 +758,29 @@ class ConversationResolver:
 
     async def consecutive_agent_messages(self, room_id: str, thread_id: str | None, *, limit: int) -> int:
         """Count the newest agent or team messages in one conversation, looking back at most ``limit``."""
-        return await consecutive_agent_messages(
-            self.deps.conversation_reader,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room_id=room_id,
-            thread_id=thread_id,
-            limit=limit,
-        )
+        deps = self.deps
+        config = deps.runtime.config
+        reader = deps.conversation_reader
+        key = (id(reader), room_id, thread_id, limit)
+        lane = self._wake_reads.get(key)
+        if lane is None:
+            lane = _WakeReadLane()
+            self._wake_reads[key] = lane
+
+        # The read already in flight is too old, even if it succeeds while this check waits.
+        started_on_arrival = lane.started
+        senders: Iterable[str]
+        async with lane.lock:
+            if lane.started > started_on_arrival and lane.senders is not None:
+                senders = lane.senders
+            else:
+                lane.started += 1
+                lane.senders = None
+                senders = await read_reply_senders(reader, room_id=room_id, thread_id=thread_id, limit=limit)
+                # No check was waiting before the first read, so it has nothing to share.
+                if lane.started > 1:
+                    lane.senders = senders = tuple(senders)
+        return count_consecutive_agent_senders(senders, config, deps.runtime_paths)
 
 
 class DegradedThreadHistoryError(RuntimeError):

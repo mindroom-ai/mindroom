@@ -78,8 +78,8 @@ _CONSENT_PAGE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 _CONSENT_SIGN_IN_MESSAGE = (
-    "Sign in to Connections in this browser first, for example by opening Connections from MindRoom Chat, "
-    "then reload this page."
+    "Sign in to the standalone Connections portal in this browser. In MindRoom Chat on the web, open Connections "
+    "and choose Open in Browser. Then reload this page."
 )
 
 

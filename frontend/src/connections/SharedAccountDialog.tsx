@@ -2,17 +2,21 @@ import { useEffect, useRef } from "react";
 import { SHARED_ACCOUNT_TITLE, sharedAccountBody } from "./accountCopy";
 import { ConfirmDialog } from "./ConfirmDialog";
 
-/** Asked before connecting an account on a shared agent, since everyone who uses the agent acts as it. */
+/** Review the account audience before connecting beyond this user and agent. */
 export function SharedAccountDialog({
   open,
   agent,
   provider,
+  audience,
+  shared = true,
   onContinue,
   onCancel,
 }: {
   open: boolean;
   agent: string;
   provider: string;
+  audience?: string;
+  shared?: boolean;
   onContinue: () => void;
   onCancel: () => void;
 }) {
@@ -29,8 +33,12 @@ export function SharedAccountDialog({
   return (
     <ConfirmDialog
       open={open}
-      title={SHARED_ACCOUNT_TITLE}
-      description={sharedAccountBody(agent, provider)}
+      title={shared ? SHARED_ACCOUNT_TITLE : "Review who can use this account"}
+      description={
+        audience
+          ? `Sign in to ${provider} for ${agent}. ${audience}${shared ? " For shared access, use a team account." : ""}`
+          : sharedAccountBody(agent, provider)
+      }
       confirmLabel="Continue"
       destructive={false}
       onCancel={onCancel}

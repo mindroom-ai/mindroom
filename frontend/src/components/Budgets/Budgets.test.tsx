@@ -653,8 +653,14 @@ describe("Budgets", () => {
             ...unnamedCodex,
             pricing: priced === "alias" ? pricing : undefined,
           },
-          c_api: { ...api, fallbacks: ["a_named", "local"] },
-          local: { provider: "ollama", id: "qwen3.8:27b" },
+          c_api: { ...api, pricing, fallbacks: ["local", "to_named"] },
+          to_named: { ...api, fallbacks: ["a_named"] },
+          local: {
+            provider: "ollama",
+            id: "qwen3.8:27b",
+            pricing: { input: 1, output: 1 },
+          },
+          safe: { ...api, fallbacks: ["local"] },
         },
       });
       setStore(config);
@@ -664,7 +670,7 @@ describe("Budgets", () => {
       fireEvent.click(
         await screen.findByRole("button", { name: "Turn on budgets" }),
       );
-      const fallback_model = priced === "none" ? "b_chain" : "c_api";
+      const fallback_model = "local";
       expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(["budgets"], {
         fallback_model,
       });
@@ -679,13 +685,13 @@ describe("Budgets", () => {
           .map((option) => option.textContent),
       ).toEqual(
         priced === "none"
-          ? ["b_chain", "c_api", "hop", "local", "login"]
-          : ["c_api", "local"],
+          ? ["b_chain", "hop", "local", "login", "safe"]
+          : ["local", "safe"],
       );
-      fireEvent.change(picker, { target: { value: "local" } });
+      fireEvent.change(picker, { target: { value: "safe" } });
       expect(mockUpdateConfigValue).toHaveBeenLastCalledWith(
         ["budgets", "fallback_model"],
-        "local",
+        "safe",
       );
     },
   );
@@ -717,7 +723,13 @@ describe("Budgets", () => {
 
   it("explains when no fallback can be picked", async () => {
     setStore(
-      budgetConfig({ budgets: undefined, models: { work: namedCodex } }),
+      budgetConfig({
+        budgets: undefined,
+        models: {
+          work: namedCodex,
+          api: { provider: "openai", id: "gpt-6-luna", fallbacks: ["work"] },
+        },
+      }),
     );
     routeFetch({ enabled: false });
     renderBudgets();
