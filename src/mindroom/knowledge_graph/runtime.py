@@ -36,10 +36,19 @@ class KnowledgeGraphRuntime:
         """Bind before serving: live requests can see an enable before ingestion reconciles."""
         if self._store is None:
 
-            def current_config() -> Config:
-                return self.request_config_provider() or self.config_provider() or config
+            def applied_config() -> Config:
+                return self.config_provider() or config
 
-            self._store = GraphitiStore(current_config, self.runtime_paths, asyncio.get_running_loop())
+            def current_config() -> Config:
+                return self.request_config_provider() or applied_config()
+
+            self._store = GraphitiStore(
+                current_config,
+                self.runtime_paths,
+                asyncio.get_running_loop(),
+                # Extraction installs this provider as its live context; it can't read that context itself.
+                extraction_config_provider=applied_config,
+            )
 
             def enabled_store() -> GraphitiStore | None:
                 return self._store if current_config().knowledge_graph_agents() else None

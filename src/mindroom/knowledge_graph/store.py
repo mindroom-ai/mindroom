@@ -365,8 +365,11 @@ class GraphitiStore:
         config_provider: Callable[[], Config],
         runtime_paths: RuntimePaths,
         runtime_loop: asyncio.AbstractEventLoop,
+        *,
+        extraction_config_provider: Callable[[], Config] | None = None,
     ) -> None:
         self._config_provider = config_provider
+        self._extraction_config_provider = extraction_config_provider or config_provider
         self._runtime_paths = runtime_paths
         # The runtime's loop, which extraction calls go back to; taken from the owner, not from whoever calls first.
         self._runtime_loop = runtime_loop
@@ -537,7 +540,7 @@ class GraphitiStore:
         try:
             graphiti = MindRoomGraphiti(
                 graph_driver=driver,
-                llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
+                llm_client=MindRoomLLMClient(self._extraction_config_provider, self._runtime_paths, self._runtime_loop),
                 embedder=embedder,
                 cross_encoder=UnusedCrossEncoder(),
             )
