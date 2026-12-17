@@ -11,8 +11,6 @@ from mindroom.logging_config import get_logger
 from mindroom.voice.handler import transcribe_speech
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -25,13 +23,13 @@ logger = get_logger(__name__)
 class SpeechTranscriber:
     """Transcribe stretches with the voice STT settings and first of ``calls.transcripts.languages``."""
 
-    config: Callable[[], Config]
     runtime_paths: RuntimePaths
 
     async def transcribe(
         self,
         audio: bytes,
         *,
+        config: Config,
         call_id: str,
         user_id: str,
         seconds: float,
@@ -39,8 +37,8 @@ class SpeechTranscriber:
         prompt: str | None = None,
     ) -> str | None:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
-        config = self.config()
-        languages = config.calls.transcripts.languages
+        settings = config.calls.transcripts
+        languages = settings.languages
         try:
             transcript = await transcribe_speech(
                 audio,
@@ -48,7 +46,7 @@ class SpeechTranscriber:
                 self.runtime_paths,
                 mime_type=mime_type,
                 language=languages[0] if languages else None,
-                prompt=prompt,
+                prompt=prompt if settings.participant_name_hints else None,
             )
         except AIPolicyError:
             return None

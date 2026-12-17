@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock
 
 import aiohttp
 import nio
@@ -20,13 +21,18 @@ from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, EndedRow, TranscriptMessage, _Turn
 from mindroom.call_transcripts.store import CallTranscriptStore
-from mindroom.config.calls import CallTranscriptsConfig
+from mindroom.call_transcripts.transcriber import SpeechTranscriber
+from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
+from mindroom.config.main import Config
+from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.matrix import message_content
 from mindroom.matrix.personal_room_store import PERSONAL_ROOM_OWNERSHIP_EVENT
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
+from tests.call_transcripts.test_ogg_opus import SPEECH_OGG
 from tests.call_transcripts.test_service import FakeClock, FakeNotes, FakeTranscriber, _wav
+from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
 from tests.test_matrix_room_state_read import authorization_state_client
 
@@ -347,6 +353,7 @@ async def test_clip_hints_only_include_verified_active_participants(tmp_path: Pa
         _member(CAROL, displayname="Carol"),
         _member(stale, displayname="Expired Person"),
         _member(unrelated, displayname="Nonparticipant"),
+        _member(ROUTER),
     ]
     reads = 0
 
@@ -358,17 +365,17 @@ async def test_clip_hints_only_include_verified_active_participants(tmp_path: Pa
         reads += 1
         return web.json_response(events)
 
-    async with authorization_state_client(versions, state) as client:
+    async with authorization_state_client(versions, state, user_id=ROUTER) as client:
         room = CallRoom(lambda _: True, lambda _: client, lambda _: None, lambda *_: None)
         stt = FakeTranscriber()
-        settings = CallTranscriptsConfig(participant_name_hints=True)
+        config = Config(calls=CallsConfig(transcripts=CallTranscriptsConfig(participant_name_hints=True)))
         service = CallTranscriptService(
             CallTranscriptStore(tmp_path),
             room,
             stt,
             FakeNotes(),
             clock=clock,
-            settings=lambda: settings,
+            config_provider=lambda: config,
         )
         try:
             await service.join(ROOM, stale)
@@ -395,6 +402,7 @@ async def test_clip_hints_only_include_verified_active_participants(tmp_path: Pa
         ("off", None),
         ("encrypted", None),
         ("encrypted-sync", None),
+        ("departed-steward", None),
         ("ambiguous", None),
         ("missing", None),
         ("unreadable-private", None),
@@ -427,14 +435,14 @@ async def test_hint_privacy_boundaries(tmp_path: Path, context: str, expected: s
 
     room = replace(_room(router, monotonic=clock), has_personal_record=has_record, private_assistant=private_assistant)
     stt = FakeTranscriber()
-    settings = CallTranscriptsConfig(participant_name_hints=context != "off")
+    config = Config(calls=CallsConfig(transcripts=CallTranscriptsConfig(participant_name_hints=context != "off")))
     service = CallTranscriptService(
         CallTranscriptStore(tmp_path),
         room,
         stt,
         FakeNotes(),
         clock=clock,
-        settings=lambda: settings,
+        config_provider=lambda: config,
     )
     try:
         if context.startswith("external"):
@@ -448,6 +456,9 @@ async def test_hint_privacy_boundaries(tmp_path: Path, context: str, expected: s
             await service.leave(call.id, ANN)
         elif context == "encrypted-sync":
             router.rooms[ROOM].encrypted = True
+        elif context == "departed-steward":
+            # The steward is still in the room according to local sync, but the server returns a departure snapshot.
+            events[2] = _member(ROUTER, "leave")
         elif context == "missing":
             events[-2:] = [_member(ANN), _member(BOB, "invite", "Unverified")]
         extra_event = {
@@ -462,6 +473,63 @@ async def test_hint_privacy_boundaries(tmp_path: Path, context: str, expected: s
         assert line is not None
         assert stt.prompts == [expected]
     finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime_type", ["audio/wav", "audio/ogg"])
+async def test_speech_keeps_opt_ins_bound_to_its_stt_endpoint_during_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mime_type: str,
+) -> None:
+    """Publish a different endpoint with both opt-ins off while speech is waiting for Matrix authorization."""
+    original = Config(
+        calls=CallsConfig(transcripts=CallTranscriptsConfig(participant_name_hints=True, ogg_opus_uploads=True)),
+        voice=VoiceConfig(stt=VoiceSTTConfig(host="https://old-stt.example.org")),
+    )
+    replacement = Config(voice=VoiceConfig(stt=VoiceSTTConfig(host="https://new-stt.example.org")))
+    published = original
+    paths = test_runtime_paths(tmp_path)
+    voice_stt = AsyncMock(return_value=None)
+    monkeypatch.setattr("mindroom.call_transcripts.transcriber.transcribe_speech", voice_stt)
+    clock = FakeClock()
+    router = FakeRouterClient(state={ROOM: [_create("11"), _member(ROUTER), _member(ANN, displayname="Ann")]})
+    service = CallTranscriptService(
+        CallTranscriptStore(tmp_path),
+        _room(router, monotonic=clock),
+        SpeechTranscriber(paths),
+        FakeNotes(),
+        config_provider=lambda: published,
+        clock=clock,
+    )
+    ogg = SPEECH_OGG.read_bytes()
+    audio = ogg if mime_type == "audio/ogg" else _wav()
+    try:
+        call = await service.join(ROOM, ANN)
+        clock.advance(6)
+        router.reading.clear()
+        router.gate = asyncio.Event()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(service.speech(call.id, ANN, audio=audio, started_at=clock() - 3))
+            await asyncio.wait_for(router.reading.wait(), timeout=5)
+            published = replacement
+            router.gate.set()
+
+        voice_stt.assert_awaited_once_with(audio, original, paths, mime_type=mime_type, language=None, prompt="Ann")
+        assert not service.accepts_ogg_opus()
+        voice_stt.reset_mock()
+        with pytest.raises(CallRefusedError) as refused:
+            await service.speech(call.id, ANN, audio=ogg, started_at=clock() - 3)
+        assert refused.value.code == "unsupported-audio"
+        voice_stt.assert_not_awaited()
+
+        wav = _wav()
+        await service.speech(call.id, ANN, audio=wav, started_at=clock() - 3)
+        voice_stt.assert_awaited_once_with(wav, replacement, paths, mime_type="audio/wav", language=None, prompt=None)
+    finally:
+        if router.gate is not None:
+            router.gate.set()
         await service.stop()
 
 
@@ -514,6 +582,7 @@ async def test_external_live_read_refuses_departed_viewer_with_warm_native_cache
         room,
         FakeTranscriber(),
         FakeNotes(),
+        config_provider=Config,
         clock=FakeClock(),
     )
     try:
@@ -1003,7 +1072,14 @@ async def test_room_event_rechecks_external_consent_on_real_nio_retry(tmp_path: 
         client.rooms[ROOM] = nio.MatrixRoom(ROOM, ROUTER)
         room = CallRoom(lambda _: True, lambda _: client, lambda _: client, lambda *_: None)
         store = CallTranscriptStore(tmp_path)
-        service = CallTranscriptService(store, room, FakeTranscriber(), FakeNotes(), clock=FakeClock())
+        service = CallTranscriptService(
+            store,
+            room,
+            FakeTranscriber(),
+            FakeNotes(),
+            config_provider=Config,
+            clock=FakeClock(),
+        )
         try:
             call = await service.join(ROOM, ANN, source_kind="native" if mode == "native" else "external")
             await asyncio.gather(*service._settling.values())

@@ -405,7 +405,7 @@ async def test_negotiated_opus_and_wav_are_detected_from_bytes(api: Api, monkeyp
     fallback = await api.speech(call_id, ANN, audio=_wav(rate=8_000), mime_type="audio/ogg")
     assert fallback.status_code == 200
     assert fallback.json()["line"]["seconds"] == 2
-    api.world.settings.ogg_opus_uploads = True
+    api.world.config.calls.transcripts.ogg_opus_uploads = True
     assert (await api.join(ANN)).json()["acceptedAudioTypes"] == ["audio/wav", "audio/ogg"]
     compressed = await api.speech(call_id, ANN, audio=audio)  # Misleading WAV filename and MIME.
     assert compressed.status_code == 200
@@ -815,7 +815,7 @@ async def _post_external(
 @pytest.mark.asyncio
 async def test_opus_capability_does_not_change_destination(api: Api) -> None:
     """External clients negotiate at start and renewal, never during destination preflight."""
-    api.world.settings.ogg_opus_uploads = True
+    api.world.config.calls.transcripts.ogg_opus_uploads = True
     preflight = await api.client.get(f"{PREFIX}/destination", headers=api.headers(ANN), params={"roomId": ROOM})
     assert preflight.json() == {"id": ROOM, "label": ROOM, "isPersonalAssistant": False}
     started = (await _post_external(api, ANN)).json()

@@ -10,7 +10,7 @@ import asyncio
 import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -464,16 +464,14 @@ async def _read_state(client: nio.AsyncClient, room_id: str, *, external: bool =
         if isinstance(event_type := event.get("type"), str) and isinstance(state_key := event.get("state_key"), str)
     }
     # Do not change native admission when the state is usable for authorization but not for disclosure.
+    state = _RoomState(events, strict_filtered=getattr(response, "is_strict_filtered_state", False) is True)
+    if not state.joined(client.user_id) or len(events) != len(response.events):
+        return state  # A departed reader can get an old snapshot, even while its local sync still shows the room.
     try:
         verified_room_state_events(response, room_id, _CALL_STATE_TYPES, "Participant state is unavailable.")
-        hints_verified = len(events) == len(response.events)
     except HTTPException:
-        hints_verified = False
-    return _RoomState(
-        events,
-        strict_filtered=getattr(response, "is_strict_filtered_state", False) is True,
-        hints_verified=hints_verified,
-    )
+        return state
+    return replace(state, hints_verified=True)
 
 
 def _external_state(

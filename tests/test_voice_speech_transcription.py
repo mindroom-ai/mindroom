@@ -134,18 +134,23 @@ async def test_transcribe_speech_sends_the_declared_audio_type(
 
 
 @pytest.mark.asyncio
-async def test_call_transcriber_forwards_the_format_and_merges_name_hints(
+@pytest.mark.parametrize("hints", [True, False])
+async def test_call_transcriber_forwards_the_format_and_merges_only_opted_in_name_hints(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    *,
+    hints: bool,
 ) -> None:
     """The call adapter uses the shared voice STT prompt machinery and canonical content type."""
     requests = _patch_stt(monkeypatch, lambda _: httpx.Response(200, json={"text": "hello"}))
     config = _config(extra_kwargs={"prompt": "MindRoom, Tuwunel"})
     config.calls.transcripts.languages = ["nl", "en"]
-    transcriber = SpeechTranscriber(lambda: config, test_runtime_paths(tmp_path))
+    config.calls.transcripts.participant_name_hints = hints
+    transcriber = SpeechTranscriber(test_runtime_paths(tmp_path))
     assert (
         await transcriber.transcribe(
             SPEECH_OGG.read_bytes(),
+            config=config,
             call_id="call",
             user_id="@ann:example.org",
             seconds=3.9,
@@ -156,7 +161,7 @@ async def test_call_transcriber_forwards_the_format_and_merges_name_hints(
     )
     [request] = requests
     assert b'name="file"; filename="audio.ogg"\r\nContent-Type: audio/ogg' in request.read()
-    assert _form_fields(request)["prompt"] == "MindRoom, Tuwunel Ann, Jura"
+    assert _form_fields(request)["prompt"] == ("MindRoom, Tuwunel Ann, Jura" if hints else "MindRoom, Tuwunel")
     assert _form_fields(request)["language"] == "nl"
 
 

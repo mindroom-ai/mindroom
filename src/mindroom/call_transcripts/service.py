@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from mindroom.call_transcripts.hints import NameLookup
     from mindroom.call_transcripts.store import CallSource, CallTranscriptStore, RowEdit, SpeakerRole, StoredCall
-    from mindroom.config.calls import CallTranscriptsConfig
+    from mindroom.config.main import Config
 
 __all__ = [
     "MAX_SPEECH_BYTES",
@@ -356,6 +356,7 @@ class _Transcriber(Protocol):
         self,
         audio: bytes,
         *,
+        config: Config,
         call_id: str,
         user_id: str,
         seconds: float,
@@ -388,7 +389,7 @@ class CallTranscriptService:
         transcriber: _Transcriber,
         notes: _NotesWriter,
         *,
-        settings: Callable[[], CallTranscriptsConfig] | None = None,
+        config_provider: Callable[[], Config],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
@@ -396,7 +397,7 @@ class CallTranscriptService:
         self._external = ExternalAccess(room, fresh=self._fresh, revoke=self._revoke_external)
         self._transcriber = transcriber
         self._notes = notes
-        self._settings = settings
+        self._config_provider = config_provider
         self._clock = clock
         self._started_at = clock()
         """When this MindRoom began serving calls, for native restart grace."""
@@ -412,7 +413,7 @@ class CallTranscriptService:
 
     def accepts_ogg_opus(self) -> bool:
         """Whether the operator has enabled Ogg/Opus for the currently configured STT endpoint."""
-        return self._settings is not None and self._settings().ogg_opus_uploads
+        return self._config_provider().calls.transcripts.ogg_opus_uploads
 
     async def destination(self, room_id: str, user_id: str) -> bool:
         """Verify one explicit recording destination without admitting a call; return whether it is personal."""
@@ -444,7 +445,7 @@ class CallTranscriptService:
         async with self._room_lock(room_id):
             now = self._clock()
             live = await asyncio.to_thread(self._store.live_call, room_id)
-            present = frozenset() if live is None else await self._present(live, now)
+            present = {} if live is None else await self._present(live, now)
             if live is not None and not present:
                 # Its last app dropped out, so it ended then, though no check has noticed yet: this join starts another.
                 self._settle(await self._end(live), now)
@@ -535,26 +536,35 @@ class CallTranscriptService:
         A stretch said before its call ended is still taken for the 30 seconds after the end; one said while
         transcription was paused never is.
         """
-        settings = None if self._settings is None else self._settings()
+        # A reload applies to the next upload, not the endpoint or opt-ins of this one.
+        config = self._config_provider()
+        settings = config.calls.transcripts
         call, name_for = await self._call_for(
             call_id,
             user_id,
-            include_names=settings is not None and settings.participant_name_hints,
+            include_names=settings.participant_name_hints,
         )
         if speaker_role == "remote" and call.source_kind != "external":
             raise CallRefusedError(code="invalid", message="Remote speech is only accepted on external calls.")
-        seconds, mime_type = _speech_format(audio, allow_ogg=self.accepts_ogg_opus())
+        seconds, mime_type = _speech_format(audio, allow_ogg=settings.ogg_opus_uploads)
         async with self._room_lock(call.room_id):
             call = await self._fresh(call_id)
             now = self._clock()
             # A stretch has ended by the time it arrives, and none of the call's was said before the call began.
             said_at = max(call.started_at, min(started_at, now - seconds))
             present = await self._admit(call, user_id, said_at=said_at, seconds=seconds, now=now)
-            prompt = participant_prompt(user_id, present, name_for) if name_for is not None else None
+            prompt = None
+            if name_for is not None:
+                # Restart grace keeps a call recoverable without making expired check-ins eligible for disclosure.
+                active = frozenset(
+                    user for user, checked_in_at in present.items() if now - checked_in_at <= _PRESENCE_SECONDS
+                )
+                prompt = participant_prompt(user_id, active, name_for)
             self._speaking.append(call.id)
         try:
             text = await self._transcribe(
                 audio,
+                config=config,
                 call_id=call.id,
                 user_id=user_id,
                 seconds=seconds,
@@ -805,18 +815,18 @@ class CallTranscriptService:
         presence = await asyncio.to_thread(self._store.presence, call.id)
         return max([call.started_at, *(app.present_at for app in presence.values())])
 
-    async def _present(self, call: StoredCall, now: float) -> frozenset[str]:
-        """Return whose apps are in the call now: checked in within the last 60 seconds and not left since.
+    async def _present(self, call: StoredCall, now: float) -> dict[str, float]:
+        """Return check-in times for apps in the call: checked in within 60 seconds and not left since.
 
         Native apps get a full minute after service startup; external calls keep their persisted deadline.
         """
         presence = await asyncio.to_thread(self._store.presence, call.id)
         native_grace = call.source_kind == "native" and now - self._started_at <= _PRESENCE_SECONDS
-        return frozenset(
-            user_id
+        return {
+            user_id: app.present_at
             for user_id, app in presence.items()
             if not app.left and (native_grace or now - app.present_at <= _PRESENCE_SECONDS)
-        )
+        }
 
     async def _admit(
         self,
@@ -826,10 +836,10 @@ class CallTranscriptService:
         said_at: float,
         seconds: float,
         now: float,
-    ) -> frozenset[str]:
+    ) -> dict[str, float]:
         """Refuse a stretch the call does not take; otherwise count it against the person's limits.
 
-        Runs under the room's lock. Return the live presence observed at admission (empty for ended calls).
+        Runs under the room's lock. Return the live check-ins observed at admission (empty for ended calls).
         """
         present = await self._require_in_call(call, user_id, now, said_at=said_at)
         if call.ended_at is None and call.paused_since is not None:
@@ -855,7 +865,7 @@ class CallTranscriptService:
         now: float,
         *,
         said_at: float | None = None,
-    ) -> frozenset[str]:
+    ) -> dict[str, float]:
         """Take speech from someone whose app is in the live call, or was in the ended call, for 30 seconds after its end.
 
         From someone who left the ended call before it ended, only a stretch ``said_at`` before they left. The
@@ -872,7 +882,7 @@ class CallTranscriptService:
             raise CallRefusedError(code="forbidden", message="You were not in this call.")
         if said_at is not None and app.left and said_at >= app.present_at:
             raise CallRefusedError(code="forbidden", message="That was said after you left the call.")
-        return frozenset()
+        return {}
 
     def _count_speech(self, user_id: str, now: float) -> None:
         """Refuse a person's stretch past their 240 a minute; otherwise count it."""
@@ -891,6 +901,7 @@ class CallTranscriptService:
         self,
         audio: bytes,
         *,
+        config: Config,
         call_id: str,
         user_id: str,
         seconds: float,
@@ -902,6 +913,7 @@ class CallTranscriptService:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT_SECONDS):
                 return await self._transcriber.transcribe(
                     audio,
+                    config=config,
                     call_id=call_id,
                     user_id=user_id,
                     seconds=seconds,
