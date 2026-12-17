@@ -3698,33 +3698,121 @@ async def test_a_silent_schedule_whose_answer_ends_with_the_no_report_line_repor
 
 
 @pytest.mark.usefixtures("echo_tool")
-@pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
-async def test_a_silent_schedule_s_waiting_message_keeps_its_narration_without_the_no_report_line(
+@pytest.mark.parametrize(
+    ("before", "resumed", "rewrite", "show_tool_calls", "expected"),
+    [
+        pytest.param(
+            "Let me check.",
+            "NO_REPLY",
+            None,
+            True,
+            "Let me check.\n\n🔧 `echo` [1]",
+            id="narration-with-call",
+        ),
+        pytest.param("Let me check.", "NO_REPLY", None, False, "Let me check.", id="narration-hidden-call"),
+        pytest.param("NO_REPLY", "nO_rEpLy", None, False, "Done.", id="repeated-marker"),
+        pytest.param(None, " \t\n", None, False, "Done.", id="provider-whitespace"),
+        pytest.param(None, "A finding.", " \t\n", False, "Done.", id="hook-whitespace"),
+        pytest.param(
+            None,
+            "Example:\n\n```text\nNO_REPLY\n```",
+            None,
+            False,
+            "Example:\n\n```text\nNO_REPLY\n```",
+            id="literal-fence",
+        ),
+    ],
+)
+async def test_a_silent_schedule_finishes_a_collected_approval_on_its_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    resumed: str,
+    rewrite: str | None,
     show_tool_calls: bool,
+    expected: str,
 ) -> None:
-    """Pins a silent schedule that narrates before its approval and reports nothing after it.
-
-    The waiting message ends with what it showed, the narration and its finished calls, and never the token.
-    """
+    """A no-report result leaves the approval's displayed work, or Done when there is none."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         show_tool_calls=show_tool_calls,
         tools=[_ECHO_TOOL],
-        scripts={
-            "default": [calls(tool_call("echo", "call-1", text="hi"), content="Let me check."), answer("NO_REPLY")],
-        },
+        scripts={"default": [calls(tool_call("echo", "call-1", text="sample"), content=before), answer(resumed)]},
     )
+    turn.hooks.rewrite = rewrite
 
     await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target())))
 
-    assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    assert turn.homeserver.statuses == ["pending", "pending", "completed"]
-    assert turn.homeserver.bodies[-1] == ("Let me check.\n\n🔧 `echo` [1]" if show_tool_calls else "Let me check.")
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.COMPLETED
+    assert (turn.homeserver.statuses[0], turn.homeserver.statuses[-1]) == ("pending", "completed")
+    assert turn.homeserver.bodies[-1] == expected
+    assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == reply.event_id
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume the persisted raw pause and keep both calls but neither marker in observed edits."""
+    reached, release = asyncio.Event(), asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        tools=[_ECHO_TOOL, "calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "first", text="sample"), content="NO_REPLY"),
+                calls(tool_call("calculate", "second", action="multiply", a=6, b=7), content="no_reply"),
+                [_blocks(reached, release), *answer("NO_REPLY")],
+            ],
+        },
+    )
+    _require_echo_approval(turn)
+    try:
+        assert await turn.runner.generate_response(_silent_schedule(_plain_request(_target()))) == Owned()
+        paused = await turn.reply()
+        assert paused.state is rl.ReplyState.PAUSED
+        assert (await turn.presentation()).segments[-1].text.startswith("NO_REPLY")
+        assert "NO_REPLY" not in turn.homeserver.bodies[-1]
+        await _restart_reply_runtime(turn)
+        approvals = turn.bot.journal_principal().approvals
+        waiting = await approvals.approval_continuation_for_source(_SOURCE)
+        assert waiting is not None
+        await approvals.resolve_approval_call(
+            CallKey(waiting.approval_id, waiting.generation, "first"),
+            requested_status="approved",
+            reason=None,
+            metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
+        )
+        ready = await approvals.approval_continuation(waiting.approval_id)
+        assert ready is not None
+        response = asyncio.create_task(dispatch_approval(turn.runner.approvals, ready, target=_target()))
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            await _wait_shown(turn, "`calculate` [2]")
+            progress_bodies = turn.homeserver.bodies[:]
+        finally:
+            release.set()
+            await asyncio.wait_for(response, timeout=10)
+    finally:
+        await shutdown_approval_runtime()
+
+    reply = await turn.reply()
+    assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, paused.event_id)
+    assert all("no_reply" not in body.casefold() for body in progress_bodies)
+    assert turn.homeserver.bodies[-1] == "🔧 `echo` [1]\n\n🔧 `calculate` [2]"
+    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies)
+    assert [entry.tool_call_id for entry in render_body(await turn.presentation())[1]] == ["first", "second"]
+    assert not turn.homeserver.audits
     assert not await turn.pending()
 
 

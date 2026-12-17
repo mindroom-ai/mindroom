@@ -132,7 +132,7 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    strip_matching_visible_tool_markers,
+    project_reply_text,
     tool_markers_in_text,
 )
 
@@ -2411,11 +2411,8 @@ class DeliveryGateway:
             and not handle.can_retire_progress()
         ):
             # End an approval or prior finding in place without removing literal examples earlier in the draft.
-            shown = content_keys.without_no_report_tail(
-                draft.response_text,
-                prose=strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ()),
-            )
-            draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
+            shown, _ = project_reply_text(draft.response_text, draft.tool_trace or (), hold_no_reply="line-marker")
+            draft.response_text = shown if shown.strip() else note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
             return await self._suppress_final(
                 request,

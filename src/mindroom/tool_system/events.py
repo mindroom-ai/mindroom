@@ -27,6 +27,7 @@ from mindroom.matrix_content_keys import (
     TOOL_TRACE_CONTENT_KEY,
     NoReportHold,
     is_no_reply_prefix,
+    without_no_report_lines,
     without_no_report_tail,
 )
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
@@ -1411,12 +1412,18 @@ def project_reply_text(
     if not prose.strip():
         return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
     if hold_no_reply in {"line-prefix", "line-marker"}:
-        shown = without_no_report_tail(text, partial=hold_no_reply == "line-prefix", prose=prose)
-        return (shown, "held") if shown != text else (text, "answer")
-    if hold_no_reply == "prefix" and is_no_reply_prefix(prose):
-        markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
-        return markers, "held"
-    return text, "answer"
+        partial = hold_no_reply == "line-prefix"
+        shown = without_no_report_tail(text, partial=partial, prose=prose)
+        if shown == text:
+            return text, "answer"
+        # An approval can carry an earlier marker into its resume. Keep literal lines when there is real prose.
+        preceding = without_no_report_tail(prose, partial=partial, prose=None)
+        if without_no_report_lines(preceding):
+            return shown, "held"
+    elif hold_no_reply != "prefix" or not is_no_reply_prefix(prose):
+        return text, "answer"
+    markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
+    return markers, "held"
 
 
 def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:
