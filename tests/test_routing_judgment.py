@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -13,10 +14,11 @@ from structlog.testing import capture_logs
 
 from mindroom import routing, routing_judgment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import router_judgment
 from mindroom.config.main import Config
-from mindroom.config.models import RouterConfig
+from mindroom.config.models import ModelConfig, ReasoningConfig, RouterConfig
 from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_CONTENT_KEY
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
@@ -24,10 +26,12 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
+from mindroom.providers import registry
 from mindroom.routing_judgment import ResponderSelection, judge_thread_responder
 from mindroom.thread_models import set_thread_model_override
 from mindroom.thread_utils import get_last_thread_responder
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.judgment_helpers import install_judgment_post
 from tests.room_settings_helpers import set_room_model_override
@@ -653,7 +657,10 @@ async def test_implicit_thread_judge_uses_effective_router_model(
     """Room and thread overrides affect the implicit judge, never an explicitly configured one."""
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(_config(), paths)
-    config.models.update(dict.fromkeys(("room", "thread", "explicit"), config.models["default"]))
+    config.models.update(dict.fromkeys(("thread", "explicit"), config.models["default"]))
+    config.models["room"] = ModelConfig(provider="codex", id="shared")
+    if expected_model == "explicit":
+        config.models["thread"] = ModelConfig(provider="codex", id="personal", extra_kwargs={"auth_scope": "user"})
     config.judgments["explicit"] = LLMJudgmentConfig(provider="llm", model="explicit")
     config.router.judgment = "explicit" if expected_model == "explicit" else "disabled"
     room_id, thread_id = "!room:localhost", "$thread:localhost"
@@ -682,3 +689,72 @@ async def test_implicit_thread_judge_uses_effective_router_model(
 
     assert selection == ResponderSelection("code")
     assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread", [False, True], ids=["room", "thread"])
+@pytest.mark.parametrize("scenario", ["no_fallback", "configured_fallback", "primary_denied", "router_denied"])
+async def test_requesterless_routing_with_personal_codex_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    forbid_outbound_network: list[str],
+    thread: bool,
+    scenario: str,
+) -> None:
+    """Personal overrides use the configured router only without a fallback and with both destinations allowed."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(_config(), paths)
+    config.router = RouterConfig(model="operator", judgment="disabled")
+    config.models["operator"] = ModelConfig(provider="openai", id="operator", tags=["router"])
+    config.models["backup"] = ModelConfig(provider="openai", id="backup", tags=["router"])
+    config.models["personal"] = ModelConfig(
+        provider="codex",
+        id="personal",
+        extra_kwargs={"auth_scope": "user", "connection": "work"},
+        reasoning=ReasoningConfig(levels=["low", "xhigh"], default="low"),
+        fallbacks=["backup"] if scenario == "configured_fallback" else [],
+        tags=["primary"],
+    )
+    tags = {"primary_denied": ["router"], "router_denied": ["primary"]}.get(scenario, ["router", "primary"])
+    config.ai_policy = AIPolicyConfig(default=[], purposes={"judgment" if thread else "routing": tags})
+    room, tid, ref = "!room:localhost", "$thread:localhost", "personal@xhigh"
+    if thread:
+        set_thread_model_override(
+            paths,
+            thread_id=tid,
+            model_name=ref,
+            entity_names=(ROUTER_AGENT_NAME,),
+            config=config,
+        )
+    else:
+        set_room_model_override(paths, room_id=room, model_name=ref)
+    output = '{"choice":"candidate_1"}' if thread else '{"entity_name":"research","reasoning":"Find sources"}'
+    scripted, real_build = ScriptedModel([answer(output)]), registry._build_adapter
+    build = Mock(
+        side_effect=lambda model, *a, **kw: real_build(model, *a, **kw) if model.provider == "codex" else scripted,
+    )
+    monkeypatch.setattr(registry, "_build_adapter", build)
+
+    prompt, candidates = "Find sources", ["code", "research"]
+    if thread:
+        result = await judge_thread_responder(
+            prompt,
+            candidates,
+            "code",
+            config,
+            paths,
+            (),
+            room_id=room,
+            thread_id=tid,
+        )
+    else:
+        result = await routing.suggest_responder(prompt, candidates, config, paths, room_id=room)
+
+    expected_models = {"no_fallback": ["operator"], "configured_fallback": ["personal", "backup"]}.get(scenario, [])
+    fallback = ResponderSelection("code") if thread else None
+    assert result == (ResponderSelection("research") if expected_models else fallback)
+    assert [call.args[0].id for call in build.call_args_list] == expected_models
+    assert all(
+        call.kwargs["execution_identity"] is call.kwargs["codex_requester_id"] is None for call in build.call_args_list
+    )
+    assert not forbid_outbound_network

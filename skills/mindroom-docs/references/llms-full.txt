@@ -3497,7 +3497,9 @@ router:
 | `access` | object or null | `null` | Whose messages are routed; see [Access Control](https://docs.mindroom.chat/authorization/) |
 
 Point `model` at a cheap, fast alias to keep routing inexpensive.
-Room and thread model overrides also apply to routing.
+Room and thread model overrides also apply to routing, including implicit thread judgment.
+Routing never uses the requester's personal Codex login: if the override requires that login and has no [configured model fallback](https://docs.mindroom.chat/configuration/models/#fallback-models), routing uses `router.model` instead, provided [AI policy](https://docs.mindroom.chat/ai-policy/) allows both models for that use.
+This does not change the model selected for the reply or a separately configured judgment backend.
 
 Unset, `access` restricts nothing: each agent and team still applies its own `access`, so only responders the sender may address are candidates.
 Set, it defaults to `current_room_members: true`, which still applies when you set only `access.users`; set `current_room_members: false` to remove it.

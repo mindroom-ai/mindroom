@@ -6935,13 +6935,11 @@ depends_on = [
     "mindroom.helper_usage",
     "mindroom.routing_judgment",
     "mindroom.agent_descriptions",
-    "mindroom.constants",
     "mindroom.entity_resolution",
     "mindroom.matrix.client_visible_messages",
     "mindroom.providers.registry",
     "mindroom.agent_loop.helper",
     "mindroom.tool_system.events",
-    "mindroom.turn_model",
     "mindroom.tool_system.plugins",
     "mindroom.logging_config",
 ]
@@ -17356,6 +17354,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.routing_judgment"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
     "mindroom.constants",
@@ -17366,6 +17365,8 @@ depends_on = [
     "mindroom.judgment.conversation",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
+    "mindroom.providers.openai",
+    "mindroom.providers.registry",
     "mindroom.tool_system.plugins",
 ]
 visibility = ["mindroom.routing", "mindroom.router.relay"]

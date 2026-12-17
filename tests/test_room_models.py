@@ -333,14 +333,19 @@ def test_runtime_room_override_precedence(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> None:
-    """Router selection must not bypass the room's runtime model default."""
+@pytest.mark.parametrize("personal_room_default", [False, True], ids=["runtime-shared", "configured-personal"])
+async def test_room_override_selects_router_model(tmp_path: Path, personal_room_default: bool) -> None:
+    """Shared room defaults apply to routing; personal defaults without fallbacks apply only to replies."""
     context = _room_model_context(tmp_path, AsyncMock())
-    set_room_model_override(
-        context.runtime_paths,
-        room_id=ROOM_ID,
-        model_name="large",
-    )
+    if personal_room_default:
+        context.config.models["large"] = ModelConfig(
+            provider="codex",
+            id="personal",
+            extra_kwargs={"auth_scope": "user"},
+        )
+        context.config.room_models[ROOM_ID] = "large"
+    else:
+        set_room_model_override(context.runtime_paths, room_id=ROOM_ID, model_name="large")
     selected_models: list[str] = []
 
     def load_model(_config: Config, _runtime_paths: object, model_name: str, **_kwargs: object) -> ScriptedModel:
@@ -358,7 +363,9 @@ async def test_runtime_room_override_selects_router_model(tmp_path: Path) -> Non
 
     assert result is not None
     assert result.entity_name == "assistant"
-    assert selected_models == ["large"]
+    assert selected_models == ["default" if personal_room_default else "large"]
+    scope = ModelScope(entity="assistant", room_id=ROOM_ID)
+    assert resolve_turn_model(context.config, context.runtime_paths, scope, None).model_name == "large"
 
 
 @pytest.mark.asyncio

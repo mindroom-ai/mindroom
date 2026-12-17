@@ -93,6 +93,7 @@ __all__ = [
     "configured_model",
     "fallback_eligibility",
     "model_token_counter",
+    "require_model_allowed",
     "supports_tool_free_requests",
 ]
 
@@ -237,6 +238,14 @@ def _model_denial(
     )
 
 
+def require_model_allowed(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
+    """Apply live policy to a configured model without building its provider."""
+    live = live_runtime_config() or config
+    with refresh_active_ai_policy_scope(live):
+        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
+            raise denial
+
+
 def _policy_guard_stage(
     config: Config,
     model_name: str,
@@ -246,10 +255,8 @@ def _policy_guard_stage(
     """Build a stream stage that refuses a request under the model's live policy and bound scope."""
 
     def stream_in_scope(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
-        live = live_runtime_config() or config
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-            if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-                raise denial
+        with rebind_ai_policy_scope(bound_scope):
+            require_model_allowed(config, model_name, purpose=purpose)
         return inner.stream(request)
 
     return stream_in_scope
@@ -549,10 +556,8 @@ def _build_single_provider(
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
-    live = live_runtime_config() or config
-    with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
-        if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
-            raise denial
+    with rebind_ai_policy_scope(bound_scope):
+        require_model_allowed(config, model_name, purpose=purpose)
     model_config = configured_model(config, runtime_paths, model_name)
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
