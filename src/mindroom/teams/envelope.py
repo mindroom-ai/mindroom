@@ -49,6 +49,7 @@ from mindroom.llm.request_context import RequestAttribution, bind_llm_request_lo
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
+from mindroom.matrix_content_keys import is_silent_schedule_no_report_response
 from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
@@ -890,15 +891,10 @@ class _TeamTurn:
             if quiet or visible_check
             else None
         )
-        # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
-        if not visible_check:
-            chunk = (
-                StructuredStreamChunk(silent_answer, terminal_only=True)
-                if silent_answer is not None
-                else attempt.chunk(finished=True)
-            )
-            # No-report settlement owns the final body even when the latest preview was also empty.
-            if chunk.terminal_only or (chunk.content and chunk.content != shown):
+        # Hand no-report and held visible checks to turn settlement; the attempt may still continue.
+        if not visible_check and silent_answer is None:
+            chunk = attempt.chunk(finished=True)
+            if chunk.content and chunk.content != shown:
                 shown = chunk.content
                 yield chunk
         yield AttemptResolved(
@@ -969,7 +965,9 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = silent_answer or attempt.presentation.render_body(finished=True) if attempt.hold_no_reply else None
+        terminal = silent_answer
+        if terminal is None and attempt.hold_no_reply:
+            terminal = attempt.presentation.render_body(finished=True) or None
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer
@@ -981,7 +979,9 @@ class _TeamTurn:
         if len(rendered) > _MAX_LOG_MESSAGE_LENGTH:
             logger.debug("team_response_full", agents=attempt.members.display_names, response=rendered)
         return CompletedAttempt(
-            response_text=terminal if terminal and terminal != shown else ("" if shown is not None else rendered),
+            response_text=terminal
+            if terminal is not None and terminal != shown
+            else (None if shown is not None else rendered),
             replayable_text=replayable_text,
             has_visible_content=has_visible_output,
             is_empty=is_empty,
@@ -1181,7 +1181,8 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report and not turn.ctx.allow_no_report_response:
+        quiet = turn.ctx.allow_no_report_response
+        if (spec.allow_standalone_no_report and not quiet) or (quiet and is_silent_schedule_no_report_response(text)):
             return StructuredStreamChunk(text, terminal_only=True)
         return text
 

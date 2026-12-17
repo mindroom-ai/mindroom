@@ -1735,6 +1735,49 @@ async def test_silent_team_audit_keeps_a_completed_delegation_without_visible_pr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("streaming", "final_text"),
+    [
+        pytest.param(True, "Disk is almost full.", id="streamed"),
+        pytest.param(False, "Disk is almost full.", id="collected"),
+        pytest.param(True, "", id="streamed-empty"),
+    ],
+)
+async def test_silent_team_model_switch_reports_the_continued_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    final_text: str,
+) -> None:
+    """Neither a no-report nor a progress preview from the spent attempt settles the turn."""
+    no_report = answer("NO_REPLY", chunk=2)
+    scripts = _team_scripts(consensus=no_report if final_text else answer("Switching models."))
+    scripts["writer-model"] = [
+        calls(tool_call("thread_model", "switch", action="switch", model_name="large", when="after-toolcall")),
+    ]
+    scripts["checker-model"] = [no_report]
+    scripts["large"] = [answer(final_text)]
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts, before_response=False)
+    turn.bot.config.models["large"] = ModelConfig(provider="openai", id="large-model")
+    turn.bot.config.agents["writer"].tools = ["thread_model"]
+    turn.bot.config.defaults.enable_streaming = streaming
+
+    assert await _team_reply(turn, _auditable_schedule(_plain_request(_target(thread_id="$thread")))) == Owned()
+
+    [continued] = turn.models["large"].requests
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in str(continued.messages[-1].content)
+    if not final_text:
+        assert not turn.homeserver.writes
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+        return
+    [public] = turn.homeserver.writes
+    assert final_text in _body(public)
+    assert "NO_REPLY" not in _body(public)
+    assert not turn.homeserver.audits
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("show_tools", [False, True], ids=["hidden-with-before-hook", "shown-without-streaming"])
 async def test_a_collected_silent_team_pause_and_public_resume_keep_the_finding(
     tmp_path: Path,

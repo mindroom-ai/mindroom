@@ -635,7 +635,8 @@ class CompletedAttempt:
     # nothing. The driver emits it once the attempt settles (an in-attempt
     # yield would leak text that an empty-run retry or continuation is about
     # to supersede).
-    response_text: str = ""
+    # None leaves the stream alone; an explicit empty quiet document can supersede a preview.
+    response_text: str | None = None
     replayable_text: str = ""
     has_visible_content: bool = False
     # The run is an empty reply (``is_empty_reply``), as its storage read it (``replays_as_turn``).
@@ -1284,7 +1285,10 @@ def _settle_completed_attempt(
         continuation=continuation,
         recorded_text=resolution.replayable_text,
         recorded_tools=resolution.completed_tools,
-        response_text=resolution.response_text,
+        response_text=resolution.response_text or "",
+        reports_nothing=(
+            ctx.allow_no_report_response and resolution.response_text == "" and not resolution.replayable_text.strip()
+        ),
     )
     followup = completed_attempt_followup(
         ctx,
@@ -1299,7 +1303,11 @@ def _settle_completed_attempt(
         return settled
     if resolution.is_empty:
         if followup.quiet_empty:
-            return _CompletionSettle(keep_going=False, continuation=continuation)
+            return _CompletionSettle(
+                keep_going=False,
+                continuation=continuation,
+                reports_nothing=settled.reports_nothing,
+            )
         _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
         if followup.retry_empty:
             return _CompletionSettle(keep_going=True, continuation=continuation._next_attempt())
