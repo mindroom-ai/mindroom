@@ -295,10 +295,8 @@ def _resolve_compaction_fallbacks(
     *,
     allow_active_connection: bool,
 ) -> tuple[CompactionFallbackCandidate, ...]:
-    if (summary := config.models.get(primary)) is not None and summary.requires_included_usage:
-        return ()
     pinned = active_config.models.get(active)
-    refs = config.fallback_references(primary) if summary is not None else []
+    refs = config.fallback_references(primary) if primary in config.models else []
     active_reference = active_config.effective_model_reference(active)
     bound_name: str | None = active
     for name in (primary, *refs):

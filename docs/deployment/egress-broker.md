@@ -653,7 +653,7 @@ Another service of the user's own (or, on a shared agent, its credential manager
 
 ## Connections pages
 
-Users see two pages: the Connections portal at `/connections` (their agents, tools, and account cards) and the personal egress page at `/connections/egress` (titled "Agent Keys").
+From the Connections workspace at `/connections`, choose **Agent Keys** or open `/connections/egress` directly.
 Both need trusted upstream auth or Matrix sign-in from MindRoom Chat.
 The portal shows how many of each agent's keys and accounts are set and links to the agent's section on the personal page, where keys are set and services are added, edited, and deleted.
 The personal page lists each agent with how many of its keys and accounts are set; expand an agent to see its services.

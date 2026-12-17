@@ -465,7 +465,7 @@ export function Credentials() {
     <div className="h-full overflow-y-auto overflow-x-hidden">
       <div className="h-full flex flex-col gap-4">
         <EgressBroker />
-        <ModelAccounts shared />
+        <ModelAccounts />
 
         <Card>
           <CardHeader className="pb-3">

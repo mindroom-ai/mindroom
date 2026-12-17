@@ -8,11 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ModelAccounts } from "./ModelAccounts";
+import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { setSignedInUser } from "./request";
 import type {
   ModelAccount,
   ModelAccountChallenge,
   ModelAccountsResponse,
+  ModelAccountUsage,
   SharedModelAccount,
 } from "./types";
 
@@ -51,10 +53,13 @@ const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => fireEvent.click(button(name)));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const show = (shared = false) =>
-  act(async () => render(<ModelAccounts shared={shared} />));
+  act(async () =>
+    render(shared ? <ModelAccounts /> : <PersonalSection active />),
+  );
 
 let account: ModelAccount | null;
 let read: () => Response | Promise<Response>;
+let usage: ModelAccountUsage[];
 const writeText = vi.fn<(text: string) => Promise<void>>();
 
 beforeEach(() => {
@@ -65,10 +70,12 @@ beforeEach(() => {
   );
   writeText.mockReset().mockResolvedValue(undefined);
   account = disconnected;
+  usage = [];
   read = () => json({ accounts: account ? [account] : [] });
   vi.mocked(fetch).mockImplementation(async (url, options) => {
     if (options?.method === "GET" && url === path) return read();
-    if (url === `${path}/codex/usage`) return new Response("[]");
+    if (url === `${path}/codex/usage`)
+      return new Response(JSON.stringify(usage));
     expect(options).toMatchObject({ method: "POST", body: "{}" });
     switch (url) {
       case `${path}/codex/connect`: {
@@ -101,20 +108,96 @@ afterEach(() => {
   setSignedInUser(null);
 });
 
-it("renders nothing when there are no user-scoped model accounts", async () => {
+it("shows an empty state when there are no user-scoped model accounts", async () => {
   account = null;
-  const { container } = await act(async () => render(<ModelAccounts />));
+  await show();
   expect(requests()).toHaveLength(1);
-  expect(container).toBeEmptyDOMElement();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "No personal model accounts",
+  );
 });
 
-it("scrolls to the Model accounts deep link once the section has loaded", async () => {
-  window.location.hash = "#model-accounts";
-  await show();
+// The workspace keeps the list owner mounted while the rows unmount.
+function PersonalSection({ active }: { active: boolean }) {
+  const state = useModelAccounts();
+  return active && <ModelAccountsPanel state={state} />;
+}
+
+const personalModels = (active = true) => (
+  <>
+    <h1>Model accounts</h1>
+    <PersonalSection active={active} />
+  </>
+);
+
+it("leaves the section heading to the workspace and keeps usage on demand", async () => {
+  await act(async () => render(personalModels()));
+  expect(screen.getByRole("heading", { name: "Model accounts" })).toBeVisible();
   expect(
-    screen.getByRole("region", { name: "Model accounts" }),
-  ).toHaveAttribute("id", "model-accounts");
-  expect(Element.prototype.scrollIntoView).toHaveBeenCalledOnce();
+    screen.getByRole("group", { name: disconnected.display_name }),
+  ).toBeVisible();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("restores a device code on re-entry after leaving during the connect response", async () => {
+  const { rerender } = await act(async () => render(personalModels()));
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    await server(...args); // The server starts sign-in, but the reply hasn't arrived.
+    return new Promise(() => {});
+  });
+  await click("Connect Codex");
+  const [, request] = vi.mocked(fetch).mock.lastCall!;
+  await act(async () => rerender(personalModels(false)));
+  expect(request?.signal?.aborted).toBe(true);
+  await act(async () => rerender(personalModels()));
+  expect(screen.getByText(code)).toBeVisible();
+});
+
+it("clears a failed list read when reopening the embedded section succeeds", async () => {
+  const { rerender } = await act(async () => render(personalModels()));
+  await act(async () => rerender(personalModels(false)));
+  const originalRead = read;
+  read = () => new Response(null, { status: 503 });
+  await act(async () => rerender(personalModels()));
+  expect(button("Retry status")).toBeEnabled();
+  read = originalRead;
+  await act(async () => rerender(personalModels(false)));
+  await act(async () => rerender(personalModels()));
+  expect(screen.getByText("Not connected")).toBeVisible();
+});
+
+it("drops old allowance after refreshing a slot that remains connected", async () => {
+  account = connected;
+  await act(async () => render(personalModels()));
+  const reading: ModelAccountUsage = {
+    connection: null,
+    reported_tokens_7d: null,
+    incomplete: false,
+    limits_observed_at: new Date().toISOString(),
+    windows: [
+      {
+        id: "primary",
+        label: "5-hour window",
+        used_percent: 25,
+        resets_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ],
+  };
+  usage = [reading];
+  await click("Show usage");
+  expect(screen.getByRole("progressbar")).toBeVisible();
+  // A different login can look identical in the status snapshot.
+  usage = [{ ...reading, limits_observed_at: null, windows: [] }];
+  await click("Refresh status");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await click("Show usage");
+  expect(screen.getByText("No attributed token reports")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
 });
 
 it("shows the models, starts sign-in, and polls until Codex is connected", async () => {
@@ -159,6 +242,18 @@ it("shows the models, starts sign-in, and polls until Codex is connected", async
   expect(screen.queryByText(code)).not.toBeInTheDocument();
   await advance(5000);
   expect(requests()).toHaveLength(3);
+});
+
+it("keeps the device code usable without exposing an unsafe browser URL", async () => {
+  account = {
+    ...disconnected,
+    challenge: { ...pending(), verification_url: "http://device.invalid" },
+  };
+  await show();
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.getByText(/browser link unavailable/i)).toBeVisible();
+  expect(button("Copy code")).toBeEnabled();
+  expect(button("Cancel")).toBeEnabled();
 });
 
 it("offers manual copying when clipboard access fails", async () => {
@@ -669,12 +764,28 @@ it("expires each reported allowance locally without refreshing accounts or usage
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
   );
+  const shortWindow = screen.getByRole("progressbar", {
+    name: "5-hour window",
+  });
+  expect(shortWindow).toHaveProperty("max", 100);
+  expect(shortWindow).toHaveProperty("value", 25);
+  const twentyFivePercent = new Intl.NumberFormat(undefined, {
+    style: "percent",
+  }).format(0.25);
+  expect(shortWindow).toHaveAttribute(
+    "aria-valuetext",
+    `${twentyFivePercent} used`,
+  );
+  expect(
+    screen.getByRole("progressbar", { name: "Weekly window" }),
+  ).toHaveProperty("value", 60);
   expect(screen.getByText(/5-hour window:/)).toBeVisible();
   expect(screen.getByText(/Weekly window:/)).toBeVisible();
   await advance(999);
   expect(screen.getByText(/5-hour window:/)).toBeVisible();
   await advance(1);
   expect(screen.queryByText(/5-hour window:/)).not.toBeInTheDocument();
+  expect(shortWindow).not.toBeInTheDocument();
   expect(screen.getByText(/Weekly window:/)).toBeVisible();
   await advance(2_000);
   expect(screen.queryByText(/ChatGPT allowance/)).not.toBeInTheDocument();
