@@ -13084,6 +13084,10 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `run_shell_command(args="pwd")` stays local, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
+A remote failure does not run the command locally.
+
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; MindRoom then offers `worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` in its `run_shell_command`.
 The agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
@@ -18171,6 +18175,9 @@ Common errors:
 
 ### Dedicated Workers
 
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `run_subagent(task="Build the example", dedicated_worker=True, resource_profile="large")` gives the child a separate empty sandbox and no shared workspace.
+The child runs its allowed shell or filesystem tools there without naming a worker.
+
 With the Docker or Kubernetes worker backend, a subagent can run its worker tools, such as `shell` and `filesystem`, in a worker of its own instead of the worker it shares with its agent's other subagents.
 Use it when an agent runs several subagents at once or a subagent does heavy work, so they do not compete for one worker's CPU and memory.
 Set `dedicated_subagent_workers: true` on the calling agent; MindRoom then offers `dedicated_worker` and, on Kubernetes, `resource_profile` in its `run_subagent`.
@@ -20752,6 +20759,13 @@ Contact rooms are excluded.
 
 Hardening that protects the primary runtime and other tenants from untrusted worker code is always in scope.
 Examples are symlinks or files planted in shared workspaces that the primary later follows, worker-writable metadata the primary trusts, Git config the primary executes, and secrets mounted or passed into workers.
+
+### Off-cluster scratch placement
+
+[Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
+Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
+The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
+The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
 
 ### Config and state kept out of workers
 
@@ -27702,6 +27716,47 @@ Label that namespace with `pod-security.kubernetes.io/enforce=baseline` so admis
 ### Operations
 
 To list active and idle workers or run an idle-worker cleanup pass, use the dashboard's [Workers API](https://docs.mindroom.chat/dashboard/#workers-api).
+
+### Off-cluster scratch workers
+
+Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
+
+1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
+   Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
+   The template is unset by default and must contain exactly one literal `{worker}` as a whole DNS label or path segment, with no user info, query, or fragment.
+   The private ingress must map each rendered name to that worker's Service, strip any routing path prefix, serve `/healthz` and all `/api/sandbox-runner/...` operations without redirects, and support streaming and disconnect cancellation.
+   Use certificates trusted by the primary and restrict ingress to authorized primaries.
+2. Point the primary's kubeconfig at a dedicated scratch namespace using a renewable, noninteractive machine identity.
+   Grant that identity namespace-scoped access to get, list, create, patch, and delete worker Deployments, get and list their Pods and ReplicaSets for inspection, and get, create, patch, and delete worker Services and per-worker Secrets.
+   Do not give it cluster-wide privileges, share its identity with the pods, or configure a shared worker auth Secret or PVC.
+   Runner authentication is separate from kubeconfig authentication.
+3. Require restricted pod admission and quotas for pod count, CPU, memory, and ephemeral storage in that namespace.
+   Prohibit service-account tokens, privileged containers, host mounts, and injected credentials in worker pods, and restrict egress to explicitly approved destinations with no route back to the primary, Kubernetes API, metadata services, or private workload networks.
+   The workers need no callback to MindRoom.
+4. Install independent expiry in that namespace before enabling the primary.
+   The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
+   Create the namespace and review the example's namespace, image pin, admission, and API egress before applying it with your operator identity.
+   The default age is four hours plus the sweep interval, and the expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+
+On the trusted primary, opt the agent into local execution explicitly:
+
+```yaml
+agents:
+  builder:
+    display_name: Builder
+    tools: [shell, delegate]
+    worker_tools: []
+    worker_scope: user_agent
+    named_workers: 2
+    dedicated_subagent_workers: true
+    delegate_to: [builder]
+defaults:
+  allow_shell_without_worker: true
+```
+
+The local shell keeps its normal trust, approval, and local sandbox settings.
+See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
+Scratch includes no files from the primary and can be lost when the pod restarts.
 
 ## Backup and Restore
 

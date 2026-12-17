@@ -381,6 +381,47 @@ Label that namespace with `pod-security.kubernetes.io/enforce=baseline` so admis
 
 To list active and idle workers or run an idle-worker cleanup pass, use the dashboard's [Workers API](../dashboard.md#workers-api).
 
+### Off-cluster scratch workers
+
+Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
+
+1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
+   Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
+   The template is unset by default and must contain exactly one literal `{worker}` as a whole DNS label or path segment, with no user info, query, or fragment.
+   The private ingress must map each rendered name to that worker's Service, strip any routing path prefix, serve `/healthz` and all `/api/sandbox-runner/...` operations without redirects, and support streaming and disconnect cancellation.
+   Use certificates trusted by the primary and restrict ingress to authorized primaries.
+2. Point the primary's kubeconfig at a dedicated scratch namespace using a renewable, noninteractive machine identity.
+   Grant that identity namespace-scoped access to get, list, create, patch, and delete worker Deployments, get and list their Pods and ReplicaSets for inspection, and get, create, patch, and delete worker Services and per-worker Secrets.
+   Do not give it cluster-wide privileges, share its identity with the pods, or configure a shared worker auth Secret or PVC.
+   Runner authentication is separate from kubeconfig authentication.
+3. Require restricted pod admission and quotas for pod count, CPU, memory, and ephemeral storage in that namespace.
+   Prohibit service-account tokens, privileged containers, host mounts, and injected credentials in worker pods, and restrict egress to explicitly approved destinations with no route back to the primary, Kubernetes API, metadata services, or private workload networks.
+   The workers need no callback to MindRoom.
+4. Install independent expiry in that namespace before enabling the primary.
+   The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
+   Create the namespace and review the example's namespace, image pin, admission, and API egress before applying it with your operator identity.
+   The default age is four hours plus the sweep interval, and the expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+
+On the trusted primary, opt the agent into local execution explicitly:
+
+```yaml
+agents:
+  builder:
+    display_name: Builder
+    tools: [shell, delegate]
+    worker_tools: []
+    worker_scope: user_agent
+    named_workers: 2
+    dedicated_subagent_workers: true
+    delegate_to: [builder]
+defaults:
+  allow_shell_without_worker: true
+```
+
+The local shell keeps its normal trust, approval, and local sandbox settings.
+See [Named workers](../tools/execution-and-coding.md#named-workers) and [Dedicated workers](../tools/agent-orchestration.md#dedicated-workers) for placement at the call site.
+Scratch includes no files from the primary and can be lost when the pod restarts.
+
 ## Backup and Restore
 
 This section covers the runtime chart and the Tuwunel chart.

@@ -156,6 +156,9 @@ Common errors:
 
 ### Dedicated Workers
 
+In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers), `run_subagent(task="Build the example", dedicated_worker=True, resource_profile="large")` gives the child a separate empty sandbox and no shared workspace.
+The child runs its allowed shell or filesystem tools there without naming a worker.
+
 With the Docker or Kubernetes worker backend, a subagent can run its worker tools, such as `shell` and `filesystem`, in a worker of its own instead of the worker it shares with its agent's other subagents.
 Use it when an agent runs several subagents at once or a subagent does heavy work, so they do not compete for one worker's CPU and memory.
 Set `dedicated_subagent_workers: true` on the calling agent; MindRoom then offers `dedicated_worker` and, on Kubernetes, `resource_profile` in its `run_subagent`.
