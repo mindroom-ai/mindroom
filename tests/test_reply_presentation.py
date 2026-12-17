@@ -24,10 +24,12 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    pending_span_ids,
     project_answer,
     render,
     render_body,
     with_answer,
+    with_display_body,
     with_trailing_note,
 )
 from mindroom.tool_system.events import ToolTraceEntry, deserialize_tool_trace, serialize_tool_trace
@@ -266,6 +268,37 @@ def test_restart_after_a_noted_interruption_carries_one_note() -> None:
 
 
 _RUNNING = ToolTraceEntry(type="tool_call_started", tool_name="counter", tool_call_id="call-1")
+
+
+def test_codec_round_trips_frozen_card_provenance_only_while_pending() -> None:
+    """Freezing display text keeps per-card provenance without claiming the segment belongs to one span."""
+    earlier = Segment(kind="answer", text="Earlier work", tool_trace=(_trace("search"),))
+    paused = Presentation(segments=(earlier, _answer("🔧 `counter` [1] ⏳", _RUNNING)))
+    body = "Earlier work\n\nFormatted question\n\n🔧 `counter` [2] ⏳"
+    frozen = with_display_body(paused, body, render_body(paused)[1])
+
+    stored = json.loads(encode_presentation(frozen))
+    [part] = stored["segments"]
+    assert "span_id" not in part
+    assert part["trace_span_ids"] == [None, "span-1"]
+    restored = decode_presentation(json.dumps(stored))
+    assert restored == frozen
+    assert pending_span_ids(restored) == ("span-1",)
+
+    completed = _trace("counter", call_id="call-1")
+    unrelated = after_restart(restored, recorded_by_span={"another-span": (completed,)})
+    assert unrelated.segments[0].tool_trace[-1].is_error
+    ended = after_restart(restored, recorded_by_span={"span-1": (completed,)})
+    assert ended.segments[0].tool_trace[-1].result_preview == "ok"
+    assert ended.segments[0].trace_span_ids == ()
+    assert "trace_span_ids" not in json.loads(encode_presentation(ended))["segments"][0]
+
+    # A formatted display with only completed cards never needs the field.
+    finished = Presentation(segments=(_answer("Done", completed),))
+    formatted = with_display_body(finished, "Formatted answer", (completed,))
+    encoded = encode_presentation(formatted)
+    assert "trace_span_ids" not in json.loads(encoded)["segments"][0]
+    assert decode_presentation(encoded).segments[0].trace_span_ids == ()
 
 
 def test_a_restart_no_longer_shows_the_stopped_attempts_running_call_as_running() -> None:

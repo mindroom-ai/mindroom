@@ -2872,10 +2872,13 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("ending", ["stop", "replay"])
+@pytest.mark.parametrize("scheduled", [False, True], ids=["message", "schedule"])
 async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ending: str,
+    *,
+    scheduled: bool,
 ) -> None:
     """An approval resume can finish the tool without writing an edit to its paused card."""
     running = asyncio.Event()
@@ -2896,6 +2899,8 @@ async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted
     )
     _require_echo_approval(turn)
     request = _plain_request(_target())
+    if scheduled:
+        request = _auditable_schedule(request)
     principal = turn.bot.journal_principal()
     try:
         with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
@@ -2904,10 +2909,14 @@ async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted
                 reply = await turn.reply()
                 paused, resume = await principal.replies.spans(reply.reply_id)
                 assert (paused.kind, resume.kind) == (rl.SpanKind.TURN, rl.SpanKind.APPROVAL_RESUME)
+                assert reply.possibly_shown is not None
+                [shown] = decode_presentation(reply.possibly_shown).segments
+                assert shown.text == turn.homeserver.bodies[-1]
                 [segment] = (await turn.presentation()).segments
                 assert segment.span_id == paused.span_id
                 [pending] = segment.tool_trace
                 assert (pending.type, pending.tool_call_id) == ("tool_call_started", call_id)
+                assert shown.tool_trace == segment.tool_trace
                 rows = await principal.replies.tool_calls_by_span((paused.span_id, resume.span_id))
                 assert set(rows) == {resume.span_id}
                 [entry] = map(json.loads, rows[resume.span_id])
@@ -2916,18 +2925,7 @@ async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted
                     call_id,
                     "echoed approved",
                 )
-                if ending == "stop":
-                    assert await asyncio.wait_for(_stop(turn), timeout=10)
-                    await asyncio.wait_for(response, timeout=10)
-                else:
-                    request_task_cancel(response, process_shutdown=True)
-                    with pytest.raises(asyncio.CancelledError):
-                        await asyncio.wait_for(response, timeout=10)
-                    stopped = await principal.approvals.approval_continuation_for_source(_SOURCE)
-                    assert stopped is not None
-                    await dispatch_approval(turn.runner.approvals, stopped, target=_target())
-                    turn.bot.config.tool_approval = ToolApprovalConfig()
-                    assert await turn.runner.generate_response(request) == Owned()
+                await _end_approved_attempt(turn, request, response, ending=ending)
     finally:
         await shutdown_approval_runtime()
 
@@ -2938,9 +2936,102 @@ async def test_a_nonstreaming_approval_keeps_its_completed_tool_when_interrupted
         for event in events
     ]
     assert actual == [("tool_call_completed", call_id, False, result) for result in expected]
+    assert (shown.kind, shown.span_id, shown.text) == (
+        "progress" if scheduled else "answer",
+        paused.span_id,
+        "🔧 `echo` [1] ⏳",
+    )
     if ending == "replay":
         assert (await principal.replies.spans(reply.reply_id))[-1].kind is rl.SpanKind.REPLAY
         assert _RESTART_INTERRUPTED_RESPONSE_NOTE in turn.homeserver.bodies[-1]
+
+
+async def _end_approved_attempt(
+    turn: _Turn,
+    request: ResponseRequest,
+    response: asyncio.Task[SourceFate],
+    *,
+    ending: str,
+) -> None:
+    """End the live approval resume with a user Stop or hand it back to the turn for restart replay."""
+    if ending == "stop":
+        assert await asyncio.wait_for(_stop(turn), timeout=10)
+        await asyncio.wait_for(response, timeout=10)
+        return
+    request_task_cancel(response, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(response, timeout=10)
+    stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
+    assert stopped is not None
+    await dispatch_approval(turn.runner.approvals, stopped, target=_target())
+    turn.bot.config.tool_approval = ToolApprovalConfig()
+    assert await turn.runner.generate_response(request) == Owned()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("ending", ["stop", "replay"])
+async def test_a_formatted_approval_pause_keeps_its_completed_tool_when_interrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """An interactive pause freezes cards from different spans that reused the same provider call ID."""
+    initial, earlier, resumed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    call_id = "provider-call"
+    question = '```interactive\n{"question": "What next?", "options": [{"emoji": "✅", "label": "Continue"}]}\n```'
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                [_blocks(initial)],
+                calls(tool_call("echo", call_id, text="earlier")),
+                _streams_then_blocks("Earlier work.", earlier),
+                calls(tool_call("echo", call_id, text="approved"), content=question),
+                [_blocks(resumed)],
+                answer("Done."),
+            ],
+        },
+    )
+    await _shut_down_after_showing(turn, initial, AGENT_PLACEHOLDER)
+    await _restart_reply_runtime(turn)
+    await _shut_down_after_showing(turn, earlier, "Earlier work.")
+    await _restart_reply_runtime(turn)
+    turn.bot.client.get_presence.return_value = nio.PresenceGetResponse(_REQUESTER, "offline", None, None, None)
+    _require_echo_approval(turn)
+    request = _plain_request(_target())
+    try:
+        with patch("mindroom.approval.response.evaluate_tool_approval", AsyncMock(return_value=(False, 60.0))):
+            async with running_task(turn.runner.generate_response(request)) as response:
+                await asyncio.wait_for(resumed.wait(), timeout=10)
+                reply = await turn.reply()
+                assert reply.possibly_shown is not None
+                [frozen] = decode_presentation(reply.possibly_shown).segments
+                assert frozen.span_id is None
+                assert frozen.text == turn.homeserver.bodies[-1]
+                assert question in render_body(await turn.presentation())[0]
+                assert "```interactive" not in frozen.text
+                assert "1. ✅ Continue" in frozen.text
+                assert [(card.type, card.tool_call_id) for card in frozen.tool_trace] == [
+                    ("tool_call_completed", call_id),
+                    ("tool_call_started", call_id),
+                ]
+                await _end_approved_attempt(turn, request, response, ending=ending)
+    finally:
+        await shutdown_approval_runtime()
+
+    final = turn.homeserver.writes[-1]
+    assert final["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
+    assert [
+        (card["type"], card["tool_call_id"], card.get("is_error", False), card["result_preview"])
+        for card in _trace_events(final)
+    ] == [
+        ("tool_call_completed", call_id, False, "echoed earlier"),
+        ("tool_call_completed", call_id, False, "echoed approved"),
+    ]
+    assert final[STREAM_STATUS_KEY] == ("cancelled" if ending == "stop" else "completed")
 
 
 async def _replay_interrupted_approval(

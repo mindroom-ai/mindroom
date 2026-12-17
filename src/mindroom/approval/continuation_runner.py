@@ -270,11 +270,16 @@ def _pause_display(
         text = "" if raw_body == shown.placeholder else raw_body
         formatted = interactive.parse_and_format_interactive(text, warn_unparsed=False).formatted_text
         body = interactive.hide_unfinished_interactive(formatted) or waiting_text or AGENT_PLACEHOLDER
+    if body == raw_body:
+        # Projection alone already renders this display; keep its segments and their span identities.
+        frozen_display = None if shown is canonical else shown
+    else:
+        frozen_display = with_display_body(shown, body, trace)
     return _PauseDisplay(
         canonical=canonical,
         body=body,
         trace=trace if shown.show_tool_calls else (),
-        frozen_display=None if body == raw_body and shown is canonical else with_display_body(shown, body, trace),
+        frozen_display=frozen_display,
     )
 
 
