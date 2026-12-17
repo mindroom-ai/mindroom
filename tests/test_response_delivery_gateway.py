@@ -461,6 +461,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             request = replace(request, response_text="", stream_completion=completion, run_succeeded=False)
         async with reply_span(alice, room_id=_ROOM_ID, thread_id=thread_id, source_event_id="$cause") as handle:
             handle.silent_schedule = schedule
+            handle.base = handle.base.with_turn_restrictions(TurnRestrictions(no_tools=True))
             assert (
                 await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True) == "$parent"
             )
@@ -476,6 +477,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert quiet["msgtype"] == "m.notice"
         assert quiet[STREAM_STATUS_KEY] == "pending"
         assert quiet["io.mindroom.quiet_progress"] is quiet["io.mindroom.suppress_push"] is True
+        assert quiet[TURN_RESTRICTIONS_KEY] == {"denied": [], "no_tools": True}
+        client.upload.assert_not_awaited()
         assert {"io.mindroom.silent_scheduled", SILENT_SCHEDULE_RUN_CONTENT_KEY}.isdisjoint(quiet)
         assert public["msgtype"] == "m.text"
         assert public["body"] == body
@@ -506,6 +509,33 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             },
             sender_is_managed=lambda user: user == _AGENT_USER_ID,
         ) == ((thread_id, "$result", 90) if thread_id and case != "resolved-thread" else None)
+
+    @pytest.mark.parametrize("strategy", ["sidecar", "split"])
+    async def test_oversized_quiet_create_does_not_hold_the_finding(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        strategy: _LargeMessageStrategy,
+    ) -> None:
+        """An oversized draft is optional, not an attachment or a series of notices."""
+        gateway = _gateway(tmp_path, alice, large_message_strategy=strategy)
+        client = gateway.deps.runtime.client
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/draft"), None)
+        client.room_send.return_value = nio.RoomSendResponse("$finding", _ROOM_ID)
+        request = self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as handle:
+            handle.base = handle.base.with_turn_restrictions(TurnRestrictions(no_tools=True))
+            # Fits the cleartext create budget, but not the outbox's encrypted replay budget.
+            text = "x" * 24_000
+            parent = await gateway.send_reply_placeholder(handle, request.target, text, notice=True, quiet=True)
+            client.upload.assert_not_awaited()
+            client.room_send.assert_not_awaited()
+            assert parent is None
+            outcome = await gateway.deliver_final(request)
+
+        assert outcome.event_id == "$finding"
+        assert outcome.ending == Completed()
+        assert client.room_send.await_args.kwargs["content"]["body"] == "Disk full."
 
     @pytest.mark.parametrize("resume", ["replay", "orphan", "dropped", "superseded"])
     async def test_takeover_keeps_quiet_parent_only_if_the_source_can_replay(

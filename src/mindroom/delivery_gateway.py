@@ -3034,7 +3034,10 @@ class DeliveryGateway:
             room_id,
             room_encrypted=encryption,
         )
-        split = self.deps.runtime.config.defaults.large_message_strategy == "split"
+        split = (
+            self.deps.runtime.config.defaults.large_message_strategy == "split"
+            and not content_keys.is_quiet_progress(payload)
+        )
         wire_content = fit_reasoning_to_ordinary_event(
             client,
             room_id,

@@ -62,6 +62,7 @@ from mindroom.matrix_content_keys import (
     SUPPRESS_PUSH_KEY,
     TODO_POKE_CONTENT_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    is_quiet_progress,
 )
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -1130,6 +1131,16 @@ def _extract_finished_answer_preview(
     return updated_source
 
 
+def _sidecar_source(content: dict[str, Any], *, is_edit: bool) -> dict[str, Any]:
+    """Return the effective content of a message that didn't fit inline, if it can use a sidecar."""
+    source = content.get("m.new_content", content) if is_edit else content
+    # Observers must be able to skip quiet drafts without waiting for a sidecar refetch.
+    if is_quiet_progress(source):
+        msg = "Quiet progress does not fit inline"
+        raise MatrixEventTooLargeError(msg)
+    return source
+
+
 def _large_message_preview(
     client: nio.AsyncClient,
     content: dict[str, Any],
@@ -1196,6 +1207,7 @@ async def prepare_large_message(
     if fits_one_event(client, room_id, content, room_encrypted=encrypted_delivery_safe):
         return content
     is_edit = is_edit_message(content)
+    source_content = _sidecar_source(content, is_edit=is_edit)
     size_limit = EDIT_MESSAGE_SIZE_LIMIT if is_edit else _NORMAL_MESSAGE_LIMIT
     calculate_delivery_event_size = _delivery_event_size_calculator(
         client,
@@ -1203,7 +1215,6 @@ async def prepare_large_message(
         room_encrypted=encrypted_delivery_safe,
     )
     current_size = calculate_event_size(content)
-    source_content = content["m.new_content"] if is_edit and "m.new_content" in content else content
 
     # The sidecar holds the message as it was built, tool markers in its text, as every reader takes it.
     preview_source, fallback_source = _large_message_preview(

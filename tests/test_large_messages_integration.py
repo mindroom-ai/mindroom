@@ -26,7 +26,12 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import (
+    REASONING_CONTENT_KEY,
+    STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
+    is_quiet_progress,
+)
 from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
@@ -88,13 +93,14 @@ def _runtime_paths() -> RuntimePaths:
     return resolve_runtime_paths(config_path=Path("config.yaml"), process_env={})
 
 
-def _streaming_response(target: MessageTarget | None = None) -> _StreamingResponse:
+def _streaming_response(target: MessageTarget | None = None, *, quiet_progress: bool = False) -> _StreamingResponse:
     """Build a streaming response with fresh configuration and reply hooks."""
     return _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=target or MessageTarget.resolve("!test:room", None, None),
         config=MockConfig(),
         runtime_paths=_runtime_paths(),
+        quiet_progress=quiet_progress,
         **reply_hooks(),
     )
 
@@ -477,6 +483,31 @@ async def test_streaming_multiple_edits_with_growth(monkeypatch: pytest.MonkeyPa
     assert nonterminal_large_edit["m.new_content"]["io.mindroom.long_text"]["encoding"] == "matrix_event_content_json"
 
     assert client.messages_sent[-1][2]["m.new_content"][STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [False, True], ids=["clear", "encrypted"])
+async def test_oversized_quiet_checkpoint_leaves_the_last_inline_edit(encrypted: bool) -> None:
+    """Observers never need an attachment refetch to get past a quiet checkpoint."""
+    client = MockClient()
+    client.rooms["!test:room"].encrypted = encrypted
+    client.olm = MagicMock(device_id=client.device_id) if encrypted else None
+    streaming = _streaming_response(quiet_progress=True)
+    assert await streaming._send_or_edit_message(client, allow_empty_progress=True)
+    fitting = "Checking the inbox."
+    streaming.accumulated_text = fitting
+    assert await streaming._send_or_edit_message(client, force_nonterminal_delivery=True)
+    parent, checkpoint = [sent[2] for sent in client.messages_sent]
+    assert all(is_quiet_progress(layer) for layer in (parent, checkpoint, checkpoint["m.new_content"]))
+    assert checkpoint["m.new_content"]["body"] == fitting
+
+    streaming.accumulated_text += "\n\n" + "A long draft. " * 4000
+    landed = await streaming._send_or_edit_message(client, force_nonterminal_delivery=True)
+
+    assert client.uploads == []
+    assert not landed
+    assert [sent[2] for sent in client.messages_sent] == [parent, checkpoint]
+    assert streaming.committed_presentation().acknowledged_body == fitting
 
 
 @pytest.mark.asyncio
