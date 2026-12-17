@@ -33,7 +33,6 @@ from mindroom.tool_system.worker_routing import (
     detached_execution_identity,
 )
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
@@ -388,14 +387,14 @@ class ToolRuntimeContext:
         # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
         from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
 
-        target = resolve_agent_execution(
+        execution = resolve_agent_execution(
             self.agent_name,
             self.config,
             self.runtime_paths,
             execution_identity=self.execution_identity,
-        ).worker_target
-        # A subagent turn's own worker stays with the target, so a plugin that keeps it reaches that worker later.
-        return replace(target, placement=placement_for_session(self.session_id))
+        )
+        # Background script gateways rebuild the owner's identity without a turn ID.
+        return execution.tool_worker_target(self.config, self.runtime_paths, in_turn=self.turn_id is not None)
 
     # Preserve the established ToolRuntimeContext API for plugins.
     resolve_worker_target = worker_target
@@ -469,12 +468,13 @@ class DetachedToolRuntime:
         """Resolve the live tool routing target independently of a durable row."""
         from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
 
-        return resolve_agent_execution(
+        execution = resolve_agent_execution(
             self.agent_name,
             self.config,
             self.runtime_paths,
             execution_identity=self.execution_identity,
-        ).worker_target
+        )
+        return execution.tool_worker_target(self.config, self.runtime_paths, in_turn=False)
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime

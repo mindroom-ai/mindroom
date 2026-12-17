@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -110,3 +111,29 @@ def test_router_dispatch_raises_a_purposeful_error(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="requires an agent dispatch"):
         context.resolve_worker_target()
+
+
+def test_self_copies_share_thread_compute_and_other_agents_follow_their_own_policy(tmp_path: Path) -> None:
+    """Copies share by room and resolved root, not delegation session, and don't lend another agent their policy."""
+    config = Config(
+        agents={
+            "coder": {"display_name": "Coder", "private": {"per": "user"}, "thread_workers": True},
+            "helper": {"display_name": "Helper", "private": {"per": "user_agent"}},
+        },
+    )
+    parent = _context(config, "coder", tmp_path)
+    parent = replace(
+        parent,
+        turn_id="original",
+        runtime_paths=replace(parent.runtime_paths, process_env={"MINDROOM_WORKER_BACKEND": "docker"}),
+    )
+    child = replace(parent, turn_id="child", target=replace(parent.target, session_id="delegated-session"))
+
+    parent_target, child_target = parent.worker_target(), child.worker_target()
+    assert parent_target.worker_key == child_target.worker_key
+    assert parent_target.placement is not None
+    assert child_target.placement == parent_target.placement
+    helper = replace(child, agent_name="helper").worker_target()
+    assert helper.worker_key != parent_target.worker_key
+    assert helper.placement is None
+    assert replace(parent, turn_id=None).worker_target().placement is None  # Script gateway owner, not a turn.

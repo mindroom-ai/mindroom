@@ -792,7 +792,7 @@
         },
         "thread_workers": {
           "default": false,
-          "description": "Run this agent's worker tools in a worker of its own per conversation thread on the docker or kubernetes worker backend; the thread's subagents share it, and every thread's worker sees the same workspaces",
+          "description": "Use separate compute per conversation thread and normal worker key on Docker or Kubernetes, without changing workspace or credential scope; requires idle worker cleanup",
           "title": "Thread Workers",
           "type": "boolean"
         },

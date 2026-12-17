@@ -2524,6 +2524,7 @@ def create_agent(
             runtime_paths,
             execution_identity=execution_identity,
             create=True,
+            for_turn=True,
         )
 
     agent_config = config.get_agent(agent_name)

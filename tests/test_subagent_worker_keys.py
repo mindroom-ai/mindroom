@@ -149,7 +149,17 @@ def test_agent_name_of_pinned_shared_and_unscoped_keys(
     assert worker_key_agent_name(pin(normal_key, _SUBAGENT_ID)) == "code"
 
 
-@_PINS
+_STATE_PINS = pytest.mark.parametrize(
+    ("pin", "kind"),
+    [
+        (subagent_worker_key, "subagent"),
+        (named_worker_key, "named"),
+        (lambda key, event: thread_worker_key(key, "!room:example.org", event), "thread"),
+    ],
+)
+
+
+@_STATE_PINS
 def test_visible_roots_of_pinned_keys_match_normal(
     pin: Callable[[str, str], str],
     kind: str,  # noqa: ARG001
@@ -183,7 +193,7 @@ def test_visible_roots_of_pinned_keys_match_normal(
         )
 
 
-@_PINS
+@_STATE_PINS
 def test_pinned_runner_reuses_its_store_for_normal_key(
     pin: Callable[[str, str], str],
     kind: str,  # noqa: ARG001

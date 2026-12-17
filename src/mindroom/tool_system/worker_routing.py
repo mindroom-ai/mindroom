@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from mindroom.constants import AGENT_NAME_PATTERN, DEFAULT_WORKER_STORAGE_SUBPATH_PREFIX, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
-from mindroom.workers.placements import DedicatedWorkerPlacement
+from mindroom.workers.placements import DedicatedWorkerPlacement, ThreadWorkerPlacement, WorkerPlacement
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -51,6 +51,7 @@ __all__ = [
     "parse_tool_execution_identity_payload",
     "pinned_worker_kind",
     "pinned_worker_state_scope_key",
+    "placement_worker_key",
     "private_instance_scope_root_path",
     "private_instances_root_path",
     "private_root_name",
@@ -224,9 +225,9 @@ class ResolvedWorkerTarget:
     account_id: str | None
     worker_key: str | None
     private_agent_names: frozenset[str] | None = None
-    # The subagent's own worker the resolving turn ran its calls in, which its calls reach wherever they run later.
-    # Not compared: equality asks whether the agent, requester, and worker key match, not which worker calls run in.
-    placement: DedicatedWorkerPlacement | None = field(default=None, compare=False)
+    # The resolving turn's dedicated compute, kept even when a plugin uses this target later.
+    # Not compared: equality asks whether the agent, requester, and state scope match, not which worker runs calls.
+    placement: WorkerPlacement | None = field(default=None, compare=False)
 
 
 _STORED_TARGET_VERSION = 2
@@ -275,6 +276,11 @@ def dump_worker_target(target: ResolvedWorkerTarget) -> dict[str, object]:
     identity = target.execution_identity
     names = target.private_agent_names
     placement = target.placement
+    stored_placement = (
+        {"thread": True}
+        if isinstance(placement, ThreadWorkerPlacement)
+        else (asdict(placement) if placement is not None else None)
+    )
     return {
         "version": _STORED_TARGET_VERSION,
         "worker_scope": target.worker_scope,
@@ -284,7 +290,7 @@ def dump_worker_target(target: ResolvedWorkerTarget) -> dict[str, object]:
         "account_id": target.account_id,
         "worker_key": target.worker_key,
         "private_agent_names": sorted(names) if names is not None else None,
-        "placement": asdict(placement) if placement is not None else None,
+        "placement": stored_placement,
     }
 
 
@@ -328,7 +334,9 @@ def load_worker_target(data: object) -> ResolvedWorkerTarget:
         worker_scope=cast("WorkerScope | None", scope),
         execution_identity=identity,
         private_agent_names=frozenset(cast("list[str]", names)) if names is not None else None,
-        placement=_load_stored_placement(cast("dict[str, object]", placement)) if placement is not None else None,
+        placement=_load_stored_placement(cast("dict[str, object]", placement), identity)
+        if placement is not None
+        else None,
         **cast("dict[str, str | None]", strings),
     )
     agent = target.routing_agent_name
@@ -373,6 +381,8 @@ def _is_stored_sandbox(sandbox: object) -> bool:
 
 def _is_stored_placement(placement: object) -> bool:
     """Return whether ``placement`` is a placement ``dump_worker_target`` writes."""
+    if isinstance(placement, dict) and set(placement) == {"thread"}:
+        return placement["thread"] is True
     if not isinstance(placement, dict) or set(placement) not in (_LEGACY_STORED_PLACEMENT_KEYS, _STORED_PLACEMENT_KEYS):
         return False
     fields = cast("dict[str, object]", placement)
@@ -385,7 +395,16 @@ def _is_stored_placement(placement: object) -> bool:
     )
 
 
-def _load_stored_placement(fields: dict[str, object]) -> DedicatedWorkerPlacement:
+def _load_stored_placement(
+    fields: dict[str, object],
+    identity: ToolExecutionIdentity | None,
+) -> WorkerPlacement:
+    if "thread" in fields:
+        thread = ThreadWorkerPlacement.from_identity(identity)
+        if thread is None:
+            msg = "A stored worker target's thread placement requires a resolved Matrix thread."
+            raise ValueError(msg)
+        return thread
     return DedicatedWorkerPlacement(
         subagent_id=cast("str", fields["subagent_id"]),
         resource_profile=cast("Any", fields["resource_profile"]),
@@ -696,6 +715,16 @@ def thread_worker_key(state_scope_worker_key: str, room_id: str, thread_id: str)
     """
     pin_id = hashlib.sha256(f"{room_id}\0{thread_id}".encode()).hexdigest()[:32]
     return _pinned_worker_key("thread", state_scope_worker_key, pin_id)
+
+
+def placement_worker_key(
+    normal_key: str,
+    placement: WorkerPlacement,
+) -> str:
+    """Resolve the exact compute key for a placement without changing its state key."""
+    if isinstance(placement, ThreadWorkerPlacement):
+        return thread_worker_key(normal_key, placement.room_id, placement.thread_id)
+    return subagent_worker_key(normal_key, placement.subagent_id)
 
 
 def pinned_worker_kind(worker_key: str) -> _PinnedWorkerKind | None:

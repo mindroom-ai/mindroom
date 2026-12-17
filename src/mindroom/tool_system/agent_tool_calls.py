@@ -21,7 +21,6 @@ from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
-from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
@@ -50,7 +49,6 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.workers.named import named_workers_refusal
-from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -248,14 +246,7 @@ class PreparedAgentToolCatalog:
 
     def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the bound agent's current routing, including any session-specific placement."""
-        identity = self.effective_execution_identity
-        target = resolve_agent_execution(
-            identity.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=identity,
-        ).worker_target
-        return replace(target, placement=placement_for_session(identity.session_id))
+        return self.authority.worker_target()
 
     @contextmanager
     def tool_scope(self) -> Iterator[None]:

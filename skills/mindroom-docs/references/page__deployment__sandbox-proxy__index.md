@@ -319,11 +319,20 @@ A `user`-scope tool call whose `base_dir` points at an agent on another scope fa
 
 ### Thread workers
 
-Set `thread_workers: true` on an agent to give each conversation thread a worker of its own on the Docker or Kubernetes worker backend, so threads that build and test at the same time do not share one worker's CPU, memory, or failures.
-A thread's worker starts with the thread's first worker-tool call, serves every later turn of that thread and the subagents it runs, and is stopped and then removed once it has been idle for the worker idle timeout, like a subagent's own worker.
-It mounts the same workspaces and credentials as the agent's normal worker under its `worker_scope` or `private.per`, so every thread still sees every other thread's files.
-A subagent given a worker of its own with `dedicated_worker` runs there instead, a call outside a thread runs in the agent's normal worker, and the setting has no effect on the static runner.
-As with named and subagent workers, [approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access) grants do not yet reach a thread's own worker.
+Set `thread_workers: true` on an agent to run concurrent conversations on separate Docker or Kubernetes workers so a failed worker cannot stop another thread.
+The first worker-tool call starts the thread's worker, and later turns use it while they resolve to the same thread and normal worker key.
+Thread workers mount the workspaces and credentials their normal worker can already access under `worker_scope` or `private.per`; this is compute isolation, not a new permissions boundary.
+Self-copies with the same normal key share the thread worker unless explicitly placed elsewhere, and other agents follow their own settings and scopes.
+
+Explicit dedicated or sandboxed subagent workers and named calls still take precedence.
+Calls outside a thread, background script gateway calls, persistent terminals, SSH, and the browser tools that pair with the Computer viewer keep their existing workers.
+The setting has no effect on a static runner and does not carry over to agents created by `agent_manager`.
+
+Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` before opting in: thread calls that need to start a worker fail while cleanup is disabled.
+As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
+Budget backend capacity for active threads: the named-worker quota does not limit them.
+Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
+For network access, see [approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access).
 
 ### Filesystem isolation and agent data
 
