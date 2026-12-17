@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, UNSET, MessageMeta
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -27,6 +27,7 @@ logger = get_logger(__name__)
 
 COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
+_TOOL_CALL_FIELDS = frozenset({"id", "type", "function", "call_id", "namespace"})
 
 
 def stable_serialize(value: object) -> str:
@@ -117,7 +118,7 @@ def without_scoped_recall(
     messages: Sequence[Message],
     allowed_scopes: Mapping[str, str] | None = None,
 ) -> Iterator[Message]:
-    """Omit unretained recall blocks and invalidate later signed assistant prefixes."""
+    """Omit unretained recall and rebuild dependent replies from their visible history."""
     invalidated = False
     allowed = allowed_scopes or {}
     for message in messages:
@@ -125,7 +126,23 @@ def without_scoped_recall(
         if scopes and (not isinstance(scopes, tuple) or any(allowed.get(source) != scope for source, scope in scopes)):
             invalidated = True
         elif invalidated and message.role == "assistant":
-            yield replace(message, meta=replace(message.meta, replay_prefix_invalidated=True))
+            # Once evidence leaves the prefix, no wire may reconstruct it from opaque or private model state.
+            # Keep the visible reply and tool exchange, including the IDs needed to associate calls and results.
+            yield replace(
+                message,
+                reasoning_content=None,
+                redacted_reasoning_content=None,
+                provider_data=None,
+                tool_calls=(
+                    [
+                        {key: value for key, value in call.items() if key in _TOOL_CALL_FIELDS}
+                        for call in message.tool_calls
+                    ]
+                    if message.tool_calls is not None
+                    else None
+                ),
+                meta=replace(message.meta, native_compaction=UNSET),
+            )
         else:
             yield message
 

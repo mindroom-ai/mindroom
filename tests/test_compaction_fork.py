@@ -581,11 +581,12 @@ def test_warm_fork_excludes_ephemeral_messages(graph_scope: str | None) -> None:
     )
     *prefix, assistant = fork.request.messages
     assert assistant.role == "assistant"
+    assistant = replace(assistant, reasoning_content="Private thinking", provider_data={"opaque": "private state"})
     live = replace(fork.request, messages=(*prefix, context, assistant))
     request, reason = _gate(replace(fork, request=live, mid_turn=True))
     assert reason is None
     assert request is not None
-    retained = replace(assistant, meta=replace(assistant.meta, replay_prefix_invalidated=graph_scope is not None))
+    retained = assistant if graph_scope is None else replace(assistant, reasoning_content=None, provider_data=None)
     assert request.messages[:-1] == (*prefix, retained)
 
 

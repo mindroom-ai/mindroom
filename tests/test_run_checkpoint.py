@@ -887,8 +887,8 @@ def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = (
 
 
 @pytest.mark.asyncio
-async def test_recovering_checkpoint_preserves_graph_prefix_invalidation(tmp_path: Path) -> None:
-    """A pre-dispatch checkpoint drops raw recall but records that the following signature cannot replay."""
+async def test_recovering_checkpoint_cannot_restore_private_recall_state(tmp_path: Path) -> None:
+    """A pre-dispatch checkpoint keeps the call but drops the evidence and its private replay state."""
     config = _config(tmp_path)
     store = _store(config)
     session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
@@ -911,8 +911,7 @@ async def test_recovering_checkpoint_preserves_graph_prefix_invalidation(tmp_pat
     assert batch.tool_calls == call.tool_calls
     assert result.role == "tool"
     assert result.content == INTERRUPTED_CALL_RESULT
-    assert batch.provider_data == {CLAUDE_BLOCKS_KEY: [thinking]}
-    assert batch.meta.replay_prefix_invalidated
+    assert batch.provider_data is None
 
 
 @pytest.mark.asyncio

@@ -500,11 +500,20 @@ def _add_continuation(params: dict[str, Any], store: bool | None, replay: Respon
 
 
 def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
+    # An authored previous response would chain a portable request that replays its history explicitly.
+    detached = {"previous_response_id"} if request.portable_replay else set()
+    extra_body = params.get("extra_body")
+    has_conversation = params.get("conversation") is not None or (
+        isinstance(extra_body, Mapping) and extra_body.get("conversation") is not None
+    )
+    # A named conversation appends the input and output server-side even when ``store`` is false.
+    if has_conversation and any(message.meta.recall_scopes for message in request.messages):
+        detached.add("conversation")
+    for key in detached:
+        params.pop(key, None)
+    if detached and isinstance(extra_body, Mapping):
+        params["extra_body"] = {key: value for key, value in extra_body.items() if key not in detached}
     if request.portable_replay:
-        # An authored ``previous_response_id`` would chain a request that replays its history explicitly.
-        params.pop("previous_response_id", None)
-        if isinstance(extra_body := params.get("extra_body"), Mapping):
-            params["extra_body"] = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
         _with_encrypted_reasoning(params)
     if request.native_compaction is not None:
         params["context_management"] = [
