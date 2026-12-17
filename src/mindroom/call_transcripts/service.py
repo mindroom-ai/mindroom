@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from mindroom.ai_policy import retained_destination
 from mindroom.background_tasks import create_background_task, run_coroutine_until_complete
 from mindroom.call_transcripts import access
 from mindroom.call_transcripts.access import CallRefusedError
@@ -536,7 +537,7 @@ class CallTranscriptService:
         A stretch said before its call ended is still taken for the 30 seconds after the end; one said while
         transcription was paused never is.
         """
-        # A reload applies to the next upload, not the endpoint or opt-ins of this one.
+        # Keep the upload's opt-ins and STT settings together across awaits.
         config = self._config_provider()
         settings = config.calls.transcripts
         call, name_for = await self._call_for(
@@ -911,6 +912,11 @@ class CallTranscriptService:
         """Transcribe a stretch, giving up after 60 seconds so a stuck speech service cannot hold back the call."""
         try:
             async with asyncio.timeout(_TRANSCRIBE_TIMEOUT_SECONDS):
+                # The route stays pinned, but the STT policy check must use permissions in force at send time.
+                if (live := self._config_provider()) is not config:
+                    stt = retained_destination(config.voice.stt, live.voice.stt)
+                    voice = config.voice.model_copy(update={"stt": stt})
+                    config = config.model_copy(update={"ai_policy": live.ai_policy, "voice": voice})
                 return await self._transcriber.transcribe(
                     audio,
                     config=config,

@@ -8,9 +8,10 @@ import json
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
+import httpx
 import nio
 import pytest
 from aiohttp import web
@@ -22,6 +23,7 @@ from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, EndedRow, TranscriptMessage, _Turn
 from mindroom.call_transcripts.store import CallTranscriptStore
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
@@ -30,6 +32,7 @@ from mindroom.matrix import message_content
 from mindroom.matrix.personal_room_store import PERSONAL_ROOM_OWNERSHIP_EVENT
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
+from mindroom.voice import handler as voice_handler
 from tests.call_transcripts.test_ogg_opus import SPEECH_OGG
 from tests.call_transcripts.test_service import FakeClock, FakeNotes, FakeTranscriber, _wav
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -530,6 +533,60 @@ async def test_speech_keeps_opt_ins_bound_to_its_stt_endpoint_during_reload(
     finally:
         if router.gate is not None:
             router.gate.set()
+        await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", ["deny-speech", "replace-endpoint"])
+async def test_pending_wav_upload_checks_live_speech_policy_before_stt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reload: str,
+) -> None:
+    """A new policy or endpoint must not authorize a send based on the retained endpoint's old permission."""
+    original = Config(
+        ai_policy=AIPolicyConfig(default=["local"]),
+        voice=VoiceConfig(stt=VoiceSTTConfig(host="https://old-stt.example.org", tags=["local"])),
+    )
+    published = original
+    if reload == "deny-speech":
+        replacement = original.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
+    else:
+        new_voice = VoiceConfig(stt=VoiceSTTConfig(host="https://new-stt.example.org", tags=["local"]))
+        replacement = original.model_copy(update={"voice": new_voice})
+    lookup = Mock()
+    post = AsyncMock(return_value=httpx.Response(200, json={"text": "hello"}))
+    monkeypatch.setattr(voice_handler, "resolve_speech_api_key", lookup)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    clock = FakeClock()
+    router = FakeRouterClient(state={ROOM: [_create("11"), _member(ROUTER), _member(ANN)]})
+    gate = asyncio.Event()
+    service = CallTranscriptService(
+        CallTranscriptStore(tmp_path),
+        _room(router, monotonic=clock),
+        SpeechTranscriber(test_runtime_paths(tmp_path)),
+        FakeNotes(),
+        config_provider=lambda: published,
+        clock=clock,
+    )
+    try:
+        call = await service.join(ROOM, ANN)
+        clock.advance(6)
+        router.reading.clear()
+        router.gate = gate
+        async with asyncio.TaskGroup() as tasks:
+            upload = tasks.create_task(service.speech(call.id, ANN, audio=_wav(), started_at=clock() - 3))
+            await asyncio.wait_for(router.reading.wait(), timeout=5)
+            published = replacement
+            gate.set()
+
+        post.assert_not_awaited()
+        lookup.assert_not_called()
+        line = upload.result()
+        assert line is not None
+        assert (line.kind, line.reason) == ("gap", "not-transcribed")
+    finally:
+        gate.set()
         await service.stop()
 
 
