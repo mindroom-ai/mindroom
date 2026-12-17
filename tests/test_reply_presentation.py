@@ -387,6 +387,30 @@ def test_a_stopped_segment_recovers_tool_results_from_its_own_span() -> None:
     assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
 
 
+@pytest.mark.parametrize("duplicate_in", ["recorded", "displayed", "both"])
+def test_a_reused_call_id_does_not_apply_an_earlier_result_to_a_pending_card(duplicate_in: str) -> None:
+    """A repeated ID in either trace makes it unsafe to match the pending card to the recorded success."""
+    completed = _trace("counter", call_id="call-1")
+    recorded = (completed, _RUNNING) if duplicate_in != "displayed" else (completed,)
+    shown = (
+        _answer("🔧 `counter` [1]\n\n🔧 `counter` [2] ⏳", completed, _RUNNING)
+        if duplicate_in != "recorded"
+        else _answer("🔧 `counter` [1] ⏳", _RUNNING)
+    )
+
+    body, (*earlier, interrupted) = render_body(
+        after_restart(Presentation(segments=(shown,)), recorded_by_span={"span-1": recorded}),
+    )
+
+    assert "⏳" not in body
+    assert [(card.is_error, card.result_preview) for card in earlier] == (
+        [(False, "ok")] if duplicate_in != "recorded" else []
+    )
+    assert interrupted.type == "tool_call_completed"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+
+
 @pytest.mark.parametrize("kind", [NoteKind.DELIVERY_FAILED, NoteKind.CANCELLED])
 def test_a_delivery_failed_note_shows_alone_where_a_cancellation_keeps_the_answer(kind: NoteKind) -> None:
     """Matrix refused the answer, so its delivery-failed note replaces it; a cancellation keeps the answer above it.

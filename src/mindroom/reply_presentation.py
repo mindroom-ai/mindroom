@@ -16,6 +16,7 @@ message uses.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -351,19 +352,24 @@ def _cut_short(work: Segment, *, recorded: Sequence[ToolTraceEntry] = ()) -> Seg
 
     A later attempt is told about them only from the reply's tool-call records, which keep a recorded call as started.
     """
-    completed_calls = {
-        (entry.tool_name, entry.tool_call_id): entry
-        for entry in recorded
-        if entry.type == "tool_call_completed" and entry.tool_call_id is not None
-    }
+    # Providers can reuse IDs within a span; only reconcile keys that identify one call in both traces.
+    recorded_counts = Counter((entry.tool_name, entry.tool_call_id) for entry in recorded)
+    shown_counts = Counter((entry.tool_name, entry.tool_call_id) for entry in work.tool_trace)
+    completed_calls: dict[tuple[str, str | None], ToolTraceEntry] = {}
+    for entry in recorded:
+        key = (entry.tool_name, entry.tool_call_id)
+        if (
+            entry.type == "tool_call_completed"
+            and entry.tool_call_id is not None
+            and recorded_counts[key] == shown_counts[key] == 1
+        ):
+            completed_calls[key] = entry
     text = work.text
     trace = list(work.tool_trace)
     for index, entry in enumerate(work.tool_trace):
         if entry.type == "tool_call_started":
             text = complete_pending_tool_block(text, entry.tool_name, index + 1)
-            completed = (
-                completed_calls.get((entry.tool_name, entry.tool_call_id)) if entry.tool_call_id is not None else None
-            )
+            completed = completed_calls.get((entry.tool_name, entry.tool_call_id))
             trace[index] = replace(
                 entry,
                 type="tool_call_completed",

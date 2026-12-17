@@ -458,6 +458,40 @@ def test_oversized_running_arguments_keep_a_clipped_preview_without_crowding_out
     assert running_line.endswith("do not report it as succeeded unless verified. The stored preview was truncated.")
 
 
+@pytest.mark.parametrize("full_call", [False, True], ids=["stored-preview", "full-call-without-preview"])
+def test_a_barely_fitting_running_call_does_not_crowd_out_a_short_result(
+    monkeypatch: pytest.MonkeyPatch,
+    full_call: bool,
+) -> None:
+    """A running line that would fit alone can still give up input text to retain another call."""
+    args = {"path": 'abc"\n' * 100}
+    preview = json.dumps(args, ensure_ascii=False)
+    completed = ToolTraceEntry(type="tool_call_completed", tool_name="noop")
+    running = ToolTraceEntry(type="tool_call_started", tool_name="save", args_preview=None if full_call else preview)
+    if full_call:
+        completed.call = ReportedCall("noop-1", "noop", {})
+        running.call = ReportedCall("save-1", "save", args)
+    running_only = render_stopped_attempt(partial_text="", completed_tools=(), interrupted_tools=(running,))
+    _, full_context = running_only.split("\n\n", 1)
+    limit = len(full_context) + 5
+    monkeypatch.setattr("mindroom.history.interrupted_replay._MAX_RETAINED_TOOL_CONTEXT_CHARS", limit)
+
+    account = render_stopped_attempt(partial_text="", completed_tools=(completed,), interrupted_tools=(running,))
+
+    _, context = account.split("\n\n", 1)
+    assert len(context) <= limit
+    header, completed_line, running_line = context.splitlines()
+    assert ("redacted previews where marked" in header) is full_call
+    assert completed_line == "- The `noop` tool finished."
+    prefix = "- The `save` tool was still running with input preview "
+    assert running_line.startswith(prefix)
+    clipped, _ = json.JSONDecoder().raw_decode(running_line.removeprefix(prefix))
+    assert clipped
+    assert clipped != preview
+    assert preview.startswith(clipped)
+    assert running_line.endswith("do not report it as succeeded unless verified. The stored preview was truncated.")
+
+
 def test_a_running_call_that_cannot_fit_does_not_hide_the_following_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip an oversized name and count only the calls that could not be retained."""
     limit = 490

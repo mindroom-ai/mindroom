@@ -263,14 +263,17 @@ def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -
 
 def _clipped_running_line(tool: ToolTraceEntry, remaining: int) -> str | None:
     """Add as much redacted input as fits without cutting an escape or the verification warning."""
-    if not tool.args_preview:
+    preview = tool.args_preview
+    if preview is None and tool.call is not None:
+        preview = json.dumps(tool.call.tool_args, ensure_ascii=False)
+    if not preview:
         return None
     base = f"- {_running_tool_sentence(tool.tool_name, ' preview', json.dumps(''))}{_TRUNCATED_PREVIEW_NOTE}"
     budget = min(remaining - len(base), DEFAULT_TOOL_TRACE_PREVIEW_LIMITS.max_args_chars)
     if budget <= 0:
         return None
     fragments: list[str] = []
-    for char in redact_sensitive_text(tool.args_preview)[:budget]:
+    for char in redact_sensitive_text(preview)[:budget]:
         escaped = json.dumps(char, ensure_ascii=False)[1:-1]
         if len(escaped) > budget:
             break
@@ -320,24 +323,30 @@ def _fit_tool_omission_notice(
 
 
 def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: str, max_chars: int) -> str:
-    """Select unconfirmed calls first and use leftover space to recover clipped previews."""
+    """Keep running-call warnings and completed calls ahead of running-call inputs when space is tight."""
+    full_completed = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=False)}" for tool in snapshot.completed_tools
+    ]
+    full_running = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=True)}" for tool in snapshot.interrupted_tools
+    ]
+    if len(header) + sum(1 + len(line) for line in (*full_completed, *full_running)) <= max_chars:
+        return "\n".join([header, *full_completed, *full_running])
+
     kept_running: list[str] = []
     kept_completed: list[str] = []
-    clipped: dict[int, ToolTraceEntry] = {}
+    running_inputs: list[tuple[ToolTraceEntry, str]] = []
     size = len(header)
-    # Give oversized running calls room for their warning first. Spare space can restore some input later.
-    for tool in snapshot.interrupted_tools:
-        line = f"- {_render_retained_tool_sentence(tool, interrupted=True)}"
+    # Budget every running warning before any running input, even if a full line would fit on its own.
+    for tool, full_line in zip(snapshot.interrupted_tools, full_running, strict=True):
+        line = f"- {_running_tool_sentence(tool.tool_name)}"
         if size + 1 + len(line) > max_chars:
-            line = f"- {_running_tool_sentence(tool.tool_name)}"
-            if size + 1 + len(line) > max_chars:
-                continue
-            clipped[len(kept_running)] = tool
+            continue
         kept_running.append(line)
+        running_inputs.append((tool, full_line))
         size += 1 + len(line)
 
-    for tool in snapshot.completed_tools:
-        line = f"- {_render_retained_tool_sentence(tool, interrupted=False)}"
+    for line in full_completed:
         if size + 1 + len(line) > max_chars:
             continue
         kept_completed.append(line)
@@ -349,10 +358,14 @@ def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: 
         (*snapshot.completed_tools, *snapshot.interrupted_tools),
         clipped=True,
     )
-    for index, tool in clipped.items():
-        if index >= len(kept_running):
-            break
-        available = remaining + len(kept_running[index]) + len(header) - len(preview_header)
+    for index, bare_line in enumerate(kept_running):
+        tool, full_line = running_inputs[index]
+        upgrade = len(full_line) - len(bare_line)
+        if upgrade <= remaining:
+            kept_running[index] = full_line
+            remaining -= upgrade
+            continue
+        available = remaining + len(bare_line) + len(header) - len(preview_header)
         line = _clipped_running_line(tool, available)
         if line is not None:
             remaining = available - len(line)
