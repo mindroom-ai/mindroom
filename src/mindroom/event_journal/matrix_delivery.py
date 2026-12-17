@@ -173,6 +173,20 @@ class _PrepareDelivery(Protocol):
         ...
 
 
+class _ClaimDelivery(Protocol):
+    """Claim a row that requires proof before its attempt is recorded."""
+
+    async def __call__(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        sending_device_id: str | None,
+    ) -> MatrixDelivery | None:
+        """Claim under the delivery lock but outside any existing database transaction."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class MatrixDeliveryWorker:
     """Claim-before-send delivery against one principal's outbox."""
@@ -218,6 +232,7 @@ class MatrixDeliveryWorker:
     )
 
     prepare_before_claim: _PrepareDelivery | None = None
+    claim: _ClaimDelivery | None = None
 
     def _delivery_lock(self, delivery_id: str) -> asyncio.Lock:
         """Return the lock ordering visible delivery for one durable identity."""
@@ -568,7 +583,8 @@ class MatrixDeliveryWorker:
         """Claim the prepared row and resolve it without letting a later live write overtake it."""
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
-        claimed = await self.store.claim_matrix_delivery(
+        claim = self.claim or self.store.claim_matrix_delivery
+        claimed = await claim(
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=self.sending_device_id,
@@ -577,8 +593,8 @@ class MatrixDeliveryWorker:
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
             live = stored is not None and not stored.resolved
             needs_preparation = stored is not None and stored.response_intent is not None
-            blocked_final = live and stage is DeliveryStage.FINAL and not needs_preparation
-            retry_required = live and (blocked_final or needs_preparation)
+            blocked_final = live and stage is DeliveryStage.FINAL and not needs_preparation and self.claim is None
+            retry_required = live and (blocked_final or needs_preparation or self.claim is not None)
             logger.info(
                 "matrix_delivery_stage_blocked" if retry_required else "matrix_delivery_row_withdrawn",
                 delivery_id=delivery_id,

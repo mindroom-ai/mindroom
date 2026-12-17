@@ -1622,6 +1622,8 @@ async def test_winning_receipt_recovers_without_replaying_or_settling_the_answer
     ).status == "already_answered"
     assert (await gateway.recover_deliveries()).recovered == 0
     assert client.room_send.await_count == 2
+    client.room_get_event.assert_not_awaited()
+    client.room_messages.assert_not_awaited()
     (source,) = await bot.journal_principal().pending()
     assert source.kind is EventKind.INTERACTIVE_ANSWER
 
@@ -1889,6 +1891,51 @@ async def _answered_edit(bot: AgentBot, *, thread_id: str | None = _THREAD) -> J
     ).status == "answered"
     (source,) = await bot.journal_principal().pending()
     return source
+
+
+async def test_receipt_proof_failure_defers_first_attempt_across_device_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gap after the answer commits must not invent an attempted send on the old device."""
+    bot, client = _served_bot(tmp_path)
+    principal = bot.journal_principal()
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    bot.conversation_reader.hydrator.max_requests = 1
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [], "start", "more")
+    client.room_get_event.side_effect = OSError("Cannot verify the prompt yet")
+
+    async def gap_then_flush(revision_id: str) -> None:
+        assert await record_room_history_recovery(principal, _ROOM) is not None
+        await gateway.flush_interactive_answer_receipt(revision_id)
+
+    monkeypatch.setattr(bot, "flush_interactive_answer_receipt", gap_then_flush)
+    source = await _answered_edit(bot)
+    assert (await gateway.recover_deliveries()).failed == 1
+    client.room_send.assert_not_awaited()
+    client.room_messages.assert_awaited_once()
+    receipt = await principal.load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id("$revision"),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert not receipt.resolved
+    assert not receipt.attempted
+    assert receipt.sending_device_id is None
+
+    bot._sending_device_id = "new-device"
+    edit = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
+    client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
+        bot,
+        eid,
+        content=edit if eid == "$revision" else {},
+    )
+    outcome = await gateway.recover_deliveries()
+    assert outcome.complete
+    assert outcome.recovered == 1
+    client.room_messages.assert_awaited_once()  # No device reconciliation for an unattempted receipt.
+    _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
+    assert await principal.is_pending(source.event_id)
 
 
 @_redaction_targets
@@ -2197,14 +2244,21 @@ async def test_first_sync_gap_discards_plugin_answer_before_sending_placeholder(
 
 
 @_redaction_targets
-async def test_truncated_gap_stops_pending_plugin_answer_replay(
+@pytest.mark.parametrize("replay", [True, False], ids=["after-replay", "receipt-only"])
+async def test_truncated_gap_retires_receipt_for_deleted_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     target: str,
+    replay: bool,
 ) -> None:
-    """A committed selection cannot run when replay learns that the drawn prompt was deleted."""
+    """An exact read can invalidate a committed answer without any journal tombstone."""
     bot, client = _served_bot(tmp_path)
+    client.room_send.side_effect = OSError("Offline before Matrix accepted the receipt")
     source = await _answered_edit(bot, thread_id=None)
+    client.room_send.assert_awaited_once()
+    client.room_send.reset_mock()
+    client.room_send.side_effect = None
+    client.room_send.return_value = nio.RoomSendResponse("$receipt", _ROOM)
     await _exhaust_answer_gap(bot, client)
     edit = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
     client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
@@ -2215,13 +2269,28 @@ async def test_truncated_gap_stops_pending_plugin_answer_replay(
     )
     model = AsyncMock(return_value="deleted prompt should not run")
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
-    client.room_send.reset_mock()
 
-    await bot._journal_dispatcher.drain_once()
-    await _drain_selections(bot)
-    assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
-    await _assert_scrubbed_answer(bot, source.event_id)
+    if replay:
+        await bot._journal_dispatcher.drain_once()
+        await _drain_selections(bot)
+        assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
+        await _assert_scrubbed_answer(bot, source.event_id)
+    principal = bot.journal_principal()
+    assert not await principal.deleted_event_ids(_ROOM, (_QUESTION, "$revision"))
+
+    gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
+    outcome = await gateway.recover_deliveries()
     client.room_send.assert_not_awaited()
+    assert outcome.complete
+    assert outcome.recovered == 0
+    receipt = await principal.load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id("$revision"),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert receipt.retired
+    assert receipt.acknowledged_event_id is None
+    assert await principal.is_pending(source.event_id) is not replay
     model.assert_not_awaited()
 
 

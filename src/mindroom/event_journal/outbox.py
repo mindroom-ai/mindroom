@@ -35,11 +35,12 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
-from .membership_state import claim_membership_epoch
+from .membership_state import claim_membership_epoch, current_membership_epoch
 from .models import MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction
+    from .history_recovery import RoomHistoryRecovery
 
 __all__ = [
     "RUN_SUCCEEDED_RESULT_KEY",
@@ -383,6 +384,7 @@ def claim(  # noqa: C901, PLR0911
     delivery_id: str,
     stage: DeliveryStage,
     sending_device_id: str | None,
+    proven_recovery: RoomHistoryRecovery | None = None,
 ) -> MatrixDelivery | None:
     """Freeze one delivery and atomically record its first device intent.
 
@@ -408,7 +410,7 @@ def claim(  # noqa: C901, PLR0911
         UPDATE matrix_delivery_outbox SET attempted = attempted
         WHERE principal_id = ? AND delivery_id = ? AND stage = ?
         RETURNING attempted, retired, permanent_failure_reason, edits_event_id, edit_target_pending, reply_id,
-                  payload_json IS NOT NULL AS materialized
+                  payload_json IS NOT NULL AS materialized, event_type
         """,
         (principal_id, delivery_id, stage.value),
     )
@@ -465,6 +467,11 @@ def claim(  # noqa: C901, PLR0911
         )
         if unresolved_initial is not None:
             return None
+    if current["event_type"] == INTERACTIVE_ANSWER_EVENT_TYPE:
+        receipt = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
+        assert receipt is not None, "the receipt row is locked"
+        if not _receipt_claim_allowed(transaction, principal_id, receipt, proven_recovery):
+            return None
     marked = transaction.fetchone(
         """
         UPDATE matrix_delivery_outbox SET attempted = 1, sending_device_id = ?
@@ -474,23 +481,38 @@ def claim(  # noqa: C901, PLR0911
         (sending_device_id, principal_id, delivery_id, stage.value),
     )
     delivery = load(transaction, principal_id, delivery_id=delivery_id, stage=stage)
-    if delivery is not None and _receipt_prompt_redacted(transaction, delivery):
+    return None if delivery is None else replace(delivery, attempted=marked is None)
+
+
+def _receipt_claim_allowed(
+    transaction: Transaction,
+    principal_id: str,
+    receipt: MatrixDelivery,
+    proven_recovery: RoomHistoryRecovery | None,
+) -> bool:
+    """Keep the local tombstone and history generation checks at claim time."""
+    from .journal import room_history_recovery  # noqa: PLC0415 - journal imports the outbox
+
+    if receipt.resolved:
+        return True
+    if _receipt_prompt_redacted(transaction, receipt):
         retire(
             transaction,
             principal_id,
-            delivery_id=delivery_id,
-            stage=stage,
-            room_id=delivery.room_id,
-            membership_epoch=delivery.membership_epoch,
+            delivery_id=receipt.delivery_id,
+            stage=receipt.stage,
+            room_id=receipt.room_id,
+            membership_epoch=receipt.membership_epoch,
         )
-        return None
-    return None if delivery is None else replace(delivery, attempted=marked is None)
+        return False
+    if receipt.membership_epoch != current_membership_epoch(transaction, principal_id, receipt.room_id):
+        return True  # The worker only reconciles a stale membership; it never sends.
+    recovery = room_history_recovery(transaction, principal_id, receipt.room_id)
+    return recovery is None or recovery == proven_recovery
 
 
 def _receipt_prompt_redacted(transaction: Transaction, delivery: MatrixDelivery) -> bool:
     """A tombstone from any observer blocks publication, without changing the answer turn."""
-    if delivery.event_type != INTERACTIVE_ANSWER_EVENT_TYPE or delivery.resolved:
-        return False
     payload = delivery.payload or {}
     relation = payload.get("m.relates_to")
     question_id = relation.get("event_id") if isinstance(relation, Mapping) else None

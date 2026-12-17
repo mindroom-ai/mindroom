@@ -156,6 +156,7 @@ if TYPE_CHECKING:
         PendingIdleCompaction,
     )
     from mindroom.hooks.context import MessageEnvelope, ResponseDraft
+    from mindroom.matrix.conversation_hydration import ConversationHydrator
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.memory.contracts import MemoryExposure
     from mindroom.response_lifecycle import ResponseHookService
@@ -657,6 +658,8 @@ class DeliveryGatewayDeps:
     reply_row_resolved: Callable[[str], None] | None = None
     # Whether a finalized reply should suppress push notifications.
     should_suppress_final_push: Callable[[MessageTarget, ResponseIdentity], Awaitable[bool]] | None = None
+    # Only the interactive answer receipt worker needs to repair room history.
+    hydrator: ConversationHydrator | None = None
 
 
 _MATRIX_DELIVERY_FAILURE_REASONS: dict[MatrixDeliveryFailureKind, str] = {
@@ -946,12 +949,60 @@ class DeliveryGateway:
 
     def _audit_delivery_worker(self, event_type: str) -> MatrixDeliveryWorker:
         """Audit rows use the same outbox but do not project or complete a visible response."""
+        is_receipt = event_type == content_keys.INTERACTIVE_ANSWER_EVENT_TYPE
         return replace(
             self._recovery_worker(),
             event_type=event_type,
             completes_turns=False,
-            resend_after_reconciliation_miss=event_type != content_keys.INTERACTIVE_ANSWER_EVENT_TYPE,
+            resend_after_reconciliation_miss=not is_receipt,
             observe_delivered=None,
+            claim=self._claim_interactive_answer_receipt if is_receipt else None,
+        )
+
+    async def _claim_interactive_answer_receipt(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        sending_device_id: str | None,
+    ) -> MatrixDelivery | None:
+        """Prove the receipt's frozen prompt under the delivery lock before marking an attempt."""
+        outbox = self.deps.outbox
+        receipt = await outbox.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
+        proven_recovery = None
+        # Stale memberships only reconcile earlier attempts, never send.
+        if (
+            receipt is not None
+            and not receipt.resolved
+            and receipt.membership_epoch == await outbox.membership_epoch(receipt.room_id)
+        ):
+            hydrator = self.deps.hydrator
+            assert hydrator is not None, "interactive answer receipts require a conversation hydrator"
+            payload = receipt.payload or {}
+            relation = payload.get("m.relates_to")
+            question_id = relation.get("event_id") if isinstance(relation, Mapping) else None
+            revision_id = payload.get("revision_event_id")
+            if not isinstance(question_id, str) or not isinstance(revision_id, str):
+                msg = "Interactive answer receipt has no frozen prompt identity"
+                raise ValueError(msg)
+            await hydrator.repair_room_history(receipt.room_id)
+            intact, proven_recovery = await hydrator.prove_interactive_prompt(receipt.room_id, question_id, revision_id)
+            if not intact:
+                await outbox.retire_matrix_delivery(
+                    delivery_id=delivery_id,
+                    stage=stage,
+                    room_id=receipt.room_id,
+                    membership_epoch=receipt.membership_epoch,
+                )
+                return None
+        if self.deps.sending_device_id() != sending_device_id:
+            msg = "Matrix device changed before claiming the interactive answer receipt"
+            raise RuntimeError(msg)
+        return await outbox.claim_matrix_delivery(
+            delivery_id=delivery_id,
+            stage=stage,
+            sending_device_id=sending_device_id,
+            proven_recovery=proven_recovery,
         )
 
     async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
