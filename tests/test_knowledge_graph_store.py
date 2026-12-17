@@ -40,6 +40,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.graph_recall_policy import _graph_recall_candidates
 from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import run_on_loop
@@ -57,7 +58,6 @@ from mindroom.knowledge_graph.store import (
 )
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 from mindroom.memory.file_backend import RECALL_SEARCH_LIMIT
-from mindroom.memory.recall import graph_recall_candidates
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -229,7 +229,7 @@ async def test_automatic_recall_finds_current_fact_below_the_historical_cutoff(
     ):
         clock.now.return_value = MAR
         historical = await store.search_facts(scope, query, RECALL_SEARCH_LIMIT)
-        candidates, notice, _ = await graph_recall_candidates(query, "mind", config, paths, None)
+        candidates, notice, _ = await _graph_recall_candidates(query, "mind", config, paths, None)
 
     assert [fact.fact for fact in historical] == [original] * RECALL_SEARCH_LIMIT
     assert all(fact.invalid_at == MAR for fact in historical)

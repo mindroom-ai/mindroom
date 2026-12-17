@@ -899,7 +899,7 @@ async def test_recovering_checkpoint_preserves_graph_prefix_invalidation(tmp_pat
         role="user",
         content="Recalled facts",
         ephemeral=True,
-        meta=MessageMeta(graph_recall_scope="graph"),
+        meta=MessageMeta(recall_scopes=(("knowledge_graph", "graph"),)),
     )
     run.messages = [prompt, recall, replace(call, provider_data={CLAUDE_BLOCKS_KEY: [thinking]})]
     await save_run_checkpoint(store, session, run)

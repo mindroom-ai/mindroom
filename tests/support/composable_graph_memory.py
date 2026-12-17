@@ -9,9 +9,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom.config.main import Config
+from mindroom.graph_recall_policy import _graph_recall_candidates
 from mindroom.knowledge_graph.episodes import render_episodes
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.store import bind_knowledge_graph_store
+from mindroom.memory.contracts import RecallBatch
+from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_parts
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.test_knowledge_graph_tool import FACT, _Store
@@ -19,6 +22,7 @@ from tests.test_knowledge_graph_tool import FACT, _Store
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from mindroom.constants import RuntimePaths
     from mindroom.knowledge_graph.store import EpisodeKind
     from mindroom.session_storage.store import LoggedRun
 
@@ -26,7 +30,13 @@ GRAPH_TEXT = "The Atlas observatory is operational."
 COMPOSED_TEST_MODELS = {"default": {"provider": "openai", "id": "test-model"}}
 
 
-def composed_graph_config(selector: object, *, private: bool = False, **extra: object) -> Config:
+def composed_graph_config(
+    writer: str,
+    *,
+    graph: bool = True,
+    private: bool = False,
+    **extra: object,
+) -> Config:
     """Give an agent a graph and select its memory backend."""
     agent = {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory"]}
     if private:
@@ -37,9 +47,31 @@ def composed_graph_config(selector: object, *, private: bool = False, **extra: o
             "defaults": {"tools": []},
             "agents": {"mind": agent},
             "knowledge_graph": {"model": "default"},
-            "memory": {"backend": selector},
+            "memory": {
+                "backend": writer,
+                **({"recall": ([writer] if writer != "none" else []) + ["knowledge_graph"]} if graph else {}),
+            },
             **extra,
         },
+    )
+
+
+async def graph_prompt_parts(
+    prompt: str,
+    agent_name: str,
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None = None,
+) -> MemoryPromptParts:
+    """Exercise graph retrieval and the pool directly; host authorization is covered through real turns."""
+    hits, notice, scope = await _graph_recall_candidates(prompt, agent_name, config, paths, identity)
+    return await build_memory_prompt_parts(
+        prompt,
+        agent_name,
+        config,
+        paths,
+        identity,
+        scoped_recall=[RecallBatch("knowledge_graph", hits, scope, notice)],
     )
 
 

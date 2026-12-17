@@ -27,10 +27,10 @@ from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.run_metadata_keys import (
-    GRAPH_RECALL_RUN_METADATA_KEY,
     GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     INTERACTIVE_SELECTION_RUN_METADATA_KEY,
+    recalled_sources,
 )
 from mindroom.user_turn_time import strip_user_turn_time_prefix
 
@@ -294,7 +294,7 @@ def _episode_items(
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
     metadata = run.metadata or {}
-    recalled = metadata.get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    recalled = "knowledge_graph" in recalled_sources(metadata)
     if episode_kind == "conversation":
         unproven_prompt = None
         if recalled and (

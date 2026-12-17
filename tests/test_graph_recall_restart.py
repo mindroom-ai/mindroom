@@ -32,7 +32,7 @@ from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Segment
 from mindroom.reply_turn.request import PreparedResponseRuntime
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -116,7 +116,7 @@ async def test_selection_prompt_is_not_human_graph_evidence(
     turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": scripts}, seed_source=False)
     bot = turn.bot
     if recalled:
-        bot.config.memory.backend = "knowledge_graph"
+        bot.config.memory.recall = ["knowledge_graph"]
         bot.config.knowledge_graph.model = "default"
         bot.config.agents["general"].knowledge_graph = True
     published = card_publication(bot) if goal else None
@@ -163,7 +163,7 @@ async def test_selection_prompt_is_not_human_graph_evidence(
     else:
         [logged] = storage.logged_runs(target.session_id)
     assert is_interrupted_replay_run(logged.run) is interrupted
-    assert ((logged.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    assert ((logged.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]) is recalled
     text = value if goal else "Use the Atlas report?"
     assert any(text in line.unredacted for line in utterances(logged.run))
     evidence = episode_text(bot.config, [logged], "conversation", agent_name="general")
@@ -268,7 +268,7 @@ async def test_restart_recovery_seeds_only_the_attempts_of_the_resumed_turn(
     """The real state writer recovers graph-derived prose before the new request's empty search."""
     bot = _bot(tmp_path)
     config = bot.config
-    config.memory.backend = "knowledge_graph"
+    config.memory.recall = ["knowledge_graph"]
     config.knowledge_graph.model = "default"
     config.agents["general"].knowledge_graph = True
     graph_search.return_value = []
@@ -279,7 +279,7 @@ async def test_restart_recovery_seeds_only_the_attempts_of_the_resumed_turn(
     storage = runner.deps.state_writer.create_storage(None)
     scope = runner.deps.state_writer.history_scope()
     session = new_scope_session(session_id=target.session_id, scope=scope)
-    marker = {GRAPH_RECALL_RUN_METADATA_KEY: True}
+    marker = {RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
     checkpoint = RunRecord(
         run_id="before-restart",
         session_id=session.session_id,
@@ -332,14 +332,16 @@ async def test_restart_recovery_seeds_only_the_attempts_of_the_resumed_turn(
     assert result.completed is not None, result.text
     graph_search.assert_awaited_once()
     [sent] = model.requests
-    assert all(message.meta.graph_recall_scope is None for message in sent.messages)
+    assert all(not message.meta.recall_scopes for message in sent.messages)
     saw_earlier_reply = any(
         message.role == "assistant" and GRAPH_TEXT in message.get_content_string() for message in sent.messages
     )
     assert saw_earlier_reply is bool(restarts)
     [finished] = [row for row in storage.logged_runs(session.session_id) if row.run.run_id == "after-restart"]
     evidence = episode_text(config, [finished], "conversation", agent_name="general")
-    assert (finished.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is (True if restarts else None), evidence
+    assert (finished.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == (
+        ["knowledge_graph"] if restarts else None
+    ), evidence
     assert prompt in evidence
     assert (GRAPH_TEXT in evidence) is not bool(restarts)
 
@@ -388,7 +390,7 @@ async def test_restart_after_first_streamed_prose_carries_exposure_without_recov
     live = _bot(tmp_path / "live")
     restarted = _bot(tmp_path / "restarted")
     for bot in (live, restarted):
-        bot.config.memory.backend = "knowledge_graph"
+        bot.config.memory.recall = ["knowledge_graph"]
         bot.config.knowledge_graph.model = "default"
         bot.config.agents["general"].knowledge_graph = True
     graph_search.side_effect = [graph_search.return_value if exposed else [], []]
@@ -443,19 +445,21 @@ async def test_restart_after_first_streamed_prose_carries_exposure_without_recov
     assert result.completed is not None, result.text
 
     first, resumed = model.requests
-    assert any(message.meta.graph_recall_scope is not None for message in first.messages) is exposed
-    assert all(message.meta.graph_recall_scope is None for message in resumed.messages)
+    assert any(message.meta.recall_scopes for message in first.messages) is exposed
+    assert all(not message.meta.recall_scopes for message in resumed.messages)
     assert any(message.role == "user" and GRAPH_TEXT in message.get_content_string() for message in resumed.messages)
     assert all(message.role != "assistant" for message in resumed.messages)
     [finished] = [row for row in storage.logged_runs(target.session_id) if row.run.run_id == "replayed-request"]
     evidence = episode_text(restarted.config, [finished], "conversation", agent_name="general")
-    assert (finished.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is (True if exposed else None), evidence
+    assert (finished.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == (
+        ["knowledge_graph"] if exposed else None
+    ), evidence
     assert (prompt in evidence) is (source == "human")
     assert (GRAPH_TEXT in evidence) is not exposed
     if exposed:
         assert checkpoint is not None
         assert checkpoint.status is RunStatus.cancelled
-        assert (checkpoint.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+        assert (checkpoint.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
         assert not checkpoint.tools
         assert all(GRAPH_TEXT not in message.get_content_string() for message in checkpoint.messages)
         saved = storage.get_run(checkpoint.run_id)

@@ -50,7 +50,6 @@ from mindroom.execution_preparation import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
-from mindroom.graph_recall_policy import allows_graph_recall, graph_recall_turn, reauthorize_paused_recall
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -75,6 +74,7 @@ from mindroom.llm.request_context import RequestAttribution, bind_llm_request_lo
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
+from mindroom.memory.contracts import RecallContext
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import (
     MemoryPromptParts,
@@ -82,6 +82,7 @@ from mindroom.memory.functions import (
     conversation_entrypoint_preamble,
     memory_capabilities,
 )
+from mindroom.memory.recall import reauthorize_paused_recall, recall_batches, turn_recall_sources
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
@@ -171,6 +172,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, ToolExecution
     from mindroom.llm.usage import Decoded
     from mindroom.media_inputs import MediaInputs
+    from mindroom.memory.contracts import RecallBatch
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
@@ -264,7 +266,7 @@ class _PreparedAgentRun:
     cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
     media: MediaInputs
-    includes_graph_recall: bool
+    recall_sources: frozenset[str]
 
     @property
     def prompt_text(self) -> str:
@@ -932,7 +934,7 @@ async def _prepare_turn_memory(
     runtime_paths: RuntimePaths,
     conversation: ConversationRef | None,
     *,
-    recall_graph: bool = False,
+    scoped_recall: Sequence[RecallBatch] = (),
 ) -> MemoryPromptParts:
     """Recall memories for a configured agent turn; personas and minimal turns recall none automatically."""
     if ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal":
@@ -944,7 +946,7 @@ async def _prepare_turn_memory(
         runtime_paths,
         execution_identity=ctx.execution_identity,
         conversation=conversation,
-        **({"recall_graph": True} if recall_graph else {}),
+        **({"scoped_recall": scoped_recall} if scoped_recall else {}),
     )
 
 
@@ -1021,11 +1023,11 @@ async def _prompt_branch_overlap(
     backend: str,
     *,
     reuse_build: bool,
-    graph_recall: bool,
+    scoped_recall: bool,
 ) -> tuple[bool, str | None]:
     """Only overlap memory and agent build when neither needs the build's work or policy."""
-    if graph_recall:
-        return False, "graph_recall_tool_policy"
+    if scoped_recall:
+        return False, "scoped_recall_tool_policy"
     if backend != "file":
         return backend == "mem0", None
     if reuse_build or await asyncio.to_thread(
@@ -1113,14 +1115,14 @@ async def _prepare_agent_and_prompt(
 
     memory_backend = agent_memory_backend(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    graph_recall = graph_recall_turn(ctx, config, runtime_paths)
+    recall_sources = turn_recall_sources(ctx, config, runtime_paths)
     parallel_branches, serial_reason = await _prompt_branch_overlap(
         ctx,
         config,
         runtime_paths,
         memory_backend,
         reuse_build=reusable_build is not None,
-        graph_recall=graph_recall,
+        scoped_recall=bool(recall_sources),
     )
     if pipeline_timing is not None:
         pipeline_timing.note(
@@ -1129,14 +1131,18 @@ async def _prepare_agent_and_prompt(
             prompt_branches_serial_reason=serial_reason,
         )
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
-    if graph_recall:
+    if recall_sources:
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         prompt_parts = await _prepare_turn_memory(
             ctx,
             config,
             runtime_paths,
             memory_conversation,
-            recall_graph=allows_graph_recall(build, config, runtime_paths),
+            scoped_recall=await recall_batches(
+                ctx.prompt,
+                recall_sources,
+                RecallContext(build, config, runtime_paths, ctx.execution_identity),
+            ),
         )
     elif parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
@@ -1194,15 +1200,15 @@ async def _prepare_agent_and_prompt(
             ),
             {},
         )
-    recall = render_transient_context((prompt_parts.ephemeral_recall,))
+    recall = render_transient_context((prompt_parts.recall_context,))
     recall_messages = (
         (
             Message(
                 role="user",
                 content=recall,
                 is_turn_context=True,
-                ephemeral=True,
-                meta=MessageMeta(graph_recall_scope=prompt_parts.graph_recall_scope),
+                ephemeral=bool(prompt_parts.recall_scopes) or not prompt_parts.recall_sources,
+                meta=MessageMeta(recall_scopes=prompt_parts.recall_scopes),
             ),
         )
         if recall
@@ -1279,8 +1285,11 @@ async def _prepare_agent_and_prompt(
         memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
         media=prepared_execution.media,
         # Check the locally built recall, not caller-provided runtime messages with similar metadata.
-        includes_graph_recall=prompt_parts.graph_recall_scope is not None
-        and any(message.id == injected.id for injected in recall_messages for message in turn.transient),
+        recall_sources=(
+            prompt_parts.recall_sources
+            if any(message.id == injected.id for injected in recall_messages for message in turn.transient)
+            else frozenset()
+        ),
     )
 
 
@@ -1377,7 +1386,7 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
-    run.graph_recall_exposed |= prepared_run.includes_graph_recall
+    run.recall_sources |= prepared_run.recall_sources
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
@@ -1387,7 +1396,7 @@ async def _prepare_agent_run_context(
         session_id=session_id,
         prepared_run=prepared_run,
         owner_effects=owner_effects,
-        metadata=run.stamp_graph_recall(metadata),
+        metadata=run.stamp_recall(metadata),
         request_template=request_template,
         config=config,
         runtime_paths=runtime_paths,

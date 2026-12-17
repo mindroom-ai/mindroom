@@ -483,17 +483,17 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     if uses_mem0:
         yield _Site("memory.llm", "memory", mem0_llm)
     yield from _scoped_mem0_sites(config, embedder, mem0_llm)
-    composed = [name for name in config.agents if recalls_knowledge_graph(config, name)]
-    for name in composed:
+    graph_readers = [name for name in config.agents if recalls_knowledge_graph(config, name)]
+    for name in graph_readers:
         if _has_zone(config, name) and memory_backend(config, name) != "mem0":
             yield _Site(f"{_agent_site(name)}.memory.embedder", "embedding", embedder, owner=name)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
-    composed_rerank = [name for name in composed if memory_reranker(config, name) is not None]
+    pooled_rerank = [name for name in graph_readers if memory_reranker(config, name) is not None]
     if (rerank := config.reranker) and (
-        composed_rerank
+        pooled_rerank
         # Explicit knowledge search can rerank the semantic file overlay independently of pooled recall.
         or any(
             memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic"
@@ -508,7 +508,7 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
         yield _Site("reranker", "rerank", target)
         yield from (
             _Site(f"{_agent_site(name)}.reranker", "rerank", target, owner=name)
-            for name in composed_rerank
+            for name in pooled_rerank
             if _has_zone(config, name)
         )
 

@@ -8,7 +8,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { MemoryBackend } from "@/types/config";
+import type { MemoryBackend, MemoryReader } from "@/types/config";
 
 type Props = {
   id: string;
@@ -56,27 +56,19 @@ export function MemoryBackendSelect({
   function select(next: string) {
     setDraft(next === "plugin" ? "" : undefined);
     if (next === "inherit" && inheritFrom !== undefined) onChange(undefined);
-    if (
-      next === "mem0" ||
-      next === "file" ||
-      next === "none" ||
-      next === "knowledge_graph" ||
-      next === "file+knowledge_graph" ||
-      next === "mem0+knowledge_graph"
-    )
-      onChange(next);
+    if (next === "mem0" || next === "file" || next === "none") onChange(next);
   }
 
   return (
     <>
       <FieldGroup
-        label="Memory Backend"
+        label="Memory Writer"
         htmlFor={id}
         required={!inheritFrom}
         helperText={
           inheritFrom
-            ? `Inherit global backend (${inheritFrom}) or override for this agent.`
-            : "Graph recall options require agents with Knowledge Graph enabled."
+            ? `Inherit the global writer (${inheritFrom}) or override it for this agent.`
+            : "Where memory tools and background writes store new memories."
         }
       >
         <Select
@@ -101,16 +93,7 @@ export function MemoryBackendSelect({
             <SelectItem value="file">
               {inheritFrom ? "File (markdown memory)" : "File (markdown)"}
             </SelectItem>
-            <SelectItem value="knowledge_graph">
-              Knowledge Graph only
-            </SelectItem>
-            <SelectItem value="file+knowledge_graph">
-              File + Knowledge Graph
-            </SelectItem>
-            <SelectItem value="mem0+knowledge_graph">
-              Mem0 + Knowledge Graph
-            </SelectItem>
-            <SelectItem value="none">Disabled (stateless)</SelectItem>
+            <SelectItem value="none">No writer</SelectItem>
             <SelectItem value="plugin">Plugin</SelectItem>
           </SelectContent>
         </Select>
@@ -148,5 +131,83 @@ export function MemoryBackendSelect({
         </FieldGroup>
       )}
     </>
+  );
+}
+
+
+function builtInWriter(writer: MemoryBackend) {
+  return writer === "file" || writer === "mem0" ? writer : undefined;
+}
+
+export function recallForWriter(
+  recall: MemoryReader[] | null | undefined,
+  writer: MemoryBackend,
+): MemoryReader[] | null | undefined {
+  if (recall == null) return recall;
+  if (writer.startsWith("plugin:")) return undefined;
+  const next = builtInWriter(writer);
+  if (!recall.some((reader) => reader !== "knowledge_graph")) {
+    return next ? [next, ...recall] : recall;
+  }
+  return recall.flatMap((reader) => reader === "knowledge_graph" ? [reader] : next ? [next] : []);
+}
+
+export function describeRecall(
+  writer: MemoryBackend,
+  recall?: MemoryReader[] | null,
+) {
+  if (recall != null) {
+    const labels = { file: "File", mem0: "Mem0", knowledge_graph: "Knowledge Graph" };
+    return recall.map((reader) => labels[reader]).join(" + ") || "None";
+  }
+  return writer === "file" ? "File" : writer === "mem0" ? "Mem0" : writer === "none" ? "None" : "Writer plugin";
+}
+
+export function AutomaticRecallSelect({
+  id,
+  writer,
+  value,
+  inheritFrom,
+  onChange,
+}: {
+  id: string;
+  writer: MemoryBackend;
+  value: MemoryReader[] | null | undefined;
+  inheritFrom?: MemoryReader[] | null;
+  onChange: (recall: MemoryReader[] | undefined) => void;
+}) {
+  const canInherit = inheritFrom !== undefined;
+  const effective = value ?? inheritFrom;
+  const writerOnly = builtInWriter(writer);
+  const writerSources: MemoryReader[] = writerOnly ? [writerOnly] : [];
+  const plugin = writer.startsWith("plugin:");
+  const selected = value == null ? "default" : value.includes("knowledge_graph") ? "graph" : "writer";
+
+  return (
+    <FieldGroup
+      label="Automatic Recall"
+      htmlFor={id}
+      helperText={plugin ? "The writer plugin manages its own recall." : "Graph recall requires Knowledge Graph to be enabled for the agent."}
+    >
+      <Select
+        value={plugin ? "default" : selected}
+        disabled={plugin}
+        onValueChange={(next) => onChange(next === "graph" ? [...writerSources, "knowledge_graph"] : next === "writer" ? writerSources : undefined)}
+      >
+        <SelectTrigger id={id} className="transition-colors hover:border-ring">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="default">
+            {canInherit ? `Inherit global (${describeRecall(writer, inheritFrom)})` : `Writer default (${describeRecall(writer)})`}
+          </SelectItem>
+          {(canInherit || selected === "writer") && (
+            <SelectItem value="writer">{writerOnly ? "Writer only" : "No automatic recall"}</SelectItem>
+          )}
+          <SelectItem value="graph">Include Knowledge Graph</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="text-xs text-muted-foreground">Sources: {describeRecall(writer, effective)}</p>
+    </FieldGroup>
   );
 }

@@ -133,7 +133,7 @@ class ResponseRequest:
     matrix_run_metadata: Mapping[str, Any] | None = None
     # Trusted facts from the interrupted attempts recovered for this reply.
     recovered_model_calls: int = 0
-    recovered_graph_recall: bool = False
+    recovered_recall_sources: frozenset[str] = frozenset()
     participating_agent_names: tuple[str, ...] = ()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
     system_enrichment_items: tuple[EnrichmentItem, ...] = ()

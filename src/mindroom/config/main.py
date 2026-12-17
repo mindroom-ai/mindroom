@@ -60,7 +60,7 @@ from mindroom.config.matrix import (
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
-from mindroom.config.memory import MemoryConfig, memory_writer, selection_recalls_graph
+from mindroom.config.memory import MemoryBackend, MemoryConfig, MemoryReader, validate_memory_recall
 from mindroom.config.models import (
     TOOL_PRESETS,
     BackgroundToolJobsConfig,
@@ -144,7 +144,7 @@ from mindroom.tool_system.worker_routing import unsupported_shared_only_integrat
 from mindroom.workspaces import runs_in_sandbox_runner, validate_workspace_template_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     from pydantic_core import ErrorDetails
 
@@ -646,7 +646,7 @@ class Config(BaseModel):
         if self.memory.embedder.provider != "vertex_ai":
             return self
         agents = [*self.agents.values(), *(template.agent for template in self.personal_agents.values())]
-        backends = {memory_writer(agent.memory_backend or self.memory.backend) for agent in agents}
+        backends = {agent.memory_backend or self.memory.backend for agent in agents}
         if memory_backend(self, None) == "mem0" or "mem0" in backends or backends >= {"file", "none"}:
             msg = (
                 "the vertex_ai embedder does not serve the mem0 memory backend; do not use Mem0 as a default "
@@ -1881,30 +1881,15 @@ class Config(BaseModel):
             if agent.knowledge_graph_edits and not uses_knowledge_graph(self, agent_name):
                 msg = f"Agent {agent_name!r} knowledge_graph_edits needs knowledge_graph: true"
                 raise ValueError(msg)
-        has_recall = False
-        variants = [
-            (f"agents.{name}", agent.memory_backend, agent.knowledge_graph) for name, agent in self.agents.items()
-        ]
-        for name, template in self.personal_agents.items():
-            prefix = f"personal_agents.{name}"
-            agent = template.agent
-            variants.append((f"{prefix}.agent", agent.memory_backend, agent.knowledge_graph))
-            variants.extend(
-                (
-                    f"{prefix}.users[{user}]",
-                    overrides.get("memory_backend", agent.memory_backend),
-                    overrides.get("knowledge_graph", agent.knowledge_graph),
-                )
-                for user, overrides in template.users.items()
-            )
-        for path, selection, enabled in variants:
-            if selection_recalls_graph(selection if selection is not None else self.memory.backend):
+        validate_memory_recall(self.memory.backend, self.memory.recall, "memory.recall")
+        has_recall = "knowledge_graph" in (self.memory.recall or ())
+        for path, backend, recall, enabled in self._recall_variants():
+            validate_memory_recall(backend or self.memory.backend, recall, f"{path}.memory_recall")
+            effective = self.memory.recall if recall is None and backend is None else recall
+            if "knowledge_graph" in (effective or ()):
                 has_recall = True
-                # Expanded agents use the validated bool; normalize the raw personal overrides the same way.
-                if not (
-                    self.defaults.knowledge_graph if enabled is None else TypeAdapter(bool).validate_python(enabled)
-                ):
-                    msg = f"{path}.memory_backend needs knowledge_graph: true for automatic graph recall"
+                if not (self.defaults.knowledge_graph if enabled is None else enabled):
+                    msg = f"{path}.memory_recall needs knowledge_graph: true for automatic graph recall"
                     raise ValueError(msg)
         settings = self.knowledge_graph
         if not has_recall and not self.knowledge_graph_agents():
@@ -1916,6 +1901,32 @@ class Config(BaseModel):
             msg = self._unknown_model_message("knowledge_graph model", settings.model)
             raise ValueError(msg)
         return self
+
+    def _recall_variants(self) -> Iterator[tuple[str, MemoryBackend | None, list[MemoryReader] | None, bool | None]]:
+        """Include personal templates and user overrides that have not yet been provisioned."""
+        for name, agent in self.agents.items():
+            yield f"agents.{name}", agent.memory_backend, agent.memory_recall, agent.knowledge_graph
+        if not self.personal_agents:
+            return
+        backend_type = TypeAdapter(MemoryBackend | None)
+        recall_type = TypeAdapter(list[MemoryReader] | None)
+        enabled_type = TypeAdapter(bool | None)
+        for name, template in self.personal_agents.items():
+            prefix = f"personal_agents.{name}"
+            agent = template.agent
+            yield f"{prefix}.agent", agent.memory_backend, agent.memory_recall, agent.knowledge_graph
+            for user, overrides in template.users.items():
+                path = f"{prefix}.users[{user}]"
+                try:
+                    backend = backend_type.validate_python(overrides.get("memory_backend", agent.memory_backend))
+                    recall = recall_type.validate_python(
+                        overrides.get("memory_recall", None if "memory_backend" in overrides else agent.memory_recall),
+                    )
+                    enabled = enabled_type.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph))
+                except ValidationError as exc:
+                    msg = f"Invalid memory recall settings for {path}: {exc}"
+                    raise ValueError(msg) from exc
+                yield path, backend, recall, enabled
 
 
 def _tag_automation_unions(node: Any) -> None:  # noqa: ANN401 - a JSON schema node

@@ -78,7 +78,7 @@ async def test_dashboard_enable_reaches_the_graph_loop_with_the_live_policy_and_
 
     def edit(payload: dict[str, Any]) -> None:
         payload["agents"]["mind"]["knowledge_graph"] = True
-        payload["memory"]["backend"] = "knowledge_graph"
+        payload["memory"]["recall"] = ["knowledge_graph"]
         if deny_embedding:
             payload["ai_policy"] = {"default": "any", "purposes": {"embedding": []}}
         else:

@@ -7072,7 +7072,7 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
 async def _save_graph_enabled(app: FastAPI, *, enabled: bool) -> None:
     def edit(payload: dict[str, Any]) -> None:
         payload["agents"]["mind"]["knowledge_graph"] = enabled
-        payload["memory"]["backend"] = "knowledge_graph" if enabled else "none"
+        payload["memory"]["recall"] = ["knowledge_graph"] if enabled else None
 
     await asyncio.to_thread(save_edited_config, request_for(app), edit)
 
@@ -7122,7 +7122,7 @@ async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
         storage_path=tmp_path / "data",
         process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"},
     )
-    config = bind_runtime_paths(composed_graph_config("none" if enable_on_save else "knowledge_graph"), paths)
+    config = bind_runtime_paths(composed_graph_config("none", graph=not enable_on_save), paths)
     config.agents["mind"].knowledge_graph = not enable_on_save
     persist_entity_accounts(config, paths)
     app = openai_compat_app(paths)

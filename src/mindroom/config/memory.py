@@ -23,10 +23,9 @@ __all__ = [
     "MemoryAutoFlushConfig",
     "MemoryBackend",
     "MemoryConfig",
+    "MemoryReader",
     "MemorySearchConfig",
-    "MemorySelection",
-    "memory_writer",
-    "selection_recalls_graph",
+    "validate_memory_recall",
 ]
 
 
@@ -48,22 +47,22 @@ MemoryBackend = (
         AfterValidator(_validate_plugin_selector),
     ]
 )
-MemorySelection = MemoryBackend | Literal["knowledge_graph", "file+knowledge_graph", "mem0+knowledge_graph"]
-_GRAPH_WRITERS: dict[str, MemoryBackend] = {
-    "knowledge_graph": "none",
-    "file+knowledge_graph": "file",
-    "mem0+knowledge_graph": "mem0",
-}
+MemoryReader = Literal["file", "mem0", "knowledge_graph"]
 
 
-def memory_writer(selection: MemorySelection) -> MemoryBackend:
-    """Project an authored selection to the one memory provider, or none."""
-    return _GRAPH_WRITERS.get(selection, selection)
-
-
-def selection_recalls_graph(selection: MemorySelection) -> bool:
-    """Whether a selection explicitly includes graph evidence."""
-    return selection in _GRAPH_WRITERS
+def validate_memory_recall(backend: MemoryBackend, recall: list[MemoryReader] | None, path: str) -> None:
+    """An explicit list can add readers, not select alternative memory storage."""
+    if recall is None:
+        return
+    if backend.startswith("plugin:"):
+        msg = f"{path} is not supported with a plugin memory backend"
+        raise ValueError(msg)
+    if len(set(recall)) != len(recall):
+        msg = f"{path} cannot repeat a source"
+        raise ValueError(msg)
+    if set(recall) - {"knowledge_graph"} != ({backend} if backend != "none" else set()):
+        msg = f"{path} must include the selected writer (if any) and no other memory backend"
+        raise ValueError(msg)
 
 
 _MemorySearchMode = Literal["keyword", "semantic"]
@@ -356,12 +355,18 @@ class MemoryConfig(BaseModel):
             return {"backend": "none"}
         return drop_retired_fields(data, RETIRED_MEMORY_FIELDS)
 
-    backend: MemorySelection = Field(
+    backend: MemoryBackend = Field(
         default="mem0",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
-            "'plugin:<name>' (enabled memory plugin), or 'knowledge_graph', 'file+knowledge_graph', and "
-            "'mem0+knowledge_graph' for automatic graph recall on graph-enabled agents"
+            "Memory writer: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (no writer), "
+            "or 'plugin:<name>' (enabled memory plugin)"
+        ),
+    )
+    recall: list[MemoryReader] | None = Field(
+        default=None,
+        description=(
+            "Ordered automatic recall sources; defaults to the writer. An explicit list includes the built-in writer "
+            "if present and can add 'knowledge_graph' for graph-enabled agents; not supported with a plugin writer"
         ),
     )
     embedder: _MemoryEmbedderConfig = Field(

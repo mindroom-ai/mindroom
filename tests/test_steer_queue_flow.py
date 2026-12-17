@@ -37,7 +37,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_storage.store import LoggedRun
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -568,7 +568,7 @@ def _assert_steer_human_evidence(run: AnyRunRecord, config: Config) -> None:
     """The stored prompt keeps the human steer without attributing the runtime line to them."""
     spoken = [line.unredacted for line in utterances(run) if _STEER_TEXT in line.unredacted]
     # Apply the strict filter to the saved prompt without changing what the real steer sent to the model.
-    recalled = replace(run, metadata={**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True})
+    recalled = replace(run, metadata={**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]})
     evidence = episode_text(config, [LoggedRun(1, recalled)], "conversation", agent_name="general")
     assert _STEER_TEXT in evidence
     assert (spoken, _STEER_CONTINUATION_LINE in evidence) == ([_STEER_TEXT], False)

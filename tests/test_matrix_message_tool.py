@@ -68,7 +68,7 @@ from mindroom.matrix_content_keys import (
 )
 from mindroom.message_target import MessageTarget
 from mindroom.response_runner import _turn_run_metadata
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.store import LoggedRun
 from mindroom.teams.members import _as_member
@@ -422,7 +422,10 @@ async def test_graph_does_not_attribute_agent_tool_relay_to_requester(
         messages=list(prepared.in_request_order()),
         user_id=ctx.requester_id,
         status=RunStatus.completed,
-        metadata={**_turn_run_metadata(request), GRAPH_RECALL_RUN_METADATA_KEY: recalled},
+        metadata={
+            **_turn_run_metadata(request),
+            RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"] if recalled else [],
+        },
     )
     stored = RunRecord.from_dict(run.to_dict())
     assert any(body in line.unredacted for line in utterances(stored))

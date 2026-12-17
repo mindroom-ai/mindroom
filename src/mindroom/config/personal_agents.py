@@ -327,6 +327,8 @@ def personal_agent_data(template: Mapping[str, Any], entry: PersonalAgentRosterE
     users = template.get("users")
     overrides = users.get(entry.user_id) if isinstance(users, dict) else None
     if isinstance(overrides, dict):
+        if "memory_backend" in overrides:
+            agent.pop("memory_recall", None)
         agent.update(deepcopy(overrides))
 
     values = {

@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING, Protocol
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.graph_recall_policy import reauthorize_paused_recall
 from mindroom.history.native import rebase_resumed_native_history, restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import build_resume_request, replayed_history
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.request_context import RequestAttribution
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
+from mindroom.memory.recall import reauthorize_paused_recall
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into

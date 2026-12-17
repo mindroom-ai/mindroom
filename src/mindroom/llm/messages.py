@@ -113,11 +113,16 @@ def is_standing_turn_context(message: Message) -> bool:
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 
-def without_graph_recall(messages: Sequence[Message], allowed_scope: str | None = None) -> Iterator[Message]:
-    """Omit unretained graph recall and invalidate later signed assistant prefixes."""
+def without_scoped_recall(
+    messages: Sequence[Message],
+    allowed_scopes: Mapping[str, str] | None = None,
+) -> Iterator[Message]:
+    """Omit unretained recall blocks and invalidate later signed assistant prefixes."""
     invalidated = False
+    allowed = allowed_scopes or {}
     for message in messages:
-        if message.meta.graph_recall_scope not in (None, allowed_scope):
+        scopes = message.meta.recall_scopes
+        if scopes and (not isinstance(scopes, tuple) or any(allowed.get(source) != scope for source, scope in scopes)):
             invalidated = True
         elif invalidated and message.role == "assistant":
             yield replace(message, meta=replace(message.meta, replay_prefix_invalidated=True))
@@ -355,7 +360,7 @@ class Message:
             created_at=created_at if isinstance(created_at, int) else _now(),
             from_history=data.get("from_history", False),
             is_turn_context=not data.get("add_to_agent_memory", True),
-            ephemeral=meta.graph_recall_scope is not None,
+            ephemeral=bool(meta.recall_scopes),
         )
 
 
@@ -512,5 +517,5 @@ __all__ = [
     "tool_result_view",
     "wake_prompt_event",
     "with_joined_system",
-    "without_graph_recall",
+    "without_scoped_recall",
 ]

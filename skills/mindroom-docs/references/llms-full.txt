@@ -1852,7 +1852,8 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string or null | `null` | [Memory backend selector](https://docs.mindroom.chat/memory/#choosing-a-backend), including graph recall; `null` inherits `memory.backend` |
+| `memory_backend` | string or null | `null` | [Memory backend selector](https://docs.mindroom.chat/memory/#choosing-a-backend); `null` inherits `memory.backend` |
+| `memory_recall` | list of strings or null | `null` | [Automatic recall sources](https://docs.mindroom.chat/memory/#automatic-graph-recall); inherits `memory.recall` unless `memory_backend` is set, in which case `null` uses that writer’s ordinary recall. A personal user’s writer override likewise resets the template’s recall unless that user sets a list. |
 | `memory_search` | object | `null` | Search overrides; omitted fields inherit `memory.search`. `mode` and `rerank` apply to file memory and every [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall) pool; `include`, `exclude`, and `include_entrypoint` configure [file-memory indexing](https://docs.mindroom.chat/memory/#searching-file-memory) only |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
@@ -1919,7 +1920,7 @@ How a private agent behaves:
 - The template directory is copied into each new private root, and template files added later are copied in without overwriting requester edits.
 - The private root is created even without a template.
 - `private.context_files` load from the private root; agent-level `context_files` still load from the shared agent workspace.
-- With `memory_backend: file` or `file+knowledge_graph`, the private root is the requester's file-memory root. Other backends do not use it for file memory.
+- With `memory_backend: file`, the private root is the requester's file-memory root. Other backends do not use it for file memory.
 - Nothing is enabled implicitly: set `memory_backend`, `private.context_files`, and `private.knowledge` explicitly for whatever the template provides; the file names are up to you.
 - Because `private.per` sets the agent's worker scope, configuring both `private` and `worker_scope` fails with `Private agents derive their execution scope from private.per; configure private or worker_scope, not both`.
 - Private agents cannot be configured as team members, and a shared team member cannot reach one through `delegate_to`.
@@ -4189,7 +4190,8 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, `plugin:<name>`, or one of the [graph recall selectors](#automatic-graph-recall); for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `none` (no writer), or `plugin:<name>`.
+The writer also supplies ordinary recall unless you configure [automatic recall sources](#automatic-graph-recall).
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](https://docs.mindroom.chat/plugins/#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -4219,9 +4221,12 @@ OpenClaw-compatible agents use this same backend selection.
 
 ## Automatic Graph Recall
 
-Use `knowledge_graph` for graph recall with no writable memory, `file+knowledge_graph` to keep writable Markdown memory, or `mem0+knowledge_graph` to keep writable vector memory.
-An agent override replaces the whole selection; plugins cannot be combined with graph recall.
-Every agent using a graph recall selector must also have [`knowledge_graph: true`](https://docs.mindroom.chat/knowledge-graph/#enable-it), either set on the agent or inherited from agent defaults. Setting `memory.backend` globally does not enable graphs for those agents. The graph also needs a configured model.
+`memory.recall` is an optional ordered list of automatic recall sources: `file`, `mem0`, and `knowledge_graph`.
+When omitted, MindRoom recalls from the writer as usual; `none` has no ordinary recall.
+An explicit list includes the selected built-in writer if there is one, cannot read from another memory backend, and cannot repeat sources or be used with a plugin writer.
+Use `backend: none` with `recall: [knowledge_graph]` to recall the graph without writable memory, or select a writer and recall from both as shown below.
+In the dashboard, use **Memory Writer** and **Automatic Recall** to make these choices independently.
+Every agent that recalls from the graph must also have [`knowledge_graph: true`](https://docs.mindroom.chat/knowledge-graph/#enable-it), directly or through agent defaults, and the graph needs a configured model.
 
 ```yaml
 knowledge_graph:
@@ -4230,7 +4235,8 @@ agents:
   researcher:
     display_name: Researcher
     knowledge_graph: true
-    memory_backend: file+knowledge_graph
+    memory_backend: file
+    memory_recall: [file, knowledge_graph]
 ```
 
 **Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
@@ -4261,7 +4267,8 @@ Each team fact is kept once: a team fact one member changes or deletes with the 
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
 A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-A configured team picks one backend from its members' effective writers, including inherited values. Graph recall does not change that writer: `file+knowledge_graph` projects to `file`, `mem0+knowledge_graph` to `mem0`, and `knowledge_graph` to `none`.
+A configured team picks one backend from its members' effective writers, including inherited values.
+Automatic recall sources do not affect team memory.
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
@@ -21258,7 +21265,7 @@ Do not report or "fix" these; they are deliberate.
 - A plugin's `tool:environment` hook decides which variables a tool call's `shell` commands receive, in the primary or a worker, including values it passes through from the primary's process environment; plugins already run with the primary's full trust, the variables travel only with that call's request, except that a terminal a `terminal_write(action="open")` call starts keeps them in its shell, and other code in the same worker can read them, as with the CLI grant.
 - A shared agent's knowledge graph holds facts from every requester's conversations and tool results, and any requester of that agent can query it, like shared-agent memory; private agents get one graph per requester.
   Automatic graph recall makes those same facts available to standard replies without a tool call only on opted-in agents whose graph read needs no approval or tool hook.
-  Session history saves the raw automatic recall pool only while the turn awaits tool approval; the same turn can resume with it only if the graph is still allowed.
+  Session history saves a raw scoped automatic recall pool only while the turn awaits tool approval; the same turn can resume with it only if every contributing scoped source still authorizes the original scope.
   Opt-in [LLM request logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging) (`debug.log_llm_requests`) records the actual provider request, including raw recalled evidence. Protect those logs as sensitive data.
 - A shared agent's later turns in a conversation replay each earlier turn's context, including another requester's `persist=False` hook items such as a location, so it can repeat them to anyone in that conversation, like persisted items; private agents keep each requester's conversations apart.
 - Unless `knowledge_graph_edits` is off, any requester of a shared agent, or a tool result that steers it, can have it delete facts and entities from the shared graph, merge its entities, or rewrite their summaries, as with any write tool; the edits reach only that agent's own graph.

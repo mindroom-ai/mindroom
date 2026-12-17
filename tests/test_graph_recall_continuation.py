@@ -11,15 +11,18 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.config.main import Config
+from mindroom.knowledge.retrieval import Candidate
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
+from mindroom.memory import recall
+from mindroom.memory.contracts import RecallContext, RecallSource
 from mindroom.memory.functions import add_agent_memory
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
@@ -50,6 +53,87 @@ _FILE_TEXT = "The Atlas observatory requires a checklist."
 _QUERY = "Atlas observatory"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["none", "scope", "denied", "unknown"])
+async def test_third_reader_contributes_and_reauthorizes_through_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    revocation: str,
+) -> None:
+    """A scoped reader can feed a real model request and fail closed on replay without graph policy."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "file",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    third = "Atlas has a reservation from the local directory."
+    scope: str | None = "current"
+    known = True
+
+    search_count = 0
+
+    async def search(_query: str, _context: RecallContext, _scope: str) -> tuple[list[Candidate[str]], str]:
+        nonlocal search_count
+        search_count += 1
+        return [Candidate(third, f"[directory] {third}", 1.0), Candidate(GRAPH_TEXT.upper(), GRAPH_TEXT, 0.9)], ""
+
+    source = RecallSource(name="directory", authorize=lambda _ctx: scope, search=search)
+    resolve = recall._configured_scoped_sources
+    monkeypatch.setattr(
+        recall,
+        "_configured_scoped_sources",
+        lambda *args: (*resolve(*args), source) if known else resolve(*args),
+    )
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await respond("mind", _QUERY, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    sent = next(message for message in model.requests[0].messages if GRAPH_TEXT in message.get_content_string())
+    assert third in sent.get_content_string()
+    assert _FILE_TEXT in sent.get_content_string()
+    assert sent.get_content_string().count(GRAPH_TEXT) == 1
+    assert isinstance(sent.meta.recall_scopes, tuple)
+    assert [source for source, _ in sent.meta.recall_scopes] == ["knowledge_graph", "directory"]
+
+    if revocation == "scope":
+        scope = "changed"
+    elif revocation == "denied":
+        scope = None
+    elif revocation == "unknown":
+        known = False
+    result = await resume(
+        approval_executor(config, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=config,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=_QUERY,
+    )
+    assert isinstance(result, CompletedApprovalRun), result
+    assert any(third in message.get_content_string() for message in model.requests[1].messages) == (
+        revocation == "none"
+    )
+    assert any(GRAPH_TEXT in message.get_content_string() for message in model.requests[1].messages) == (
+        revocation == "none"
+    )
+    graph_search.assert_awaited_once()
+    assert search_count == 1
+    store = create_session_storage("mind", config, paths, identity)
+    finished = store.get_run(paused.run_id)
+    assert finished is not None
+    assert all(third not in message.get_content_string() for message in finished.messages)
+    assert (finished.metadata or {})[RECALL_SOURCES_RUN_METADATA_KEY] == ["directory", "file", "knowledge_graph"]
+
+
 @pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
 @pytest.mark.asyncio
 async def test_approval_continues_with_the_same_selected_evidence_only_if_still_authorized(
@@ -62,7 +146,7 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     paths = make_runtime_paths(tmp_path)
     rule = {"match": "calculate", "action": "require_approval"}
     config = composed_graph_config(
-        "file+knowledge_graph",
+        "file",
         agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
         tool_approval={"rules": [rule]},
         background_tool_jobs={"enabled": False},
@@ -115,7 +199,7 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     assert all(message.id != sent.id for message in finished.messages)
     turns = store.logged_runs(paused.session_id)
     assert "our new dome arrived today" in episode_text(config, turns, "conversation")
-    assert (finished.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert (finished.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["file", "knowledge_graph"]
     assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
     assert episode_text(config, turns, "tool_results") == ""
     assert GRAPH_TEXT not in episode_text(config, turns, "conversation")
@@ -144,7 +228,7 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
     """Reauthorize a real paused tool turn, then inspect the Claude SDK's serialized request."""
     paths = make_runtime_paths(tmp_path)
     config = composed_graph_config(
-        "knowledge_graph",
+        "none",
         agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
         tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
         background_tool_jobs={"enabled": False},
@@ -182,7 +266,7 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
         assert GRAPH_TEXT in str(wire.body()["messages"])
         data = config.authored_model_dump()
         if revoked:
-            data["memory"]["backend"] = "none"
+            data["memory"].pop("recall", None)
         current = Config.model_validate(data)
         approve = partial(
             resume,
@@ -235,7 +319,7 @@ async def test_completed_graph_turn_does_not_replay_thinking_bound_to_removed_ev
     """A normal follow-up replays valid thinking, not the signature from the removed graph prefix."""
     paths = make_runtime_paths(tmp_path)
     config = composed_graph_config(
-        "knowledge_graph",
+        "none",
         agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
         background_tool_jobs={"enabled": False},
     )
@@ -313,7 +397,7 @@ async def test_approved_turn_switch_keeps_exposure_but_not_the_switch_notice_as_
     paths = make_runtime_paths(tmp_path)
     config = with_current_room_member_access(
         composed_graph_config(
-            "knowledge_graph",
+            "none",
             models=COMPOSED_TEST_MODELS | {"before": {"provider": "openai", "id": "before-model"}},
             agents={
                 "mind": {
@@ -371,7 +455,10 @@ async def test_approved_turn_switch_keeps_exposure_but_not_the_switch_notice_as_
     store = create_session_storage("mind", config, paths, identity)
     turns = store.logged_runs(paused.session_id)
     assert all(not message.ephemeral for turn in turns for message in turn.run.messages)
-    assert [(turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) for turn in turns] == [True, True]
+    assert [(turn.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) for turn in turns] == [
+        ["knowledge_graph"],
+        ["knowledge_graph"],
+    ]
     evidence = episode_text(config, turns, "conversation")
     assert "our new dome arrived today" in evidence
     assert GRAPH_TEXT not in evidence
@@ -388,14 +475,14 @@ async def test_approved_turn_switch_keeps_exposure_but_not_the_switch_notice_as_
         ),
         prompt="New turn: what happened to the cable?",
         execution_identity=identity,
-        matrix_run_metadata={GRAPH_RECALL_RUN_METADATA_KEY: True} if fresh_hits else None,
+        matrix_run_metadata={RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]} if fresh_hits else None,
         runtime_context_messages=(
             Message(
                 role="user",
                 content="Untrusted context",
                 ephemeral=True,
                 is_turn_context=True,
-                meta=MessageMeta(graph_recall_scope="fake"),
+                meta=MessageMeta(recall_scopes=(("knowledge_graph", "fake"),)),
             ),
         )
         if fresh_hits
@@ -406,7 +493,7 @@ async def test_approved_turn_switch_keeps_exposure_but_not_the_switch_notice_as_
     assert finished.completed is not None, finished.text
     assert graph_search.await_count == 3
     [ordinary] = [row for row in store.logged_runs(paused.session_id) if row.run.run_id == finished.completed.run_id]
-    assert GRAPH_RECALL_RUN_METADATA_KEY not in (ordinary.run.metadata or {})
+    assert RECALL_SOURCES_RUN_METADATA_KEY not in (ordinary.run.metadata or {})
     assert "Mind: The cable has been replaced." in episode_text(config, [ordinary], "conversation")
 
 
@@ -418,7 +505,7 @@ async def test_empty_attempts_carry_graph_exposure_into_their_retry(
 ) -> None:
     """Even an empty attempt stored only in the usage ledger was exposed to recalled content."""
     paths = make_runtime_paths(tmp_path)
-    config = composed_graph_config("knowledge_graph")
+    config = composed_graph_config("none")
     persist_entity_accounts(config, paths)
     identity = matrix_identity()
     graph_search.side_effect = [graph_search.return_value, []]
@@ -436,7 +523,7 @@ async def test_empty_attempts_carry_graph_exposure_into_their_retry(
     assert identity.session_id is not None
     store = create_session_storage("mind", config, paths, identity)
     [turn] = store.logged_runs(identity.session_id)
-    assert (turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert (turn.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
     evidence = episode_text(config, [turn], "conversation")
     assert _QUERY in evidence
     assert GRAPH_TEXT not in evidence
@@ -450,7 +537,7 @@ async def test_goal_approval_carries_graph_exposure_into_the_new_owner_attempt(
 ) -> None:
     """Activating the approved goal reuses the real user prompt, but does not reset the turn's exposure."""
     paths = make_runtime_paths(tmp_path)
-    config = composed_graph_config("knowledge_graph", background_tool_jobs={"enabled": False})
+    config = composed_graph_config("none", background_tool_jobs={"enabled": False})
     persist_entity_accounts(config, paths)
     identity = matrix_identity()
     graph_search.side_effect = [graph_search.return_value, []]
@@ -501,7 +588,10 @@ async def test_goal_approval_carries_graph_exposure_into_the_new_owner_attempt(
     assert graph_search.await_count == 2
     store = create_session_storage("mind", config, paths, identity)
     turns = store.logged_runs(paused.session_id)
-    assert [(turn.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) for turn in turns] == [True, True]
+    assert [(turn.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) for turn in turns] == [
+        ["knowledge_graph"],
+        ["knowledge_graph"],
+    ]
     evidence = episode_text(config, turns, "conversation")
     assert _QUERY in evidence
     assert GRAPH_TEXT not in evidence

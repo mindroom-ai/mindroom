@@ -35,7 +35,7 @@ from mindroom.knowledge_graph.store import (
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY, RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
@@ -608,7 +608,7 @@ async def test_partial_tool_progress_survives_excluding_generic_recalled_results
 
     def split(runs: list[RunRecord]) -> None:
         run = runs[0]
-        run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+        run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
         run.tools = [
             ToolExecution(tool_call_id="saved", tool_name="todo", result="Created: " + "x" * 490),
             *[

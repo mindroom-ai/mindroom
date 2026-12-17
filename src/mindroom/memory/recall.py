@@ -1,66 +1,106 @@
-"""One bounded automatic selection from writer and graph evidence."""
+"""One bounded selection and lifetime for host-managed automatic recall."""
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
-from mindroom.config.resolution import memory_reranker
+from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.config.resolution import memory_recall, memory_reranker
+from mindroom.graph_recall_policy import GRAPH_RECALL
 from mindroom.knowledge.retrieval import Candidate, o200k_tokens, retrieve
 from mindroom.knowledge.utils import configured_reranker
-from mindroom.knowledge_graph.read import render_fact, search_graph_facts
-from mindroom.knowledge_graph.scope import graph_scope
-from mindroom.logging_config import get_logger
+from mindroom.llm.messages import without_scoped_recall
 from mindroom.prompt_templates import render_prompt_template
-from mindroom.tool_system.runtime_context import live_runtime_config
+from mindroom.workspaces import runs_in_sandbox_runner
 
-from .file_backend import RECALL_DEADLINE_SECONDS, RECALL_SEARCH_LIMIT, RECALL_SELECTION
+from .contracts import RecallBatch, RecallContext
+from .file_backend import RECALL_DEADLINE_SECONDS, RECALL_SELECTION
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.runs import RunRecord
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from .shared import MemoryResult
+    from .contracts import RecallSource
 
-__all__ = ["graph_recall_candidates", "render_pooled_recall"]
+__all__ = [
+    "reauthorize_paused_recall",
+    "recall_batches",
+    "render_pooled_recall",
+    "turn_recall_sources",
+]
 
-logger = get_logger(__name__)
+
+def _configured_scoped_sources(config: Config, agent_name: str) -> tuple[RecallSource, ...]:
+    """Compose the built-in scoped readers in the authored order."""
+    return tuple(
+        source for name in memory_recall(config, agent_name) for source in (GRAPH_RECALL,) if source.name == name
+    )
 
 
-async def graph_recall_candidates(
-    query: str,
-    agent_name: str,
+def turn_recall_sources(
+    ctx: ResponseTurnContext,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> tuple[RecallSource, ...]:
+    """Only ordinary primary-process agent replies can add scoped recall."""
+    if (
+        ctx.agent_mode != "standard"
+        or ctx.persona is not None
+        or ctx.worker_sandbox is not None
+        or ctx.tool_names is not None
+        or ctx.tool_function_filter is not None
+        or ctx.usage_kind is not None
+        or runs_in_sandbox_runner(runtime_paths)
+    ):
+        return ()
+    return _configured_scoped_sources(config, ctx.entity_label)
+
+
+async def recall_batches(query: str, sources: Sequence[RecallSource], ctx: RecallContext) -> list[RecallBatch]:
+    """Read only authorized scopes, and discard results if their authorization changed while reading."""
+    batches: list[RecallBatch] = []
+    if query.strip():
+        for source in sources:
+            if (scope := source.authorize(ctx)) is None:
+                continue
+            hits, notice = await source.search(query, ctx, scope)
+            batches.append(
+                RecallBatch(
+                    source.name,
+                    [hit for hit in hits if _fits(hit)],
+                    scope,
+                    notice,
+                    check_scope=lambda source=source, scope=scope: source.authorize(ctx) == scope,
+                ),
+            )
+    return batches
+
+
+def reauthorize_paused_recall(
+    paused: RunRecord,
+    build: AgentBuild,
     config: Config,
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity | None,
-) -> tuple[list[Candidate[str]], str, str | None]:
-    """Recall current, scoped evidence within the retrieval deadline, or keep the writer's ordinary recall."""
-    try:
-        with agent_ai_policy_scope(config, agent_name):
-            async with asyncio.timeout(RECALL_DEADLINE_SECONDS):
-                scope = graph_scope(agent_name, config, runtime_paths, identity)
-                live = live_runtime_config()
-                if (
-                    live is not None
-                    and live is not config
-                    and scope.graph_name != graph_scope(agent_name, live, runtime_paths, identity).graph_name
-                ):
-                    return [], "", None
-                facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT, current_only=True)
-    except AIPolicyError:
-        # AI policy already reported the denial; the writer can still recall what it is allowed to read.
-        return [], "Knowledge graph recall was blocked by AI policy this turn.", None
-    except Exception as exc:
-        logger.warning("Knowledge graph recall unavailable", agent=agent_name, error_type=type(exc).__name__)
-        return [], "Knowledge graph recall is unavailable this turn.", None
-    candidates = [
-        Candidate(fact.fact, f"[knowledge graph] {render_fact(fact).removeprefix('- ')}", 0.0) for fact in facts
-    ]
-    return [candidate for candidate in candidates if _fits(candidate)], "", scope.graph_name
+) -> RunRecord:
+    """Keep a saved block only if every contributing reader still authorizes its original scope."""
+    if not any(message.meta.recall_scopes for message in paused.messages):
+        return paused
+    ctx = RecallContext(build, config, runtime_paths, identity)
+    allowed = {
+        source.name: scope
+        for source in _configured_scoped_sources(config, build.spec.id)
+        if (scope := source.authorize(ctx)) is not None
+    }
+    return replace(paused, messages=list(without_scoped_recall(paused.messages, allowed)))
 
 
 def _fits(candidate: Candidate[str]) -> bool:
@@ -68,49 +108,63 @@ def _fits(candidate: Candidate[str]) -> bool:
     return bool(candidate.item.strip()) and (budget is None or o200k_tokens(candidate.text) <= budget)
 
 
+def _ranked(batch: RecallBatch) -> list[tuple[str, str, str]]:
+    unique: dict[str, str] = {}
+    for hit in batch.hits:
+        if _fits(hit):
+            unique.setdefault(" ".join(hit.item.casefold().split()), hit.text)
+    return [(batch.source, key, text) for key, text in unique.items()]
+
+
 async def render_pooled_recall(
     query: str,
-    graph: list[Candidate[str]],
-    memories: list[MemoryResult],
+    batches: Sequence[RecallBatch],
     label: str,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
-) -> tuple[str, bool]:
-    """Select and render the pooled evidence, and report whether a graph hit was rendered."""
-    writer = [Candidate(text, f"[{label}] {text}", 0.0) for result in memories if (text := result.get("memory"))]
-    graph_by_key, writer_by_key = _unique(graph), _unique(writer)
-    # First interleaved slot wins the position; the graph hit wins the provenance for a shared key.
-    order = dict.fromkeys(key for pair in zip_longest(graph_by_key, writer_by_key) for key in pair if key is not None)
-    pool = [graph_by_key[key] if key in graph_by_key else writer_by_key[key] for key in order]
+) -> tuple[str, frozenset[str], tuple[tuple[str, str], ...]]:
+    """Interleave provider ranks once, deduplicate by fact, and carry each selected fact's provenance."""
+    by_source = {batch.source: batch for batch in batches if batch.still_allowed()}
+    ordered = [by_source.pop(name) for name in memory_recall(config, agent_name) if name in by_source]
+    ordered.extend(by_source.values())
+    scopes = {batch.source: batch.scope for batch in ordered if batch.scope is not None}
+    ranked: dict[str, Candidate[frozenset[str]]] = {}
+    # First slot wins the rank. The first scoped rendering wins over an unscoped duplicate.
+    for entry in chain.from_iterable(zip_longest(*map(_ranked, ordered))):
+        if entry is None:
+            continue
+        source, key, text = entry
+        existing = ranked.get(key)
+        if existing is None:
+            ranked[key] = Candidate(frozenset({source}), text, 0.0)
+        else:
+            ranked[key] = Candidate(
+                existing.item | {source},
+                text if source in scopes and existing.item.isdisjoint(scopes) else existing.text,
+                0.0,
+            )
     settings = memory_reranker(config, agent_name)
     with agent_ai_policy_scope(config, agent_name):
         selected = await retrieve(
             query,
-            pool,
+            list(ranked.values()),
             replace(RECALL_SELECTION, hybrid_score_gap=None, min_rerank_score=settings.threshold if settings else None),
             reranker=configured_reranker(config, runtime_paths) if settings else None,
             deadline_seconds=RECALL_DEADLINE_SECONDS,
         )
     if not selected:
-        return "", False
-    graph_items = {hit.item for hit in graph_by_key.values()}
-    has_graph = any(hit.item in graph_items for hit in selected)
+        return "", frozenset(), ()
+    exposed = frozenset().union(*(hit.item for hit in selected))
+    if any(not batch.still_allowed() for batch in ordered if batch.source in exposed):
+        return "", frozenset(), ()
     lines = "\n".join(f"- {hit.text}" for hit in selected)
     rendered = render_prompt_template(
         config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
-        context_type="memory and knowledge graph" if has_graph else label,
+        context_type="scoped" if not exposed.isdisjoint(scopes) else label,
         memory_lines=lines,
     )
-    return rendered, has_graph and lines in rendered
-
-
-def _unique(candidates: list[Candidate[str]]) -> dict[str, Candidate[str]]:
-    """Keep the first usable hit for each normalized key in one source's order."""
-    unique: dict[str, Candidate[str]] = {}
-    for hit in candidates:
-        key = " ".join(hit.item.casefold().split())
-        if key not in unique and _fits(hit):
-            unique[key] = hit
-    return unique
+    if lines not in rendered:
+        return rendered, frozenset(), ()
+    return rendered, exposed, tuple((source, scope) for source, scope in scopes.items() if source in exposed)

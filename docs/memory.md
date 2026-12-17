@@ -27,7 +27,8 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, `plugin:<name>`, or one of the [graph recall selectors](#automatic-graph-recall); for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `none` (no writer), or `plugin:<name>`.
+The writer also supplies ordinary recall unless you configure [automatic recall sources](#automatic-graph-recall).
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](plugins.md#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -57,9 +58,12 @@ OpenClaw-compatible agents use this same backend selection.
 
 ## Automatic Graph Recall
 
-Use `knowledge_graph` for graph recall with no writable memory, `file+knowledge_graph` to keep writable Markdown memory, or `mem0+knowledge_graph` to keep writable vector memory.
-An agent override replaces the whole selection; plugins cannot be combined with graph recall.
-Every agent using a graph recall selector must also have [`knowledge_graph: true`](knowledge-graph.md#enable-it), either set on the agent or inherited from agent defaults. Setting `memory.backend` globally does not enable graphs for those agents. The graph also needs a configured model.
+`memory.recall` is an optional ordered list of automatic recall sources: `file`, `mem0`, and `knowledge_graph`.
+When omitted, MindRoom recalls from the writer as usual; `none` has no ordinary recall.
+An explicit list includes the selected built-in writer if there is one, cannot read from another memory backend, and cannot repeat sources or be used with a plugin writer.
+Use `backend: none` with `recall: [knowledge_graph]` to recall the graph without writable memory, or select a writer and recall from both as shown below.
+In the dashboard, use **Memory Writer** and **Automatic Recall** to make these choices independently.
+Every agent that recalls from the graph must also have [`knowledge_graph: true`](knowledge-graph.md#enable-it), directly or through agent defaults, and the graph needs a configured model.
 
 ```yaml
 knowledge_graph:
@@ -68,7 +72,8 @@ agents:
   researcher:
     display_name: Researcher
     knowledge_graph: true
-    memory_backend: file+knowledge_graph
+    memory_backend: file
+    memory_recall: [file, knowledge_graph]
 ```
 
 **Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
@@ -99,7 +104,8 @@ Each team fact is kept once: a team fact one member changes or deletes with the 
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
 A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-A configured team picks one backend from its members' effective writers, including inherited values. Graph recall does not change that writer: `file+knowledge_graph` projects to `file`, `mem0+knowledge_graph` to `mem0`, and `knowledge_graph` to `none`.
+A configured team picks one backend from its members' effective writers, including inherited values.
+Automatic recall sources do not affect team memory.
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.

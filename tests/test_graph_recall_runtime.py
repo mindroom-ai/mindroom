@@ -17,10 +17,10 @@ from mindroom.config.main import Config
 from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.run_checkpoint import link_response_event
-from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts
+from mindroom.memory.functions import add_agent_memory
 from mindroom.participation_hook import _project_external_decision_messages
 from mindroom.prompt_message_tags import parse_msg_tags
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.user_turn_time import strip_user_turn_time_prefix
@@ -30,7 +30,7 @@ from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _target
 from tests.runtime_fixture_helpers import serve_media_from_download
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
-from tests.support.composable_graph_memory import GRAPH_TEXT, composed_graph_config, episode_text
+from tests.support.composable_graph_memory import GRAPH_TEXT, composed_graph_config, episode_text, graph_prompt_parts
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
@@ -57,7 +57,7 @@ async def test_thread_fallback_cannot_reingest_a_graph_informed_reply_behind_the
             "models": {"default": {"provider": "openai", "id": "test-model"}},
             "agents": {"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
             "defaults": {"tools": [], "num_history_runs": 1, "compaction": {"enabled": False}},
-            "memory": {"backend": "knowledge_graph"},
+            "memory": {"backend": "none", "recall": ["knowledge_graph"]},
             "knowledge_graph": {"model": "default", "ingest": {"idle_seconds": 1}},
         },
     )
@@ -101,7 +101,7 @@ async def test_thread_fallback_cannot_reingest_a_graph_informed_reply_behind_the
     later = replace(ctx, prompt=prompt, reply_to_event_id="$next", thread_history=seen)
     updated = config.authored_model_dump()
     updated["models"]["default"]["context_window"] = 8_000
-    updated["memory"]["backend"] = "none"  # Keep the legacy graph tools and ingestion, not automatic recall.
+    updated["memory"].pop("recall", None)  # Keep the legacy graph tools and ingestion, not automatic recall.
     legacy = Config.model_validate(updated)
     second = await ai_response(later, paths, legacy)
     assert second.completed is not None, second.text
@@ -128,7 +128,8 @@ async def test_delayed_ingestion_does_not_mistake_a_retired_peer_for_a_human(
 ) -> None:
     """A peer account still belongs to a bot when graph ingestion first sees its stored text after reload."""
     config = composed_graph_config(
-        "knowledge_graph" if recalled else "none",
+        "none",
+        graph=recalled,
         agents={
             "mind": {"display_name": "Mind", "knowledge_graph": True},
             "peer": {"display_name": "Atlas Peer", "memory_backend": "none"},
@@ -160,7 +161,7 @@ async def test_delayed_ingestion_does_not_mistake_a_retired_peer_for_a_human(
     assert result.completed is not None, result.text
     assert graph_search.await_count == int(recalled)
     [saved] = create_session_storage("mind", config, paths, None).logged_runs(session_id)
-    assert ((saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    assert ((saved.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]) is recalled
     assert any(peer_text in msg.get_content_string() for msg in saved.run.messages)
 
     authored = config.authored_model_dump()
@@ -190,7 +191,7 @@ async def test_attachments_keep_the_authored_text_but_not_generated_guidance_as_
         scripts={"default": [answer(GRAPH_TEXT)]},
     )
     bot = turn.bot
-    bot.config.memory.backend = "knowledge_graph"
+    bot.config.memory.recall = ["knowledge_graph"]
     bot.config.knowledge_graph.model = "default"
     bot.config.agents["general"].knowledge_graph = True
     bot.config.agents["general"].thread_mode = "room"
@@ -235,7 +236,7 @@ async def test_attachments_keep_the_authored_text_but_not_generated_guidance_as_
     for expected in (caption, GRAPH_TEXT, generated, filename, attachment_id):
         assert expected in model_text
     [saved] = turn.runner.deps.state_writer.create_storage(None).logged_runs(target.session_id)
-    assert (saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert (saved.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
     [attributed] = [msg for msg in saved.run.messages if caption in msg.get_content_string()]
     [(sender, _, body)] = parse_msg_tags(attributed.get_content_string(), default_sender="unknown")
     assert sender == "@user:localhost"
@@ -264,7 +265,7 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
     include_filename_line: bool,
 ) -> None:
     """A stored Matrix-context caption is evidence; the annotation that resolves its file is not."""
-    config = composed_graph_config("knowledge_graph")
+    config = composed_graph_config("none")
     paths = make_runtime_paths(tmp_path)
     persist_entity_accounts(config, paths)
     room, thread, sender = "!room:localhost", "$root", "@alice:localhost"
@@ -313,7 +314,7 @@ async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_
     assert attachment_id in carried.get_content_string()
     assert not carried.files
     [saved] = create_session_storage("mind", config, paths, None).logged_runs(session)
-    assert (saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert (saved.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
     [attributed] = [msg for msg in saved.run.messages if caption in msg.get_content_string()]
     [(said_by, _, body)] = parse_msg_tags(attributed.get_content_string(), default_sender="unknown")
     assert said_by == sender
@@ -346,7 +347,7 @@ async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
         scripts={"default": [answer("Noted.")]},
     )
     bot = turn.bot
-    bot.config.memory.backend = "knowledge_graph" if recalled else "none"
+    bot.config.memory.recall = ["knowledge_graph"] if recalled else None
     bot.config.knowledge_graph.model = "default"
     bot.config.agents["general"].knowledge_graph = True
     thread_id = "$agent-answer" if case == "carried" else None
@@ -405,7 +406,7 @@ async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
     [request] = turn.models["default"].requests
     assert any(reply in msg.get_content_string() for msg in request.messages if msg.role == "user")
     [saved] = turn.runner.deps.state_writer.create_storage(None).logged_runs(target.session_id)
-    assert ((saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    assert ((saved.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]) is recalled
     [body] = [
         body
         for msg in saved.run.messages
@@ -430,13 +431,13 @@ async def test_matrix_reply_fallback_is_not_human_evidence_after_graph_recall(
 @pytest.mark.parametrize(
     ("backend", "mode", "provider", "global_rerank", "agent_rerank", "active"),
     [
-        ("file+knowledge_graph", "keyword", "typesafe", None, None, False),
-        ("file+knowledge_graph", "semantic", "cohere", None, None, False),
-        ("file+knowledge_graph", "semantic", "typesafe", None, None, True),
-        ("file+knowledge_graph", "semantic", "cohere", False, True, True),
-        ("file+knowledge_graph", "semantic", "cohere", True, False, False),
-        ("knowledge_graph", "keyword", "cohere", None, None, False),
-        ("knowledge_graph", "semantic", "cohere", False, None, False),
+        ("file", "keyword", "typesafe", None, None, False),
+        ("file", "semantic", "cohere", None, None, False),
+        ("file", "semantic", "typesafe", None, None, True),
+        ("file", "semantic", "cohere", False, True, True),
+        ("file", "semantic", "cohere", True, False, False),
+        ("none", "keyword", "cohere", None, None, False),
+        ("none", "semantic", "cohere", False, None, False),
     ],
 )
 @pytest.mark.asyncio
@@ -464,7 +465,11 @@ async def test_pooled_reranker_and_audit_respect_the_effective_search_opt_in(
                     "allow_ai_tags": ["approved"],
                 },
             },
-            "memory": {"backend": backend, "search": {"mode": mode, "rerank": global_rerank}},
+            "memory": {
+                "backend": backend,
+                "recall": ["file", "knowledge_graph"] if backend == "file" else ["knowledge_graph"],
+                "search": {"mode": mode, "rerank": global_rerank},
+            },
             "knowledge_graph": {"model": "default"},
             "reranker": reranker | {"tags": ["approved"]},
         },
@@ -476,18 +481,18 @@ async def test_pooled_reranker_and_audit_respect_the_effective_search_opt_in(
     judge = Mock(ascore=AsyncMock(return_value=[0.9, 0.9]))
     monkeypatch.setattr("mindroom.knowledge.utils.build_reranker", AsyncMock(return_value=judge))
 
-    parts = await build_memory_prompt_parts("Atlas observatory", "mind", config, paths, recall_graph=True)
+    parts = await graph_prompt_parts("Atlas observatory", "mind", config, paths)
 
     graph_search.assert_awaited_once()
-    assert GRAPH_TEXT in parts.ephemeral_recall
+    assert GRAPH_TEXT in parts.recall_context
     if backend.startswith("file"):
-        assert _WRITER in parts.ephemeral_recall
+        assert _WRITER in parts.recall_context
     assert judge.ascore.await_count == int(active)
     if active:
         _, candidates = judge.ascore.await_args.args
         assert len(candidates) == 2
     sites = {row["site"] for row in audit_ai_policy(config)["entries"] if row["purpose"] == "rerank"}
-    expected_sites = {"reranker"} if active or (backend == "file+knowledge_graph" and mode == "semantic") else set()
+    expected_sites = {"reranker"} if active or (backend == "file" and mode == "semantic") else set()
     if active:
         expected_sites.add("agents.mind.reranker")
     assert sites == expected_sites

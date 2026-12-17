@@ -13,8 +13,8 @@ from mindroom.ai import ai_response
 from mindroom.ai_policy import require_embedder_allowed
 from mindroom.config.main import Config
 from mindroom.knowledge_graph.scope import graph_scope
-from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts, search_agent_memories
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
+from mindroom.memory.functions import add_agent_memory, search_agent_memories
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -28,6 +28,7 @@ from tests.support.composable_graph_memory import (
     GRAPH_TEXT,
     composed_graph_config,
     episode_text,
+    graph_prompt_parts,
     matrix_identity,
 )
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
@@ -60,7 +61,7 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     """Both sources reach the first request; after reload only writer memory is recalled, not graph history."""
     paths = make_runtime_paths(tmp_path)
     delete_rule = {"match": "knowledge_graph", "arguments": {"action": "delete_fact"}, "action": "require_approval"}
-    config = composed_graph_config("file+knowledge_graph", private=True, tool_approval={"rules": [delete_rule]})
+    config = composed_graph_config("file", private=True, tool_approval={"rules": [delete_rule]})
     persist_entity_accounts(config, paths)
     ctx = replace(_turn(paths), supports_native_tool_approval=True)
     await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=ctx.execution_identity)
@@ -121,7 +122,7 @@ async def test_recall_exposure_requires_rendered_evidence(
 ) -> None:
     """A valid template that omits the pool does not mark the answer as graph-informed."""
     paths = make_runtime_paths(tmp_path)
-    config = composed_graph_config("knowledge_graph", prompts={"MEMORY_CONTEXT_PROMPT_TEMPLATE": template})
+    config = composed_graph_config("none", prompts={"MEMORY_CONTEXT_PROMPT_TEMPLATE": template})
     persist_entity_accounts(config, paths)
     ctx = _turn(paths)
     answer_text = "Independent model answer."
@@ -140,7 +141,7 @@ async def test_recall_exposure_requires_rendered_evidence(
     runs = store.logged_runs(ctx.session_id)
     [run] = runs
     assert (answer_text in episode_text(config, runs, "conversation")) is not exposed
-    assert ((run.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is exposed
+    assert ("knowledge_graph" in (run.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY, [])) is exposed
 
 
 @pytest.mark.parametrize("has_facts", [False, True], ids=["empty-graph", "recalled"])
@@ -157,7 +158,7 @@ async def test_todo_receipt_remains_visible_but_is_not_graph_evidence_after_reca
         graph_search.return_value = []
     paths = make_runtime_paths(tmp_path)
     config = composed_graph_config(
-        "file+knowledge_graph",
+        "file",
         agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["todo"]}},
         background_tool_jobs={"enabled": False},
     )
@@ -174,7 +175,7 @@ async def test_todo_receipt_remains_visible_but_is_not_graph_evidence_after_reca
     turns = create_session_storage("mind", config, paths, identity).logged_runs(identity.session_id)
     [turn] = turns
     finished = turn.run
-    assert bool((finished.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY)) is has_facts
+    assert bool((finished.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY)) is has_facts
     [tool] = finished.tools or []
     receipt = tool.result
     assert receipt is not None
@@ -204,7 +205,8 @@ async def test_implicit_read_requires_an_unrestricted_standard_graph_search(
     }
     rules = [{**approvals[restriction], "action": "require_approval"}] if restriction in approvals else []
     config = composed_graph_config(
-        "none" if restriction == "legacy" else "knowledge_graph",
+        "none",
+        graph=restriction != "legacy",
         tool_approval={"rules": rules},
     )
     paths = make_runtime_paths(tmp_path)
@@ -232,7 +234,7 @@ async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
     graph_search: AsyncMock,
 ) -> None:
     """A capability restriction disables implicit recall, not thread history or an allowed tool call."""
-    config = composed_graph_config("knowledge_graph", background_tool_jobs={"enabled": False})
+    config = composed_graph_config("none", background_tool_jobs={"enabled": False})
     paths = make_runtime_paths(tmp_path)
     persist_entity_accounts(config, paths)
     requester = "@alice:example.test"
@@ -288,8 +290,8 @@ async def test_fresh_recall_requires_the_pinned_and_live_graph_scopes_to_agree(
 ) -> None:
     """An in-flight shared turn cannot send old graph facts after the agent becomes private."""
     paths = make_runtime_paths(tmp_path)
-    pinned = composed_graph_config("knowledge_graph")
-    live = composed_graph_config("knowledge_graph", private=private)
+    pinned = composed_graph_config("none")
+    live = composed_graph_config("none", private=private)
     persist_entity_accounts(pinned, paths)
     identity = matrix_identity()
     ctx = replace(_turn(paths), execution_identity=identity)
@@ -314,7 +316,7 @@ async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
 ) -> None:
     """A slow graph doesn't take down file recall; cancelling the actual turn still cancels the read."""
     paths = make_runtime_paths(tmp_path)
-    config = composed_graph_config("file+knowledge_graph")
+    config = composed_graph_config("file")
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
     reading = asyncio.Event()
 
@@ -323,12 +325,12 @@ async def test_graph_timeout_does_not_lose_writer_or_swallow_cancellation(
         await asyncio.Event().wait()
 
     graph_search.side_effect = pending
-    parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
-    assert _FILE_TEXT in (parts.transient_turn_context + parts.ephemeral_recall)
-    assert GRAPH_TEXT not in parts.ephemeral_recall
+    parts = await graph_prompt_parts(_QUERY, "mind", config, paths)
+    assert _FILE_TEXT in (parts.transient_turn_context + parts.recall_context)
+    assert GRAPH_TEXT not in parts.recall_context
 
     reading.clear()
-    task = asyncio.create_task(build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True))
+    task = asyncio.create_task(graph_prompt_parts(_QUERY, "mind", config, paths))
     await asyncio.wait_for(reading.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -341,16 +343,16 @@ async def test_graph_only_needs_a_private_identity_and_never_writes_memory(
     graph_search: AsyncMock,
 ) -> None:
     """An unresolved private caller does not fall back; a resolved caller reads without a writer."""
-    config = composed_graph_config("knowledge_graph", private=True)
+    config = composed_graph_config("none", private=True)
     paths = make_runtime_paths(tmp_path)
-    unresolved = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
-    assert GRAPH_TEXT not in unresolved.ephemeral_recall
+    unresolved = await graph_prompt_parts(_QUERY, "mind", config, paths)
+    assert GRAPH_TEXT not in unresolved.recall_context
     graph_search.assert_not_awaited()
 
     identity = _turn(paths).execution_identity
     assert await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity) is None
-    recalled = await build_memory_prompt_parts(_QUERY, "mind", config, paths, identity, recall_graph=True)
-    assert GRAPH_TEXT in recalled.ephemeral_recall
+    recalled = await graph_prompt_parts(_QUERY, "mind", config, paths, identity)
+    assert GRAPH_TEXT in recalled.recall_context
     assert not recalled.session_preamble
     assert not (await search_agent_memories(_QUERY, "mind", config, paths, execution_identity=identity)).results
 
@@ -362,7 +364,7 @@ async def test_mem0_composition_reads_and_writes_only_its_resolved_provider(
     graph_search: AsyncMock,
 ) -> None:
     """The real Mem0 adapter searches and writes Mem0, and only prompt assembly searches the graph."""
-    config = composed_graph_config("mem0+knowledge_graph")
+    config = composed_graph_config("mem0")
     paths = make_runtime_paths(tmp_path)
     mem0 = Mock(search=AsyncMock(return_value={"results": [{"id": "rec-1", "memory": _FILE_TEXT}]}), add=AsyncMock())
     monkeypatch.setattr("mindroom.memory._backend.create_memory_instance", AsyncMock(return_value=mem0))
@@ -370,9 +372,9 @@ async def test_mem0_composition_reads_and_writes_only_its_resolved_provider(
     mem0.add.assert_awaited_once()
     graph_search.assert_not_awaited()
 
-    recalled = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
-    assert GRAPH_TEXT in recalled.ephemeral_recall
-    assert _FILE_TEXT in recalled.ephemeral_recall
+    recalled = await graph_prompt_parts(_QUERY, "mind", config, paths)
+    assert GRAPH_TEXT in recalled.recall_context
+    assert _FILE_TEXT in recalled.recall_context
     graph_search.assert_awaited_once()
     mem0.search.assert_awaited_once()
 
@@ -387,9 +389,10 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
 ) -> None:
     """Duplicate evidence keeps its graph provenance, candidates are pooled once, and the fallback is source-fair."""
     config = composed_graph_config(
-        "file+knowledge_graph",
+        "file",
         memory={
-            "backend": "file+knowledge_graph",
+            "backend": "file",
+            "recall": ["file", "knowledge_graph"],
             "search": {"mode": "semantic", "rerank": rerank},
         },
         reranker={"provider": "cohere", "model": "test-rerank"},
@@ -398,11 +401,11 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
     _semantic_index(monkeypatch, [(GRAPH_TEXT, 0.99), (_FILE_TEXT, 0.95), ("Oversized " * 1000, 0.94)])
     other_graph = "The Atlas telescope is rented."
     graph_search.return_value.append(replace(FACT, fact=other_graph, invalid_at=None))
-    judge = Mock(ascore=AsyncMock(return_value=[0.85, 0.0, 0.95]))
+    judge = Mock(ascore=AsyncMock(return_value=[0.85, 0.95, 0.0]))
     monkeypatch.setattr("mindroom.knowledge.utils.build_reranker", AsyncMock(return_value=judge))
 
-    parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
-    text = parts.ephemeral_recall
+    parts = await graph_prompt_parts(_QUERY, "mind", config, paths)
+    text = parts.recall_context
     assert text.count(GRAPH_TEXT) == 1
     assert f"[knowledge graph] {GRAPH_TEXT}" in text
     assert "Oversized" not in text
@@ -413,7 +416,7 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
         assert other_graph not in text
     else:
         judge.ascore.assert_not_awaited()
-        assert text.index(GRAPH_TEXT) < text.index(other_graph) < text.index(_FILE_TEXT)
+        assert text.index(GRAPH_TEXT) < text.index(_FILE_TEXT) < text.index(other_graph)
 
 
 @pytest.mark.asyncio
@@ -424,8 +427,8 @@ async def test_late_graph_duplicate_keeps_earliest_interleaved_rank_and_graph_pr
 ) -> None:
     """Writer rank one keeps its early slot but carries the real graph rank-six hit and recall marker."""
     config = composed_graph_config(
-        "file+knowledge_graph",
-        memory={"backend": "file+knowledge_graph", "search": {"mode": "semantic"}},
+        "file",
+        memory={"backend": "file", "recall": ["file", "knowledge_graph"], "search": {"mode": "semantic"}},
     )
     paths = make_runtime_paths(tmp_path)
     graph_only = [f"Atlas has feature number {n}." for n in range(5)]
@@ -436,17 +439,17 @@ async def test_late_graph_duplicate_keeps_earliest_interleaved_rank_and_graph_pr
     writer_duplicate = GRAPH_TEXT.upper().replace(" ", "   ")
     _semantic_index(monkeypatch, [(writer_duplicate, 0.99), (_FILE_TEXT, 0.95)])
 
-    parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
+    parts = await graph_prompt_parts(_QUERY, "mind", config, paths)
 
-    text = parts.ephemeral_recall
+    text = parts.recall_context
     assert text.count(GRAPH_TEXT) == 1
     assert writer_duplicate not in text
     assert f"[knowledge graph] {GRAPH_TEXT}" in text
     assert "tool_results: room" in text
-    assert text.index(graph_only[0]) < text.index(GRAPH_TEXT) < text.index(graph_only[1]) < text.index(_FILE_TEXT)
+    assert text.index(GRAPH_TEXT) < text.index(graph_only[0]) < text.index(_FILE_TEXT) < text.index(graph_only[1])
     assert graph_only[2] in text
     assert graph_only[3] not in text
-    assert parts.graph_recall_scope == graph_scope("mind", config, paths, None).graph_name
+    assert parts.recall_scopes == (("knowledge_graph", graph_scope("mind", config, paths, None).graph_name),)
 
 
 @pytest.mark.asyncio
@@ -456,7 +459,7 @@ async def test_graph_embedding_denial_keeps_keyword_memory_and_reports_policy(
 ) -> None:
     """A graph embedder denied by AI policy cannot supply evidence; the local writer remains usable."""
     paths = make_runtime_paths(tmp_path)
-    config = composed_graph_config("file+knowledge_graph", ai_policy={"default": "any", "purposes": {"embedding": []}})
+    config = composed_graph_config("file", ai_policy={"default": "any", "purposes": {"embedding": []}})
     await add_agent_memory(_FILE_TEXT, "mind", config, paths)
 
     def require_policy(*_args: object, **_kwargs: object) -> object:
@@ -464,7 +467,7 @@ async def test_graph_embedding_denial_keeps_keyword_memory_and_reports_policy(
         return graph_search.return_value
 
     graph_search.side_effect = require_policy
-    parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
-    assert "blocked by AI policy" in parts.ephemeral_recall
-    assert GRAPH_TEXT not in parts.ephemeral_recall
+    parts = await graph_prompt_parts(_QUERY, "mind", config, paths)
+    assert "blocked by AI policy" in parts.recall_context
+    assert GRAPH_TEXT not in parts.recall_context
     assert _FILE_TEXT in parts.transient_turn_context

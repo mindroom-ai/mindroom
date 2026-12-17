@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from contextlib import suppress
-from dataclasses import replace
+import asyncio
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import recalls_knowledge_graph
+from mindroom.knowledge.retrieval import Candidate
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
+from mindroom.knowledge_graph.read import render_fact, search_graph_facts
 from mindroom.knowledge_graph.scope import graph_scope
-from mindroom.llm.messages import without_graph_recall
+from mindroom.logging_config import get_logger
+from mindroom.memory.contracts import RecallSource
+from mindroom.memory.file_backend import RECALL_DEADLINE_SECONDS, RECALL_SEARCH_LIMIT
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_function import ToolGate
@@ -21,28 +25,15 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.runs import RunRecord
-    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.memory.contracts import RecallContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["allows_graph_recall", "graph_recall_turn", "reauthorize_paused_recall"]
+__all__ = ["GRAPH_RECALL"]
+
+logger = get_logger(__name__)
 
 
-def graph_recall_turn(ctx: ResponseTurnContext, config: Config, runtime_paths: RuntimePaths) -> bool:
-    """Only unrestricted, standard primary agent turns can read automatically."""
-    return (
-        recalls_knowledge_graph(config, ctx.entity_label)
-        and ctx.agent_mode == "standard"
-        and ctx.persona is None
-        and ctx.worker_sandbox is None
-        and ctx.tool_names is None
-        and ctx.tool_function_filter is None
-        and ctx.usage_kind is None
-        and not runs_in_sandbox_runner(runtime_paths)
-    )
-
-
-def allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: RuntimePaths) -> bool:
+def _allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: RuntimePaths) -> bool:
     """An implicit read must not bypass a restricted, replaced or approval-gated graph search."""
     context = get_tool_runtime_context()
     authority = context or get_detached_requester_context()
@@ -82,20 +73,66 @@ def allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: Runtim
     )
 
 
-def reauthorize_paused_recall(
-    paused: RunRecord,
-    build: AgentBuild,
+def _authorized_scope(ctx: RecallContext) -> str | None:
+    """Authorize both pinned and live reads, which must resolve to the same requester graph."""
+    if not _allows_graph_recall(ctx.build, ctx.config, ctx.runtime_paths):
+        return None
+    agent = ctx.build.spec.id
+    try:
+        pinned = graph_scope(agent, ctx.config, ctx.runtime_paths, ctx.identity).graph_name
+        live = live_runtime_config()
+        if (
+            live is not None
+            and live is not ctx.config
+            and pinned != graph_scope(agent, live, ctx.runtime_paths, ctx.identity).graph_name
+        ):
+            return None
+    except ValueError:
+        return None
+    return pinned
+
+
+async def _graph_recall_candidates(
+    query: str,
+    agent_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity | None,
-) -> RunRecord:
-    """Keep the paused turn's original evidence only while the same graph is still readable."""
-    if not any(message.meta.graph_recall_scope is not None for message in paused.messages):
-        return paused
-    allowed_scope = None
-    if allows_graph_recall(build, config, runtime_paths):
-        # A private agent may no longer resolve to the instance the paused turn used.
-        with suppress(ValueError):
-            live = live_runtime_config() or config
-            allowed_scope = graph_scope(build.spec.id, live, runtime_paths, identity).graph_name
-    return replace(paused, messages=list(without_graph_recall(paused.messages, allowed_scope)))
+) -> tuple[list[Candidate[str]], str, str | None]:
+    """Recall current, scoped evidence within the retrieval deadline, or keep the writer's ordinary recall."""
+    try:
+        with agent_ai_policy_scope(config, agent_name):
+            async with asyncio.timeout(RECALL_DEADLINE_SECONDS):
+                scope = graph_scope(agent_name, config, runtime_paths, identity)
+                live = live_runtime_config()
+                if (
+                    live is not None
+                    and live is not config
+                    and scope.graph_name != graph_scope(agent_name, live, runtime_paths, identity).graph_name
+                ):
+                    return [], "", None
+                facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT, current_only=True)
+    except AIPolicyError:
+        # AI policy already reported the denial; the writer can still recall what it is allowed to read.
+        return [], "Knowledge graph recall was blocked by AI policy this turn.", None
+    except Exception as exc:
+        logger.warning("Knowledge graph recall unavailable", agent=agent_name, error_type=type(exc).__name__)
+        return [], "Knowledge graph recall is unavailable this turn.", None
+    candidates = [
+        Candidate(fact.fact, f"[knowledge graph] {render_fact(fact).removeprefix('- ')}", 0.0) for fact in facts
+    ]
+    return candidates, "", scope.graph_name
+
+
+async def _search(query: str, ctx: RecallContext, scope: str) -> tuple[list[Candidate[str]], str]:
+    hits, notice, found = await _graph_recall_candidates(
+        query,
+        ctx.build.spec.id,
+        ctx.config,
+        ctx.runtime_paths,
+        ctx.identity,
+    )
+    return (hits if found == scope else []), notice
+
+
+GRAPH_RECALL = RecallSource("knowledge_graph", _authorized_scope, _search)

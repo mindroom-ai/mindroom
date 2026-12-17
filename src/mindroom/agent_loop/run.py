@@ -26,7 +26,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice, without_graph_recall
+from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice, without_scoped_recall
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -540,15 +540,15 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
     such a stop is normally a model switch, whose continuation attempt replays this run and sends the turn context
     again. A scoped fold's marked standing context stays so replay can put its summary after the same stem.
-    Context meters and compaction status notices also stay so replay keeps the sent prefix. Scoped graph recall
+    Context meters and compaction status notices also stay so replay keeps the sent prefix. Scoped recall
     is ephemeral except in a pause, where only the same turn may read it again after reauthorization.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
         message.for_history()
-        for message in (messages if status is RunStatus.paused else without_graph_recall(messages))
+        for message in (messages if status is RunStatus.paused else without_scoped_recall(messages))
         if not message.from_history
-        and (not message.ephemeral or (status is RunStatus.paused and message.meta.graph_recall_scope is not None))
+        and (not message.ephemeral or (status is RunStatus.paused and message.meta.recall_scopes))
         and (
             not message.is_turn_context
             or not stopped

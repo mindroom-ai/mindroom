@@ -97,6 +97,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "max_model_calls_per_turn",
         "mcp_gateway_shared_credentials",
         "memory_backend",
+        "memory_recall",
         "memory_search",
         "mid_turn",
         "minimal_instructions",

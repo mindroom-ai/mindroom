@@ -1581,7 +1581,7 @@ describe("AgentEditor", () => {
     {
       name: "updates memory backend to disabled when none is selected",
       agent: mockAgent,
-      option: "Disabled (stateless)",
+      option: "No writer",
       expected: "none",
     },
     {
@@ -1595,7 +1595,7 @@ describe("AgentEditor", () => {
 
     render(<AgentEditor />);
 
-    fireEvent.click(screen.getByLabelText("Memory Backend"));
+    fireEvent.click(screen.getByLabelText("Memory Writer"));
     fireEvent.click(screen.getByRole("option", { name: option }));
 
     expect(mockStore.updateAgent).toHaveBeenCalledWith(
@@ -1604,6 +1604,20 @@ describe("AgentEditor", () => {
         memory_backend: expected,
       }),
     );
+  });
+
+  it("shows inherited graph recall until an agent overrides the writer", async () => {
+    const { store } = await loadRealStore(
+      { ...mockAgentConfig, knowledge_graph: true },
+      { memory: { ...mockConfig.memory, backend: "file", recall: ["knowledge_graph", "file"] } },
+    );
+    render(<AgentEditor />);
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent("Inherit global (Knowledge Graph + File)");
+    fireEvent.click(screen.getByLabelText("Memory Writer"));
+    fireEvent.click(screen.getByRole("option", { name: "File (markdown memory)" }));
+    expect(store.getState().agents[0]).toMatchObject({ memory_backend: "file", knowledge_graph: true });
+    expect(store.getState().agents[0].memory_recall).toBeUndefined();
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent("Writer default (File)");
   });
 
   it("saves a plugin override, edits it, and returns to the global plugin", async () => {
@@ -1626,7 +1640,7 @@ describe("AgentEditor", () => {
     fireEvent.change(input, { target: { value: "file" } });
     expect((await save()).memory_backend).toBe("plugin:file");
 
-    const trigger = screen.getByLabelText("Memory Backend");
+    const trigger = screen.getByLabelText("Memory Writer");
     fireEvent.click(trigger);
     const name = "Inherit global (plugin:shared)";
     fireEvent.click(screen.getByRole("option", { name }));
@@ -1644,7 +1658,7 @@ describe("AgentEditor", () => {
     expect(save).toBeEnabled();
     fireEvent.change(input, { target: { value: "acme!" } });
     expect(save).toBeDisabled();
-    fireEvent.click(screen.getByLabelText("Memory Backend"));
+    fireEvent.click(screen.getByLabelText("Memory Writer"));
     fireEvent.click(screen.getByRole("option", { name: /Inherit global/ }));
     expect(save).toBeEnabled();
   });

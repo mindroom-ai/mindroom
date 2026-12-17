@@ -66,6 +66,18 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
+def _decode_recall_scopes(raw: object) -> tuple[tuple[str, str], ...] | InvalidStamp:
+    if (
+        isinstance(raw, dict)
+        and raw
+        and all(
+            isinstance(source, str) and source and isinstance(scope, str) and scope for source, scope in raw.items()
+        )
+    ):
+        return tuple(raw.items())
+    return InvalidStamp(raw)
+
+
 type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
 _RUNTIME_EVENTS: tuple[str, ...] = get_args(_RuntimeEvent.__value__)
 
@@ -94,7 +106,7 @@ class MessageMeta:
     thread_context_note: bool = False
     own_thread_message: bool = False
     agent_relay: Literal["own", "peer"] | None = None
-    graph_recall_scope: str | None = None
+    recall_scopes: tuple[tuple[str, str], ...] | InvalidStamp = ()
     replay_prefix_invalidated: bool = False
     request_identity: str | None = None
     cache_routing: str | None = None
@@ -127,6 +139,9 @@ class MessageMeta:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
         relay = pd.pop("mindroom_agent_relay", None)
+        recall_scopes = (
+            _decode_recall_scopes(pd.pop("mindroom_recall_scopes")) if "mindroom_recall_scopes" in pd else ()
+        )
         meta = cls(
             model=model,
             aggregate_usage=_pop_true(pd, "mindroom_aggregate_usage"),
@@ -147,7 +162,7 @@ class MessageMeta:
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
             agent_relay="own" if relay == "own" else "peer" if relay == "peer" else None,
-            graph_recall_scope=_pop_str(pd, "mindroom_graph_recall_scope"),
+            recall_scopes=recall_scopes,
             replay_prefix_invalidated=_pop_true(pd, "mindroom_replay_prefix_invalidated"),
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
@@ -180,7 +195,6 @@ class MessageMeta:
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
                 ("mindroom_agent_relay", self.agent_relay),
-                ("mindroom_graph_recall_scope", self.graph_recall_scope),
                 ("mindroom_replay_prefix_invalidated", True if self.replay_prefix_invalidated else None),
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
@@ -188,6 +202,10 @@ class MessageMeta:
             )
             if value is not None
         }
+        if isinstance(self.recall_scopes, InvalidStamp):
+            out["mindroom_recall_scopes"] = self.recall_scopes.raw
+        elif self.recall_scopes:
+            out["mindroom_recall_scopes"] = dict(self.recall_scopes)
         if isinstance(self.model, ModelProvenance):
             out["mindroom_model"] = {"id": self.model.model_id, "provider": self.model.provider}
         elif isinstance(self.model, InvalidStamp):

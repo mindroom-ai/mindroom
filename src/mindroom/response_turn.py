@@ -51,12 +51,13 @@ from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import owner_run_metadata
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
-    GRAPH_RECALL_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
     MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
+    recalled_sources,
 )
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -390,7 +391,7 @@ class ResponseTurnContext:
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
     recovered_model_calls: int = 0
-    recovered_graph_recall: bool = False
+    recovered_recall_sources: frozenset[str] = frozenset()
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -608,18 +609,18 @@ class TurnRunState:
     continuation_count: int = 0
     empty_response_retried: bool = False
     # Later attempts can read graph-derived replies even when their own recall is empty.
-    graph_recall_exposed: bool = False
+    recall_sources: frozenset[str] = frozenset()
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
     prior_login_fallback: FallbackLoginNotice | None = None
 
-    def stamp_graph_recall(self, metadata: dict[str, Any]) -> dict[str, Any]:
+    def stamp_recall(self, metadata: dict[str, Any]) -> dict[str, Any]:
         """Use the turn's exposure, never a marker supplied in the incoming metadata."""
-        if self.graph_recall_exposed:
-            metadata[GRAPH_RECALL_RUN_METADATA_KEY] = True
+        if self.recall_sources:
+            metadata[RECALL_SOURCES_RUN_METADATA_KEY] = sorted(self.recall_sources)
         else:
-            metadata.pop(GRAPH_RECALL_RUN_METADATA_KEY, None)
+            metadata.pop(RECALL_SOURCES_RUN_METADATA_KEY, None)
         return metadata
 
     @property
@@ -925,7 +926,7 @@ def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> di
         extra_metadata=deepcopy(ctx.matrix_run_metadata),
         owner_run=ctx.owner_run,
     )
-    return run.stamp_graph_recall(metadata)
+    return run.stamp_recall(metadata)
 
 
 async def _record_interrupted(
@@ -1424,11 +1425,12 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
-        graph_recall_exposed=ctx.recovered_graph_recall
-        or any(
-            (record.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
-            for record in (predecessor, resume.attempt.record if resume.attempt is not None else None)
-            if record is not None
+        recall_sources=ctx.recovered_recall_sources.union(
+            *(
+                recalled_sources(record.metadata)
+                for record in (predecessor, resume.attempt.record if resume.attempt is not None else None)
+                if record is not None
+            ),
         ),
     )
     run.record.start(

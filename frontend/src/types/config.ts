@@ -6,10 +6,8 @@ export type MemoryBackend =
   | "mem0"
   | "file"
   | "none"
-  | "knowledge_graph"
-  | "file+knowledge_graph"
-  | "mem0+knowledge_graph"
   | `plugin:${string}`;
+export type MemoryReader = "file" | "mem0" | "knowledge_graph";
 export type MemorySearchMode = "keyword" | "semantic";
 export type WorkerScope = "shared" | "user" | "user_agent";
 export type PrivateWorkerScope = Exclude<WorkerScope, "shared">;
@@ -60,6 +58,7 @@ export interface ModelConfig {
 
 export interface MemoryConfig {
   backend?: MemoryBackend;
+  recall?: MemoryReader[] | null;
   embedder: {
     provider: string;
     tags?: string[];
@@ -267,7 +266,8 @@ export interface Agent {
   knowledge_bases?: string[];
   context_files?: string[]; // Workspace-relative files loaded into each freshly built agent instance
   markdown?: boolean; // Per-agent markdown override
-  memory_backend?: MemoryBackend; // Per-agent memory backend override (inherits memory.backend when omitted)
+  memory_backend?: MemoryBackend; // Per-agent writer override
+  memory_recall?: MemoryReader[] | null;
   compaction?: CompactionConfig | null; // Per-agent required-compaction overrides
   model?: string; // Reference to a model in the models section
   show_tool_calls?: boolean; // Show tool call details inline in responses (defaults to true)

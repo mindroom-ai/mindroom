@@ -27,8 +27,8 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
-    GRAPH_RECALL_RUN_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
 )
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
@@ -389,7 +389,7 @@ async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attemp
     )
     original = await _original(turn)
     config = turn.bot.config
-    config.memory.backend = "knowledge_graph"
+    config.memory.recall = ["knowledge_graph"]
     config.knowledge_graph.model = "default"
     config.agents["general"].knowledge_graph = True
     graph_search.side_effect = [graph_search.return_value, [], []]
@@ -412,7 +412,9 @@ async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attemp
     assert await principal.is_pending(rerun_id)
     session_id = _target(thread_id="$root").session_id
     storage = turn.runner.deps.state_writer.create_storage(None)
-    [interrupted] = [r for r in storage.list_runs(session_id) if (r.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY)]
+    [interrupted] = [
+        r for r in storage.list_runs(session_id) if (r.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY)
+    ]
     session = storage.load_session(session_id)
     assert session is not None
     # An older interrupted sibling has the same original redaction sources and reply target, but not this delivery.
@@ -438,10 +440,10 @@ async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attemp
     assert not await principal.is_pending(rerun_id)
     resumed = storage.logged_runs(session_id)[-1]
     assert (resumed.run.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == [interrupted.run_id]
-    assert (resumed.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert (resumed.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
     [_, _, request] = turn.models["default"].requests
     assert any(message.role == "user" and GRAPH_TEXT in message.get_content_string() for message in request.messages)
-    assert all(message.meta.graph_recall_scope is None for message in request.messages)
+    assert all(not message.meta.recall_scopes for message in request.messages)
     evidence = episode_text(config, [resumed], "conversation", agent_name="general")
     assert GRAPH_TEXT not in evidence
     assert "hello" not in evidence  # The reaction proves approval to rerun, not authorship of the copied prompt.
@@ -450,7 +452,7 @@ async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attemp
     await inbox.wait_for_source_owned_inbox_responses()
     sibling = storage.logged_runs(session_id)[-1].run
     assert sibling.run_id != resumed.run.run_id
-    assert not (sibling.metadata or {}).keys() & {CONTINUED_RUNS_METADATA_KEY, GRAPH_RECALL_RUN_METADATA_KEY}
+    assert not (sibling.metadata or {}).keys() & {CONTINUED_RUNS_METADATA_KEY, RECALL_SOURCES_RUN_METADATA_KEY}
 
 
 @pytest.mark.parametrize(

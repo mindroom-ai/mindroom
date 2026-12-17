@@ -18,15 +18,15 @@ from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
-from mindroom.llm.messages import Message, without_graph_recall
+from mindroom.llm.messages import Message, without_scoped_recall
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
-    GRAPH_RECALL_RUN_METADATA_KEY,
     LEGACY_COST_ID,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    recalled_sources,
 )
 from mindroom.session_storage.codec import source_event_ids
 from mindroom.session_storage.store import write_with_session_state
@@ -77,7 +77,7 @@ async def save_run_checkpoint(store: ConversationStore, session: ConversationSes
     until recovery finishes it. The run and the session state its tools ran with commit together, without its usage.
     """
     run.status = RunStatus.cancelled
-    run.messages = [message.for_history() for message in without_graph_recall(run.messages) if not message.ephemeral]
+    run.messages = [message.for_history() for message in without_scoped_recall(run.messages) if not message.ephemeral]
     return await write_with_session_state(
         store,
         session,
@@ -116,7 +116,7 @@ def checkpoint_hooks(
     async def before_request(state: LoopState) -> RequestDecision:
         if (
             state.request_index > 0
-            or (state.record.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+            or recalled_sources(state.record.metadata)
             or state.record.tools
             or (state.record.content or "").strip()
             or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)

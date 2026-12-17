@@ -34,9 +34,9 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.run_metadata_keys import (
-    GRAPH_RECALL_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     INTERACTIVE_SELECTION_RUN_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.store import LoggedRun
@@ -184,7 +184,7 @@ def test_recalled_turn_keeps_only_human_conversation_and_no_generic_tool_results
         0,
         own_thread_message(render_msg_tag(sender="@mindroom_mind:example.test", body="Own copy.", sent_by_you=True)),
     )
-    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
 
     [conversation] = _render([run], "conversation")
     assert conversation.episode.body == "alice: The crew arrived."
@@ -207,7 +207,7 @@ def test_configured_bot_is_not_a_human_speaker_in_recalled_evidence(recalled: bo
         Message(role="user", content=render_msg_tag(sender=bot, body="The bot found a lens.")),
         Message(role="user", content=render_msg_tag(sender="@alice:example.test", body="I brought a mirror.")),
     ]
-    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: recalled}
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"] if recalled else []}
     [episode] = render_episodes(
         _logged([run]),
         thread_kind="conversation",
@@ -228,7 +228,7 @@ def test_recalled_selection_keeps_other_human_context() -> None:
     run.messages.insert(0, Message(role="user", content=context))
     run.metadata = {
         **(run.metadata or {}),
-        GRAPH_RECALL_RUN_METADATA_KEY: True,
+        RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"],
         INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
     }
 
@@ -711,7 +711,7 @@ async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_n
     assert "Model-authored search" in ordinary.episode.body
     assert "No documents" not in ordinary.episode.body
 
-    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
     [strict] = _render([run], "tool_results")
     assert document in strict.episode.body
     assert memory not in strict.episode.body
