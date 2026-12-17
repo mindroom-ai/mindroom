@@ -263,7 +263,7 @@ export function ModelAccountRow({
     named && !connection ? `${display_name} · default` : display_name;
   const configured = models.length > 0;
   const allowance =
-    connected && configured ? (usage ?? account.allowance) : undefined;
+    connected && configured ? (account.allowance ?? usage) : undefined;
   const canDisconnect = connected || has_credentials;
   const usingHost =
     "host_fallback_connected" in account &&

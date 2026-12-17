@@ -719,6 +719,19 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   });
   expect(personalMeter).toHaveValue(74.5);
   expect(personalMeter).toBeVisible();
+  rows.personal.allowance = {
+    windows: [{ ...reading, remaining_percent: 61.5 }],
+    limits_observed_at: new Date().toISOString(),
+    stale: false,
+  };
+  await advance(2500);
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  expect(
+    row("personal").getByRole("progressbar", { name: "5-hour window" }),
+  ).toHaveValue(61.5);
+  expect(
+    row("personal").getByText("Some usage reports could not be read."),
+  ).toBeVisible();
   rows.personal = {
     ...rows.personal,
     connected: true,
