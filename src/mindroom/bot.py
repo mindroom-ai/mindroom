@@ -488,6 +488,9 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
+                interactive_projection_ready=lambda room_id: (
+                    self.first_sync_complete and self._sliding_room_is_observed(room_id)
+                ),
             ),
         )
         self._conversation_resolver = ConversationResolver(
@@ -1199,8 +1202,8 @@ class AgentBot:
         revision_id = await principal.stored_selection_revision(source_id)
         if revision_id is None:
             return False
-        intact, recovery = await hydrator.prove_interactive_prompt(room_id, question_id, revision_id)
-        return intact and (recovery is None or await principal.stored_selection_revision(source_id) == revision_id)
+        intact, _, read_matrix = await hydrator.prove_interactive_prompt(room_id, question_id, revision_id)
+        return intact and (not read_matrix or await principal.stored_selection_revision(source_id) == revision_id)
 
     async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
         """Try to deliver the outbox receipt for an accepted plugin answer."""
@@ -1857,6 +1860,10 @@ class AgentBot:
         """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
         return await self._room_lifecycle.is_room_retained(room_id)
 
+    def _sliding_room_is_observed(self, room_id: str) -> bool:
+        """Require fresh per-room observation in Sliding mode, not just a restored nio room."""
+        return self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed"
+
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
         session = self._ingestion_session
@@ -1864,7 +1871,7 @@ class AgentBot:
             session is not None
             and not self.matrix_session_poisoned
             # A surviving runner can borrow this session before cleanup supplies any inventory.
-            and (self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed")
+            and self._sliding_room_is_observed(room_id)
             and await probe_initial_room_state(session, room_id) is True
         )
 

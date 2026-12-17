@@ -11,7 +11,8 @@ Never infer the expected revision at click time: even a reused label or value ca
 The atomic journal claim compares the locked visible revision before checking whether it was answered or resolving the option; a mismatch returns `not_found` without consuming anything.
 Existing authorization and retryable history-repair and projection boundaries still apply.
 Only an authorized caller can initiate room-history repair; after waiting for it, verify the requester's access again before claiming.
-An exhausted room-history walk does not permanently fence answers, but both the original and the exact revision must still exist in Matrix before an external click or its pending turn can proceed.
+An exhausted repair budget, a replayed sync completion before fresh sync, and a Sliding room retained in the client cache but not yet observed can all leave a readable projection that missed a deletion.
+In those cases a click, its pending turn, and its receipt need exact Matrix proof of the original and winning revision, even when no history gap was recorded.
 
 Regression coverage must show that a stale click cannot choose a replacement with a reused value, the correct numbered button still works, and a hook sees the original and edited revision identities with their own prompt data.
 

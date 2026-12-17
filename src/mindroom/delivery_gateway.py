@@ -1007,7 +1007,11 @@ class DeliveryGateway:
                 msg = "Interactive answer receipt has no frozen prompt identity"
                 raise ValueError(msg)
             await hydrator.repair_room_history(receipt.room_id)
-            intact, proven_recovery = await hydrator.prove_interactive_prompt(receipt.room_id, question_id, revision_id)
+            intact, proven_recovery, _ = await hydrator.prove_interactive_prompt(
+                receipt.room_id,
+                question_id,
+                revision_id,
+            )
             if not intact:
                 await outbox.retire_matrix_delivery(
                     delivery_id=delivery_id,

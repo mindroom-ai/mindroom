@@ -326,14 +326,14 @@ async def _authorize_answer(
         if refreshed is None or (refreshed.room_id, refreshed.principal_id) != (room_id, owner.principal_id):
             return None
         owner = refreshed
-    intact, recovery = True, None
+    intact, recovery, read_matrix = True, None, False
     if owner.revision_event_id == revision_event_id:
-        intact, recovery = await bot.conversation_reader.hydrator.prove_interactive_prompt(
+        intact, recovery, read_matrix = await bot.conversation_reader.hydrator.prove_interactive_prompt(
             room_id,
             question_event_id,
             revision_event_id,
         )
-    if repaired or recovery is not None:
+    if repaired or read_matrix:
         # Both pagination and exact point reads can outlast the requester's access.
         _require_synced_client(runtime, bot, client)
         if runtime.config is not config:

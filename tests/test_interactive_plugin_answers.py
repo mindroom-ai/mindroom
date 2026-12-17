@@ -18,6 +18,7 @@ from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.event_journal.history_recovery import HistoryRecoveryState
@@ -1821,10 +1822,21 @@ async def test_truncated_gap_requires_an_intact_question_and_revision(tmp_path: 
     client.room_send.assert_not_awaited()
 
 
-async def test_truncated_prompt_rechecks_access_and_does_not_fetch_unknown_revisions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("history", ["truncated", "unobserved-sliding-room"])
+async def test_exact_prompt_proof_rechecks_access_and_does_not_fetch_unknown_revisions(
+    tmp_path: Path,
+    history: str,
+) -> None:
     """A point-read roundtrip does not authorize a requester who left during it."""
     bot, client = await _served_prompt(tmp_path)
-    await _exhaust_answer_gap(bot, client)
+    if history == "truncated":
+        await _exhaust_answer_gap(bot, client)
+    else:
+        # A first frame for another room can leave this room in the restored nio cache.
+        bot.config.matrix_sync = MatrixSyncConfig(mode="sliding")
+        assert bot.first_sync_complete
+        assert _ROOM in client.rooms
+        assert await bot.journal_principal().room_history_recovery(_ROOM) is None
     assert await answer_interactive_question(
         _QUESTION,
         1,
@@ -2303,11 +2315,13 @@ async def test_first_sync_gap_discards_plugin_answer_before_sending_placeholder(
 
 @_redaction_targets
 @pytest.mark.parametrize("replay", [True, False], ids=["after-replay", "receipt-only"])
-async def test_truncated_gap_retires_receipt_for_deleted_prompt(
+@pytest.mark.parametrize("history", ["truncated", "before-first-sync"])
+async def test_unverified_history_retires_receipt_for_deleted_prompt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     target: str,
     replay: bool,
+    history: str,
 ) -> None:
     """An exact read can invalidate a committed answer without any journal tombstone."""
     bot, client = _served_bot(tmp_path)
@@ -2317,7 +2331,12 @@ async def test_truncated_gap_retires_receipt_for_deleted_prompt(
     client.room_send.reset_mock()
     client.room_send.side_effect = None
     client.room_send.return_value = nio.RoomSendResponse("$receipt", _ROOM)
-    await _exhaust_answer_gap(bot, client)
+    principal = bot.journal_principal()
+    if history == "truncated":
+        await _exhaust_answer_gap(bot, client)
+    else:
+        bot._first_sync_done = False
+        assert await principal.room_history_recovery(_ROOM) is None
     edit = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
     client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
         bot,
@@ -2333,9 +2352,13 @@ async def test_truncated_gap_retires_receipt_for_deleted_prompt(
         await _drain_selections(bot)
         assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
         await _assert_scrubbed_answer(bot, source.event_id)
-    principal = bot.journal_principal()
     assert not await principal.deleted_event_ids(_ROOM, (_QUESTION, "$revision"))
 
+    if history == "before-first-sync" and replay:
+        # A durable replayed completes_sync marker wakes delivery before any fresh frame.
+        await bot._on_ingestion_frame_completion(receipt_new=False)
+        assert not bot.first_sync_complete
+        assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
     outcome = await gateway.recover_deliveries()
     client.room_send.assert_not_awaited()
@@ -2350,6 +2373,8 @@ async def test_truncated_gap_retires_receipt_for_deleted_prompt(
     assert receipt.acknowledged_event_id is None
     assert await principal.is_pending(source.event_id) is not replay
     model.assert_not_awaited()
+    if history == "before-first-sync":
+        client.room_messages.assert_not_awaited()
 
 
 async def test_plugin_answer_rechecks_selection_after_history_refresh(
