@@ -148,6 +148,7 @@ def test_explicit_readers_round_trip_independently_of_writer(writer: str) -> Non
     assert worker_config_data(config.runtime_model_dump())["memory"] == {"backend": writer}
     assert memory_backend(config, "mind") == team_memory_backend(config, ["mind"]) == writer
     assert memory_recall(config, "mind") == tuple(recall)
+    assert memory_recall(config, "unknown") == ()
     assert Config.model_validate(authored).authored_model_dump() == authored
 
 
@@ -158,14 +159,15 @@ def test_explicit_readers_cannot_bypass_or_repeat_the_writer(recall: list[str]) 
         composed_graph_config("file", memory={"backend": "file", "recall": recall})
 
 
-def test_same_writer_override_does_not_inherit_graph() -> None:
-    """Even an override to the same writer resets inherited readers."""
+@pytest.mark.parametrize("writer", ["file", "none"], ids=["same-writer-override", "explicit-empty-readers"])
+def test_graph_readers_can_be_reset_without_changing_the_writer(writer: str) -> None:
+    """A writer override or an empty reader list takes precedence over global recall."""
+    override = {"memory_backend": "file"} if writer == "file" else {"memory_recall": []}
     config = composed_graph_config(
-        "file",
-        memory={"backend": "file", "recall": ["file", "knowledge_graph"]},
-        agents={"mind": {"display_name": "Mind", "memory_backend": "file", "knowledge_graph": False}},
+        writer,
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": False, **override}},
     )
-    assert config.authored_model_dump()["memory"]["recall"] == ["file", "knowledge_graph"]
+    assert "knowledge_graph" in config.authored_model_dump()["memory"]["recall"]
     assert memory_recall(config, "mind") == ()
 
 

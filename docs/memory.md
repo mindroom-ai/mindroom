@@ -49,7 +49,7 @@ agents:
     memory_backend: none
 ```
 
-With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
+With `none`, the agent has no memory writer and does not receive the `memory` tool. It can still receive [automatic graph recall](#automatic-graph-recall) if configured.
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
@@ -81,7 +81,8 @@ agents:
 **Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
 Use a [private agent](configuration/agents.md#private-instances) when requesters' evidence must stay separate.
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
-It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
+`memory.search.mode` and `memory.search.rerank` also apply to this pool, including graph-only recall. The `include` and `exclude` globs filter file-memory indexing, not graph facts.
+MindRoom sends the pool to the configured reranker once, and only in semantic mode under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
 Plugin hooks that gate tool calls or can transform tool results can also block implicit graph reads, even if the hooks are intended for unrelated tools.
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.

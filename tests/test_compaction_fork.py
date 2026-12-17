@@ -578,7 +578,7 @@ def test_warm_fork_excludes_ephemeral_messages(graph_scope: str | None) -> None:
         role="user",
         content="Turn-only context",
         ephemeral=True,
-        meta=MessageMeta(recall_scopes=(("knowledge_graph", graph_scope),)),
+        meta=MessageMeta(recall_scopes=(("knowledge_graph", graph_scope),) if graph_scope is not None else ()),
     )
     *prefix, assistant = fork.request.messages
     assert assistant.role == "assistant"

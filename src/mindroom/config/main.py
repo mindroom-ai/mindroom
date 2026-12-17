@@ -89,6 +89,7 @@ from mindroom.config.resolution import (
     authored_tool_entries,
     automation_block_reason,
     configured_entity,
+    effective_memory_recall,
     expand_tool_names,
     memory_backend,
     memory_plugin_selectors,
@@ -1885,8 +1886,7 @@ class Config(BaseModel):
         has_recall = "knowledge_graph" in (self.memory.recall or ())
         for path, backend, recall, enabled in self._recall_variants():
             validate_memory_recall(backend or self.memory.backend, recall, f"{path}.memory_recall")
-            effective = self.memory.recall if recall is None and backend is None else recall
-            if "knowledge_graph" in (effective or ()):
+            if "knowledge_graph" in effective_memory_recall(recall, backend, self.memory.recall):
                 has_recall = True
                 if not (self.defaults.knowledge_graph if enabled is None else enabled):
                     msg = f"{path}.memory_recall needs knowledge_graph: true for automatic graph recall"
@@ -1908,7 +1908,6 @@ class Config(BaseModel):
             yield f"agents.{name}", agent.memory_backend, agent.memory_recall, agent.knowledge_graph
         if not self.personal_agents:
             return
-        backend_type = TypeAdapter(MemoryBackend | None)
         recall_type = TypeAdapter(list[MemoryReader] | None)
         enabled_type = TypeAdapter(bool | None)
         for name, template in self.personal_agents.items():
@@ -1918,7 +1917,6 @@ class Config(BaseModel):
             for user, overrides in template.users.items():
                 path = f"{prefix}.users[{user}]"
                 try:
-                    backend = backend_type.validate_python(overrides.get("memory_backend", agent.memory_backend))
                     recall = recall_type.validate_python(
                         overrides.get("memory_recall", None if "memory_backend" in overrides else agent.memory_recall),
                     )
@@ -1926,7 +1924,7 @@ class Config(BaseModel):
                 except ValidationError as exc:
                     msg = f"Invalid memory recall settings for {path}: {exc}"
                     raise ValueError(msg) from exc
-                yield path, backend, recall, enabled
+                yield path, overrides.get("memory_backend", agent.memory_backend), recall, enabled
 
 
 def _tag_automation_unions(node: Any) -> None:  # noqa: ANN401 - a JSON schema node

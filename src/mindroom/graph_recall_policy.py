@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.memory.contracts import RecallContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -73,23 +74,23 @@ def _allows_graph_recall(build: AgentBuild, config: Config, runtime_paths: Runti
     )
 
 
+def _same_scope(agent: str, cfg: Config, paths: RuntimePaths, actor: ToolExecutionIdentity | None) -> GraphScope | None:
+    scope = graph_scope(agent, cfg, paths, actor)
+    live = live_runtime_config()
+    if live is None or live is cfg:
+        return scope
+    return scope if scope.graph_name == graph_scope(agent, live, paths, actor).graph_name else None
+
+
 def _authorized_scope(ctx: RecallContext) -> str | None:
     """Authorize both pinned and live reads, which must resolve to the same requester graph."""
     if not _allows_graph_recall(ctx.build, ctx.config, ctx.runtime_paths):
         return None
-    agent = ctx.build.spec.id
     try:
-        pinned = graph_scope(agent, ctx.config, ctx.runtime_paths, ctx.identity).graph_name
-        live = live_runtime_config()
-        if (
-            live is not None
-            and live is not ctx.config
-            and pinned != graph_scope(agent, live, ctx.runtime_paths, ctx.identity).graph_name
-        ):
-            return None
+        scope = _same_scope(ctx.build.spec.id, ctx.config, ctx.runtime_paths, ctx.identity)
     except ValueError:
         return None
-    return pinned
+    return scope.graph_name if scope is not None else None
 
 
 async def _graph_recall_candidates(
@@ -103,13 +104,7 @@ async def _graph_recall_candidates(
     try:
         with agent_ai_policy_scope(config, agent_name):
             async with asyncio.timeout(RECALL_DEADLINE_SECONDS):
-                scope = graph_scope(agent_name, config, runtime_paths, identity)
-                live = live_runtime_config()
-                if (
-                    live is not None
-                    and live is not config
-                    and scope.graph_name != graph_scope(agent_name, live, runtime_paths, identity).graph_name
-                ):
+                if (scope := _same_scope(agent_name, config, runtime_paths, identity)) is None:
                     return [], "", None
                 facts = await search_graph_facts(scope, query, RECALL_SEARCH_LIMIT, current_only=True)
     except AIPolicyError:

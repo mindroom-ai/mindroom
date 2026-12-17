@@ -51,6 +51,7 @@ __all__ = [
     "cheap_model",
     "configured_entity",
     "edits_knowledge_graph",
+    "effective_memory_recall",
     "entity_model_name",
     "entity_timezone",
     "expand_tool_names",
@@ -176,16 +177,21 @@ def memory_backend(config: Config, name: str | None) -> MemoryBackend:
     return agent.memory_backend if agent and agent.memory_backend is not None else config.memory.backend
 
 
+def effective_memory_recall(
+    recall: list[MemoryReader] | None,
+    writer: MemoryBackend | None,
+    default: list[MemoryReader] | None,
+) -> tuple[MemoryReader, ...]:
+    """Use authored readers, inheriting the default only without a writer override."""
+    return tuple((default if recall is None and writer is None else recall) or ())
+
+
 def memory_recall(config: Config, name: str) -> tuple[MemoryReader, ...]:
     """Return the explicit automatic readers, if any; the writer's default path is independent."""
     agent = config.agents.get(name)
     if agent is None:
         return ()
-    if agent.memory_recall is not None:
-        return tuple(agent.memory_recall)
-    if agent.memory_backend is not None:
-        return ()
-    return tuple(config.memory.recall or ())
+    return effective_memory_recall(agent.memory_recall, agent.memory_backend, config.memory.recall)
 
 
 def recalls_knowledge_graph(config: Config, name: str) -> bool:
