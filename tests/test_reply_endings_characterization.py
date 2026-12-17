@@ -22,7 +22,7 @@ import asyncio
 import json
 import re
 import threading
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -772,6 +772,39 @@ def _blocks(running: asyncio.Event, release: asyncio.Event | None = None) -> Awa
     return Await(block)
 
 
+@asynccontextmanager
+async def _blocked_response[T](
+    operation: Coroutine[Any, Any, T],
+    ready: asyncio.Event,
+    release: asyncio.Event,
+) -> AsyncIterator[asyncio.Task[T]]:
+    """Inspect a paused model or tool, then release it or cancel on assertion failure."""
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=10)
+        yield task
+        release.set()
+        await asyncio.wait_for(task, timeout=10)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.fixture
+def blocked_echo(monkeypatch: pytest.MonkeyPatch, echo_tool: type[_EchoTools]) -> tuple[asyncio.Event, asyncio.Event]:
+    """Give a test a turn it can inspect while the echo tool is running."""
+    running, release = asyncio.Event(), asyncio.Event()
+
+    async def echo(_self: _EchoTools, text: str) -> str:
+        running.set()
+        await release.wait()
+        return text
+
+    monkeypatch.setattr(echo_tool, "echo", echo)
+    return running, release
+
+
 def _streams_then_blocks(text: str, running: asyncio.Event) -> list[ScriptStep]:
     """Return a model turn that streams ``text`` as its own edit, then waits until it is cancelled."""
     return [Await(_past_edit_interval), TextDelta(text), _blocks(running)]
@@ -1359,26 +1392,17 @@ def _silent_job_follow_up(request: ResponseRequest) -> ResponseRequest:
     return replace(request, response_envelope=replace(envelope, origin=origin))
 
 
-@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tool-hidden", "tool-in-quiet-progress"])
-async def test_silent_schedule_checkpoints_then_publishes_a_new_finding(  # noqa: PLR0915
+async def test_silent_schedule_checkpoints_then_publishes_a_new_finding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    blocked_echo: tuple[asyncio.Event, asyncio.Event],
     *,
     show_tool_calls: bool,
 ) -> None:
     """Admitted progress can show permitted tools; only a new message publishes the finding."""
-    running = asyncio.Event()
-    release = asyncio.Event()
+    running, release = blocked_echo
     reasoning = "Consider the sample before reporting."
-
-    async def echo(_self: _EchoTools, text: str) -> str:
-        """Keep the call active until its quiet checkpoint is inspectable."""
-        running.set()
-        await release.wait()
-        return text
-
-    monkeypatch.setattr(_EchoTools, "echo", echo)
     scripted_call = calls(tool_call("echo", "call", text="Sensitive arguments"), content="Checking the sample.")
     if show_tool_calls:
         scripted_call.insert(0, ReasoningDelta(reasoning))
@@ -1393,9 +1417,7 @@ async def test_silent_schedule_checkpoints_then_publishes_a_new_finding(  # noqa
         scripts={"default": [scripted_call, answer("Disk full.")]},
     )
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
-    response = asyncio.create_task(turn.runner.generate_response(request))
-    try:
-        await asyncio.wait_for(running.wait(), timeout=10)
+    async with _blocked_response(turn.runner.generate_response(request), running, release) as response:
         reply = await turn.reply()
         live = reply.event_id
         assert live is not None
@@ -1423,12 +1445,7 @@ async def test_silent_schedule_checkpoints_then_publishes_a_new_finding(  # noqa
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in replacement
         assert not turn.homeserver.writes
         assert "Checking the sample." not in ((await turn.reply()).possibly_shown or "")
-        release.set()
-        assert await asyncio.wait_for(response, timeout=10) == Owned()
-    finally:
-        if not response.done():
-            response.cancel()
-            await asyncio.gather(response, return_exceptions=True)
+    assert response.result() == Owned()
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
@@ -1472,17 +1489,14 @@ async def test_silent_hook_failure_after_a_substantive_checkpoint_creates_a_publ
     hooks = turn.runner.deps.delivery_gateway.deps.response_hooks
     monkeypatch.setattr(hooks, "apply_before_response", AsyncMock(side_effect=RuntimeError("before hook failed")))
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
-    response = asyncio.create_task(turn.runner.generate_response(request))
-    try:
-        await asyncio.wait_for(turn.homeserver.live_checkpoint.wait(), timeout=10)
+    async with _blocked_response(
+        turn.runner.generate_response(request),
+        turn.homeserver.live_checkpoint,
+        release,
+    ) as response:
         assert any("Unpublished draft." in _body(content) for content in turn.homeserver.live_writes.values())
         assert not turn.homeserver.writes
-        release.set()
-        assert await asyncio.wait_for(response, timeout=10) == Owned()
-    finally:
-        if not response.done():
-            response.cancel()
-            await asyncio.gather(response, return_exceptions=True)
+    assert response.result() == Owned()
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.FAILED
@@ -2848,22 +2862,13 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         await shutdown_approval_runtime()
 
 
-@pytest.mark.usefixtures("echo_tool")
 async def test_silent_approved_tool_keeps_the_public_pause_while_running(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    blocked_echo: tuple[asyncio.Event, asyncio.Event],
 ) -> None:
     """An approved silent run keeps Working without streaming unchecked drafts into the pause."""
-    running = asyncio.Event()
-    release = asyncio.Event()
-
-    async def echo(_self: _EchoTools, text: str) -> str:
-        """Hold the approved call while the public pause is visible."""
-        running.set()
-        await release.wait()
-        return text
-
-    monkeypatch.setattr(_EchoTools, "echo", echo)
+    running, release = blocked_echo
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2875,9 +2880,7 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
     )
 
     request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
-    response = asyncio.create_task(_respond_auto_approved(turn, request))
-    try:
-        await asyncio.wait_for(running.wait(), timeout=10)
+    async with _blocked_response(_respond_auto_approved(turn, request), running, release):
         reply = await turn.reply()
         assert reply.event_id is not None
         assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
@@ -2890,12 +2893,6 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
         assert "io.mindroom.quiet_progress" not in pause
         quiet_writes_at_resume = len(turn.homeserver.live_writes)
         assert "$thread" in turn.bot.active_working_thread_ids_for_room(_ROOM)
-        release.set()
-        await asyncio.wait_for(response, timeout=10)
-    finally:
-        if not response.done():
-            response.cancel()
-            await asyncio.gather(response, return_exceptions=True)
     assert not any(
         call.kwargs.get("message_type") == "m.reaction" and call.kwargs["content"]["m.relates_to"]["key"] == "🛑"
         for call in turn.bot.client.room_send.await_args_list
@@ -3985,20 +3982,12 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
     monkeypatch.setattr("mindroom.streaming._start_live_frames", start_live_frames)
     request = _silent_schedule(_plain_request(_target(thread_id="$thread")))
     operation = _respond_auto_approved(turn, request) if resume else turn.runner.generate_response(request)
-    response = asyncio.create_task(operation)
-    try:
-        await asyncio.wait_for(running.wait(), timeout=10)
+    async with _blocked_response(operation, running, release):
         live = (await turn.reply()).event_id
         assert live is not None
         assert "$thread" in turn.bot.active_working_thread_ids_for_room(_ROOM)
         assert not turn.homeserver.live_checkpoint.is_set()
         assert not turn.hooks.names
-        release.set()
-        await asyncio.wait_for(response, timeout=10)
-    finally:
-        if not response.done():
-            response.cancel()
-            await asyncio.gather(response, return_exceptions=True)
 
     assert turn.hooks.payload("before")["text"].endswith(draft)
     assert turn.hooks.tools_shown == [False]

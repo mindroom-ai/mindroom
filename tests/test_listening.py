@@ -1265,63 +1265,44 @@ async def test_a_refetch_the_server_never_answers_holds_up_neither_its_room_nor_
     assert listening.marker_event() == "$z"
 
 
-@pytest.mark.parametrize("finished", [True, False], ids=["finished", "never finished"])
-async def test_a_reply_still_being_written_is_heard_once_it_is_finished(listening: _Listening, finished: bool) -> None:
-    """A heard reply still streaming holds the turn and the marker until it is finished, and is then heard whole.
-
-    One that never finishes is heard as it stands after ten quiet windows, so a stream that died cannot hold the room.
-    """
+@pytest.mark.parametrize("case", ["finished", "never finished", "quiet"])
+async def test_listening_distinguishes_quiet_progress_from_a_public_stream(listening: _Listening, case: str) -> None:
+    """Public streams hold the listening cursor until they finish or time out; quiet work never does."""
     helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
     await listening.service._poll_once(T0)
-    await listening.say("$question", 5)
     streaming = {**text("Half an ans"), ACTING_REQUESTER_KEY: ALICE, STREAM_STATUS_KEY: STREAM_STATUS_STREAMING}
+    done = {**text("The whole answer."), ACTING_REQUESTER_KEY: ALICE, STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}
+    if case == "quiet":
+        streaming.update({"msgtype": "m.notice", QUIET_PROGRESS_KEY: True, SUPPRESS_PUSH_KEY: True})
+    else:
+        await listening.say("$question", 5)
     await admit(listening.journal, "$reply", room_id=ROOM, sender=helper, ts=_ms(10), content=streaming)
     before = listening.marker()
 
-    await listening.service._poll_once(T0 + 100)
+    if case == "quiet":
+        await listening.say("$later", 20)
+        await listening.service._poll_once(T0 + 100)
+        assert listening.turns.heard_in(ROOM) == [["$later"]]
+        assert listening.marker_event() == "$later"
+        await admit(listening.journal, "$finding", room_id=ROOM, sender=helper, ts=_ms(120), content=done)
+        await listening.service._poll_once(T0 + 200)
+        assert listening.turns.heard_in(ROOM) == [["$later"], ["$finding"]]
+        return
 
+    await listening.service._poll_once(T0 + 100)
     assert listening.turns.contexts == []
     assert listening.marker() == before
-    if finished:
-        done = {**edit("$reply", "The whole answer."), ACTING_REQUESTER_KEY: ALICE}
-        done["m.new_content"] = {
-            **cast("dict[str, object]", done["m.new_content"]),
-            ACTING_REQUESTER_KEY: ALICE,
-            STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED,
-        }
-        await admit(listening.journal, "$reply-done", room_id=ROOM, sender=helper, ts=_ms(110), content=done)
+    if case == "finished":
+        updated = {**edit("$reply", "The whole answer."), ACTING_REQUESTER_KEY: ALICE, "m.new_content": done}
+        await admit(listening.journal, "$reply-done", room_id=ROOM, sender=helper, ts=_ms(110), content=updated)
         await listening.service._poll_once(T0 + 200)
     else:
         await listening.service._poll_once(T0 + 200)
         assert listening.turns.contexts == []
         await listening.service._poll_once(T0 + 10 + 601)
     assert listening.turns.heard() == ["$question", "$reply"]
-    prompt = listening.turns.contexts[0].prompt
-    assert ("The whole answer." if finished else "Half an ans") in prompt
+    assert ("The whole answer." if case == "finished" else "Half an ans") in listening.turns.contexts[0].prompt
     assert listening.marker_event() == "$reply"
-
-
-async def test_a_quiet_reply_neither_blocks_later_messages_nor_hides_its_finding(listening: _Listening) -> None:
-    """A live notice cannot hold the listening cursor, even while the agent is still writing."""
-    helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
-    await listening.service._poll_once(T0)
-    finding = {**text("A real finding."), ACTING_REQUESTER_KEY: ALICE, STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}
-    quiet = {
-        **finding,
-        "msgtype": "m.notice",
-        "body": "A private draft",
-        STREAM_STATUS_KEY: STREAM_STATUS_STREAMING,
-        QUIET_PROGRESS_KEY: True,
-        SUPPRESS_PUSH_KEY: True,
-    }
-    await admit(listening.journal, "$quiet", room_id=ROOM, sender=helper, ts=_ms(5), content=quiet)
-    await listening.say("$later", 10)
-    await listening.service._poll_once(T0 + 100)
-    assert listening.turns.heard_in(ROOM) == [["$later"]]
-    assert listening.marker_event() == "$later"
-    await admit(listening.journal, "$finding", room_id=ROOM, sender=helper, ts=_ms(120), content=finding)
-    await listening.service._poll_once(T0 + 200)
-    assert listening.turns.heard_in(ROOM) == [["$later"], ["$finding"]]
 
 
 async def test_a_refetch_that_arrives_on_the_poll_due_to_give_up_on_it_is_heard(listening: _Listening) -> None:

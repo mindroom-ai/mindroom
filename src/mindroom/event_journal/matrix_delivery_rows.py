@@ -518,7 +518,12 @@ def _decide_reply_row(
         assert request.decide is not None
         reply, span = replies.lock_reply_and_span(transaction, principal_id, request.reply_id, request.span_id)
         earlier = _span_row(
-            transaction, principal_id, reply, span, request.stage, quiet_progress=request.quiet_progress,
+            transaction,
+            principal_id,
+            reply,
+            span,
+            request.stage,
+            quiet_progress=request.quiet_progress,
         )
         if earlier is not None:
             return earlier

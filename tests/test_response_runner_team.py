@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
@@ -1364,19 +1363,12 @@ class TestAgentBot(AgentBotTestBase):
         assert send_kwargs["adopt_existing_placeholder"] is True
 
     @pytest.mark.asyncio
-    async def test_silent_schedule_team_response_promotes_its_quiet_parent(
+    async def test_silent_schedule_team_response_publishes_a_finding_after_quiet_progress(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """A team shows quiet progress and promotes it in place, like an agent."""
-        typing_events: list[str] = []
-
-        @asynccontextmanager
-        async def record_typing(*_args: object, **_kwargs: object) -> AsyncGenerator[None]:
-            typing_events.append("started")
-            yield
-
+        """A team shows quiet progress and publishes a fresh finding, like an agent."""
         config = self._config_for_storage(tmp_path)
         assert config.defaults.show_tool_calls is True
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
@@ -1388,7 +1380,6 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch_response_runner_module(
                 should_use_streaming=AsyncMock(return_value=True),
-                typing_indicator=record_typing,
                 team_response_stream=team_stream,
             ),
         ):
@@ -1420,18 +1411,24 @@ class TestAgentBot(AgentBotTestBase):
         team_stream.assert_called_once()
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
-        assert typing_events == []
-        [initial, *updates] = [
-            send.kwargs for send in bot.client.room_send.await_args_list if send.kwargs["message_type"] != "m.reaction"
-        ]
-        assert initial["message_type"] == "m.room.message"
+        bot.client.room_typing.assert_not_awaited()
+        writes = [send.kwargs for send in bot.client.room_send.await_args_list]
+        assert all(write["message_type"] == "m.room.message" for write in writes)
+        initial, *updates = writes
         assert initial["content"]["io.mindroom.quiet_progress"] is True
         assert initial["content"]["m.relates_to"]["rel_type"] == "m.thread"
         [finding] = [
             write["content"] for write in updates if write["content"].get("io.mindroom.stream_status") == "completed"
         ]
-        assert finding["m.new_content"]["body"] == "Finding"
-        assert finding["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$response1"}
+        assert finding["body"] == "Finding"
+        assert finding["m.relates_to"]["rel_type"] == "m.thread"
+        assert finding["m.relates_to"]["event_id"] == "$root"
+        reply = await bot._reply_runtime.store.replies.for_sources(("$event",))
+        assert reply is not None
+        assert finding == writes[-1]["content"]
+        assert reply.event_id == f"$response{len(writes)}"
+        assert await bot._delivery_gateway.settle_reply_debt(reply.reply_id)
+        assert {redact.args[1] for redact in bot.client.room_redact.await_args_list} == {"$response1"}
 
     @pytest.mark.asyncio
     async def test_silent_schedule_ad_hoc_team_writes_receipt_to_each_member(

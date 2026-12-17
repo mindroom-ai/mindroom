@@ -1705,7 +1705,7 @@ async def test_a_suppressed_reply_settles_its_sources_through_its_records_alone(
 
 
 async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: Path) -> None:
-    """A silent schedule's before-response hook failure promotes its quiet parent without exposing the draft."""
+    """A before-response hook failure creates a publicly routed error without exposing the draft."""
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
@@ -1734,9 +1734,10 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     assert parent.kwargs["content"]["io.mindroom.quiet_progress"] is True
     assert sent.kwargs["message_type"] == "m.room.message"
     content = sent.kwargs["content"]
-    assert content["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent1"}
-    assert content["m.new_content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
-    assert "io.mindroom.quiet_progress" not in content["m.new_content"]
+    assert content["m.relates_to"] == {"io.mindroom.in_reply_to": {"event_id": "$event"}}
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    assert "io.mindroom.quiet_progress" not in content
+    assert reply.event_id == "$sent2"
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 

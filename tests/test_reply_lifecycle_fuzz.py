@@ -39,6 +39,7 @@ from mindroom.reply_lifecycle import (
     WriteStage,
     _RowIntent,
 )
+from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
 
 _SETTLING_OUTCOMES = frozenset(
@@ -55,6 +56,10 @@ _UNANSWERED_OUTCOMES = frozenset(
     {SpanOutcome.CANCELLED, SpanOutcome.FAILED, SpanOutcome.SUPPRESSED, SpanOutcome.RELEASED},
 )
 _DRAIN_ROUNDS = 1000
+
+
+def _shown(text: str) -> str:
+    return encode_presentation(Presentation(placeholder=text))
 
 
 @dataclass
@@ -308,7 +313,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
         reply = self.model.reply
         assert reply is not None
         return TerminalWrite(
-            shown=f"shown-{reply.revision}",
+            shown=_shown(f"shown-{reply.revision}"),
             prepared_revision=reply.revision,
             state=rl._expected_terminal_state(reply, requested),
         )
@@ -434,7 +439,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
             rl.write_ahead(
                 self.model.reply,  # type: ignore[arg-type]
                 span,
-                shown="progress",
+                shown=_shown("progress"),
                 previous=rl.ProgressConfirmation(event_id="$reply", placeholder_only=False) if previous_ok else None,
                 active_generation=self.generation,
                 durable_write_debt=self._unresolved_rows(),
@@ -459,7 +464,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
             rl.enqueue_initial(
                 reply,
                 span,
-                shown="initial",
+                shown=_shown("initial"),
                 placeholder_only=placeholder,
                 prepared_revision=reply.revision,
                 now_ns=self._now(),
@@ -541,7 +546,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
             rl.flush_owed_write(
                 reply,
                 span,
-                shown="note",
+                shown=_shown("note"),
                 prepared_revision=reply.revision,
                 span_has_final=span.delivery_id in self.model.finals,
                 now_ns=self._now(),
@@ -702,7 +707,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
             reply,
             span,
             rl.PauseWrite(
-                shown="paused",
+                shown=_shown("paused"),
                 prepared_revision=reply.revision,
                 stage=WriteStage.EDIT if reply.event_id is not None else WriteStage.INITIAL,
             ),
@@ -845,7 +850,7 @@ class ReplyLifecycleMachine(RuleBasedStateMachine):
                 reply,
                 last,
                 approval_id=continuation.approval_id,
-                shown="approval failed",
+                shown=_shown("approval failed"),
                 state=rl._expected_terminal_state(reply, requested),
                 prepared_revision=reply.revision,
                 now_ns=self._now(),

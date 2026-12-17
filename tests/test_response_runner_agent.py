@@ -2179,21 +2179,14 @@ class TestAgentBot(AgentBotTestBase):
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, False),
         ],
     )
-    async def test_silent_schedule_agent_promotes_or_retires_the_quiet_parent(  # noqa: PLR0915
+    async def test_silent_schedule_agent_retires_quiet_progress(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         response_text: str,
         reported: bool,
     ) -> None:
-        """A finding edits the quiet parent; no report retires it and writes an immutable audit."""
-        typing_events: list[str] = []
-
-        @asynccontextmanager
-        async def record_typing(*_args: object, **_kwargs: object) -> AsyncGenerator[None]:
-            typing_events.append("started")
-            yield
-
+        """A finding gets its own message; no report writes an immutable audit instead."""
         config = self._config_for_storage(tmp_path)
         assert config.defaults.enable_streaming is True
         assert config.defaults.show_stop_button is True
@@ -2209,7 +2202,6 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch_response_runner_module(
                 should_use_streaming=AsyncMock(return_value=True),
-                typing_indicator=record_typing,
                 stream_agent_response=streamed_answer(mock_ai_response),
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
@@ -2242,7 +2234,7 @@ class TestAgentBot(AgentBotTestBase):
         assert reply is not None
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
-        assert typing_events == []
+        bot.client.room_typing.assert_not_awaited()
         writes = [send.kwargs for send in bot.client.room_send.await_args_list]
         assert all(write["message_type"] != "m.reaction" for write in writes)
         initial, *updates = writes
@@ -2251,21 +2243,22 @@ class TestAgentBot(AgentBotTestBase):
         assert content["io.mindroom.quiet_progress"] is content["io.mindroom.suppress_push"] is True
         assert content["m.relates_to"]["event_id"] == "$root"
         assert "Check for updates" not in json.dumps(content)
-        redacted = {redact.args[1] for redact in bot.client.room_redact.await_args_list}
+        assert await bot._delivery_gateway.settle_reply_debt(reply.reply_id)
+        assert {redact.args[1] for redact in bot.client.room_redact.await_args_list} == {"$response1"}
         if reported:
             [finding] = [
                 write["content"]
                 for write in updates
                 if write["content"].get("io.mindroom.stream_status") == "completed"
             ]
-            assert finding["m.new_content"]["body"] == "Finding"
-            assert finding["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$response1"}
+            assert finding["body"] == "Finding"
+            assert finding["m.relates_to"]["rel_type"] == "m.thread"
+            assert finding["m.relates_to"]["event_id"] == "$root"
             assert "io.mindroom.suppress_push" not in finding
-            assert reply.event_id == "$response1"
-            assert "$response1" not in redacted
+            assert finding == writes[-1]["content"]
+            assert reply.event_id == f"$response{len(writes)}"
         else:
             assert reply.event_id is None
-            assert "$response1" in redacted
             [audit] = [write["content"] for write in updates if write["message_type"] == "io.mindroom.scheduled.run"]
             assert audit["io.mindroom.scheduled_run"]["outcome"] == "no_report"
             assert audit["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
