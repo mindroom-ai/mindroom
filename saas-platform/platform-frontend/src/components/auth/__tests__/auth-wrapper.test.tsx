@@ -36,6 +36,7 @@ let runtimeConfig: Window['__MINDROOM_CONFIG__']
 beforeEach(() => {
   jest.clearAllMocks()
   runtimeConfig = window.__MINDROOM_CONFIG__
+  window.__MINDROOM_CONFIG__ = { ...runtimeConfig!, turnstileSiteKey: undefined }
   jest.mocked(useRouter).mockReturnValue({ ...router, bfcacheId: 'fixture', push: jest.fn(), back: jest.fn(), forward: jest.fn(), refresh: jest.fn(), prefetch: jest.fn() })
   jest.mocked(createClient).mockImplementation(jest.fn().mockReturnValue({ auth }))
   auth.getSession.mockResolvedValue({ data: { session: null }, error: null })
