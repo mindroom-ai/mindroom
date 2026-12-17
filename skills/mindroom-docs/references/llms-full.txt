@@ -4258,6 +4258,7 @@ Graph learns from new human messages in the background, not old chat history, ag
 Use the `memory` tool to save arbitrary notes verbatim, correct a fact, or forget a fact without deleting its neighbors.
 In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
 If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
+If the graph database itself is unavailable, you can still save notes, but corrections and forget requests must be retried when it is available again.
 
 Restarts retain the graph and notes.
 Raising `knowledge_graph.generation` or changing to an incompatible embedder starts a fresh learned graph without backfill and keeps explicit notes and corrections.

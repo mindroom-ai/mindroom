@@ -32,7 +32,7 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, reauthorize_turn_memory
 from mindroom.llm.provider import TurnCompleted
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.memory.contracts import MemoryPolicyError
+from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
@@ -102,7 +102,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
     config = _config()
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     scope = graph_scope("mind", config, paths, None)
-    graph_facts = ["Alice works at Orchard", "Alice mentors at Orchard"]
+    graph_facts = ["Alice works at Orchard", "Alice mentors at Orchard", "Alice interviews at Orchard"]
 
     def stamp(runs: list[RunRecord]) -> None:
         run = runs[-1]
@@ -140,6 +140,15 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
             work = next(item for item in facts if item["memory"] == graph_facts[0])
             mentor = next(item for item in facts if item["memory"] == graph_facts[1])
             assert work["id"].startswith("gf:")
+            # An explicit save can shadow a fact learned from an earlier turn.
+            saved = graph_facts[2]
+            learned = next(item["id"] for item in facts if item["memory"] == saved)
+            await add_agent_memory(saved, *caller)
+            [visible] = [item for item in await list_all_agent_memories(*caller) if item["memory"] == saved]
+            assert visible["id"].startswith("gn_")
+            await delete_agent_memory(visible["id"], *caller)
+            assert await get_agent_memory(learned, *caller) is None
+            assert _ids(await list_all_agent_memories(*caller)) == {work["id"], mentor["id"]}
             assert (await search_agent_memories("Orchard", *caller)).degraded_reason is None
             assert (await add_agent_memory("Orbit checklist\n- Pack @ noon!", *caller)).status == "created"
             notes = await search_agent_memories("checklist", *caller)
@@ -258,7 +267,11 @@ async def test_private_notes_are_requester_local_and_work_without_a_store(tmp_pa
     assert found.degraded_reason == "graph search is unavailable"
     assert found.results[0]["memory"] == "Orchard note"
     assert not (await search_agent_memories("Orchard", *caller, execution_identity=bob)).results
-    assert await get_agent_memory(found.results[0]["id"], *caller, execution_identity=bob) is None
+    note_id = found.results[0]["id"]
+    assert await get_agent_memory(note_id, *caller, execution_identity=bob) is None
+    with pytest.raises(MemoryBackendUnavailableError):
+        await delete_agent_memory(note_id, *caller, execution_identity=alice)
+    assert await get_agent_memory(note_id, *caller, execution_identity=alice) == found.results[0]
     revoked = _new_generation(config)
     with live_config_context(lambda: revoked), pytest.raises(MemoryPolicyError):
         await search_agent_memories("Orchard", *caller, execution_identity=alice)

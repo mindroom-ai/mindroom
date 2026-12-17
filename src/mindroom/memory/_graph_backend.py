@@ -19,7 +19,7 @@ from mindroom.tool_system.runtime_context import live_runtime_config
 
 from ._graph_ledger import GraphLedger
 from .contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryCapabilities, MemoryPolicyError
-from .shared import MemoryEntrypointContext, MemorySearchOutcome
+from .shared import MemoryEntrypointContext, MemoryNotFoundError, MemorySearchOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -62,10 +62,14 @@ def _fact_result(fact: GraphFact) -> MemoryResult:
 
 
 def _merge(notes: list[MemoryResult], facts: list[GraphFact], *, limit: int) -> list[MemoryResult]:
-    unique: dict[str, MemoryResult] = {}
-    for result in (*notes, *map(_fact_result, facts)):
-        unique.setdefault(" ".join(result["memory"].casefold().split()), result)
-    return list(unique.values())[:limit]
+    # Hide only literal graph aliases we can also resolve when editing the visible entry.
+    seen = {note["memory"] for note in notes}
+    results = list(notes)
+    for fact in facts:
+        if fact.fact not in seen:
+            results.append(_fact_result(fact))
+            seen.add(fact.fact)
+    return results[:limit]
 
 
 @dataclass(frozen=True)
@@ -187,6 +191,14 @@ class GraphMemoryBackend:
         with _storage_errors():
             note = await asyncio.to_thread(location.ledger.get, memory_id)
             fact = None if note is not None else await self._find_fact(location, memory_id)
+            if note is not None:
+                original = note["memory"]
+            elif fact is not None:
+                original = fact.fact
+            else:
+                raise MemoryNotFoundError(memory_id)
+            self._location(ctx)
+            aliases = await self._current(location.scope, None, CurrentFacts(fact_text=original))
             self._location(ctx)
             await run_blocking_until_complete(
                 partial(
@@ -195,6 +207,7 @@ class GraphMemoryBackend:
                     content,
                     graph=location.scope.graph_name,
                     existing_edge=fact.uuid if fact is not None else None,
+                    aliases=tuple(alias.uuid for alias in aliases),
                 ),
             )
 
@@ -210,7 +223,7 @@ class GraphMemoryBackend:
         return facts[0] if facts else None
 
     @staticmethod
-    async def _current(scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
+    async def _current(scope: GraphScope, limit: int | None, selection: CurrentFacts) -> list[GraphFact]:
         store = knowledge_graph_store()
         if store is None:
             raise MemoryBackendUnavailableError

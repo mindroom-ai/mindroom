@@ -86,8 +86,9 @@ class GraphLedger:
         *,
         graph: str,
         existing_edge: str | None,
+        aliases: tuple[str, ...],
     ) -> None:
-        """Atomically replace or delete a note, remembering the original fact must stay hidden."""
+        """Atomically edit the visible memory and suppress its learned aliases in the same graph."""
         with self._connect(write=True) as db:
             has_note = db.execute("SELECT 1 FROM notes WHERE id = ?", (memory_id,)).fetchone()
             if existing_edge is not None:
@@ -96,6 +97,7 @@ class GraphLedger:
                     raise MemoryNotFoundError(memory_id)
             elif not has_note:
                 raise MemoryNotFoundError(memory_id)
+            db.executemany("INSERT OR IGNORE INTO suppressed VALUES (?, ?)", [(graph, edge) for edge in aliases])
             if content is None:
                 db.execute("DELETE FROM notes WHERE id = ?", (memory_id,))
                 db.execute("DELETE FROM note_search WHERE id = ?", (memory_id,))
