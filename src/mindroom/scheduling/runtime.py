@@ -243,9 +243,15 @@ class ScheduledTaskRuntime:
             await bot.ensure_kept_sliding_room_subscription(request_rejoin)
         return position.membership == "join" and (epoch is None or position.membership_epoch == epoch)
 
-    async def restore_room(self, bot: AgentBot, room_id: str) -> int:
-        """Restore inline after the room lifecycle has validated the configured join, invite or canonical listing."""
-        return await self._restore(bot, room_id)
+    async def restore_room(
+        self,
+        bot: AgentBot,
+        room_id: str,
+        *,
+        on_full_state: Callable[[nio.RoomGetStateResponse], None] | None = None,
+    ) -> int:
+        """Restore after a validated join, sharing the snapshot if the state read fell back to full state."""
+        return await self._restore(bot, room_id, on_full_state=on_full_state)
 
     async def _restore(  # noqa: C901
         self,
@@ -254,6 +260,7 @@ class ScheduledTaskRuntime:
         *,
         detached: bool = False,
         epoch: int | None = None,
+        on_full_state: Callable[[nio.RoomGetStateResponse], None] | None = None,
     ) -> int:
         client = bot.client
         if self._stopping or client is None or bot in self._fenced:
@@ -299,10 +306,13 @@ class ScheduledTaskRuntime:
                     return await self._current_recovery(bot, position, epoch)
 
                 restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade)
-                if detached and bot.client is client:
-                    # The strict reader marks its response; a full-state fallback already includes tags.
-                    snapshot = None if getattr(response, "is_strict_filtered_state", False) is True else response
-                    self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=admits_upgrade)
+                # The strict reader marks its response; a full-state fallback already includes tags.
+                snapshot = None if getattr(response, "is_strict_filtered_state", False) is True else response
+                if bot.client is client:
+                    if detached:
+                        self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=admits_upgrade)
+                    elif snapshot is not None and on_full_state is not None:
+                        on_full_state(snapshot)
         except Exception:
             logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)
             return 0

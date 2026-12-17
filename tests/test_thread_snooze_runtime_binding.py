@@ -7,7 +7,7 @@ import itertools
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -928,7 +928,7 @@ async def test_joining_a_room_restores_its_schedules_and_snoozes() -> None:
 
     await AgentBot._restore_joined_room(bot, ROOM)
 
-    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM)
+    bot.orchestrator.scheduled_tasks.restore_room.assert_awaited_once_with(bot, ROOM, on_full_state=ANY)
     bot.orchestrator.thread_snooze.restore_room.assert_awaited_once_with(bot, ROOM)
 
 

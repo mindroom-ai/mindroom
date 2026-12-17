@@ -265,10 +265,10 @@ async def _verify_destination(
         return "destination_unverified"
     imported_at = current.get(THREAD_TAG_ORIGINAL_TS)
     if type(imported_at) is int:
+        if canonical and 0 <= imported_at <= min(event["origin_server_ts"], 2**53 - 1):
+            await observe_import(event)
         if imported_at != source_ts:
             return "source_changed_since_import"
-        if canonical and imported_at <= event["origin_server_ts"]:
-            await observe_import(event)
     return None
 
 
@@ -296,45 +296,39 @@ async def _upgrade_thread(  # noqa: C901, PLR0911 - stop before each effect when
         current_policy = await _read_key(client, room_id, "m.room.history_visibility", "", full=True)
         if not _same_event(current_policy, policy, room_id):
             return "history_changed"
-        coverage: dict[str, str] = {}
-        for tag, content in plan.items():
+        failure = None
+        # Recover known imports before trying any new writes. A sibling's failure only bars source retirement.
+        for tag in sorted(plan, key=lambda tag: (root, tag) not in addresses):
             keys = addresses.get((root, tag))
             if keys is not None and len(keys) != 1:
-                return "ambiguous_destination"
-            key = thread_tag_state_key(root, tag) if keys is None else keys[0]
-            coverage[tag] = key
-            # Even if a point read lags behind the snapshot, a known state key is not free.
-            if tag == SNOOZED_THREAD_TAG or keys is not None:
+                failure = failure or "ambiguous_destination"
                 continue
-            if not await unchanged() or not await admitted():
+            key = thread_tag_state_key(root, tag) if keys is None else keys[0]
+            # Even if a point read lags behind the snapshot, a known state key is not free.
+            may_publish = keys is None and tag != SNOOZED_THREAD_TAG
+            if may_publish and (not await unchanged() or not await admitted()):
                 return "source_changed_or_unadmitted"
-            if await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key) is None and not await _put(
-                client,
-                room_id,
-                key,
-                content,
-            ):
-                return "publish_failed"
-            # Checkpoint each confirmed write even if a later tag fails or the source cannot be retired.
-            if reason := await _verify_destination(
-                client,
-                room_id,
-                tag,
-                key,
-                source["origin_server_ts"],
-                observe_import,
-            ):
-                return reason
-        for tag, key in coverage.items():
-            if reason := await _verify_destination(
-                client,
-                room_id,
-                tag,
-                key,
-                source["origin_server_ts"],
-                observe_import,
-            ):
-                return reason
+            try:
+                if (
+                    may_publish
+                    and await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key) is None
+                    and not await _put(client, room_id, key, plan[tag])
+                ):
+                    reason = "publish_failed"
+                else:
+                    reason = await _verify_destination(
+                        client,
+                        room_id,
+                        tag,
+                        key,
+                        source["origin_server_ts"],
+                        observe_import,
+                    )
+            except _READ_ERRORS:
+                reason = "invalid_or_unverified_state"
+            failure = failure or reason
+        if failure is not None:
+            return failure
         if not await unchanged() or not await admitted():
             return "source_changed_or_unadmitted"
         return None if await _put(client, room_id, root, {}) else "retirement_failed"

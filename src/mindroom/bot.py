@@ -1292,10 +1292,16 @@ class AgentBot:
     async def _restore_joined_room(self, room_id: str) -> None:
         """Hand a joined room's schedules this bot owns and the room's thread snoozes to the runtime."""
         schedules = self.orchestrator.scheduled_tasks
-        await schedules.restore_room(self, room_id)
+        full_state: nio.RoomGetStateResponse | None = None
+
+        def remember_full_state(snapshot: nio.RoomGetStateResponse) -> None:
+            nonlocal full_state
+            full_state = snapshot
+
+        await schedules.restore_room(self, room_id, on_full_state=remember_full_state)
         tag_snapshot = await self.orchestrator.thread_snooze.restore_room(self, room_id)
         await self.orchestrator.reactive_triggers.restore_room(self, room_id)
-        schedules.queue_thread_tag_upgrade(self, room_id, snapshot=tag_snapshot)
+        schedules.queue_thread_tag_upgrade(self, room_id, snapshot=tag_snapshot or full_state)
 
     async def _in_room(self, room_id: str) -> bool:
         """Return whether this bot is in the room: its client lists the room and its journal has no leave of it.

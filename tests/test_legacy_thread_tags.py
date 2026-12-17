@@ -22,6 +22,7 @@ from mindroom.reactive_triggers.models import (
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags
 from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.journal_membership_helpers import admit_room_membership
+from tests.scheduled_task_room_fixtures import make_schedule_bot
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
 from tests.scheduling_helpers import SharedScheduleRoom, persist_schedule_writer
 
@@ -175,6 +176,26 @@ async def test_retained_recovery_reuses_unfiltered_room_state(native_bot: AgentB
 
 
 @pytest.mark.asyncio
+async def test_inline_reuses_full_state_when_another_bot_watches_the_room(
+    native_bot: AgentBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second bot joining an ordinary room needs only its existing schedule-state read."""
+    room = _Room(native_bot)
+    watcher = make_schedule_bot("watcher", native_bot.config, (_ROOM,))
+    watcher.client = room.client("@mindroom_watcher:localhost")
+    watcher.running = True
+    snoozes = native_bot.orchestrator.thread_snooze
+    monkeypatch.setattr(snoozes, "bots", lambda: {"watcher": watcher, native_bot.agent_name: native_bot})
+    await snoozes.restore_room(watcher, _ROOM)
+
+    await room.recover("inline")
+
+    room.matrix_client.room_get_state.assert_awaited_once_with(_ROOM)
+    room.matrix_client.room_get_state_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["inline", "retained", "reported"])
 async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
     native_bot: AgentBot,
@@ -319,16 +340,24 @@ async def test_stale_not_found_cannot_republish_an_observed_tombstone(native_bot
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("partial", [False, True])
-async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot: AgentBot, *, partial: bool) -> None:
+@pytest.mark.parametrize("mode", ["complete", "partial", "restart"])
+async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot: AgentBot, mode: str) -> None:
     """Confirmed imports arm removal watchers even if a later tag fails and the room never syncs the write."""
     room = _Room(native_bot)
     room.matrix_client.rooms.clear()  # Retained by recovery but outside the client's Sliding window.
-    tags = {"resolved": _metadata()}
-    if partial:
+    tags = {"waiting": _metadata()} if mode == "restart" else {}
+    tags["resolved"] = _metadata()
+    if mode == "partial":
         tags["waiting"] = _metadata()
     legacy = {"tags": tags}
     room.tag(_ROOT, legacy)
+    if mode == "restart":
+        room.tag(
+            _RESOLVED,
+            _metadata(set_at="2025-12-06T10:11:12Z", **{"io.mindroom.original_ts": _TS}),
+            sender=room.writer,
+        )
+        room.events[THREAD_TAGS_EVENT_TYPE, _RESOLVED]["origin_server_ts"] = _TS + 1
     service = native_bot.orchestrator.reactive_triggers
     store = service.store
     assert store is not None
@@ -365,7 +394,11 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
     room.matrix_client.room_put_state.side_effect = put_with_server_clock
     await room.recover("retained")
 
-    assert room.content(_ROOT) == (legacy if partial else {})
+    assert room.content(_ROOT) == ({} if mode == "complete" else legacy)
+    if mode == "restart":
+        assert [call.kwargs["state_key"] for call in room.matrix_client.room_put_state.await_args_list] == [
+            '["$thread","waiting"]',
+        ]
     published = room.events[THREAD_TAGS_EVENT_TYPE, _RESOLVED]
     checkpoint = store.get_thread_checkpoint("removed")
     assert checkpoint is not None
