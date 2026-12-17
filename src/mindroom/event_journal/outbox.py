@@ -899,6 +899,7 @@ def unacknowledged(
 _PROMPT_PAYLOAD_PATTERN = f'%"{INTERACTIVE_PROMPT_KEY}"%'
 # Keep room_id as a filter on the question lookup. Otherwise SQLite prefers the
 # room/revision index and walks the room instead of seeking the question ID.
+_PROMPT_TARGET = "COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id)"
 _PENDING_PROMPT_DELIVERY = """
     delivery.event_type = 'm.room.message'
     AND delivery.attempted = 1 AND delivery.retired = 0 AND delivery.acknowledged_event_id IS NULL
@@ -924,7 +925,7 @@ def pending_prompt_owners(transaction: Transaction, *, target_event_id: str) -> 
         JOIN room_membership AS membership
           ON membership.principal_id = delivery.principal_id AND membership.room_id = delivery.room_id
          AND membership.membership_epoch = delivery.membership_epoch AND membership.departure_fenced = 0
-        WHERE COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ? AND {_PENDING_PROMPT_DELIVERY}
+        WHERE {_PROMPT_TARGET} = ? AND {_PENDING_PROMPT_DELIVERY}
         LIMIT 2
         """,  # noqa: S608 - fixed predicate, not input
         (target_event_id, _PROMPT_PAYLOAD_PATTERN),
@@ -946,20 +947,20 @@ def has_attempted_unacknowledged_prompt_delivery(
     scope = ""
     scope_params: tuple[str, ...] = ()
     if target_event_id is not None:
-        scope = "AND COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ?"
+        scope = f"AND {_PROMPT_TARGET} = ?"
         scope_params = (target_event_id,)
         if allow_unbound_create:
             # An unbound create cannot be a different event we already projected.
-            scope = """
+            scope = f"""
             AND (
-              COALESCE(delivery.edits_event_id, delivery.sent_prompt_event_id) = ?
+              {_PROMPT_TARGET} = ?
               OR (delivery.edits_event_id IS NULL AND delivery.sent_prompt_event_id IS NULL AND NOT EXISTS (
                   SELECT 1 FROM visible_messages AS vm
                   WHERE vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
                     AND vm.logical_event_id = ?
               ))
             )
-            """
+            """  # noqa: S608 - fixed target expression
             scope_params += (target_event_id,)
     elif thread_id is not _UNSET_THREAD:
         # Replacements keep the original message's thread. The stored delivery target can differ from that

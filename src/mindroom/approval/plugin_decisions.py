@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
-from mindroom.orchestration.plugin_actions import assert_not_in_tool_call, bind_plugin_runtime, get_plugin_runtime
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS
+from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime
 
 if TYPE_CHECKING:
     import nio
@@ -25,7 +25,6 @@ __all__ = [
     "ToolApprovalDecisionRefusedError",
     "ToolApprovalDecisionResult",
     "ToolApprovalDecisionStatus",
-    "bind_tool_approval_decisions",
     "decide_tool_approval",
     "tool_approval_arguments",
 ]
@@ -115,11 +114,6 @@ class _ApprovalSession:
 
         requester_ids = equivalent_requester_ids(requester_id, self.runtime.config, self.runtime.runtime_paths)
         return not requester_ids.isdisjoint(members)
-
-
-def bind_tool_approval_decisions(runtime: OrchestratorRuntime | None) -> None:
-    """Bind or unbind the shared primary runtime for approval decisions."""
-    bind_plugin_runtime(runtime)
 
 
 async def decide_tool_approval(  # noqa: C901 - validate access, then classify the outcome
@@ -236,7 +230,7 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     if not _arguments_allowed(session, card, responder, acting_user_id, members):
         return None
 
-    async def still_visible(members: set[str]) -> bool:
+    async def still_visible() -> bool:
         # The journal and the sender can change while awaiting membership or argument evidence.
         if (
             await session.request_card(approval_id) != card
@@ -264,14 +258,14 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     ):
         return None
     evidence = approval_argument_evidence(delivery.payload)
-    if evidence is None or not await still_visible(members):
+    if evidence is None or not await still_visible():
         return None
     if isinstance(evidence, dict):
         return deepcopy(evidence)
     arguments = await evidence.read(client)
     session.require_live()
     members = await _joined_members(client, card.room_id)
-    if not await still_visible(members):
+    if not await still_visible():
         return None
     if arguments is None:
         msg = "Could not read the full arguments for this approval"
@@ -284,8 +278,6 @@ def _arguments_pending(session: _ApprovalSession, card: ApprovalCardView) -> boo
     return (
         card.current
         and card.approvable
-        and card.owner_kind is not None
-        and card.expires_at_ns is not None
         and not _card_is_done(card)
         and not session.manager.has_active_in_memory_approval_card(card.card_event_id)
     )

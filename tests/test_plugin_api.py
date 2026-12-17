@@ -1550,3 +1550,15 @@ def test_compaction_hook_context_keeps_positional_construction(tmp_path: Path) -
         ctx.compacted_run_count,
         ctx.requester_id,
     ) == (None, None, None, None, None, None, None)
+
+
+def test_room_power_may_send_honors_level_override() -> None:
+    """The public RoomPower subclass contract applies to every event a send checks."""
+
+    class FixedPower(plugin_http.RoomPower):
+        def level(self, user_id: str) -> float:
+            return 50.0 if user_id == "@trusted:example.org" else 0.0
+
+    power = FixedPower({"events": {"m.room.message": 30, "m.room.encrypted": 50}}, frozenset(), encrypted=True)
+    assert power.may_send("@trusted:example.org", "m.room.message")
+    assert not power.may_send("@other:example.org", "m.room.message")

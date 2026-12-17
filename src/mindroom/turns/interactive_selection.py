@@ -65,8 +65,12 @@ class InteractiveSelectionDispatch:
 
     selection: InteractiveSelection
     response_target: MessageTarget
-    visible_event_ids: tuple[str, ...] | None = None
     interactive_prompt_source_event_id: str | None = None
+
+    @property
+    def visible_event_ids(self) -> tuple[str, ...] | None:
+        """SDK selections have no physical Matrix source event to mark."""
+        return () if self.interactive_prompt_source_event_id is not None else None
 
 
 def _allow_active_run(_room_id: str) -> bool:
@@ -131,9 +135,7 @@ class InteractiveSelections:
         return self.deps.turn_store.attach_response_context(
             TurnRecord.create(
                 [source_event_id],
-                discovery_event_ids=(
-                    (selection.question_event_id,) if source_event_id != selection.question_event_id else ()
-                ),
+                discovery_event_ids=(selection.question_event_id,),
                 requester_id=facts.run_requester_id,
             ),
             history_scope=self.deps.turn_store.response_history_scope(ResponseAction(kind="individual")),
@@ -147,13 +149,12 @@ class InteractiveSelections:
         reserve_ingress: Callable[[nio.MatrixRoom, str], IngressTicket],
     ) -> None:
         """Place one journaled choice behind earlier work in the requester's lane."""
-        source = event.source
         selection = await self.deps.read_selection(event.event_id)
         if selection is None:
             await self.deps.settle_dispatch_sources((event.event_id,))
             return
-        requester = cast("str", source["run_requester_id"])
-        contact_owner = cast("str | None", source["contact_owner_id"])
+        requester = cast("str", event.source["run_requester_id"])
+        contact_owner = cast("str | None", event.source["contact_owner_id"])
         facts = IngressFacts(
             physical_sender=event.sender,
             physical_sender_is_human=True,
@@ -170,8 +171,7 @@ class InteractiveSelections:
                 selection=selection,
                 facts=facts,
                 source_event_id=event.event_id,
-                visible_event_ids=(),
-                interactive_prompt_source_event_id=cast("str", source["prompt_source_event_id"]),
+                interactive_prompt_source_event_id=cast("str", event.source["prompt_source_event_id"]),
             )
         finally:
             ticket.close()
@@ -224,7 +224,6 @@ class InteractiveSelections:
                         facts=facts,
                         source_event_id=source_event_id,
                         response_target=response_target,
-                        visible_event_ids=dispatch.visible_event_ids,
                         interactive_prompt_source_event_id=dispatch.interactive_prompt_source_event_id,
                     )
                 # A reply's terminal delivery settles the selection in its outbox
@@ -276,12 +275,11 @@ class InteractiveSelections:
         selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
-        visible_event_ids: tuple[str, ...] | None = None,
         interactive_prompt_source_event_id: str | None = None,
     ) -> None:
         """Queue a selection handoff as a FIFO barrier behind earlier ingress.
 
-        ``facts`` classify the answering event: a digit message or a reaction.
+        ``facts`` classify the answering event: a digit message, a reaction, or a trusted-plugin answer.
         """
         response_target = self._interactive_selection_target(room.room_id, selection)
         facts = replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND)
@@ -297,7 +295,6 @@ class InteractiveSelections:
             selection=InteractiveSelectionDispatch(
                 selection=selection,
                 response_target=response_target,
-                visible_event_ids=visible_event_ids,
                 interactive_prompt_source_event_id=interactive_prompt_source_event_id,
             ),
         )
@@ -334,7 +331,6 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
-        visible_event_ids: tuple[str, ...] | None = None,
         interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Authorize and execute one selection after its caller transfers claim ownership, and own its settlement."""
@@ -352,13 +348,15 @@ class InteractiveSelections:
                     facts=facts,
                     source_event_id=source_event_id,
                     response_target=response_target,
-                    visible_event_ids=visible_event_ids,
                     interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                 )
         except BaseException as error:
-            if await run_coroutine_until_complete(self.deps.dispatch_source_is_terminal(source_event_id)):
-                if isinstance(error, asyncio.CancelledError):
-                    raise
+            if await run_coroutine_until_complete(
+                self.deps.dispatch_source_is_terminal(source_event_id),
+            ) and not isinstance(
+                error,
+                asyncio.CancelledError,
+            ):
                 return False
             raise
 
@@ -370,7 +368,6 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
-        visible_event_ids: tuple[str, ...] | None = None,
         interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
@@ -413,8 +410,7 @@ class InteractiveSelections:
                 ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
                     selection_handled_turn,
                     target=response_target,
-                    # The answered question card already shows the choice, so this is the
-                    # Thinking placeholder every reply starts with.
+                    # This is the turn placeholder, not the SDK's separate best-effort receipt.
                     response_text=PROGRESS_PLACEHOLDER,
                     delivery_turn_id=source_event_id,
                     # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
@@ -430,7 +426,6 @@ class InteractiveSelections:
                         source_event_id=source_event_id,
                     )
                     raise self._interactive_selection_retry_error(source_event_id)
-            pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
             try:
                 # The selection has no inbound attachments. Its reply builds those from the final thread history.
                 request = ResponseRequest(
@@ -439,12 +434,12 @@ class InteractiveSelections:
                     requires_model_history_refresh=selection.thread_id is not None,
                     selection_thread_id=selection.thread_id,
                     sources=ResponseSources(
-                        pending_event_ids=pending_event_ids,
+                        pending_event_ids=(source_event_id,),
                         logical_source_event_ids=selection_handled_turn.source_event_ids,
                         discovery_event_ids=selection_handled_turn.discovery_event_ids,
                     ),
                     history_boundary_event_id=source_event_id,
-                    visible_event_ids=visible_event_ids,
+                    visible_event_ids=() if plugin_answer else None,
                     interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                     member_display_names=room_member_display_names(room),
                     existing_event_id=ack_event_id,
@@ -481,7 +476,7 @@ class InteractiveSelections:
             if isinstance(fate, Owned):
                 return True
             # No answer took the acknowledgement's reply, so end it rather than leave it saying it is still processing.
-            await self.deps.delivery_gateway.settle_unclaimed_reply(pending_event_ids, source_deleted=False)
+            await self.deps.delivery_gateway.settle_unclaimed_reply((source_event_id,), source_deleted=False)
             return False
 
     async def _interactive_selection_is_durably_terminal(self, room_id: str, source_event_id: str) -> bool:

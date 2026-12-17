@@ -261,9 +261,12 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
     return existing_event(request)[1]
 
 
-def _visible_source_event_ids(request: ResponseRequest) -> tuple[str, ...]:
+def _last_visible_source_event_id(request: ResponseRequest) -> str | None:
     """Use the explicit Matrix sources, including no source for a synthetic turn."""
-    return request.sources.logical_source_event_ids if request.visible_event_ids is None else request.visible_event_ids
+    sources = (
+        request.sources.logical_source_event_ids if request.visible_event_ids is None else request.visible_event_ids
+    )
+    return sources[-1] if sources else None
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
@@ -986,7 +989,7 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        """Keep new folds, reruns, and plugin answers pending while this runtime is not accepting work."""
         return (
             event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN, EventKind.INTERACTIVE_ANSWER}
             and self.deps.runtime.phase is not RunPhase.ACCEPTING
@@ -1992,8 +1995,8 @@ class ResponseRunner:
         it reads the contact again: a contact removed while the turn prepared or waited on its participation gets none.
         Like typing, it is best-effort, so failing to send it never fails the turn.
         """
-        visible_sources = _visible_source_event_ids(request)
-        if not visible_sources:
+        visible_source = _last_visible_source_event_id(request)
+        if visible_source is None:
             return
         try:
             if self._runs_nothing(request) is not None:
@@ -2002,7 +2005,7 @@ class ResponseRunner:
                 await self.deps.delivery_gateway.send_judgment_reaction(
                     turn_id=request.response_envelope.source_event_id,
                     room_id=request.room_id,
-                    event_id=visible_sources[-1],
+                    event_id=visible_source,
                     key="👀",
                     kind="contact_turn",
                 )
@@ -2494,9 +2497,9 @@ class ResponseRunner:
                     progress=progress,
                 )
                 # Only a participation check that chose to stay silent ends a turn declined.
-                visible_sources = _visible_source_event_ids(request)
+                visible_source = _last_visible_source_event_id(request)
                 if (
-                    visible_sources
+                    visible_source is not None
                     and request.participation is not None
                     and request.participation.decline_reaction is not None
                     and delivery.ending == DECLINED.ending
@@ -2504,7 +2507,7 @@ class ResponseRunner:
                     await self.deps.delivery_gateway.send_judgment_reaction(
                         turn_id=request.response_envelope.source_event_id,
                         room_id=request.room_id,
-                        event_id=visible_sources[-1],
+                        event_id=visible_source,
                         key=request.participation.decline_reaction,
                         kind="participation_decline",
                     )

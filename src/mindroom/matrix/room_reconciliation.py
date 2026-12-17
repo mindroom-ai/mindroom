@@ -106,7 +106,6 @@ async def read_room_send_state(client: nio.AsyncClient, room_id: str) -> RoomSta
     msg = "Unable to read live room send state"
     if snapshot is None or (create := snapshot.events.get(("m.room.create", ""))) is None:
         raise RuntimeError(msg)
-    snapshot.require_fetched(*event_types)
     version = create.get("room_version", "1")
     levels = snapshot.events.get(("m.room.power_levels", ""))
     if not isinstance(version, str) or (levels is not None and not valid_power_levels(levels, room_version=version)):

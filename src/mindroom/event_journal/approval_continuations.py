@@ -573,6 +573,11 @@ def _from_rows(
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
         scheduled_history_budget=budget,
         silent_schedule=cast("dict[str, str] | None", stored.get("silent_schedule")),
+        # LEGACY_COMPAT: Approval continuations without an interactive prompt source anchor.
+        # Legacy format: continuations before trusted-plugin answers omit interactive_prompt_source_event_id.
+        # Last legacy release: all releases before trusted-plugin answers; replacement: the first release with this change.
+        # Handling: absence uses the normal reply source rather than a separate prompt source anchor.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_prompt_source_anchor.
         interactive_prompt_source_event_id=storable_matrix_id(stored.get("interactive_prompt_source_event_id")),
         participation_turn=stored.get("participation_turn") is True,
         origin=origin,

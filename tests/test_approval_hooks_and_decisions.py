@@ -23,7 +23,6 @@ from mindroom.approval import inbound as approval_inbound
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
 from mindroom.approval.hook_events import ApprovalHookEvents
-from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.tool_approval import handle_matrix_approval_action
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.access import ResponderAccessConfig
@@ -34,7 +33,6 @@ from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.event_journal.models import EventKind
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.media import prepare_media_upload
-from mindroom.orchestration.plugin_actions import get_plugin_runtime
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -56,6 +54,7 @@ from mindroom.plugin_api import (
 from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
+from mindroom.tool_system.plugin_actions import bind_plugin_runtime, get_plugin_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
@@ -142,14 +141,13 @@ def approval_client() -> SimpleNamespace:
 
 
 @pytest.fixture
-def approval_runtime(tmp_path: Path, journal_store: EventJournalStore) -> SimpleNamespace:
+def approval_runtime(tmp_path: Path) -> SimpleNamespace:
     """The live runtime bindings available to approval hooks and decisions."""
     return SimpleNamespace(
         config=_config(tmp_path),
         runtime_paths=test_runtime_paths(tmp_path),
         agent_reply_memberships=AgentReplyMembershipIndex(),
         send_approval_notice=AsyncMock(return_value=True),
-        event_journal_store=lambda: journal_store,
         running=True,
     )
 
@@ -169,14 +167,15 @@ async def approvals(
     heard = _Heard()
     registry = heard.registry()
     approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
+    approval_runtime.event_journal_store = lambda: journal_store
     runtime = cast("OrchestratorRuntime", approval_runtime)
     events = ApprovalHookEvents(runtime)
     events.follow(journal_store.approval_signals)
-    bind_tool_approval_decisions(runtime)
+    bind_plugin_runtime(runtime)
     try:
         yield journal_store, manager, heard
     finally:
-        bind_tool_approval_decisions(None)
+        bind_plugin_runtime(None)
         await events.close()
         await approval_manager.shutdown_approval_manager()
 
@@ -564,7 +563,7 @@ async def test_a_decision_interrupted_by_runtime_shutdown_does_not_claim_a_winne
     await _card(journal, manager, "first")
 
     async def stop_runtime(room_id: str) -> nio.JoinedMembersResponse:
-        bind_tool_approval_decisions(None)
+        bind_plugin_runtime(None)
         if manager_stopped:
             await approval_manager.shutdown_approval_manager()
         return joined_members_response(room_id, _REQUESTER)
@@ -826,7 +825,7 @@ async def test_orchestrator_binds_approval_decisions_at_startup_publication(
     orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
         [_hook_plugin("approvals-plugin", [on_ready])],
     )
-    bind_tool_approval_decisions(None)
+    bind_plugin_runtime(None)
     with _matrix_free_startup(orchestrator):
         try:
             await asyncio.wait_for(orchestrator._start_runtime(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -877,7 +876,7 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
     try:
         orchestrator._configure_approval_store_transport()
         orchestrator.running = True
-        bind_tool_approval_decisions(orchestrator)
+        bind_plugin_runtime(orchestrator)
         assert events._signals is journal_store.approval_signals
         assert await decide_tool_approval("unknown", acting_user_id=_REQUESTER, approve=True) == (
             ToolApprovalDecisionResult("not_found")
@@ -888,7 +887,7 @@ async def test_orchestrator_stops_approval_decisions_and_hooks_before_tearing_do
         quiesce_jobs.assert_awaited_once()
         assert completed_checks == 2
     finally:
-        bind_tool_approval_decisions(None)
+        bind_plugin_runtime(None)
         await events.close()
         await approval_manager.shutdown_approval_manager()
 
@@ -997,10 +996,10 @@ async def _publish_sidecar_card(
     approvals: _Approvals,
     raw_body: bytes,
     *,
-    encrypted: bool,
-    hashed: bool = False,
+    mode: str,
 ) -> bytes:
     journal, manager, _heard = approvals
+    encrypted = mode == "encrypted"
     media = prepare_media_upload(raw_body, filename="args.json", mimetype="application/json", encrypt=encrypted)
 
     async def prepare(_room: str, _thread: str | None, content: dict, _sender: str) -> dict:
@@ -1009,7 +1008,7 @@ async def _publish_sidecar_card(
             content["full_arguments_file"] = media.encrypted_file_content(url=_ARGUMENTS_MXC)
         else:
             info = media.info()
-            if hashed:
+            if mode == "legacy-hashed":
                 info["sha256"] = sha256(raw_body).hexdigest()
             content.update(full_arguments_url=_ARGUMENTS_MXC, full_arguments_info=info)
         return content
@@ -1030,12 +1029,7 @@ async def test_approval_arguments_read_a_sidecar_after_rebinding_the_manager(
     """Only the frozen card evidence survives into a fresh approval manager; no fetch of the event is needed."""
     expected = {"command": _LONG_COMMAND}
     raw_body = json.dumps(expected).encode()
-    body = await _publish_sidecar_card(
-        approvals,
-        raw_body,
-        encrypted=mode == "encrypted",
-        hashed=mode == "legacy-hashed",
-    )
+    body = await _publish_sidecar_card(approvals, raw_body, mode=mode)
     journal, manager, _heard = approvals
     await manager.shutdown()
     replacement = _manager(journal, tmp_path)
@@ -1057,7 +1051,11 @@ async def test_approval_argument_sidecar_failures_do_not_surface_secrets(
     """An exact byte count, authenticated digest, and valid JSON object all matter."""
     private_argument = "never-return-this-secret"
     raw = b"[]" if failure == "non-object" else (private_argument.encode() if failure == "json" else b'{"exact":true}')
-    body = await _publish_sidecar_card(approvals, raw, encrypted=failure != "plaintext hash", hashed=True)
+    body = await _publish_sidecar_card(
+        approvals,
+        raw,
+        mode="legacy-hashed" if failure == "plaintext hash" else "encrypted",
+    )
     if failure == "size":
         body += b"x"
     elif failure in {"encrypted hash", "plaintext hash"}:
@@ -1084,7 +1082,7 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
     change: str,
 ) -> None:
     """Download completion cannot publish evidence under a stale authorization or runtime."""
-    body = await _publish_sidecar_card(approvals, b'{"exact":true}', encrypted=True)
+    body = await _publish_sidecar_card(approvals, b'{"exact":true}', mode="encrypted")
     journal, manager, _heard = approvals
 
     async def download(_client: nio.AsyncClient, _mxc: str, *, max_bytes: int) -> bytes:
@@ -1101,7 +1099,7 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
                 members_of_rooms=[],
             )
         elif change == "unbound":
-            bind_tool_approval_decisions(None)
+            bind_plugin_runtime(None)
         else:
             await manager.shutdown()
             monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
@@ -1144,13 +1142,12 @@ async def test_redacted_approval_card_skips_membership_and_evidence_reads(
     """A moderator's redaction hides evidence even if the application approval is still pending."""
     journal, manager, _heard = approvals
     if sidecar:
-        body = await _publish_sidecar_card(approvals, b'{"exact":true}', encrypted=True)
+        await _publish_sidecar_card(approvals, b'{"exact":true}', mode="encrypted")
         event_id = "$card-sidecar"
     else:
-        body = b""
         event_id = await _card(journal, manager, "inline")
     await _redact_approval_card(journal, event_id)
-    download = AsyncMock(return_value=body)
+    download = AsyncMock()
     monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
     assert await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER) is None
     approval_client.joined_members.assert_not_awaited()

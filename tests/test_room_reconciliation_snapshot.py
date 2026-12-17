@@ -345,28 +345,21 @@ async def test_each_policy_pass_repairs_fresh_remote_drift(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("duplicate_type", ["m.room.create", "m.room.power_levels", "m.room.encryption"])
-async def test_send_state_rejects_duplicate_authorization_events(duplicate_type: str) -> None:
-    """A snapshot must not pick one of two send authorization events with the same state key."""
+@pytest.mark.parametrize(
+    ("extra_types", "version"),
+    [(("m.room.create",), "12"), (("m.room.power_levels",) * 2, "12"), (("m.room.encryption",) * 2, "12"), ((), 12)],
+    ids=["duplicate-create", "duplicate-power", "duplicate-encryption", "invalid-room-version"],
+)
+async def test_send_state_rejects_ambiguous_or_invalid_authorization_events(
+    extra_types: tuple[str, ...],
+    version: str | int,
+) -> None:
+    """Send authorization requires unique, well-formed state."""
     client = AsyncMock()
     room_id = "!room:example.com"
-    create = {"type": "m.room.create", "state_key": "", "content": {"room_version": "12"}}
-    duplicate = {"type": duplicate_type, "state_key": "", "content": {}}
-    events = [create, duplicate] if duplicate_type == "m.room.create" else [create, duplicate, duplicate]
+    create = {"type": "m.room.create", "state_key": "", "content": {"room_version": version}}
+    events = [create, *({"type": event_type, "state_key": "", "content": {}} for event_type in extra_types)]
     client.room_get_state.return_value = nio.RoomGetStateResponse(events, room_id)
-    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
-        await room_reconciliation.read_room_send_state(client, room_id)
-
-
-@pytest.mark.asyncio
-async def test_send_state_rejects_non_string_room_version() -> None:
-    """Malformed create state must not be interpreted as room version 1."""
-    client = AsyncMock()
-    room_id = "!room:example.com"
-    client.room_get_state.return_value = nio.RoomGetStateResponse(
-        [{"type": "m.room.create", "state_key": "", "content": {"room_version": 12}}],
-        room_id,
-    )
     with pytest.raises(RuntimeError, match="Unable to read live room send state"):
         await room_reconciliation.read_room_send_state(client, room_id)
 
@@ -392,7 +385,6 @@ async def test_room_snapshot_honors_drop_reports_even_on_stock_responses(
     report: dict[str, object],
     event_types: tuple[str, ...] | None,
     readable: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Attested drops affect full snapshots and matching requested types, not unrelated types."""
     client = AsyncMock()
@@ -401,7 +393,7 @@ async def test_room_snapshot_honors_drop_reports_even_on_stock_responses(
     response = response_cls([], room_id)
     complete: dict[str, object] = {"has_dropped_untyped_state_event": False, "dropped_state_event_types": frozenset()}
     for key, value in (complete | report).items():
-        monkeypatch.setattr(response, key, value, raising=False)
+        setattr(response, key, value)
     client.room_get_state.return_value = response
     snapshot = await room_reconciliation.read_room_state(client, room_id, event_types)
     assert (snapshot is not None) is readable

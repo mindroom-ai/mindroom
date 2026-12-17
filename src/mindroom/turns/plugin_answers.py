@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import storable_matrix_id
-from mindroom.orchestration.plugin_actions import assert_not_in_tool_call, get_plugin_runtime
+from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime
 
 if TYPE_CHECKING:
     import nio
@@ -71,9 +71,8 @@ async def answer_interactive_question(
             return InteractiveAnswerResult("not_found")
         principal, room_id = owner
         bot = _owning_bot(runtime, principal)
-        client = _live_client(runtime, bot) if bot is not None else None
         # Until membership is verified, an unavailable bot must look like a missing prompt.
-        if bot is None or client is None or room_id not in client.rooms:
+        if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
             return InteractiveAnswerResult("not_found")
         authorized = await _authorize(runtime, bot, client, room_id, acting_user_id, requester)
         current_client = _live_client(runtime, bot)
@@ -163,11 +162,12 @@ async def _authorize(
     from mindroom.matrix.room_reconciliation import read_room_send_state  # noqa: PLC0415
     from mindroom.requester_identity import canonical_human_requester_id, equivalent_requester_ids  # noqa: PLC0415
 
+    membership_error = "Unable to verify interactive question room membership"
+    transport_errors = (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError)
     try:
         response = await read_joined_members(client, room_id)
-    except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
-        msg = "Unable to verify interactive question room membership"
-        raise RuntimeError(msg) from error
+    except transport_errors as error:
+        raise RuntimeError(membership_error) from error
     if (
         isinstance(response, nio.JoinedMembersError)
         and response.room_id == room_id
@@ -179,8 +179,7 @@ async def _authorize(
         # /joined_members refuses a bot that is no longer in its room. Other errors cannot establish absence.
         return None
     if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
-        msg = "Unable to verify interactive question room membership"
-        raise RuntimeError(msg)
+        raise RuntimeError(membership_error)
     joined = {member.user_id for member in response.members}
     config, paths = runtime.config, runtime.runtime_paths
     eligible = equivalent_requester_ids(requester, config, paths) & joined
@@ -188,7 +187,7 @@ async def _authorize(
         return None
     try:
         state = await read_room_send_state(client, room_id)
-    except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
+    except transport_errors as error:
         msg = "Unable to verify interactive question room send power"
         raise RuntimeError(msg) from error
     if canonical_human_requester_id(acting_user_id, config, paths) != requester:

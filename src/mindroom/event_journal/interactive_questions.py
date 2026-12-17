@@ -97,10 +97,6 @@ def _prompt_fields(prompt: InteractivePrompt) -> dict[str, object]:
     }
 
 
-def _prompt_json(prompt: InteractivePrompt) -> str:
-    return json.dumps(_prompt_fields(prompt), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-
-
 def _prompt_membership_epoch(
     transaction: Transaction,
     principal_id: str,
@@ -167,7 +163,11 @@ def prompt_is_current(
         return False
     stored = json.loads(str(prompt["question_json"]))
     expected_fields = _prompt_fields(expected)
-    # Older projections predate the source anchor on the question itself.
+    # LEGACY_COMPAT: Prompt projections without the source anchor in question_json.
+    # Legacy format: projections before trusted-plugin answers omit source_event_id.
+    # Last legacy release: all releases before trusted-plugin answers; replacement: the first release with this change.
+    # Handling: compare only the serialized fields present in the old format.
+    # Coverage: tests/test_interactive_plugin_answers.py::test_answer_of_legacy_projected_prompt.
     if "source_event_id" not in stored:
         del expected_fields["source_event_id"]
     return stored == expected_fields
@@ -217,14 +217,20 @@ def record_projected_prompt(
             question_event_id,
             revision_event_id,
             room_id,
-            _prompt_json(prompt),
+            json.dumps(_prompt_fields(prompt), ensure_ascii=True, separators=(",", ":"), sort_keys=True),
         ),
     )
 
 
-def _selection_from_row(row: Row, selection_key: str) -> InteractiveSelection | None:
+def _selection_from_row(
+    row: Row,
+    selection_key: str,
+    *,
+    payload: dict[str, object] | None = None,
+) -> InteractiveSelection | None:
     """Decode one validated selection from a stored question row."""
-    payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
+    if payload is None:
+        payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
     raw_options = cast("dict[object, object]", payload["options"])
     selected_value = raw_options.get(selection_key)
     if selected_value is None:
@@ -284,8 +290,7 @@ def _snapshot_selection(
     transaction: Transaction,
     principal_id: str,
     source_event_id: str,
-    revision_event_id: str,
-    selection: InteractiveSelection,
+    stored: _StoredSelection,
 ) -> None:
     """Store one source-bound prompt revision snapshot."""
     transaction.execute(
@@ -299,9 +304,9 @@ def _snapshot_selection(
         (
             principal_id,
             source_event_id,
-            selection.question_event_id,
-            revision_event_id,
-            selection.selection_key,
+            stored.selection.question_event_id,
+            stored.revision_event_id,
+            stored.selection.selection_key,
         ),
     )
 
@@ -367,8 +372,7 @@ def _snapshot_reaction_candidate(
         transaction,
         principal_id,
         event.event_id,
-        str(question_row["revision_event_id"]),
-        selection,
+        _StoredSelection(selection, str(question_row["revision_event_id"])),
     )
 
 
@@ -480,8 +484,7 @@ def _snapshot_text_candidate(
         transaction,
         principal_id,
         event.event_id,
-        str(question_row["revision_event_id"]),
-        selection,
+        _StoredSelection(selection, str(question_row["revision_event_id"])),
     )
 
 
@@ -593,11 +596,11 @@ def _claim_selection(
         or source["semantic_consumer"] not in (None, consumer_value)
     ):
         return None
-    stored_selection = _stored_selection(transaction, principal_id, source_event_id)
-    if stored_selection is None:
+    stored = _stored_selection(transaction, principal_id, source_event_id)
+    if stored is None:
         return None
-    selection = stored_selection.selection
-    if not _consume_selection_revision(transaction, principal_id, source_event_id, stored_selection):
+    selection = stored.selection
+    if not _consume_selection_revision(transaction, principal_id, source_event_id, stored):
         return None
     if claimed_consumer is not None and source["semantic_consumer"] is None:
         transaction.execute(
@@ -668,13 +671,13 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> tuple
     return (str(owners[0]["principal_id"]), str(owners[0]["room_id"])) if owners else None
 
 
-def _plugin_selection(row: Row, option: int | str) -> InteractiveSelection:
-    options = cast("dict[str, str]", json.loads(str(row["question_json"]))["options"])
+def _plugin_selection(row: Row, payload: dict[str, object], option: int | str) -> InteractiveSelection:
+    options = cast("dict[str, str]", payload["options"])
     for match in (option, option.strip()) if isinstance(option, str) else (str(option),):
         key = match
         if isinstance(option, str) and match not in options:
             key = next((candidate for candidate, value in options.items() if value == match), match)
-        if (selection := _selection_from_row(row, key)) is not None:
+        if (selection := _selection_from_row(row, key, payload=payload)) is not None:
             return selection
     msg = "Option does not match a choice on the current interactive question"
     raise ValueError(msg)
@@ -685,13 +688,13 @@ def _plugin_prompt_source(
     principal_id: str,
     row: Row,
     visible: Row,
+    payload: dict[str, object],
     *,
     room_id: str,
     epoch: int,
 ) -> str | None:
-    stored = json.loads(str(row["question_json"]))
-    if "source_event_id" in stored:
-        source = storable_matrix_id(stored["source_event_id"])
+    if "source_event_id" in payload:
+        source = storable_matrix_id(payload["source_event_id"])
     # LEGACY_COMPAT: Interactive question projections without a source anchor.
     # Legacy format: question_json omits source_event_id, which was stored only in the visible body.
     # Last legacy release: all releases before trusted-plugin answers; the new format includes source_event_id.
@@ -758,11 +761,13 @@ def claim_plugin_answer(
     )
     if row is None:
         return "not_found"
+    payload = cast("dict[str, object]", json.loads(str(row["question_json"])))
     prompt_source_event_id = _plugin_prompt_source(
         transaction,
         principal_id,
         row,
         visible,
+        payload,
         room_id=room_id,
         epoch=epoch,
     )
@@ -771,7 +776,7 @@ def claim_plugin_answer(
     if row["consumed_by_source_event_id"] is not None:
         return "already_answered"
 
-    selection = _plugin_selection(row, option)
+    selection = _plugin_selection(row, payload, option)
     source_event_id = f"interactive-answer:{uuid4().hex}"
     source = {
         "room_id": room_id,
@@ -801,12 +806,8 @@ def claim_plugin_answer(
             PENDING_STATE,
         ),
     )
-    _snapshot_selection(transaction, principal_id, source_event_id, revision, selection)
-    if not _consume_selection_revision(
-        transaction,
-        principal_id,
-        source_event_id,
-        _StoredSelection(selection, revision),
-    ):
+    stored = _StoredSelection(selection, revision)
+    _snapshot_selection(transaction, principal_id, source_event_id, stored)
+    if not _consume_selection_revision(transaction, principal_id, source_event_id, stored):
         raise PluginAnswerLostError
     return selection

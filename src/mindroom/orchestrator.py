@@ -33,7 +33,6 @@ from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
-from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
@@ -114,6 +113,7 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
+from mindroom.tool_system.plugin_actions import bind_plugin_runtime
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -1533,8 +1533,7 @@ class _MultiAgentOrchestrator:
                 )
                 self.config_reload.startup_published(config)
                 if not self._stopping:
-                    # Approvals and interactive answers share this primary-runtime binding.
-                    bind_tool_approval_decisions(self)
+                    bind_plugin_runtime(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
@@ -2048,7 +2047,7 @@ class _MultiAgentOrchestrator:
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
-        bind_tool_approval_decisions(None)
+        bind_plugin_runtime(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._tool_job_runtime.begin_shutdown()

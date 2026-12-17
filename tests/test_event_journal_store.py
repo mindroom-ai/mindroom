@@ -4166,6 +4166,17 @@ async def test_upgrade_outbox_for_sent_prompt_event_ids(journal_database: Callab
 class TestInteractiveQuestionClaims:
     """A journal source owns an immutable replayable selection."""
 
+    @staticmethod
+    async def _claim_as_bob(alice: PrincipalStore, question_event_id: str) -> str | InteractiveSelection:
+        return await alice.claim_plugin_answer(
+            room_id=ROOM,
+            question_event_id=question_event_id,
+            option=1,
+            physical_sender=BOB,
+            run_requester_id=BOB,
+            contact_owner_id=None,
+        )
+
     async def test_plugin_answer_waits_for_the_first_prompt_edit(
         self,
         alice: PrincipalStore,
@@ -4182,15 +4193,7 @@ class TestInteractiveQuestionClaims:
             payload=interactive_edit("$target", "Choose?", "yes", source_event_id="$turn"),
             edits_event_id="$target",
         )
-        answer = partial(
-            alice.claim_plugin_answer,
-            room_id=ROOM,
-            question_event_id="$target",
-            option=1,
-            physical_sender=BOB,
-            run_requester_id=BOB,
-            contact_owner_id=None,
-        )
+        answer = partial(self._claim_as_bob, alice, "$target")
         assert await journal_store.interactive_question_owner("$target") is None
         assert await answer() == "not_found"
 
@@ -4251,17 +4254,7 @@ class TestInteractiveQuestionClaims:
         assert await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL) is not None
         for event_id in ("$turn", "$unrelated"):
             assert await journal_store.interactive_question_owner(event_id) is None
-            assert (
-                await alice.claim_plugin_answer(
-                    room_id=ROOM,
-                    question_event_id=event_id,
-                    option=1,
-                    physical_sender=BOB,
-                    run_requester_id=BOB,
-                    contact_owner_id=None,
-                )
-                == "not_found"
-            )
+            assert await self._claim_as_bob(alice, event_id) == "not_found"
 
     async def test_a_replacement_question_does_not_overwrite_its_source_owned_selection(
         self,
@@ -7345,6 +7338,21 @@ class TestApprovalContinuations:
         del stored["turn_id"]
         await self.store_context(alice, stored)
         assert await alice.approvals.approval_continuation("approval-1") == replace(continuation, turn_id="approval-1")
+
+    async def test_continuation_without_a_prompt_source_anchor(self, alice: PrincipalStore) -> None:
+        """Legacy continuations still resume with the normal reply source."""
+        await self.admit_sources(alice)
+        continuation = replace(self.continuation(), interactive_prompt_source_event_id="$prompt-source")
+        await paused_for_approval(alice, continuation)
+        assert await alice.approvals.approval_continuation("approval-1") == continuation
+
+        stored = await self.stored_context(alice)
+        del stored["interactive_prompt_source_event_id"]
+        await self.store_context(alice, stored)
+        assert await alice.approvals.approval_continuation("approval-1") == replace(
+            continuation,
+            interactive_prompt_source_event_id=None,
+        )
 
     @pytest.mark.parametrize("follow_up", [False, True])
     async def test_continuation_without_a_reply_target_loads_with_the_event_its_resume_answered(

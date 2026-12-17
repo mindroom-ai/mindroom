@@ -28,13 +28,14 @@ from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prom
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.orchestration.plugin_actions import bind_plugin_runtime
 from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
 from mindroom.reply_lifecycle import ReplyState, WriteStage
 from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
+from mindroom.tool_system.plugin_actions import bind_plugin_runtime
 from mindroom.turns.facts import IngressFacts
+from tests.access_schema_support import joined_members_response
 from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import unique_room_send_responses
 from tests.contacts.test_admission import CAROL, CONTACT_ROOM, _contact, _setup
@@ -43,6 +44,7 @@ from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import pause_shown_reply, paused_for_approval
 from tests.response_runner_helpers import _bot, streamed_answer
 from tests.runtime_fixture_helpers import _make_room_get_event_response
+from tests.support.config_reload import swap_fleet_bot
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.test_event_journal_store import (
     admit,
@@ -61,7 +63,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.config.main import Config
-    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.models import JournalEvent, MatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.turn_rows import PendingTurn
     from mindroom.hooks.context import ConfigReloadedContext
@@ -70,6 +72,8 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_record import TurnRecord
     from tests.runtime_fakes import ReadyRuntime
+
+pytestmark = pytest.mark.asyncio
 
 _ROOM = "!room:localhost"
 _REQUESTER = "@user:localhost"
@@ -88,10 +92,7 @@ def _serve(bot: AgentBot, room_id: str, *joined: str) -> AsyncMock:
     bot.running = True
     bind_plugin_runtime(bot.orchestrator)
     client = cast("AsyncMock", bot.client)
-    client.joined_members.return_value = nio.JoinedMembersResponse(
-        members=[nio.RoomMember(user, None, None) for user in (bot.matrix_id.full_id, *joined)],
-        room_id=room_id,
-    )
+    client.joined_members.return_value = joined_members_response(room_id, bot.matrix_id.full_id, *joined)
     _set_power(client, room_id)
     unique_room_send_responses(client)
     return client
@@ -168,7 +169,13 @@ def _assert_receipt(client: AsyncMock, sender: str) -> None:
     assert views[0].event_class is EventClass.CONTEXT_ONLY
 
 
-@pytest.mark.asyncio
+async def _served_prompt(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    return bot, client
+
+
 async def test_single_agent_concurrent_answer_receipt_and_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -189,7 +196,7 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
     (winner,) = (result for result in (first, second) if result.status == "answered")
     assert (winner.selected_key, winner.selected_label, winner.selected_value) == ("🔴", "Red", "red")
     _assert_receipt(client, bot.matrix_id.full_id)
-    await store.backend.close()
+    await store.close()
 
     restarted_store = EventJournalStore.open_sqlite(path)
     try:
@@ -240,10 +247,9 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
         assert not await principal.is_pending(source.event_id)
         recovered_client.room_send.assert_awaited()
     finally:
-        await restarted_store.backend.close()
+        await restarted_store.close()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("encrypted", [False, True])
 async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(tmp_path: Path, encrypted: bool) -> None:
     """An unjoined admin grants no power; the joined level-0 alias needs permission to send a cleartext reaction."""
@@ -273,12 +279,9 @@ async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(t
     assert (await answer_interactive_question(_QUESTION, "2", acting_user_id=_REQUESTER)).status == "already_answered"
 
 
-@pytest.mark.asyncio
 async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
     """A user without reaction power needs power for the encrypted event Matrix actually receives."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    _, client = await _served_prompt(tmp_path)
     levels = {"events": {"m.room.message": 0, "m.reaction": 50, "m.room.encrypted": 50}}
     _set_power(client, _ROOM, levels=levels, encrypted=True)
     with pytest.raises(InteractiveAnswerRefusedError):
@@ -288,7 +291,22 @@ async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
 
 
-@pytest.mark.asyncio
+async def _pending_prompt_edit(bot: AgentBot) -> dict[str, object]:
+    """Stage a prompt edit whose projection is waiting on delivery."""
+    principal = bot.journal_principal()
+    edited = interactive_edit(_QUESTION, "Choose a shape", "circle", source_event_id="$turn")
+    cast("dict[str, object]", edited[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$edit",
+        stage=WriteStage.FINAL,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        payload=edited,
+        edits_event_id=_QUESTION,
+    )
+    return edited
+
+
 async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Path) -> None:
     """The first prompt can be an unacknowledged edit, but only an authorized user sees that it is pending."""
     bot = _bot(tmp_path)
@@ -304,16 +322,7 @@ async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Pat
         event_class=EventClass.CONTEXT_ONLY,
         content={"msgtype": "m.text", "body": "Thinking..."},
     )
-    edited = interactive_edit(_QUESTION, "Choose a shape", "circle", source_event_id="$turn")
-    cast("dict[str, object]", edited[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
-    await principal.enqueue_matrix_delivery(
-        delivery_id="$edit",
-        stage=WriteStage.FINAL,
-        room_id=_ROOM,
-        thread_id=_THREAD,
-        payload=edited,
-        edits_event_id=_QUESTION,
-    )
+    await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
     client.room_get_state.assert_not_awaited()
@@ -322,7 +331,6 @@ async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Pat
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_path: Path) -> None:
     """A successful send's exact ID is discoverable while its event is still being observed for projection."""
     bot = _bot(tmp_path)
@@ -348,7 +356,6 @@ async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_pat
                 thread_id=_THREAD,
                 sender=bot.matrix_id.full_id,
                 ts=3000,
-                event_class=EventClass.CONTEXT_ONLY,
                 content=prompt,
             ),
         )
@@ -367,11 +374,10 @@ async def test_new_prompt_is_pending_after_matrix_allocates_its_event_id(tmp_pat
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "circle"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "membership",
     [
-        nio.JoinedMembersResponse([nio.RoomMember(_REQUESTER, None, None)], _ROOM),
+        joined_members_response(_ROOM, _REQUESTER),
         nio.JoinedMembersError("Not in this room", "M_FORBIDDEN", room_id=_ROOM, http_status=403),
         nio.JoinedMembersError("Unknown room", "M_NOT_FOUND", room_id=_ROOM, http_status=404),
     ],
@@ -382,40 +388,31 @@ async def test_prompt_is_not_found_when_its_bot_has_left(
     membership: nio.JoinedMembersResponse | nio.JoinedMembersError,
 ) -> None:
     """A stale cache must not expose a question from a room the answering bot has left."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     client.joined_members.return_value = membership
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
     client.room_get_state.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.asyncio
 async def test_uncached_room_is_not_found_for_a_running_bot(tmp_path: Path) -> None:
     """A running bot that no longer syncs the room must not disclose a prior prompt."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    _, client = await _served_prompt(tmp_path)
     client.rooms = {}
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
     client.joined_members.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("unavailable", ["missing", "stopped", "draining", "no_client", "quiesced"])
 async def test_unavailable_owner_does_not_disclose_private_prompts(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     unavailable: str,
 ) -> None:
     """Until membership is verified, owner availability must not distinguish real and missing question IDs."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     match unavailable:
         case "missing":
-            monkeypatch.setattr(type(bot.orchestrator), "agent_bots", {})
+            swap_fleet_bot(cast("ReadyRuntime", bot.orchestrator), bot.agent_name, None)
         case "stopped":
             bot.running = False
         case "draining":
@@ -433,7 +430,6 @@ async def test_unavailable_owner_does_not_disclose_private_prompts(
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("question_id", [_QUESTION, "$missing"])
 async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
     tmp_path: Path,
@@ -441,9 +437,7 @@ async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
     question_id: str,
 ) -> None:
     """A primary runtime change is a retryable failure for both real and unknown prompts."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    _, client = await _served_prompt(tmp_path)
     lookup = EventJournalStore.interactive_question_owner
 
     async def stop_after_lookup(store: EventJournalStore, question_event_id: str) -> tuple[str, str] | None:
@@ -457,7 +451,6 @@ async def test_runtime_stop_during_lookup_is_reported_regardless_of_owner(
     client.joined_members.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("joined", [False, True])
 async def test_session_change_is_only_disclosed_to_a_joined_requester(tmp_path: Path, joined: bool) -> None:
     """A session move during the room check is retryable only after the caller's membership was verified."""
@@ -481,12 +474,9 @@ async def test_session_change_is_only_disclosed_to_a_joined_requester(tmp_path: 
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.asyncio
 async def test_membership_transport_failure_is_not_reported_as_not_found(tmp_path: Path) -> None:
     """A failed membership read cannot prove that either party has left."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     client.joined_members.return_value = nio.JoinedMembersError("Offline", "M_UNKNOWN", room_id=_ROOM, http_status=503)
     with pytest.raises(RuntimeError, match="room membership"):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
@@ -496,7 +486,6 @@ async def test_membership_transport_failure_is_not_reported_as_not_found(tmp_pat
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only a contact party can pick for the owner; replay reaches the runner under the contact send guard."""
@@ -539,13 +528,10 @@ async def test_contact_room_admits_parties_and_preserves_owner(tmp_path: Path, m
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_unresolved_grant_and_departure_never_claim_a_prompt(tmp_path: Path) -> None:
     """Reply membership remains an independent check; a leave during authorization takes the durable fence."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     bot.config.agents[bot.agent_name].access = ResponderAccessConfig(current_room_members=True)
     with pytest.raises(ReplyMembershipPendingError):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
@@ -564,7 +550,6 @@ async def test_unresolved_grant_and_departure_never_claim_a_prompt(tmp_path: Pat
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_plugin_answer_validates_before_lookup(tmp_path: Path) -> None:
     """Reject tool calls, malformed values, and non-human identities even for an unknown question."""
     bot = _bot(tmp_path)
@@ -580,23 +565,11 @@ async def test_plugin_answer_validates_before_lookup(tmp_path: Path) -> None:
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "not_found"
 
 
-@pytest.mark.asyncio
 async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tmp_path: Path) -> None:
     """Only the installed revision can be answered, and both entry points consume it once."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     principal = bot.journal_principal()
-    edited = interactive_edit(_QUESTION, "Choose a shape", "circle", source_event_id="$turn")
-    cast("dict[str, object]", edited[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
-    await principal.enqueue_matrix_delivery(
-        delivery_id="$edit",
-        stage=WriteStage.FINAL,
-        room_id=_ROOM,
-        thread_id=_THREAD,
-        payload=edited,
-        edits_event_id=_QUESTION,
-    )
+    edited = await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
@@ -612,7 +585,6 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
                 thread_id=_THREAD,
                 sender=bot.matrix_id.full_id,
                 ts=3000,
-                event_class=EventClass.CONTEXT_ONLY,
                 content=edited,
             ),
         ),
@@ -643,7 +615,6 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
         client.room_send.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: Path) -> None:
     """A synthetic answer cannot resume under a later room membership."""
     bot = _bot(tmp_path)
@@ -660,12 +631,9 @@ async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: P
     assert not await principal.is_pending(source.event_id)
 
 
-@pytest.mark.asyncio
 async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The SDK answer uses the same requester barrier as a native selection."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     room = client.rooms[_ROOM]
     runner = unwrap_extracted_collaborator(bot._response_runner)
     gate = bot._coalescing_gate
@@ -717,15 +685,12 @@ async def test_plugin_answer_flushes_earlier_debounced_message(tmp_path: Path, m
     assert dispatched == ["earlier", "answer"]
 
 
-@pytest.mark.asyncio
 async def test_question_in_plugin_answer_reply_uses_real_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The follow-up's delivered content projects another answerable prompt on the original Matrix anchor."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     sent: dict[str, dict[str, object]] = {}
 
     def send(*, room_id: str, content: dict[str, object], **_kwargs: object) -> nio.RoomSendResponse:
@@ -802,7 +767,6 @@ async def _project_sdk_prompt(
     return content
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("edited", [False, True], ids=["original", "edit"])
 async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited: bool) -> None:
     """Sidecar hydration is not a prerequisite for replaying the prompt with its original Matrix anchor."""
@@ -830,7 +794,6 @@ async def test_unresolved_sidecar_prompt_can_be_answered(tmp_path: Path, edited:
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("unresolved", [False, True], ids=["inline", "sidecar"])
 async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: bool) -> None:
     """Old projections still register, and anchor to the logical question if the old body is unresolved."""
@@ -852,7 +815,6 @@ async def test_answer_of_legacy_projected_prompt(tmp_path: Path, unresolved: boo
     assert source.source["prompt_source_event_id"] == (_QUESTION if unresolved else "$turn")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("old", ["question", "anchor"])
 async def test_old_epoch_prompt_is_not_found(tmp_path: Path, old: str) -> None:
     """Old projected history is not retryable, whether the stale epoch belongs to the prompt or its source."""
@@ -872,7 +834,6 @@ async def test_old_epoch_prompt_is_not_found(tmp_path: Path, old: str) -> None:
     assert not await bot.journal_principal().pending()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("option", "key", "value"),
     [("1", "1", "blue"), (" 1 ", "2", " 1 "), ("  1  ", "1", "blue"), ("  teal  ", "4", "teal")],
@@ -889,6 +850,14 @@ async def test_option_matching_keeps_exact_values_before_trimming(
     await _project_sdk_prompt(bot, options={"1": "blue", "2": " 1 ", "3": "1", "4": "teal"})
     answer = await answer_interactive_question(_QUESTION, option, acting_user_id=_REQUESTER)
     assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
+
+
+async def _answered_edit(bot: AgentBot) -> JournalEvent:
+    """Claim the edited prompt without draining its pending answer."""
+    await _project_sdk_prompt(bot, edited=True)
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    (source,) = await bot.journal_principal().pending()
+    return source
 
 
 async def _redact_sdk_prompt(bot: AgentBot, target: str) -> None:
@@ -915,7 +884,6 @@ async def _assert_scrubbed_answer(bot: AgentBot, event_id: str) -> None:
     assert (row["state"], row["source_json"]) == ("settled", "")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 async def test_redacted_prompt_cannot_replay_after_restart(
     tmp_path: Path,
@@ -927,9 +895,7 @@ async def test_redacted_prompt_cannot_replay_after_restart(
     store = EventJournalStore.open_sqlite(path)
     bot = _bot(tmp_path, journal_store=store)
     _serve(bot, _ROOM, _REQUESTER)
-    await _project_sdk_prompt(bot, edited=True)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
-    (source,) = await bot.journal_principal().pending()
+    source = await _answered_edit(bot)
     await _redact_sdk_prompt(bot, target)
     try:
         principal = bot.journal_principal()
@@ -958,7 +924,6 @@ async def test_redacted_prompt_cannot_replay_after_restart(
         await reopened.close()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 async def test_redaction_racing_turn_record_ends_plugin_answer(
     tmp_path: Path,
@@ -968,10 +933,7 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
     """Even an in-flight selection stops without retry when the revision or logical question is redacted."""
     bot = _bot(tmp_path)
     client = _serve(bot, _ROOM, _REQUESTER)
-    await _project_sdk_prompt(bot, edited=True)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
-    principal = bot.journal_principal()
-    (source,) = await principal.pending()
+    source = await _answered_edit(bot)
     client.room_send.reset_mock()
     model = AsyncMock(return_value="should not run")
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
@@ -999,10 +961,8 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
 
 async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
     """Start a plugin answer's reply with a pending source, confirmed placeholder, and open span."""
-    await _project_sdk_prompt(bot, edited=True)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    source = await _answered_edit(bot)
     principal = bot.journal_principal()
-    (source,) = await principal.pending()
     selection = await principal.stored_selection(source.event_id)
     assert selection is not None
     selections = bot._interactive_selections
@@ -1048,7 +1008,6 @@ async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[
     return source.event_id, placeholder, reply.reply_id
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_replay(
     tmp_path: Path,
@@ -1099,15 +1058,12 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
         await reopened.close()
 
 
-@pytest.mark.asyncio
 async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path: Path) -> None:
     """Taking over an approval-held reply does not give prompt redaction ownership of its source."""
     bot = _bot(tmp_path)
     _serve(bot, _ROOM, _REQUESTER)
-    await _project_sdk_prompt(bot, edited=True)
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+    source = await _answered_edit(bot)
     principal = bot.journal_principal()
-    (source,) = await principal.pending()
     continuation = await paused_for_approval(
         principal,
         approval_continuation(
@@ -1130,7 +1086,6 @@ async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path
     assert await bot._reply_runtime.deletions_ended() == ()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: Path, target: str) -> None:
     """Deleting the replay snapshot must not take a pending source away from its live reply span."""
@@ -1167,15 +1122,12 @@ async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: 
     assert paused.state == ReplyState.PAUSED
 
 
-@pytest.mark.asyncio
 async def test_config_reload_hook_can_fail_fast_and_retry_an_interactive_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A real reload must finish even when one of its own hooks attempts to reserve admission."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     runtime = cast("ReadyRuntime", bot.orchestrator)
     gate = runtime.response_admission_gate
     assert not gate.closed
@@ -1238,16 +1190,13 @@ def _wire_send_state(*events: object) -> _RoomStateResponse:
     return response
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("event_type", ["m.room.power_levels", "m.room.encryption", "m.room.create", None])
 async def test_answer_fails_closed_when_send_state_decoder_drops_an_event(
     tmp_path: Path,
     event_type: str | None,
 ) -> None:
     """An incomplete fallback state response must not turn missing authorization data into defaults."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     # The fallback decoder accepts the valid create, but drops this entry without wire fields.
     client.room_get_state.return_value = _wire_send_state({"type": event_type} if event_type is not None else None)
     with pytest.raises(RuntimeError, match="Unable to read live room send state"):
@@ -1256,22 +1205,16 @@ async def test_answer_fails_closed_when_send_state_decoder_drops_an_event(
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_answer_can_use_fallback_state_when_only_unrelated_state_was_dropped(tmp_path: Path) -> None:
     """A dropped room topic does not make send authorization incomplete."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    _, client = await _served_prompt(tmp_path)
     client.room_get_state.return_value = _wire_send_state({"type": "m.room.topic"})
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
 
 
-@pytest.mark.asyncio
 async def test_answer_fails_closed_for_invalid_v12_power_levels(tmp_path: Path) -> None:
     """An integer string is malformed in v12, even if it would otherwise allow the answer."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER)
-    await _prompt(bot)
+    bot, client = await _served_prompt(tmp_path)
     _set_power(client, _ROOM, levels={"users_default": "50", "events_default": 50})
     with pytest.raises(RuntimeError, match="Unable to read live room send state"):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)

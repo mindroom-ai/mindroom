@@ -716,7 +716,7 @@ class MatrixDeliveryWorker:
         claimed: MatrixDelivery,
         event_id: str,
     ) -> tuple[ProjectedEvent, ...]:
-        """Avoid Matrix reads once this delivery's membership is already stale."""
+        """Record the sent prompt ID before observing it, skipping stale membership."""
         if self.observe_delivered is None:
             return ()
         # This is only an I/O short-circuit. The acknowledgement transaction

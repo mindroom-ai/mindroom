@@ -2043,11 +2043,10 @@ depends_on = [
     "mindroom.approval.events",
     "mindroom.authorization",
     "mindroom.constants",
-    "mindroom.orchestration.plugin_actions",
+    "mindroom.tool_system.plugin_actions",
     "mindroom.reply_lifecycle",
 ]
 visibility = [
-    "mindroom.orchestrator",
     "mindroom.plugin_api",
 ]
 
@@ -6556,6 +6555,7 @@ depends_on = [
     "mindroom.scheduling.runtime",
     "mindroom.thread_export.workspace_sync",
     "mindroom.approval.tool_approval",
+    "mindroom.tool_system.plugin_actions",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.skills",
@@ -6593,7 +6593,6 @@ depends_on = [
     "mindroom.workers.runtime",
     "mindroom.config.runtime",
     "mindroom.approval.hook_events",
-    "mindroom.approval.plugin_decisions",
     "mindroom.api.config_lifecycle",
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
@@ -10395,7 +10394,7 @@ visibility = [
     "mindroom.knowledge.index_reader",
     "mindroom.tool_jobs.detached",
     "mindroom.tool_jobs.settings",
-    "mindroom.orchestration.plugin_actions",
+    "mindroom.tool_system.plugin_actions",
 ]
 
 [[modules]]
@@ -11822,7 +11821,7 @@ depends_on = [
     "mindroom.matrix.room_power",
     "mindroom.matrix.room_reconciliation",
     "mindroom.matrix_identifiers",
-    "mindroom.orchestration.plugin_actions",
+    "mindroom.tool_system.plugin_actions",
     "mindroom.requester_identity",
 ]
 visibility = [
@@ -15542,12 +15541,13 @@ depends_on = [
 ]
 
 [[modules]]
-path = "mindroom.orchestration.plugin_actions"
+path = "mindroom.tool_system.plugin_actions"
 depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
     "mindroom.approval.plugin_decisions",
+    "mindroom.orchestrator",
     "mindroom.turns.plugin_answers",
 ]
 
