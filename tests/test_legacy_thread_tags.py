@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection
 
     from mindroom.bot import AgentBot
+    from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
 
 @pytest.mark.asyncio
@@ -269,6 +270,26 @@ async def test_stale_not_found_cannot_republish_an_observed_tombstone(native_bot
     room.matrix_client.room_put_state.assert_not_awaited()
 
 
+def _watch_resolution(native_bot: AgentBot) -> ReactiveTriggerStore:
+    store = native_bot.orchestrator.reactive_triggers.store
+    assert store is not None
+    now = time.time()
+    for transition in ("added", "removed"):
+        store.create_trigger(
+            ReactiveTriggerRecord(
+                trigger_id=transition,
+                owner_user_id=HUMAN,
+                source=ThreadTagSourceSpec(room_id=ROOM, thread_id=ROOT, tag="resolved", transition=transition),
+                target=TriggerTargetSpec(agent=native_bot.agent_name, room_id=ROOM, thread_id=ROOT, prompt="Check tag"),
+                once=False,
+                created_at=now,
+                updated_at=now,
+            ),
+            initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=now),
+        )
+    return store
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["complete", "partial", "restart"])
 async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot: AgentBot, mode: str) -> None:
@@ -289,27 +310,7 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
         )
         room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]["origin_server_ts"] = TS + 1
     service = native_bot.orchestrator.reactive_triggers
-    store = service.store
-    assert store is not None
-    now = time.time()
-    for transition in ("added", "removed"):
-        store.create_trigger(
-            ReactiveTriggerRecord(
-                trigger_id=transition,
-                owner_user_id=HUMAN,
-                source=ThreadTagSourceSpec(room_id=ROOM, thread_id=ROOT, tag="resolved", transition=transition),
-                target=TriggerTargetSpec(
-                    agent=native_bot.agent_name,
-                    room_id=ROOM,
-                    thread_id=ROOT,
-                    prompt="Check tag",
-                ),
-                once=False,
-                created_at=now,
-                updated_at=now,
-            ),
-            initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=now),
-        )
+    store = _watch_resolution(native_bot)
     put = room.matrix_client.room_put_state.side_effect
 
     async def put_with_server_clock(**kwargs: object) -> nio.Response:
@@ -413,8 +414,12 @@ async def test_tag_publication_does_not_hold_room_restore_or_survive_owner_relea
 
 
 @pytest.mark.asyncio
-async def test_history_change_during_first_import_blocks_sibling_publication(native_bot: AgentBot) -> None:
-    """The next key must not publish old metadata after the room makes history public."""
+@pytest.mark.parametrize("change", ["history", "invite", "join"])
+async def test_room_authority_change_during_import_blocks_sibling_publication(
+    native_bot: AgentBot,
+    change: str,
+) -> None:
+    """The next key must still be safe to publish under the current history policy and audience."""
     room = ThreadTagRoom(native_bot)
     legacy = {"tags": {"resolved": metadata(), "waiting": metadata()}}
     room.tag(ROOT, legacy)
@@ -423,7 +428,10 @@ async def test_history_change_during_first_import_blocks_sibling_publication(nat
     async def publish(**kwargs: Any) -> nio.Response:  # noqa: ANN401 - mirrors the Matrix transport
         response = await put(**kwargs)
         if kwargs["state_key"] == RESOLVED:
-            room._put("m.room.history_visibility", "", {"history_visibility": "world_readable"}, HUMAN)
+            if change == "history":
+                room._put("m.room.history_visibility", "", {"history_visibility": "world_readable"}, HUMAN)
+            else:
+                room._put("m.room.member", "@guest:elsewhere.test", {"membership": change}, HUMAN)
         return response
 
     room.matrix_client.room_put_state.side_effect = publish
@@ -439,10 +447,12 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
     native_bot: AgentBot,
     failure_key: str,
 ) -> None:
-    """Neither historical write may replay before a new recovery checks Matrix state again."""
+    """A lost response must neither replay a write nor hide a removal before the next recovery."""
     room = ThreadTagRoom(native_bot)
     legacy = {"tags": {"resolved": metadata()}}
     room.tag(ROOT, legacy)
+    room.matrix_client.rooms.clear()
+    store = _watch_resolution(native_bot)
     attempts = []
     client = MindRoomAsyncClient(
         "https://matrix.example.org",
@@ -461,6 +471,7 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
             status, body = 429, {"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 1}
         else:
             room.tag(key, json.loads(data), sender=room.writer)
+            room.events[THREAD_TAGS_EVENT_TYPE, key]["origin_server_ts"] = TS + 1
             if first_failure:
                 raise TimeoutError  # The homeserver accepted the import but the response was lost.
         response = Mock(spec=aiohttp.ClientResponse, status=status, content_type="application/json")
@@ -469,10 +480,17 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
 
     client.send = AsyncMock(side_effect=transport)
     room.matrix_client.room_put_state.side_effect = client.room_put_state
-    await room.recover("inline")
+    await room.recover("retained")
 
     assert attempts == [RESOLVED] + ([ROOT] if failure_key == ROOT else [])
     assert room.content(ROOT) == legacy
-    await room.recover("inline")
+    assert not store.list_due_firings()
+    if failure_key == RESOLVED:
+        room.tag(RESOLVED, {})
+        removed = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
+        removed["origin_server_ts"] = TS + 2
+        await native_bot.orchestrator.reactive_triggers.observe_state_event(ROOM, removed)
+        assert [firing.dedupe_key for firing in store.list_due_firings()] == [removed["event_id"]]
+    await room.recover("retained")
     assert room.content(ROOT) == {}
     assert attempts.count(RESOLVED) == 1

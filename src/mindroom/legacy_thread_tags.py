@@ -169,7 +169,7 @@ def _ok(response: nio.Response) -> bool:
     return transport is None or transport.status == 200
 
 
-def _same_event(current: dict[str, Any] | None, expected: Mapping[str, Any] | None) -> bool:
+def _same_event(current: Mapping[str, Any] | None, expected: Mapping[str, Any] | None) -> bool:
     if expected is None:
         return current is None
     return current is not None and all(
@@ -188,7 +188,6 @@ def _local_audience(state: nio.RoomGetStateResponse, writer: str) -> bool:
 
 
 async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _HistoryProof:
-    # Read the full authorization slice once, even on servers without exact-type filtering.
     response = await read_filtered_room_state(client, room_id, _AUTHORITY_TYPES)
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id or not _ok(response):
         raise _UnreadableStateError
@@ -218,21 +217,21 @@ async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _History
     required = state_power_level(power, THREAD_TAGS_EVENT_TYPE)
     if required is None or user_power_level(power, writer, privileged_creators(create)) < required:
         raise _UnreadableStateError
-    # Prove the server honours format=event by matching the immutable create event from authoritative state.
-    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
-        raise _UnreadableStateError
     # Default shared covers the whole initial history. An explicit policy covers strictly later events only.
     return explicit, ts + (explicit is not None)
 
 
 async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[str, Any]) -> bool:
-    with single_attempt_transport():
-        result = await client.room_put_state(
-            room_id=room_id,
-            event_type=THREAD_TAGS_EVENT_TYPE,
-            state_key=key,
-            content=content,
-        )
+    try:
+        with single_attempt_transport():
+            result = await client.room_put_state(
+                room_id=room_id,
+                event_type=THREAD_TAGS_EVENT_TYPE,
+                state_key=key,
+                content=content,
+            )
+    except (ClientError, OSError, nio.LocalProtocolError):
+        return False
     return isinstance(result, nio.RoomPutStateResponse)
 
 
@@ -313,7 +312,11 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
     async def write_blocker() -> str | None:
         if not await unchanged():
             return "source_changed_or_unadmitted"
-        current_policy = await _read_key(client, room_id, "m.room.history_visibility", "")
+        # A previous PUT can outlast a change to the history policy or the audience.
+        try:
+            current_policy, _ = await _read_history_proof(client, room_id)
+        except (*_READ_ERRORS, ValueError):
+            return "unverified_room"
         if not _same_event(current_policy, policy):
             return "history_changed"
         return None if await admitted() else "source_changed_or_unadmitted"
@@ -345,7 +348,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
                         return blocker
                     if not await _put(client, room_id, key, plan[tag]):
                         failure = failure or "publish_failed"
-                        continue
+                    # A lost response can hide an accepted import that will never echo in sync.
                     event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
                 reason = await _observe_coverage(event, tag, plan[tag], observe_import)
             except _READ_ERRORS:
