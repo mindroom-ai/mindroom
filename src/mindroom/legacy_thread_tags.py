@@ -47,7 +47,6 @@ from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     ThreadTagsError,
     is_thread_tag_tombstone,
-    is_valid_thread_tag_original_ts,
     normalize_tag_name,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
@@ -87,7 +86,7 @@ _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 type _HistoryProof = tuple[Mapping[str, Any] | None, int]
 type _ReadAuthority = Callable[[], Awaitable[tuple[Mapping[str, Any], Mapping[str, Any] | None, int]]]
-type _StateObserver = Callable[[str, Mapping[str, object]], Awaitable[None]]
+type _WatchedTags = Callable[[str], Awaitable[set[tuple[str, str]]]]
 
 
 class _UnreadableStateError(RuntimeError):
@@ -276,17 +275,10 @@ async def _read_history_proof(
     return create, explicit, ts + (explicit is not None)
 
 
-async def _prepare_room_upgrade(
-    client: nio.AsyncClient,
-    room_id: str,
-    reconcile: Callable[[], Awaitable[bool]],
-    read_authority: _ReadAuthority,
-) -> _HistoryProof:
+async def _verified_history(client: nio.AsyncClient, room_id: str, read_authority: _ReadAuthority) -> _HistoryProof:
     create, policy, floor = await read_authority()
-    # Verify event-envelope support against immutable state before trusting any tag point reads.
+    # Verify event-envelope support against immutable state before trusting tag point reads.
     if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
-        raise _UnreadableStateError
-    if not await reconcile():
         raise _UnreadableStateError
     return policy, floor
 
@@ -346,21 +338,17 @@ async def _can_import_resolution(
     return current is None or (not observed and _old_snooze_tombstone(current, cutoff))
 
 
-async def _observe_coverage(
+def _coverage_blocker(
     event: dict[str, Any] | None,
     tag: str,
     planned: dict[str, Any],
-    observe_import: Callable[[Mapping[str, Any]], Awaitable[None]],
 ) -> str | None:
     if event is None:
         return "destination_unverified"
     current = event["content"]
-    canonical = _parse_chat_readable_tag(tag, current) is not None
-    if not canonical and not is_thread_tag_tombstone(current):
+    if _parse_chat_readable_tag(tag, current) is None and not is_thread_tag_tombstone(current):
         return "destination_unverified"
     imported_at = current.get(THREAD_TAG_ORIGINAL_TS)
-    if canonical and is_valid_thread_tag_original_ts(imported_at, event["origin_server_ts"]):
-        await observe_import(event)
     # Compare JSON payloads: Python dict equality would conflate booleans and numbers in tag data.
     if type(imported_at) is int and json.dumps(current, sort_keys=True) != json.dumps(planned, sort_keys=True):
         return "source_changed_since_import"
@@ -376,7 +364,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
     history: _HistoryProof,
     read_authority: _ReadAuthority,
     admitted: Callable[[], Awaitable[bool]],
-    observe_import: Callable[[Mapping[str, Any]], Awaitable[None]],
+    watched: set[tuple[str, str]],
 ) -> str | None:
     root = source["state_key"]
     policy, floor = history
@@ -402,8 +390,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
         if not await admitted() or not await unchanged():
             return "source_changed_or_unadmitted"
         failure = None
-        # Recover known imports before trying any new writes. Observation is not proof of whole-source coverage.
-        for tag in sorted(plan, key=lambda tag: (root, tag) not in addresses):
+        for tag, payload in plan.items():
             known = addresses.get((root, tag))
             if known is not None and len(known) != 1:
                 failure = failure or "ambiguous_destination"
@@ -413,8 +400,10 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
                 event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
                 # Even if a point read lags, a key known to the snapshot is not free.
                 if event is None and known is None:
-                    if tag == SNOOZED_THREAD_TAG:
-                        failure = failure or "legacy_snooze_no_destination"
+                    if tag == SNOOZED_THREAD_TAG or (root, tag) in watched:
+                        failure = failure or (
+                            "legacy_snooze_no_destination" if tag == SNOOZED_THREAD_TAG else "watched_thread_tag"
+                        )
                         continue
                     if tag == RESOLVED_THREAD_TAG and not await _can_import_resolution(
                         client,
@@ -426,11 +415,11 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
                         continue
                     if blocker := await write_blocker():
                         return blocker
-                    if not await _put(client, room_id, key, plan[tag]):
+                    if not await _put(client, room_id, key, payload):
                         failure = failure or "publish_failed"
-                    # A lost response can hide an accepted import that will never echo in sync.
+                    # A lost response may still have committed a canonical event.
                     event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
-                reason = await _observe_coverage(event, tag, plan[tag], observe_import)
+                reason = _coverage_blocker(event, tag, payload)
             except _READ_ERRORS:
                 reason = "invalid_or_unverified_state"
             failure = failure or reason
@@ -441,42 +430,31 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
         return None if await _put(client, room_id, root, {}) else "retirement_failed"
 
 
-async def _observe_import(
-    room_id: str,
-    config: Config,
-    paths: RuntimePaths,
-    observe: _StateObserver,
-    event: Mapping[str, Any],
-) -> None:
-    if is_historical_managed_entity_id(event["sender"], config, paths):
-        try:
-            await observe(room_id, event)
-        except Exception as exc:
-            # Keep the source available for recovery if checkpointing fails.
-            raise _UnreadableStateError from exc
-
-
-async def _upgrade(
+async def _upgrade(  # noqa: C901 - keep room and source failures separate
     client: nio.AsyncClient,
     snapshot: nio.RoomGetStateResponse,
     sources: list[dict[str, Any]],
     config: Callable[[], Config],
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
-    observe: _StateObserver,
-    reconcile: Callable[[], Awaitable[bool]],
+    watched_tags: _WatchedTags,
 ) -> None:
     room_id = snapshot.room_id
     live_config = config()
     if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
         return
+    # Only the ordinary trigger lifecycle may observe transitions or advance checkpoints.
+    try:
+        watched = await watched_tags(room_id)
+    except Exception:
+        logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unreadable_thread_watches")
+        return
     read_authority = partial(_read_history_proof, client, room_id, config, paths)
     try:
-        history = await _prepare_room_upgrade(client, room_id, reconcile, read_authority)
+        history = await _verified_history(client, room_id, read_authority)
     except (*_READ_ERRORS, ValueError):
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
-    observe_import = partial(_observe_import, room_id, live_config, paths, observe)
     addresses: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for event in snapshot.events:
         if event.get("type") == THREAD_TAGS_EVENT_TYPE and (key := parse_thread_tag_state_key(event["state_key"])):
@@ -496,7 +474,7 @@ async def _upgrade(
                     history,
                     read_authority,
                     admitted,
-                    observe_import,
+                    watched,
                 )
         except (*_READ_ERRORS, ThreadTagsError, OverflowError, ValueError, RecursionError):
             reason = "invalid_or_unverified_state"
@@ -510,8 +488,7 @@ async def _discover_and_upgrade(
     config: Callable[[], Config],
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
-    observe: _StateObserver,
-    reconcile: Callable[[], Awaitable[bool]],
+    watched_tags: _WatchedTags,
 ) -> None:
     if not await admitted():
         return
@@ -523,7 +500,7 @@ async def _discover_and_upgrade(
     if not isinstance(snapshot, nio.RoomGetStateResponse) or snapshot.room_id != room_id or not _ok(snapshot):
         return
     if sources := [event for event in snapshot.events if _legacy_source(event)]:
-        await _upgrade(client, snapshot, sources, config, paths, admitted, observe, reconcile)
+        await _upgrade(client, snapshot, sources, config, paths, admitted, watched_tags)
 
 
 def prepare_thread_tag_upgrade(
@@ -533,16 +510,15 @@ def prepare_thread_tag_upgrade(
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
     *,
-    observe: _StateObserver,
-    reconcile: Callable[[], Awaitable[bool]],
+    watched_tags: _WatchedTags,
     snapshot: nio.RoomGetStateResponse | None = None,
 ) -> Coroutine[object, object, None] | None:
     """Reuse an existing tag snapshot when available; otherwise discover legacy keys in the owned task."""
     if not has_agent_username(client.user_id):
         return None
     if snapshot is None:
-        return _discover_and_upgrade(client, room_id, config, paths, admitted, observe, reconcile)
+        return _discover_and_upgrade(client, room_id, config, paths, admitted, watched_tags)
     if snapshot.room_id != room_id or not _ok(snapshot):
         return None
     sources = [event for event in snapshot.events if _legacy_source(event)]
-    return _upgrade(client, snapshot, sources, config, paths, admitted, observe, reconcile) if sources else None
+    return _upgrade(client, snapshot, sources, config, paths, admitted, watched_tags) if sources else None

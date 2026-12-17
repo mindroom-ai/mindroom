@@ -347,6 +347,12 @@ class ReactiveTriggerService:
         """Return the backing reactive trigger store when running in primary control state."""
         return self._store
 
+    async def watched_thread_tags(self, room_id: str) -> set[tuple[str, str]]:
+        """Return protected pairs for legacy conversion, regardless of delivery config."""
+        if self._store is None:
+            return set()
+        return await asyncio.to_thread(self._store.watched_thread_tags, room_id, now=time.time())
+
     async def sync(self, config: Config) -> None:
         """Start or stop the background loop to match the active reactive trigger policy."""
         if self._process_shutting_down:
@@ -723,7 +729,7 @@ class ReactiveTriggerService:
         return await asyncio.to_thread(self._store.prune_old_firings)
 
     async def observe_state_event(self, room_id: str, source: Mapping[str, object]) -> None:
-        """Observe one raw Matrix tag event from sync or verified import recovery."""
+        """Observe one live raw Matrix thread tag state event for enabled thread_tag rules."""
         if self._store is None:
             return
         config = self.config_provider()
@@ -863,35 +869,31 @@ class ReactiveTriggerService:
             expected_rule_uid=rule.rule_uid,
         )
 
-    async def restore_room(self, bot: AgentBot, room_id: str, *, require_fresh: bool = False) -> bool:
-        """Reconcile thread tag rules; require_fresh bypasses other bots' cached room presence."""
+    async def restore_room(self, bot: AgentBot, room_id: str) -> None:
+        """Reconcile thread_tag rules against room state on startup/join without reading rooms lacking rules."""
         client = bot.client
-        if self._store is None or not self.config_provider().triggers.is_reactive_active:
-            return True
-        if client is None:
-            return False
-        if not require_fresh and self._still_watched(bot, room_id):
-            return True
+        if self._store is None or client is None or not self.config_provider().triggers.is_reactive_active:
+            return
+        if self._still_watched(bot, room_id):
+            return
         if not await self._enabled_thread_tag_rules_for_room(room_id, now=time.time()):
-            return True
+            return
 
         async with self._restore_locks.setdefault(room_id, asyncio.Lock()):
-            return await self._restore_room_locked(bot, client, room_id, require_fresh=require_fresh)
+            await self._restore_room_locked(bot, client, room_id)
 
     async def _restore_room_locked(
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room_id: str,
-        *,
-        require_fresh: bool,
-    ) -> bool:
+    ) -> None:
         """Read room state under the per-room lock and reconcile thread_tag rules not touched live."""
-        if not require_fresh and self._still_watched(bot, room_id):
-            return True
+        if self._still_watched(bot, room_id):
+            return
         rules = await self._enabled_thread_tag_rules_for_room(room_id, now=time.time())
         if not rules:
-            return True
+            return
 
         self._restored_rooms.discard(room_id)
         live_keys = self._live_during_restore[room_id] = set()
@@ -900,7 +902,7 @@ class ReactiveTriggerService:
             if not isinstance(response, nio.RoomGetStateResponse):
                 logger.warning("reactive_triggers_room_state_unread", room_id=room_id, error=str(response))
                 self._retry_restore_later(room_id)
-                return False
+                return
             async with self._tag_observe_lock(room_id):
                 joined_members = _joined_members_from_raw_events(response.events)
                 self._room_member_cache[room_id] = (joined_members, time.monotonic())
@@ -922,10 +924,8 @@ class ReactiveTriggerService:
         except Exception:
             logger.exception("reactive_triggers_restore_failed", agent=bot.agent_name, room_id=room_id)
             self._retry_restore_later(room_id)
-            return False
         finally:
             self._live_during_restore.pop(room_id, None)
-        return True
 
     def _reconcile_room_state_snapshot(
         self,

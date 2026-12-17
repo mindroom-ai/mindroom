@@ -203,7 +203,7 @@ class ScheduledTaskRuntime:
         snapshot: nio.RoomGetStateResponse | None = None,
         admitted: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
-        """Queue legacy tag recovery with a fresh watcher check before either path writes."""
+        """Queue legacy tag recovery independently of trigger restoration."""
         client = bot.client
         if client is None or self._stopping or bot in self._fenced or not bot.accepting_work:
             return
@@ -214,19 +214,13 @@ class ScheduledTaskRuntime:
             position = await bot.journal_principal().ingestion_membership_position(room_id)
             return bot.client is client and await self._current_recovery(bot, position, None)
 
-        reactive = bot.orchestrator.reactive_triggers
-
-        async def reconcile() -> bool:
-            return await still_admitted() and await reactive.restore_room(bot, room_id, require_fresh=True)
-
         work = prepare_thread_tag_upgrade(
             client,
             room_id,
             self.config_provider,
             self.runtime_paths,
             still_admitted,
-            observe=reactive.observe_state_event,
-            reconcile=reconcile,
+            watched_tags=bot.orchestrator.reactive_triggers.watched_thread_tags,
             snapshot=snapshot,
         )
         if work is not None:

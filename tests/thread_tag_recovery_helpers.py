@@ -14,8 +14,6 @@ from mindroom.reactive_triggers.models import (
     ThreadTagSourceSpec,
     TriggerTargetSpec,
 )
-from mindroom.reactive_triggers.service import ReactiveTriggerService
-from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from tests.journal_membership_helpers import admit_room_membership
 from tests.scheduling_helpers import SharedScheduleRoom, persist_schedule_writer
@@ -23,9 +21,8 @@ from tests.scheduling_helpers import SharedScheduleRoom, persist_schedule_writer
 if TYPE_CHECKING:
     from collections.abc import Collection
 
-    import pytest
-
     from mindroom.bot import AgentBot
+    from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
 
 ROOM = "!room:localhost"
@@ -89,10 +86,11 @@ class ThreadTagRoom(SharedScheduleRoom):
         return self.events[THREAD_TAGS_EVENT_TYPE, key]["content"]
 
     def watch_resolution(self) -> ReactiveTriggerStore:
-        """Register addition and removal watchers with initially absent state."""
+        """Register addition and removal watchers against the current canonical state."""
         store = self.bot.orchestrator.reactive_triggers.store
         assert store is not None
         now = time.time()
+        current = self.events.get((THREAD_TAGS_EVENT_TYPE, RESOLVED))
         for transition in ("added", "removed"):
             store.create_trigger(
                 ReactiveTriggerRecord(
@@ -109,24 +107,12 @@ class ThreadTagRoom(SharedScheduleRoom):
                     created_at=now,
                     updated_at=now,
                 ),
-                initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=now),
+                initial_checkpoint=ThreadCheckpoint(
+                    tag_present=current is not None and bool(current["content"]),
+                    state_event_id=None if current is None else current["event_id"],
+                    updated_at=now,
+                ),
             )
-        return store
-
-    async def restart_watchers(self, monkeypatch: pytest.MonkeyPatch) -> ReactiveTriggerStore:
-        """Restart the reactive owner without carrying over its transient state."""
-        runtime = self.bot.orchestrator
-        service = runtime.reactive_triggers
-        await service.stop()
-        store = ReactiveTriggerStore(self.bot.runtime_paths)
-        restarted = ReactiveTriggerService(
-            runtime_paths=self.bot.runtime_paths,
-            config_provider=service.config_provider,
-            bots=service.bots,
-            memberships=service.memberships,
-            store=store,
-        )
-        monkeypatch.setattr(runtime, "reactive_triggers", restarted)
         return store
 
     async def recover(self, mode: str) -> None:
