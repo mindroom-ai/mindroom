@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.call_transcripts.segments import MAX_REMOTE_SPEAKER
+
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
+
+    from mindroom.call_transcripts.segments import SpeechSegment
 
 __all__ = ["CallSource", "CallTranscriptStore", "RowEdit", "SpeakerRole", "StoredCall", "StoredLine", "database_path"]
 
@@ -122,6 +126,7 @@ class StoredLine:
     reason: _GapReason | None
     """Why nothing was transcribed, for a gap."""
     speaker_role: SpeakerRole = "self"
+    remote_speaker: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +135,10 @@ class _AppPresence:
 
     present_at: float
     left: bool
+
+
+class _SpeechBatchRefusedError(Exception):
+    """The call no longer accepts lines; roll back the full upload."""
 
 
 class CallTranscriptStore:
@@ -303,6 +312,37 @@ class CallTranscriptStore:
             ),
         )
 
+    def add_remote_segments(
+        self,
+        call_id: str,
+        *,
+        user_id: str,
+        said_at: float,
+        segments: Sequence[SpeechSegment],
+    ) -> StoredLine | None:
+        """Write one upload's validated remote segments together, returning the first persisted line."""
+        lines = [
+            StoredLine(
+                id=uuid.uuid4().hex,
+                call_id=call_id,
+                user_id=user_id,
+                said_at=said_at + segment.start_ms / 1000.0,
+                seconds=(segment.end_ms - segment.start_ms) / 1000.0,
+                kind="speech",
+                text=segment.text,
+                reason=None,
+                speaker_role="remote",
+                remote_speaker=segment.remote_speaker,
+            )
+            for segment in segments
+        ]
+        with suppress(_SpeechBatchRefusedError), self._transaction() as connection:
+            for line in lines:
+                if not _insert_line(connection, line):
+                    raise _SpeechBatchRefusedError
+            return lines[0] if lines else None
+        return None
+
     def add_gap(
         self,
         call_id: str,
@@ -427,6 +467,11 @@ def database_path(storage_root: Path) -> Path:
 # Last legacy release: v2026.12.526 at review; external capture is not yet released.
 # Handling: add columns at store startup; existing rows remain native, with self speech.
 # Coverage: tests/call_transcripts/test_store.py::test_opening_an_old_database_preserves_native_calls
+# LEGACY_COMPAT: Call databases without anonymous speaker labels.
+# Legacy format: capture-aware lines had a speaker role but no label column.
+# Last legacy release: v2026.12.533 at review; the optional label replaces no existing field.
+# Handling: add the nullable column at startup without changing old rows or their attribution.
+# Coverage: tests/call_transcripts/test_store.py::test_opening_an_old_database_preserves_external_calls
 def _add_capture_columns(connection: sqlite3.Connection) -> None:
     additions = {
         "calls": {
@@ -436,7 +481,13 @@ def _add_capture_columns(connection: sqlite3.Connection) -> None:
             "private_assistant_user_id": "TEXT",
             "privacy_revoked": "INTEGER NOT NULL DEFAULT 0",
         },
-        "lines": {"speaker_role": "TEXT NOT NULL DEFAULT 'self' CHECK (speaker_role IN ('self', 'remote'))"},
+        "lines": {
+            "speaker_role": "TEXT NOT NULL DEFAULT 'self' CHECK (speaker_role IN ('self', 'remote'))",
+            "remote_speaker": (
+                "INTEGER CHECK (remote_speaker IS NULL OR (typeof(remote_speaker) = 'integer'"
+                f" AND remote_speaker BETWEEN 1 AND {MAX_REMOTE_SPEAKER} AND speaker_role = 'remote' AND kind = 'speech'))"
+            ),
+        },
     }
     for table, columns in additions.items():
         existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
@@ -470,12 +521,13 @@ def _end_pause(connection: sqlite3.Connection, call_id: str, *, at: float) -> No
 
 
 def _insert_line(connection: sqlite3.Connection, line: StoredLine) -> bool:
-    """Add a line unless its call's transcript message is done or the call is gone; return whether it was added."""
+    """Add a line to a pending call, allowing labels only for external calls; return whether it was added."""
     return (
         connection.execute(
-            "INSERT INTO lines (id, call_id, user_id, said_at, seconds, kind, text, reason, speaker_role)"
-            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?"
-            " WHERE EXISTS (SELECT 1 FROM calls WHERE id = ? AND transcript_done_at IS NULL)",
+            "INSERT INTO lines (id, call_id, user_id, said_at, seconds, kind, text, reason, speaker_role, remote_speaker)"
+            " SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+            " WHERE EXISTS (SELECT 1 FROM calls WHERE id = ? AND transcript_done_at IS NULL"
+            " AND (source_kind = 'external' OR ? IS NULL))",
             (
                 line.id,
                 line.call_id,
@@ -486,7 +538,9 @@ def _insert_line(connection: sqlite3.Connection, line: StoredLine) -> bool:
                 line.text,
                 line.reason,
                 line.speaker_role,
+                line.remote_speaker,
                 line.call_id,
+                line.remote_speaker,
             ),
         ).rowcount
         > 0
@@ -531,4 +585,5 @@ def _line(row: sqlite3.Row) -> StoredLine:
         text=row["text"],
         reason=cast("_GapReason | None", row["reason"]),
         speaker_role=cast("SpeakerRole", row["speaker_role"]),
+        remote_speaker=row["remote_speaker"],
     )
