@@ -744,6 +744,51 @@ def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platfo
         app.dependency_overrides.clear()
 
 
+@pytest.mark.parametrize(
+    ("status", "held", "expected_status"),
+    [("stopped", False, "stopped"), ("stopped", True, "stopped"), ("running", False, "error")],
+    ids=["customer-stopped", "held", "running"],
+)
+def test_operator_trial_key_refusal_preserves_stopped_status(
+    platform: Platform, status: str, held: bool, expected_status: str
+) -> None:
+    hold = _held(datetime.now(UTC)) if held else {"lifecycle_stopped_at": None, "teardown_after": None}
+    issued_at = "2026-11-01T00:00:00Z"
+    platform.db.tables["subscriptions"].append(_subscription("trialing"))
+    platform.db.tables["instances"].append(
+        _instance(
+            status,
+            **hold,
+            openrouter_key_created_at=issued_at,
+            openrouter_key_limit_usd=5,
+            openrouter_key_limit_reset="none",
+        )
+    )
+    with (
+        patch("backend.routes.provisioner.ensure_supabase", return_value=platform.db),
+        patch("backend.routes.provisioner.PROVISIONER_API_KEY", "test-api-key"),
+        patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
+        patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),  # The Secret is missing.
+        patch(f"{SERVICE}.run_helm", AsyncMock()) as helm,
+        patch(f"{SERVICE}.create_openrouter_key") as create_key,
+    ):
+        response = TestClient(app).post(
+            "/system/provision",
+            json={"instance_id": 7, "account_id": ACCOUNT_ID, "tier": "hobby", "keep_stopped": status == "stopped"},
+            headers={"Authorization": "Bearer test-api-key"},
+        )
+
+    assert response.status_code == 409
+    assert "cannot replace" in response.json()["detail"]
+    helm.assert_not_awaited()
+    create_key.assert_not_called()
+    row = platform.instance()
+    assert row["openrouter_key_hash"] == "key_hash_7"
+    assert row["openrouter_key_created_at"] == issued_at
+    assert {field: row[field] for field in hold} == hold
+    assert row["status"] == expected_status
+
+
 @pytest.mark.asyncio
 async def test_disabling_a_missing_key_succeeds_but_reenabling_it_raises() -> None:
     missing = Mock(side_effect=OpenRouterKeyNotFoundError("status 404"))

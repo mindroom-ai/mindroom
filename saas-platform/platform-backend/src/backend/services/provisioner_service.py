@@ -1185,8 +1185,8 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
         # The provision that recorded its key owns the instance and its status.
         raise
     except HTTPException as exc:
-        if isinstance(exc, TrialKeyReplacementRefusedError) and expected_status == "deprovisioned":
-            update_instance(sb, customer_id, {"status": "deprovisioned"}, expected_status="provisioning")
+        if isinstance(exc, TrialKeyReplacementRefusedError) and expected_status in {"stopped", "deprovisioned"}:
+            update_instance(sb, customer_id, {"status": expected_status}, expected_status="provisioning")
         else:
             _mark_instance_provision_error(sb, customer_id, "deployment HTTP exception")
         raise
