@@ -1292,11 +1292,12 @@ class TestAgentBot(AgentBotTestBase):
     ) -> None:
         """Team streaming should stay enabled when reusing the startup placeholder."""
         delivered: list[FinalDeliveryOutcome] = []
+        placeholder = "$placeholder1"
 
         async def run_cancellable_response(*_args: object, **kwargs: object) -> FinalDeliveryOutcome:
             response_kwargs = cast("dict[str, Callable[[str | None], Awaitable[FinalDeliveryOutcome]]]", kwargs)
             response_function = response_kwargs["response_function"]
-            outcome = await response_function("$placeholder")
+            outcome = await response_function(placeholder)
             delivered.append(outcome)
             return outcome
 
@@ -1324,7 +1325,7 @@ class TestAgentBot(AgentBotTestBase):
                 new=AsyncMock(
                     return_value=StreamCompletion(
                         span=Segment(kind="answer", text="stream chunk"),
-                        event_id="$placeholder",
+                        event_id=placeholder,
                         acknowledged_body="stream chunk",
                         acknowledged_visible_state="visible_body",
                     ),
@@ -1353,8 +1354,8 @@ class TestAgentBot(AgentBotTestBase):
 
         assert resolution == Owned()
         [delivery] = delivered
-        assert _handled_response_event_id(delivery) == "$placeholder"
-        assert _visible_response_event_id(delivery) == "$placeholder"
+        assert _handled_response_event_id(delivery) == placeholder
+        assert _visible_response_event_id(delivery) == placeholder
         send_kwargs = mock_send_streaming_response.await_args.kwargs
         # The stream adopts the placeholder this turn's reply created.
         reply = await bot._reply_runtime.store.replies.for_sources(("$event",))

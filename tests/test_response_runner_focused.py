@@ -6006,6 +6006,11 @@ async def test_delivery_hook_sees_exposures_from_recall_and_tool_reads(
             yield "answer"
 
         unique_room_send_responses(bot.client)
+        transport = (
+            stream_completion("$sent1")
+            if placeholder
+            else StreamCompletion(span=Segment(kind="answer", text="streamed body"))
+        )
         with (
             tool_runtime_context(None),
             nullcontext()
@@ -6017,7 +6022,7 @@ async def test_delivery_hook_sees_exposures_from_recall_and_tool_reads(
                 typing_indicator=_noop_typing,
                 apply_post_response_effects=AsyncMock(),
             ),
-            patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+            patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(transport)),
         ):
             for source in ("$first", "$next"):
                 await runner.generate_response(
@@ -6032,7 +6037,7 @@ async def test_delivery_hook_sees_exposures_from_recall_and_tool_reads(
     assert [ctx.memory_exposures for ctx in drafts] == [expected, ()]
     assert [ctx.memory_exposures for ctx in delivered] == [expected, ()]
     assert delivered[0].turn_id == drafts[0].turn_id != drafts[1].turn_id
-    expected_delivery = ("$stream" if streaming else "$sent1", "edited" if placeholder else "sent")
+    expected_delivery = ("$sent1", "edited" if placeholder else "sent")
     assert (delivered[0].result.response_event_id, delivered[0].result.delivery_kind) == expected_delivery
 
 

@@ -27,7 +27,7 @@ from mindroom.reply_lifecycle import (
     WriteFacts,
     WriteStage,
 )
-from mindroom.reply_presentation import note_segment
+from mindroom.reply_presentation import Presentation, encode_presentation, note_segment
 from mindroom.reply_scope import interrupted_end
 from mindroom.response_sources import ResponseSources
 
@@ -2101,7 +2101,8 @@ def test_direct_stop_ends_a_span_nobody_runs() -> None:
 
 def test_a_selection_whose_sources_settle_before_its_claim_removes_its_acknowledgement() -> None:
     """A selection that will never run ends its reply instead of leaving the acknowledgement showing."""
-    created = rl.interactive_acknowledgement(_request("ack-span"), shown="ack")
+    shown = encode_presentation(Presentation(placeholder="ack"))
+    created = rl.interactive_acknowledgement(_request("ack-span"), shown=shown)
     assert created.reply is not None
     assert created.row is not None
     ack = created.spans[0]
