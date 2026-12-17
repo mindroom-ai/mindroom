@@ -12,6 +12,12 @@ import type { ModelAccountsResponse, ModelAccountUsage } from "./types";
 
 export const personalModelsPath = "/api/connections/model-accounts";
 
+function usageFor(readings: ModelAccountUsage[], connection?: string) {
+  return readings.find(
+    (reading) => reading.connection === (connection ?? null),
+  );
+}
+
 export function useModelAccounts(
   transport?: typeof requestConnection,
   path = personalModelsPath,
@@ -104,7 +110,22 @@ export function ModelAccountsPanel({
         `${path}/codex/usage`,
         controller.signal,
       );
-      if (!controller.signal.aborted) setUsage(result);
+      if (controller.signal.aborted) return;
+      // Keep the latest allowance when a sibling action clears the token details.
+      for (const { connection } of accounts) {
+        updateAccount(connection, (account) =>
+          account.allowance
+            ? {
+                ...account,
+                allowance: usageFor(result, connection) ?? {
+                  windows: [],
+                  limits_observed_at: null,
+                },
+              }
+            : account,
+        );
+      }
+      setUsage(result);
     } catch {
       if (!controller.signal.aborted) setUsage("error");
     }
@@ -202,10 +223,7 @@ export function ModelAccountsPanel({
             send={send}
             usage={
               account.models.length > 0 && Array.isArray(usage)
-                ? usage.find(
-                    (reading) =>
-                      reading.connection === (account.connection ?? null),
-                  )
+                ? usageFor(usage, account.connection)
                 : undefined
             }
             updateAccount={updateAccount}

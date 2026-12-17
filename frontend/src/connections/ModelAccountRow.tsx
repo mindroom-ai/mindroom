@@ -262,6 +262,8 @@ export function ModelAccountRow({
   const displayName =
     named && !connection ? `${display_name} · default` : display_name;
   const configured = models.length > 0;
+  const allowance =
+    connected && configured ? (usage ?? account.allowance) : undefined;
   const canDisconnect = connected || has_credentials;
   const usingHost =
     "host_fallback_connected" in account &&
@@ -320,6 +322,13 @@ export function ModelAccountRow({
             {status}
             {plan ? ` · ${plan}` : ""}
           </StatusLabel>
+          {!shared && (usage || allowance) && (
+            <ConnectionUsage
+              allowance={allowance}
+              usage={usage}
+              showMissing={account.allowance !== undefined}
+            />
+          )}
           {alert}
           {sharedUnusable && (
             <Alert variant="destructive">
@@ -345,7 +354,6 @@ export function ModelAccountRow({
               onCancel={() => void run("cancel")}
             />
           )}
-          {usage && <ConnectionUsage usage={usage} connected={connected} />}
           {showActions && (
             <div className="flex flex-wrap items-center gap-2 border-t pt-3">
               {canConnect && (
