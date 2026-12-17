@@ -34,6 +34,7 @@ from tests.test_desktop_live_bridge import _PIN, _SOURCE, _Host
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextvars import Context
     from pathlib import Path
 
     from mindroom.matrix_rtc.live_desktop import Observation
@@ -253,7 +254,23 @@ async def test_observe_while_interrupted_dispatch_cleans_up(
 
 async def test_reserved_observation_expires_during_capture(link: _Link, monkeypatch: pytest.MonkeyPatch) -> None:
     """Cleanup can finish within the budget without giving the capture a new reply deadline."""
-    monkeypatch.setattr(live_helper, "_OBSERVATION_REPLY_SECONDS", 0.25)
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    timers: list[tuple[float, Callable[[], object], Mock]] = []
+
+    def call_later(
+        delay: float,
+        callback: Callable[..., object],
+        *args: object,
+        context: Context | None = None,
+    ) -> asyncio.TimerHandle | Mock:
+        if callback != link.helper._expire_reserved_observation:
+            return real_call_later(delay, callback, *args, context=context)
+        handle = Mock()
+        timers.append((delay, callback, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", call_later)
     await asyncio.wait_for(link.helper.open(), 2)
     image = await link.agent.observe()
     assert image
@@ -267,8 +284,12 @@ async def test_reserved_observation_expires_during_capture(link: _Link, monkeypa
         arrived = _watch_observation_arrival(link, monkeypatch)
         observing = asyncio.create_task(link.agent.observe())
         request = await asyncio.wait_for(arrived, 1)
+        ((delay, callback, handle),) = timers
+        assert delay == live_helper._OBSERVATION_REPLY_SECONDS
         finish_cleanup.set()
         await asyncio.wait_for(capturing.wait(), 1)
+        assert not handle.cancel.called
+        callback()
         assert await asyncio.wait_for(observing, 1) is None
         assert not link.agent.closed
         assert not link.helper.closed
