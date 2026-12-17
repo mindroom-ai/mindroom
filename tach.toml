@@ -11421,6 +11421,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.participation",
     "mindroom.config.resolution",
+    "mindroom.providers.openai",
 ]
 
 [[modules]]
@@ -17365,7 +17366,6 @@ depends_on = [
     "mindroom.judgment.conversation",
     "mindroom.judgment.evaluator",
     "mindroom.judgment.state",
-    "mindroom.providers.openai",
     "mindroom.providers.registry",
     "mindroom.tool_system.plugins",
 ]

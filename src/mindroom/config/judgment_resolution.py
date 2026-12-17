@@ -26,6 +26,7 @@ __all__ = [
     "participation_judgment",
     "resolve_judgment",
     "router_judgment",
+    "router_override_replacement",
 ]
 
 
@@ -54,6 +55,15 @@ def resolve_judgment(config: Config, alias: str | None) -> JudgmentConfig | None
 def router_judgment(config: Config) -> JudgmentConfig | None:
     """Return the router's judgment backend, if any."""
     return resolve_judgment(config, config.router.judgment)
+
+
+def router_override_replacement(config: Config, model_name: str) -> str | None:
+    """Return the router model when an override needs requester auth and has no configured fallback."""
+    from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model  # noqa: PLC0415 - lazy HTTP import
+
+    if model_name == config.router.model or (model := config.models.get(model_name)) is None:
+        return None
+    return config.router.model if not model.fallbacks and is_user_scoped_codex_model(model) else None
 
 
 def participation(config: Config, agent_name: str) -> ParticipationConfig | None:

@@ -1001,6 +1001,43 @@ def test_strict_audits_the_implicit_thread_responder_judgment(
     assert blocked == ({(site, "judgment", f"models.{model}")} if model is not None else set())
 
 
+@pytest.mark.parametrize("scenario", ["router_denied", "primary_denied", "configured_fallback"])
+def test_strict_audits_implicit_thread_judgment_with_personal_override(tmp_path: Path, scenario: str) -> None:
+    """Audit the personal policy gate and the router destination only when reachable under judgment policy."""
+    source = _audit_source()
+    source["ai_policy"] = {
+        "default": ["local", "primary", "router"],
+        "purposes": {"judgment": ["local"] if scenario == "primary_denied" else ["local", "primary"]},
+    }
+    source["models"].update(
+        operator={"provider": "ollama", "id": "router", "tags": ["router"]},
+        personal={
+            "provider": "codex",
+            "id": "personal",
+            "extra_kwargs": {"auth_scope": "user", "connection": "work"},
+            "reasoning": {"levels": ["low", "xhigh"], "default": "low"},
+            "fallbacks": ["backup"] if scenario == "configured_fallback" else [],
+            "tags": ["primary"],
+        },
+    )
+    source["router"] = {"model": "operator"}
+    source["agents"]["mind"]["rooms"] = ["work"]
+    source["agents"]["buddy"] = {"display_name": "Buddy", "rooms": ["work"]}
+    source["room_models"] = {"work": "personal@xhigh"}
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(scenario != "configured_fallback"))
+    primary = _primary_by_site(report)
+    gate = primary["room_models.work.judgment"]
+    assert gate["destination"] == "models.personal@xhigh"
+    assert gate["verdict"] == ("BLOCK" if scenario == "primary_denied" else "ALLOW")
+    assert primary["router.model"]["verdict"] == "ALLOW"
+    if scenario == "router_denied":
+        judge = primary["router.judgment"]
+        assert (judge["purpose"], judge["destination"], judge["verdict"]) == ("judgment", "models.operator", "BLOCK")
+    else:
+        assert "router.judgment" not in primary
+
+
 @pytest.mark.parametrize(
     ("room", "override", "unrelated", "review_model"),
     [

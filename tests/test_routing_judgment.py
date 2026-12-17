@@ -23,6 +23,7 @@ from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY, TEAM_MEMBERS_
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix_content_keys import THREAD_SUMMARY_CONTENT_KEY
@@ -736,19 +737,21 @@ async def test_requesterless_routing_with_personal_codex_override(
     monkeypatch.setattr(registry, "_build_adapter", build)
 
     prompt, candidates = "Find sources", ["code", "research"]
-    if thread:
-        result = await judge_thread_responder(
-            prompt,
-            candidates,
-            "code",
-            config,
-            paths,
-            (),
-            room_id=room,
-            thread_id=tid,
-        )
-    else:
-        result = await routing.suggest_responder(prompt, candidates, config, paths, room_id=room)
+    observed = []
+    with bind_judgment_observer(observed.append):
+        if thread:
+            result = await judge_thread_responder(
+                prompt,
+                candidates,
+                "code",
+                config,
+                paths,
+                (),
+                room_id=room,
+                thread_id=tid,
+            )
+        else:
+            result = await routing.suggest_responder(prompt, candidates, config, paths, room_id=room)
 
     expected_models = {"no_fallback": ["operator"], "configured_fallback": ["personal", "backup"]}.get(scenario, [])
     fallback = ResponderSelection("code") if thread else None
@@ -758,3 +761,10 @@ async def test_requesterless_routing_with_personal_codex_override(
         call.kwargs["execution_identity"] is call.kwargs["codex_requester_id"] is None for call in build.call_args_list
     )
     assert not forbid_outbound_network
+    if thread and not expected_models:
+        [summary] = observed
+        assert summary.question_id == "thread_responder"
+        assert summary.model_name == (ref if scenario == "primary_denied" else "operator")
+        assert summary.outcome == "failed"
+        assert summary.failure == "policy_blocked"
+        assert summary.provider_calls == ()

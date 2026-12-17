@@ -9,13 +9,12 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.agent_descriptions import describe_agent
 from mindroom.ai_policy import AIPolicyError
 from mindroom.config.judgment import LLMJudgmentConfig
-from mindroom.config.judgment_resolution import router_judgment
+from mindroom.config.judgment_resolution import router_judgment, router_override_replacement
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
-from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.providers.registry import require_model_allowed
 from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
@@ -50,12 +49,13 @@ def resolve_router_model(
     """Resolve the requesterless model for ordinary routing or implicit thread judgment."""
     scope = ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id)
     turn = resolve_turn_model(config, runtime_paths, scope, None)
-    if turn.source != "agent":
-        model = config.models[turn.model_name]
-        if not model.fallbacks and is_user_scoped_codex_model(model):
-            # Missing requester auth is not a reason to bypass a policy denial.
+    if turn.source != "agent" and (replacement := router_override_replacement(config, turn.model_name)) is not None:
+        try:
             require_model_allowed(config, turn.model_name, purpose=purpose)
-            return config.router.model
+        except AIPolicyError:
+            # Keep the denied primary so the normal provider guard refuses it and judgment can observe the failure.
+            return turn.model_name
+        return replacement
     return turn.model_name
 
 
@@ -211,20 +211,11 @@ async def judge_thread_responder(
     )
     if request is None:
         return fallback
-    try:
-        settings = router_judgment(config) or LLMJudgmentConfig(
-            provider="llm",
-            model=resolve_router_model(
-                config,
-                runtime_paths,
-                room_id=room_id,
-                thread_id=thread_id,
-                purpose="judgment",
-            ),
-            timeout_seconds=5.0,
-        )
-    except AIPolicyError:
-        return fallback
+    settings = router_judgment(config) or LLMJudgmentConfig(
+        provider="llm",
+        model=resolve_router_model(config, runtime_paths, room_id=room_id, thread_id=thread_id, purpose="judgment"),
+        timeout_seconds=5.0,
+    )
     evaluate = create_choice_evaluator(
         settings,
         config,
@@ -233,8 +224,10 @@ async def judge_thread_responder(
         question_id=question.id,
         threshold=config.router.threshold,
     )
-    result = await evaluate(request) if evaluate is not None else None
-    if result is None or result.failure is not None or result.decision is None:
+    if evaluate is None:
+        return fallback
+    result = await evaluate(request)
+    if result.failure is not None or result.decision is None:
         return fallback
     option = result.decision.option
     name = choices.get(option)
