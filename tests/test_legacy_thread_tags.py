@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
@@ -17,12 +16,6 @@ import pytest
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
-from mindroom.reactive_triggers.models import (
-    ReactiveTriggerRecord,
-    ThreadCheckpoint,
-    ThreadTagSourceSpec,
-    TriggerTargetSpec,
-)
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags
 from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.journal_membership_helpers import admit_room_membership
@@ -270,26 +263,6 @@ async def test_stale_not_found_cannot_republish_an_observed_tombstone(native_bot
     room.matrix_client.room_put_state.assert_not_awaited()
 
 
-def _watch_resolution(native_bot: AgentBot) -> ReactiveTriggerStore:
-    store = native_bot.orchestrator.reactive_triggers.store
-    assert store is not None
-    now = time.time()
-    for transition in ("added", "removed"):
-        store.create_trigger(
-            ReactiveTriggerRecord(
-                trigger_id=transition,
-                owner_user_id=HUMAN,
-                source=ThreadTagSourceSpec(room_id=ROOM, thread_id=ROOT, tag="resolved", transition=transition),
-                target=TriggerTargetSpec(agent=native_bot.agent_name, room_id=ROOM, thread_id=ROOT, prompt="Check tag"),
-                once=False,
-                created_at=now,
-                updated_at=now,
-            ),
-            initial_checkpoint=ThreadCheckpoint(tag_present=False, state_event_id=None, updated_at=now),
-        )
-    return store
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["complete", "partial", "restart"])
 async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot: AgentBot, mode: str) -> None:
@@ -310,7 +283,7 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
         )
         room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]["origin_server_ts"] = TS + 1
     service = native_bot.orchestrator.reactive_triggers
-    store = _watch_resolution(native_bot)
+    store = room.watch_resolution()
     put = room.matrix_client.room_put_state.side_effect
 
     async def put_with_server_clock(**kwargs: object) -> nio.Response:
@@ -446,13 +419,14 @@ async def test_room_authority_change_during_import_blocks_sibling_publication(
 async def test_historical_puts_return_uncertain_results_to_room_recovery(
     native_bot: AgentBot,
     failure_key: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A lost response must neither replay a write nor hide a removal before the next recovery."""
+    """Uncertain writes must neither replay nor hide a removal, including one while offline."""
     room = ThreadTagRoom(native_bot)
     legacy = {"tags": {"resolved": metadata()}}
     room.tag(ROOT, legacy)
     room.matrix_client.rooms.clear()
-    store = _watch_resolution(native_bot)
+    store = room.watch_resolution()
     attempts = []
     client = MindRoomAsyncClient(
         "https://matrix.example.org",
@@ -491,6 +465,26 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
         removed["origin_server_ts"] = TS + 2
         await native_bot.orchestrator.reactive_triggers.observe_state_event(ROOM, removed)
         assert [firing.dedupe_key for firing in store.list_due_firings()] == [removed["event_id"]]
+    else:
+        checkpoint = store.get_thread_checkpoint("removed")
+        assert checkpoint is not None
+        assert checkpoint.tag_present
+        store = await room.restart_watchers(monkeypatch)
+        room.tag(RESOLVED, {})
+        room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED].update(event_id="$offline-removal", origin_server_ts=TS + 2)
     await room.recover("retained")
     assert room.content(ROOT) == {}
     assert attempts.count(RESOLVED) == 1
+    if failure_key == ROOT:
+        await _assert_removal_and_readd_fire(room, store)
+
+
+async def _assert_removal_and_readd_fire(room: ThreadTagRoom, store: ReactiveTriggerStore) -> None:
+    assert [firing.dedupe_key for firing in store.list_due_firings()] == ["$offline-removal"]
+    room.tag(RESOLVED, metadata(set_at="2025-12-06T10:11:12Z"))
+    added = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
+    added.update(event_id="$genuine-add", origin_server_ts=TS + 3)
+    service = room.bot.orchestrator.reactive_triggers
+    await service.observe_state_event(ROOM, added)
+    await service.observe_state_event(ROOM, added)
+    assert sorted(firing.dedupe_key for firing in store.list_due_firings()) == ["$genuine-add", "$offline-removal"]

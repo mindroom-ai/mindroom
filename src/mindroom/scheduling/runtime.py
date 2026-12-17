@@ -214,13 +214,22 @@ class ScheduledTaskRuntime:
             position = await bot.journal_principal().ingestion_membership_position(room_id)
             return bot.client is client and await self._current_recovery(bot, position, None)
 
+        reactive = bot.orchestrator.reactive_triggers
+
+        async def reconcile() -> bool:
+            # Retained rooms outside the sync window are not picked up by ordinary trigger restoration.
+            if admitted is None or room_id in client.rooms:
+                return True
+            return await still_admitted() and await reactive.restore_room(bot, room_id)
+
         work = prepare_thread_tag_upgrade(
             client,
             room_id,
             self.config_provider,
             self.runtime_paths,
             still_admitted,
-            observe=bot.orchestrator.reactive_triggers.observe_state_event,
+            observe=reactive.observe_state_event,
+            reconcile=reconcile,
             snapshot=snapshot,
         )
         if work is not None:

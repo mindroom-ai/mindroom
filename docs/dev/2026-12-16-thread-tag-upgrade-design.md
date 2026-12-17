@@ -27,6 +27,7 @@ A new Matrix event necessarily has a new server timestamp. Chat uses this clock,
 
 During the bridge, treat authenticated imports as observations, not new additions, in both live and restored trigger processing. Advance the normal checkpoint so a later genuine removal and re-add still fire. Recovery observes the verified current destination event because a retained room outside the Sliding Sync window may not echo the write.
 Checkpoint verified imports even if the write response is lost or other tags fail conversion and the legacy map must remain.
+Before converting a retained room outside the sync window, reconcile its watchers so a real removal while offline is not lost when retiring the legacy map.
 A user-supplied field cannot suppress automation. Do not precommit a fictitious presence to SQLite before a Matrix PUT: a crash or failed write could hide the next genuine addition.
 
 ## Verification and retirement

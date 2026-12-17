@@ -224,10 +224,16 @@ async def _read_history_proof(
     return create, explicit, ts + (explicit is not None)
 
 
-async def _initial_history_proof(client: nio.AsyncClient, room_id: str) -> _HistoryProof:
+async def _prepare_room_upgrade(
+    client: nio.AsyncClient,
+    room_id: str,
+    reconcile: Callable[[], Awaitable[bool]],
+) -> _HistoryProof:
     create, policy, floor = await _read_history_proof(client, room_id)
     # Verify event-envelope support against immutable state before trusting any tag point reads.
     if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
+        raise _UnreadableStateError
+    if not await reconcile():
         raise _UnreadableStateError
     return policy, floor
 
@@ -395,13 +401,14 @@ async def _upgrade(
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
     observe: _StateObserver,
+    reconcile: Callable[[], Awaitable[bool]],
 ) -> None:
     room_id = snapshot.room_id
     live_config = config()
     if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
         return
     try:
-        history = await _initial_history_proof(client, room_id)
+        history = await _prepare_room_upgrade(client, room_id, reconcile)
     except (*_READ_ERRORS, ValueError):
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
@@ -439,6 +446,7 @@ async def _discover_and_upgrade(
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
     observe: _StateObserver,
+    reconcile: Callable[[], Awaitable[bool]],
 ) -> None:
     if not await admitted():
         return
@@ -450,7 +458,7 @@ async def _discover_and_upgrade(
     if not isinstance(snapshot, nio.RoomGetStateResponse) or snapshot.room_id != room_id or not _ok(snapshot):
         return
     if sources := [event for event in snapshot.events if _legacy_source(event)]:
-        await _upgrade(client, snapshot, sources, config, paths, admitted, observe)
+        await _upgrade(client, snapshot, sources, config, paths, admitted, observe, reconcile)
 
 
 def prepare_thread_tag_upgrade(
@@ -461,14 +469,15 @@ def prepare_thread_tag_upgrade(
     admitted: Callable[[], Awaitable[bool]],
     *,
     observe: _StateObserver,
+    reconcile: Callable[[], Awaitable[bool]],
     snapshot: nio.RoomGetStateResponse | None = None,
 ) -> Coroutine[object, object, None] | None:
     """Reuse an existing tag snapshot when available; otherwise discover legacy keys in the owned task."""
     if not has_agent_username(client.user_id):
         return None
     if snapshot is None:
-        return _discover_and_upgrade(client, room_id, config, paths, admitted, observe)
+        return _discover_and_upgrade(client, room_id, config, paths, admitted, observe, reconcile)
     if snapshot.room_id != room_id or not _ok(snapshot):
         return None
     sources = [event for event in snapshot.events if _legacy_source(event)]
-    return _upgrade(client, snapshot, sources, config, paths, admitted, observe) if sources else None
+    return _upgrade(client, snapshot, sources, config, paths, admitted, observe, reconcile) if sources else None
