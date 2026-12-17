@@ -1270,7 +1270,9 @@ async def _prepare_agent_and_prompt(
     logger.debug(
         "Prepared agent full prompt",
         agent=agent_name,
-        full_prompt=render_prepared_messages_text(turn.in_request_order()),
+        full_prompt=render_prepared_messages_text(
+            [message for message in turn.in_request_order() if not message.meta.recall_scopes],
+        ),
     )
     return _PreparedAgentRun(
         build=build,
