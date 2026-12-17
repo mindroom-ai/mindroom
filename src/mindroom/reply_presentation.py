@@ -352,6 +352,8 @@ def _cut_short(work: Segment, *, recorded: Sequence[ToolTraceEntry] = ()) -> Seg
 
     A later attempt is told about them only from the reply's tool-call records, which keep a recorded call as started.
     """
+    if not any(entry.type == "tool_call_started" for entry in work.tool_trace):
+        return work
     # Providers can reuse IDs within a span; only reconcile keys that identify one call in both traces.
     recorded_counts = Counter((entry.tool_name, entry.tool_call_id) for entry in recorded)
     shown_counts = Counter((entry.tool_name, entry.tool_call_id) for entry in work.tool_trace)
@@ -370,16 +372,20 @@ def _cut_short(work: Segment, *, recorded: Sequence[ToolTraceEntry] = ()) -> Seg
         if entry.type == "tool_call_started":
             text = complete_pending_tool_block(text, entry.tool_name, index + 1)
             completed = completed_calls.get((entry.tool_name, entry.tool_call_id))
+            if completed is None:
+                is_error = True
+                result_preview = entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW
+                truncated = entry.truncated
+            else:
+                is_error = completed.is_error
+                result_preview = completed.result_preview
+                truncated = entry.truncated or completed.truncated
             trace[index] = replace(
                 entry,
                 type="tool_call_completed",
-                is_error=True if completed is None else completed.is_error,
-                result_preview=(
-                    entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW
-                    if completed is None
-                    else completed.result_preview
-                ),
-                truncated=entry.truncated or (completed is not None and completed.truncated),
+                is_error=is_error,
+                result_preview=result_preview,
+                truncated=truncated,
                 started_at=None,
             )
     return replace(work, text=text, tool_trace=tuple(trace))

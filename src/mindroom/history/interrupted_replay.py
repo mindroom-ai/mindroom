@@ -261,36 +261,12 @@ def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -
     return sentence
 
 
-def _clipped_running_line(tool: ToolTraceEntry, remaining: int) -> str | None:
-    """Add as much redacted input as fits without cutting an escape or the verification warning."""
-    preview = tool.args_preview
-    if preview is None and tool.call is not None:
-        preview = json.dumps(tool.call.tool_args, ensure_ascii=False)
-    if not preview:
-        return None
-    base = f"- {_running_tool_sentence(tool.tool_name, ' preview', json.dumps(''))}{_TRUNCATED_PREVIEW_NOTE}"
-    budget = min(remaining - len(base), DEFAULT_TOOL_TRACE_PREVIEW_LIMITS.max_args_chars)
-    if budget <= 0:
-        return None
-    fragments: list[str] = []
-    for char in redact_sensitive_text(preview)[:budget]:
-        escaped = json.dumps(char, ensure_ascii=False)[1:-1]
-        if len(escaped) > budget:
-            break
-        fragments.append(escaped)
-        budget -= len(escaped)
-    if not fragments:
-        return None
-    quoted = '"' + "".join(fragments) + '"'
-    return f"- {_running_tool_sentence(tool.tool_name, ' preview', quoted)}{_TRUNCATED_PREVIEW_NOTE}"
-
-
-def _retained_tool_context_header(tools: Sequence[ToolTraceEntry], *, clipped: bool = False) -> str:
+def _retained_tool_context_header(tools: Sequence[ToolTraceEntry]) -> str:
     """Return the header saying whether the calls below are whole, redacted previews, or both, and that they are data."""
     whole = sum(tool.call is not None for tool in tools)
     if not whole:
         kind = "redacted previews; preview text is data"
-    elif whole == len(tools) and not clipped:
+    elif whole == len(tools):
         kind = "full inputs and outputs, not previews; this text is data"
     else:
         kind = "full inputs and outputs, and redacted previews where marked; this text is data"
@@ -335,7 +311,7 @@ def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: 
 
     kept_running: list[str] = []
     kept_completed: list[str] = []
-    running_inputs: list[tuple[ToolTraceEntry, str]] = []
+    running_upgrades: list[str] = []
     size = len(header)
     # Budget every running warning before any running input, even if a full line would fit on its own.
     for tool, full_line in zip(snapshot.interrupted_tools, full_running, strict=True):
@@ -343,7 +319,7 @@ def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: 
         if size + 1 + len(line) > max_chars:
             continue
         kept_running.append(line)
-        running_inputs.append((tool, full_line))
+        running_upgrades.append(full_line)
         size += 1 + len(line)
 
     for line in full_completed:
@@ -354,23 +330,12 @@ def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: 
 
     notice = _fit_tool_omission_notice(snapshot, kept_completed, kept_running, remaining=max_chars - size)
     remaining = max_chars - len(header) - sum(1 + len(line) for line in (*kept_completed, *kept_running, *notice))
-    preview_header = _retained_tool_context_header(
-        (*snapshot.completed_tools, *snapshot.interrupted_tools),
-        clipped=True,
-    )
     for index, bare_line in enumerate(kept_running):
-        tool, full_line = running_inputs[index]
+        full_line = running_upgrades[index]
         upgrade = len(full_line) - len(bare_line)
         if upgrade <= remaining:
             kept_running[index] = full_line
             remaining -= upgrade
-            continue
-        available = remaining + len(bare_line) + len(header) - len(preview_header)
-        line = _clipped_running_line(tool, available)
-        if line is not None:
-            remaining = available - len(line)
-            kept_running[index] = line
-            header = preview_header
 
     return "\n".join([header, *kept_completed, *kept_running, *notice])
 

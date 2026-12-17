@@ -79,13 +79,15 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from mindroom.turn_store import SourcePreparation
 from tests.agent_tool_helpers import tool_policy
 from tests.bot_helpers import unique_room_send_responses
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _plain_request, _target, streamed_answer
+from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts, message_origin
-from tests.support.turn_mocks import patch_response_runner_module
+from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -2372,6 +2374,53 @@ async def test_a_stop_during_a_tool_call_no_longer_shows_it_as_running(tmp_path:
     [event] = _last_trace_events(bot)
     assert event["type"] == "tool_call_completed"
     assert event["is_error"] is True
+
+
+async def test_a_provider_tool_call_keeps_its_id_in_the_reply_cards_and_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real start and completion events carry the same provider ID as the span's durable tool call."""
+    call_id = "provider-save-id"
+    model = ScriptedModel([calls(tool_call("save_file", call_id, file_name="report.txt")), answer("Saved.")])
+    install_model_providers(monkeypatch, {"default": model})
+    finish = asyncio.Event()
+
+    with (
+        registered_probe_tools() as probe,
+        patch_response_runner_module(should_use_streaming=AsyncMock(return_value=True), typing_indicator=_noop_typing),
+    ):
+
+        async def finish_tool() -> str:
+            probe.running.set()
+            await finish.wait()
+            return "Saved the report."
+
+        monkeypatch.setattr(probe, "_keep_running", staticmethod(finish_tool))
+        bot = await _streaming_bot(tmp_path)
+        bot.config.agents["general"].tools = [PROBE_TOOL]
+        bot.config.background_tool_jobs.enabled = False
+        runner = unwrap_extracted_collaborator(bot._response_runner)
+        response = asyncio.create_task(runner.generate_response(_plain_request(_target())))
+        try:
+            await asyncio.wait_for(probe.running.wait(), timeout=5)
+            await asyncio.wait_for(_wait_until_sent(bot, "🔧 `save_file` [1] ⏳"), timeout=5)
+            reply = await _reply(bot)
+            _, (pending,) = render_body(decode_presentation(reply.possibly_shown or reply.presentation))
+            (started,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            assert pending.type == started.type == "tool_call_started"
+            assert pending.tool_call_id == started.tool_call_id == call_id
+
+            finish.set()
+            assert await asyncio.wait_for(response, timeout=5) == Owned()
+            [card] = _last_trace_events(bot)
+            (completed,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            assert card["type"] == completed.type == "tool_call_completed"
+            assert card["tool_call_id"] == completed.tool_call_id == pending.tool_call_id
+        finally:
+            response.cancel()
+            with suppress(asyncio.CancelledError):
+                await response
 
 
 @pytest.mark.parametrize("ending", ["replay", "stop", "owed_stop"])
