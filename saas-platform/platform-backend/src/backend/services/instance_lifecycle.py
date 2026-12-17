@@ -549,6 +549,8 @@ async def _resume(
         await set_instance_openrouter_key_disabled(current, disabled=False)
     except OpenRouterKeyNotFoundError:
         if policy.limit_reset is None:
+            await _scale_down(instance_id)
+            update_instance(sb, instance_id, {"status": "stopped"})
             raise
         # The key is gone on OpenRouter; forget it so reprovisioning mints and mounts a new one, unless another run
         # recorded a replacement meanwhile.

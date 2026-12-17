@@ -2576,9 +2576,17 @@ async def test_a_missing_key_never_clears_the_replacement_another_run_recorded(p
 async def test_missing_trial_key_cannot_be_forgotten_and_replaced(platform: Platform, held: bool) -> None:
     now = datetime(2026, 11, 1, tzinfo=UTC)
     platform.db.tables["subscriptions"].append(_subscription("trialing", trial_ends_at="2026-11-03T00:00:00Z"))
+    hold = _held(now)
+    issued_at = "2026-10-30T00:00:00Z"
     if held:
         platform.db.tables["instances"].append(
-            _instance("stopped", **_held(now), openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+            _instance(
+                "stopped",
+                **hold,
+                openrouter_key_created_at=issued_at,
+                openrouter_key_limit_usd=5,
+                openrouter_key_limit_reset="none",
+            )
         )
         platform.set_key_disabled.side_effect = OpenRouterKeyNotFoundError("key gone")
     else:
@@ -2590,6 +2598,13 @@ async def test_missing_trial_key_cannot_be_forgotten_and_replaced(platform: Plat
     assert summary.errors
     assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
     platform.provision.assert_not_awaited()
+    if held:
+        # The Start stub marks the instance running before the attempt to enable its key.
+        platform.start.assert_awaited_once_with(7)
+        assert platform.scaled_down()
+        assert platform.instance()["status"] == "stopped"
+        assert platform.instance()["openrouter_key_created_at"] == issued_at
+        assert {field: platform.instance()[field] for field in hold} == hold
 
 
 _UTC_MONTH_START = datetime(2026, 11, 1, tzinfo=UTC)
