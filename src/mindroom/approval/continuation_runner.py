@@ -1570,7 +1570,6 @@ class ApprovalContinuationRunner:
         if tool_context.execution_identity != execution_identity:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
-        # The resumed run's calls read as its turn's did: shown only where its reply shows them and the turn is not quiet.
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
