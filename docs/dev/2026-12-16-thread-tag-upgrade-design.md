@@ -9,14 +9,15 @@ Use the backend's existing admitted-room recovery, including retained rooms outs
 Only republish native records when the Matrix sender can vouch for the setter: a self-attributed author or a verified managed writer. A name prefix alone does not grant that authority. Require a persisted, joined publisher with permission to write state and a same-homeserver agent name that Chat trusts for the entire joined or invited audience.
 Custom-name-only and federated audiences are not assumed to share the same attribution or clock trust. Do not publish old content into a wider history window: require shared history with proof that the source is covered. An explicit shared policy must be strictly older than the legacy event, with both clocks from the same homeserver.
 Without a policy key, authoritative state must establish default shared history from creation.
-Leave unsupported payloads, ambiguous addresses and inaccessible rooms intact; skip logs carry reasons, not old tag contents. In particular, do not turn an old `snoozed` label into a scheduled wake; native snooze writers already use per-tag state.
+Leave unsupported payloads, ambiguous addresses and inaccessible rooms intact; skip logs carry reasons, not old tag contents. In particular, do not turn an old `snoozed` label into a scheduled wake; native snooze writers already use per-tag state. An old `snoozed` label with no native destination is logged as `legacy_snooze_no_destination`.
 
 Even a due or overdue native snooze can still wake, and importing an aggregate-only resolution would suppress its wake or its deferred message retry.
 Defer only that missing resolution when the room snapshot and a fresh key read under the mutation lock cannot exclude a native snooze, including ambiguous keys, contradictory reads and removals within the snooze runtime’s stale delivery horizon.
 Let unrelated tags import; keep the aggregate until a later recovery establishes coverage for every key.
 
 An occupied canonical key is never free. Existing edits, `{}` removals and draft-reopen removals take precedence regardless of timestamps. Under the existing per-thread mutation lock, check current state before writing a missing pair. Only a confirmed not-found response means absent. Preserve the original setter, date (including millisecond dates), note and data. Check the history policy and the joined or invited audience again for each missing tag: a previous write can outlast a policy change or a federated invite.
-Use single-attempt state PUTs for publication and retirement because a blind retry can overwrite an intervening edit.
+Disable nio retries for publication and retirement so nio does not blindly overwrite an intervening edit.
+This does not prevent transport-level retries or fence concurrent remote edits.
 Verify canonical coverage before clearing an unchanged source to `{}`. A refused read, failed write, interruption or unverifiable result leaves the source recoverable; the next pass fills only remaining gaps. A matching original timestamp alone is not coverage: a newer aggregate event may have changed the payload within the same millisecond.
 Before trusting tag point reads, verify `format=event` against the immutable room creation event from authoritative state.
 Matrix has no conditional state PUT. Retire old writers first; a concurrent remote edit between the last read and the write is not fenced. Clearing content does not remove a state key or promise a smaller room.
@@ -27,7 +28,7 @@ A new Matrix event necessarily has a new server timestamp. Chat uses this clock,
 
 During the bridge, treat authenticated imports as observations, not new additions, in both live and restored trigger processing. Advance the normal checkpoint so a later genuine removal and re-add still fire. Recovery observes the verified current destination event because a retained room outside the Sliding Sync window may not echo the write.
 Checkpoint verified imports even if the write response is lost or other tags fail conversion and the legacy map must remain.
-Require successful watcher reconciliation before conversion so retirement cannot hide a removal while offline. Inline recovery reuses its watcher restore; detached recovery reconciles even when Sliding Sync has cached the room.
+Before conversion, reconcile enabled thread-tag watchers from fresh room state in both recovery paths. Another bot’s cached room membership can survive a bot reload without observing an offline removal; it is not proof that the watcher is current.
 A user-supplied field cannot suppress automation. Do not precommit a fictitious presence to SQLite before a Matrix PUT: a crash or failed write could hide the next genuine addition.
 
 ## Verification and retirement

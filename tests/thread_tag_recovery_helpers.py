@@ -48,6 +48,7 @@ class ThreadTagRoom(SharedScheduleRoom):
         super().__init__({self.writer: 100, HUMAN: 50}, room_id=ROOM)
         self._put("m.room.create", "", {"room_version": "11"}, self.writer)
         self._put("m.room.history_visibility", "", {"history_visibility": "shared"}, self.writer)
+        self._server_ts = TS
         self.matrix_client = bot.client = super().client(self.writer)
         self.matrix_client.joined_rooms.return_value = nio.JoinedRoomsResponse([ROOM])
         self.tag_read_errors: dict[str, nio.RoomGetStateEventError] = {}

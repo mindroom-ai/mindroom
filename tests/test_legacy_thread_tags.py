@@ -141,8 +141,10 @@ async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
         ROOT,
         {"tags": {"Resolved": metadata(), "priority": metadata(), "gone": metadata(), "reopened": metadata()}},
     )
-    override = metadata(set_at="2025-12-06T10:11:12.123456Z", data={"level": "high"})
-    room.tag('["$thread", "priority"]', override)
+    priority_key = '["$thread", "priority"]'
+    override = metadata(set_at=MS, data={"level": "high"})
+    room.tag(priority_key, override)
+    occupied = dict(room.events[THREAD_TAGS_EVENT_TYPE, priority_key])
     room.tag('["$thread","gone"]', {})
     room.tag('["$thread","reopened"]', draft_reopen_tombstone())
     room.tag(
@@ -153,11 +155,12 @@ async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
 
     await room.recover(mode)
 
+    assert room.events[THREAD_TAGS_EVENT_TYPE, priority_key] == occupied
     assert room.content(ROOT) == room.content("$on-behalf") == {}
-    assert room.content('["$thread", "priority"]') == override
     assert room.content('["$thread","gone"]') == {}
     assert room.content('["$thread","reopened"]') == draft_reopen_tombstone()
-    assert room.content(RESOLVED)["io.mindroom.original_ts"] == TS
+    imported = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
+    assert imported["content"]["io.mindroom.original_ts"] == TS < imported["origin_server_ts"]
     state = await get_thread_tags(room.matrix_client, ROOM, ROOT)
     assert state is not None
     assert state.tags.keys() == {"priority", "resolved"}
@@ -213,7 +216,16 @@ async def test_recovery_leaves_unverified_rooms_and_sources_intact(native_bot: A
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "hazard",
-    ["refused", "proxy-404", "malformed", "legacy-snooze", "unreadable-snooze", "ambiguous-snooze"],
+    [
+        "refused",
+        "proxy-404",
+        "malformed",
+        "bool-date",
+        "string-date",
+        "legacy-snooze",
+        "unreadable-snooze",
+        "ambiguous-snooze",
+    ],
 )
 async def test_conversion_does_not_treat_inconclusive_state_as_coverage(native_bot: AgentBot, hazard: str) -> None:
     """No failed read, malformed occupant or old snooze counts as proof that a tag can be written or discarded."""
@@ -222,6 +234,8 @@ async def test_conversion_does_not_treat_inconclusive_state_as_coverage(native_b
     room.tag(ROOT, legacy)
     if hazard == "malformed":
         room.tag(RESOLVED, {"note": "Unrecognized content"})
+    elif hazard in {"bool-date", "string-date"}:
+        room.tag(RESOLVED, metadata(set_at=True if hazard == "bool-date" else str(MS)))
     elif hazard == "legacy-snooze":
         legacy["tags"]["snoozed"] = metadata(data={"until": "2025-12-06T10:11:12Z"})
     elif hazard == "ambiguous-snooze":
@@ -276,26 +290,22 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
     legacy = {"tags": tags}
     room.tag(ROOT, legacy)
     if mode == "restart":
-        room.tag(
+        room._put(
+            THREAD_TAGS_EVENT_TYPE,
             RESOLVED,
             metadata(set_at="2025-12-06T10:11:12Z", **{"io.mindroom.original_ts": TS}),
-            sender=room.writer,
+            room.writer,
         )
-        room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]["origin_server_ts"] = TS + 1
     service = native_bot.orchestrator.reactive_triggers
     store = room.watch_resolution()
     put = room.matrix_client.room_put_state.side_effect
 
-    async def put_with_server_clock(**kwargs: object) -> nio.Response:
-        key = kwargs["state_key"]
-        assert isinstance(key, str)
-        if key == '["$thread","waiting"]':
+    async def reject_waiting(**kwargs: object) -> nio.Response:
+        if kwargs["state_key"] == '["$thread","waiting"]':
             return nio.RoomPutStateError("temporarily unavailable", "M_UNKNOWN", http_status=503)
-        response = await put(**kwargs)
-        room.events[THREAD_TAGS_EVENT_TYPE, key]["origin_server_ts"] = TS + 1
-        return response
+        return await put(**kwargs)
 
-    room.matrix_client.room_put_state.side_effect = put_with_server_clock
+    room.matrix_client.room_put_state.side_effect = reject_waiting
     await room.recover("retained")
 
     assert room.content(ROOT) == ({} if mode == "complete" else legacy)
@@ -309,7 +319,7 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
     assert checkpoint.tag_present
     assert checkpoint.state_event_id == published["event_id"]
     assert not store.list_due_firings()
-    room.tag(RESOLVED, {})
+    room._put(THREAD_TAGS_EVENT_TYPE, RESOLVED, {}, HUMAN)
     removed = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
     await service.observe_state_event(ROOM, removed)
     await service.observe_state_event(ROOM, removed)
@@ -444,8 +454,7 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
         if first_failure and key == ROOT:
             status, body = 429, {"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 1}
         else:
-            room.tag(key, json.loads(data), sender=room.writer)
-            room.events[THREAD_TAGS_EVENT_TYPE, key]["origin_server_ts"] = TS + 1
+            room._put(THREAD_TAGS_EVENT_TYPE, key, json.loads(data), room.writer)
             if first_failure:
                 raise TimeoutError  # The homeserver accepted the import but the response was lost.
         response = Mock(spec=aiohttp.ClientResponse, status=status, content_type="application/json")
@@ -460,9 +469,8 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
     assert room.content(ROOT) == legacy
     assert not store.list_due_firings()
     if failure_key == RESOLVED:
-        room.tag(RESOLVED, {})
+        room._put(THREAD_TAGS_EVENT_TYPE, RESOLVED, {}, HUMAN)
         removed = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
-        removed["origin_server_ts"] = TS + 2
         await native_bot.orchestrator.reactive_triggers.observe_state_event(ROOM, removed)
         assert [firing.dedupe_key for firing in store.list_due_firings()] == [removed["event_id"]]
     else:
@@ -470,8 +478,8 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
         assert checkpoint is not None
         assert checkpoint.tag_present
         store = await room.restart_watchers(monkeypatch)
-        room.tag(RESOLVED, {})
-        room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED].update(event_id="$offline-removal", origin_server_ts=TS + 2)
+        room._put(THREAD_TAGS_EVENT_TYPE, RESOLVED, {}, HUMAN)
+        room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]["event_id"] = "$offline-removal"
     await room.recover("retained")
     assert room.content(ROOT) == {}
     assert attempts.count(RESOLVED) == 1
@@ -481,9 +489,9 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
 
 async def _assert_removal_and_readd_fire(room: ThreadTagRoom, store: ReactiveTriggerStore) -> None:
     assert [firing.dedupe_key for firing in store.list_due_firings()] == ["$offline-removal"]
-    room.tag(RESOLVED, metadata(set_at="2025-12-06T10:11:12Z"))
+    room._put(THREAD_TAGS_EVENT_TYPE, RESOLVED, metadata(set_at="2025-12-06T10:11:12Z"), HUMAN)
     added = room.events[THREAD_TAGS_EVENT_TYPE, RESOLVED]
-    added.update(event_id="$genuine-add", origin_server_ts=TS + 3)
+    added["event_id"] = "$genuine-add"
     service = room.bot.orchestrator.reactive_triggers
     await service.observe_state_event(ROOM, added)
     await service.observe_state_event(ROOM, added)

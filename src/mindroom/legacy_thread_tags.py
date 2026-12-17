@@ -253,8 +253,14 @@ async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[st
 
 
 def _parse_chat_readable_tag(tag: str, content: Mapping[str, Any]) -> ThreadTagRecord | None:
-    # Chat needs an ISO date on per-tag records even when the historical date was an integer.
-    if isinstance(date := content.get("set_at"), str) and _ISO_DATE.fullmatch(date):
+    date = content.get("set_at")
+    if type(date) is int:
+        # Chat normalizes numeric milliseconds to ISO; the backend still parses the original content.
+        try:
+            date = (_EPOCH + timedelta(milliseconds=date)).isoformat()
+        except OverflowError:
+            return None
+    if isinstance(date, str) and _ISO_DATE.fullmatch(date):
         return parse_thread_tag_record(tag, content)
     return None
 
@@ -352,7 +358,10 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
             try:
                 event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
                 # Even if a point read lags, a key known to the snapshot is not free.
-                if event is None and known is None and tag != SNOOZED_THREAD_TAG:
+                if event is None and known is None:
+                    if tag == SNOOZED_THREAD_TAG:
+                        failure = failure or "legacy_snooze_no_destination"
+                        continue
                     if tag == RESOLVED_THREAD_TAG and not await _can_import_resolution(
                         client,
                         room_id,

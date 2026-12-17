@@ -863,29 +863,31 @@ class ReactiveTriggerService:
             expected_rule_uid=rule.rule_uid,
         )
 
-    async def restore_room(self, bot: AgentBot, room_id: str) -> bool:
-        """Reconcile thread tag rules, returning whether restoration is complete or unnecessary."""
+    async def restore_room(self, bot: AgentBot, room_id: str, *, require_fresh: bool = False) -> bool:
+        """Reconcile thread tag rules; require_fresh bypasses other bots' cached room presence."""
         client = bot.client
         if self._store is None or not self.config_provider().triggers.is_reactive_active:
             return True
         if client is None:
             return False
-        if self._still_watched(bot, room_id):
+        if not require_fresh and self._still_watched(bot, room_id):
             return True
         if not await self._enabled_thread_tag_rules_for_room(room_id, now=time.time()):
             return True
 
         async with self._restore_locks.setdefault(room_id, asyncio.Lock()):
-            return await self._restore_room_locked(bot, client, room_id)
+            return await self._restore_room_locked(bot, client, room_id, require_fresh=require_fresh)
 
     async def _restore_room_locked(
         self,
         bot: AgentBot,
         client: nio.AsyncClient,
         room_id: str,
+        *,
+        require_fresh: bool,
     ) -> bool:
         """Read room state under the per-room lock and reconcile thread_tag rules not touched live."""
-        if self._still_watched(bot, room_id):
+        if not require_fresh and self._still_watched(bot, room_id):
             return True
         rules = await self._enabled_thread_tag_rules_for_room(room_id, now=time.time())
         if not rules:
