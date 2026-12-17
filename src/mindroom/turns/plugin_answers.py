@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
     from mindroom.event_journal.interactive_questions import PluginAnswerClaimResult, QuestionOwner
     from mindroom.matrix.history_visibility import RoomHistory
+    from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 __all__ = [
@@ -54,13 +55,34 @@ class InteractiveAnswerResult:
 
 
 @dataclass(frozen=True, slots=True)
-class _AuthorizedAnswer:
-    """The authorized sender and requester of one response, and how its receipt can be sent."""
+class _AnswerRequest:
+    """Validated button request tied to the original and displayed Matrix events."""
 
-    physical_sender: str
-    run_requester: str
-    contact_owner: str | None
+    question_event_id: str
+    revision_event_id: str
+    option: int
+    acting_user_id: str
+    requester: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RoomEvidence:
+    """Pass-local visibility checks and the later send state, never reused across recovery reads."""
+
+    readable: dict[str, Callable[[int], bool]]
+    send_state: RoomStateSnapshot
     encrypted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthorizedAnswer:
+    """The journal-facing authority for one answer and its optional receipt."""
+
+    room_id: str
+    physical_sender: str
+    run_requester_id: str
+    contact_owner_id: str | None
+    receipt_encryption: bool | None
     allows_timestamp: Callable[[int], bool]
     proven_recovery: RoomHistoryRecovery | None = None
 
@@ -87,7 +109,8 @@ async def answer_interactive_question(
     if requester is None:
         msg = "Only a human requester can answer an interactive question"
         raise InteractiveAnswerRefusedError(msg)
-    owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
+    request = _AnswerRequest(question_event_id, revision_event_id, option, acting_user_id, requester)
+    owner = await runtime.event_journal_store().interactive_question_owner(request.question_event_id)
     _require_current_runtime(runtime)
     if owner is None:
         return InteractiveAnswerResult("not_found")
@@ -96,35 +119,15 @@ async def answer_interactive_question(
     # Until membership is verified, an unavailable bot must look like a missing prompt.
     if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
         return InteractiveAnswerResult("not_found")
-    authorized = await _authorize_answer(
-        runtime,
-        bot,
-        client,
-        owner,
-        question_event_id,
-        revision_event_id,
-        acting_user_id,
-        requester,
-    )
+    authorized = await _authorize_answer(runtime, bot, client, owner, request)
     _require_current_runtime(runtime)
     if authorized is None:
         return InteractiveAnswerResult("not_found")
-    claimed = await _claim_answer(
-        runtime,
-        bot,
-        client,
-        config,
-        room_id,
-        question_event_id,
-        revision_event_id,
-        option,
-        requester,
-        authorized,
-    )
+    claimed = await _claim_answer(runtime, bot, client, config, request, authorized)
     if isinstance(claimed, str):
         return InteractiveAnswerResult(claimed)
-    if authorized.contact_owner is None:
-        await bot.flush_interactive_answer_receipt(revision_event_id)
+    if authorized.receipt_encryption is not None:
+        await bot.flush_interactive_answer_receipt(request.revision_event_id)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
 
 
@@ -133,11 +136,7 @@ async def _claim_answer(
     bot: AgentBot,
     client: nio.AsyncClient,
     config: Config,
-    room_id: str,
-    question_event_id: str,
-    revision_event_id: str,
-    option: int,
-    requester: str,
+    request: _AnswerRequest,
     authorized: _AuthorizedAnswer,
 ) -> PluginAnswerClaimResult:
     # Matrix reads do not hold admission open; a replacement can proceed while they run.
@@ -149,19 +148,18 @@ async def _claim_answer(
         if runtime.config is not config:
             msg = "MindRoom configuration changed while authorizing the interactive answer"
             raise RuntimeError(msg)
-        if room_id not in client.rooms:
+        if authorized.room_id not in client.rooms:
             return "not_found"
-        contact_owner = authorized.contact_owner
         try:
             claimed = await bot.journal_principal().claim_plugin_answer(
-                room_id=room_id,
-                question_event_id=question_event_id,
-                revision_event_id=revision_event_id,
-                option=option,
-                receipt_encryption=authorized.encrypted if contact_owner is None else None,
+                room_id=authorized.room_id,
+                question_event_id=request.question_event_id,
+                revision_event_id=request.revision_event_id,
+                option=request.option,
+                receipt_encryption=authorized.receipt_encryption,
                 physical_sender=authorized.physical_sender,
-                run_requester_id=authorized.run_requester,
-                contact_owner_id=contact_owner if contact_owner != requester else None,
+                run_requester_id=authorized.run_requester_id,
+                contact_owner_id=authorized.contact_owner_id,
                 allows_timestamp=authorized.allows_timestamp,
                 proven_recovery=authorized.proven_recovery,
             )
@@ -308,30 +306,27 @@ async def _authorize_answer(
     bot: AgentBot,
     client: nio.AsyncClient,
     owner: QuestionOwner,
-    question_event_id: str,
-    revision_event_id: str,
-    acting_user_id: str,
-    requester: str,
+    request: _AnswerRequest,
 ) -> _AuthorizedAnswer | None:
     config = runtime.config
     room_id = owner.room_id
-    authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    authorized = await _authorize(runtime, bot, client, owner, request)
     _require_current_runtime(runtime)
     if authorized is None or room_id not in client.rooms:
         return None
     _require_synced_client(runtime, bot, client)
     repaired = await _repair_answer_history(bot, room_id)
     if repaired:
-        refreshed = await runtime.event_journal_store().interactive_question_owner(question_event_id)
+        refreshed = await runtime.event_journal_store().interactive_question_owner(request.question_event_id)
         if refreshed is None or (refreshed.room_id, refreshed.principal_id) != (room_id, owner.principal_id):
             return None
         owner = refreshed
     intact, recovery, read_matrix = True, None, False
-    if owner.revision_event_id == revision_event_id:
+    if owner.revision_event_id == request.revision_event_id:
         intact, recovery, read_matrix = await bot.conversation_reader.hydrator.prove_interactive_prompt(
             room_id,
-            question_event_id,
-            revision_event_id,
+            request.question_event_id,
+            request.revision_event_id,
         )
     if repaired or read_matrix:
         # Both pagination and exact point reads can outlast the requester's access.
@@ -339,20 +334,17 @@ async def _authorize_answer(
         if runtime.config is not config:
             msg = "MindRoom configuration changed while authorizing the interactive answer"
             raise RuntimeError(msg)
-        authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+        authorized = await _authorize(runtime, bot, client, owner, request)
     return None if authorized is None or not intact else replace(authorized, proven_recovery=recovery)
 
 
-async def _authorize(
-    runtime: OrchestratorRuntime,
-    bot: AgentBot,
+async def _read_answer_evidence(
     client: nio.AsyncClient,
     owner: QuestionOwner,
     question_event_id: str,
-    acting_user_id: str,
-    requester: str,
-) -> _AuthorizedAnswer | None:
-    """Authorize an answer without revealing prompts outside the requester's room history."""
+    bot_id: str,
+    joined: set[str],
+) -> _RoomEvidence | None:
     import aiohttp  # noqa: PLC0415
     import nio  # noqa: PLC0415
 
@@ -361,13 +353,9 @@ async def _authorize(
         read_authorization_room_state,
         room_state_encrypted,
     )
+    from mindroom.matrix.room_reconciliation import read_room_send_state  # noqa: PLC0415
 
     room_id = owner.room_id
-    bot_id = bot.matrix_id.full_id
-    eligible = await _joined_answerers(runtime, client, room_id, bot_id, requester)
-    if not eligible:
-        return None
-
     transport_errors = (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError)
     try:
         history_response = await read_authorization_room_state(client, room_id)
@@ -389,7 +377,7 @@ async def _authorize(
         raise RuntimeError(_HISTORY_ERROR)
     if (history_encrypted := room_state_encrypted(history_response)) is None:
         raise RuntimeError(_HISTORY_ERROR)
-    eligible &= history_state.joined_members.keys()
+    eligible = joined & history_state.joined_members.keys()
     if bot_id not in history_state.joined_members or not eligible:
         return None
     timestamps = await _answer_timestamps(
@@ -402,7 +390,7 @@ async def _authorize(
         return None
     # An unreadable prompt must look missing even to someone without send power or agent access.
     try:
-        readable = {
+        histories = {
             candidate: history
             for candidate in sorted(eligible)
             if (history := await history_state.history_for(client, room_id, candidate)) is not None
@@ -410,64 +398,54 @@ async def _authorize(
         }
     except (*transport_errors, RuntimeError, TypeError, KeyError) as error:
         raise RuntimeError(_HISTORY_ERROR) from error
-    if not readable:
+    if not histories:
         return None
-    return await _authorize_sender(
-        runtime,
-        bot.agent_name,
-        bot_id,
-        client,
-        room_id,
-        acting_user_id,
-        requester,
-        readable,
-        timestamps,
-        history_encrypted,
-    )
 
-
-async def _authorize_sender(
-    runtime: OrchestratorRuntime,
-    agent_name: str,
-    bot_id: str,
-    client: nio.AsyncClient,
-    room_id: str,
-    acting_user_id: str,
-    requester: str,
-    readable: dict[str, RoomHistory],
-    timestamps: tuple[int, ...],
-    history_encrypted: bool,
-) -> _AuthorizedAnswer | None:
-    import aiohttp  # noqa: PLC0415
-    import nio  # noqa: PLC0415
-
-    from mindroom.authorization import is_sender_allowed_for_responder  # noqa: PLC0415
-    from mindroom.contacts.turns import contact_admission  # noqa: PLC0415
-    from mindroom.matrix.room_power import may_send_event  # noqa: PLC0415
-    from mindroom.matrix.room_reconciliation import read_room_send_state  # noqa: PLC0415
-
+    # Read power after the history walks. Later encryption requires a joined-history cutoff,
+    # including timestamps we didn't need for a plaintext pending create.
     try:
         state = await read_room_send_state(client, room_id)
-    except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
+    except transport_errors as error:
         msg = "Unable to verify interactive question room send power"
         raise RuntimeError(msg) from error
     encrypted = history_encrypted or ("m.room.encryption", "") in state.events
-    if encrypted and not history_encrypted:
-        readable = {
-            candidate: history
-            for candidate, history in readable.items()
-            if timestamps and all(map(_allows_for_room(history, encrypted=True), timestamps))
-        }
-        if not readable:
-            return None
+    readable = {
+        candidate: allows
+        for candidate, history in histories.items()
+        if (timestamps or not encrypted)
+        and all(map(allows := _allows_for_room(history, encrypted=encrypted), timestamps))
+    }
+    return _RoomEvidence(readable, state, encrypted) if readable else None
+
+
+async def _authorize(
+    runtime: OrchestratorRuntime,
+    bot: AgentBot,
+    client: nio.AsyncClient,
+    owner: QuestionOwner,
+    request: _AnswerRequest,
+) -> _AuthorizedAnswer | None:
+    """Authorize an answer without revealing prompts outside the requester's room history."""
+    from mindroom.authorization import is_sender_allowed_for_responder  # noqa: PLC0415
+    from mindroom.contacts.turns import contact_admission  # noqa: PLC0415
+    from mindroom.matrix.room_power import may_send_event  # noqa: PLC0415
+
+    room_id, requester, bot_id = owner.room_id, request.requester, bot.matrix_id.full_id
+    joined = await _joined_answerers(runtime, client, room_id, bot_id, requester)
+    if not joined:
+        return None
+    evidence = await _read_answer_evidence(client, owner, request.question_event_id, bot_id, joined)
+    if evidence is None:
+        return None
+    state, encrypted = evidence.send_state, evidence.encrypted
     config, paths = runtime.config, runtime.runtime_paths
-    if canonical_human_requester_id(acting_user_id, config, paths) != requester:
+    if canonical_human_requester_id(request.acting_user_id, config, paths) != requester:
         msg = "The interactive answer requester changed while checking access"
         raise InteractiveAnswerRefusedError(msg)
     levels = state.events.get(("m.room.power_levels", ""), {})
     # Homeservers see encrypted replies as m.room.encrypted, but reactions remain m.reaction.
     reply_event_type = "m.room.encrypted" if encrypted else "m.room.message"
-    for physical_sender in readable:
+    for physical_sender in evidence.readable:
         if canonical_human_requester_id(physical_sender, config, paths) == requester and (
             may_send_event(levels, physical_sender, reply_event_type, creators=state.creators)
             or may_send_event(levels, physical_sender, "m.reaction", creators=state.creators)
@@ -480,7 +458,7 @@ async def _authorize_sender(
         config,
         paths,
         room_id=room_id,
-        agent_name=agent_name,
+        agent_name=bot.agent_name,
         sender_ids=(physical_sender, requester),
     )
     if contact is not None and contact.requester_id is None:
@@ -490,7 +468,7 @@ async def _authorize_sender(
     run_requester = contact_owner or requester
     if not is_sender_allowed_for_responder(
         run_requester,
-        agent_name,
+        bot.agent_name,
         room_id,
         config,
         paths,
@@ -504,9 +482,10 @@ async def _authorize_sender(
         msg = "The answering agent cannot publish the interactive answer receipt in this room"
         raise InteractiveAnswerRefusedError(msg)
     return _AuthorizedAnswer(
-        physical_sender,
-        run_requester,
-        contact_owner,
-        encrypted,
-        _allows_for_room(readable[physical_sender], encrypted=encrypted),
+        room_id=room_id,
+        physical_sender=physical_sender,
+        run_requester_id=run_requester,
+        contact_owner_id=contact_owner if contact_owner != requester else None,
+        receipt_encryption=encrypted if contact is None else None,
+        allows_timestamp=evidence.readable[physical_sender],
     )

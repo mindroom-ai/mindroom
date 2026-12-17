@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
+from aiohttp import web
 from nio import crypto
 
 from mindroom import response_runner
@@ -34,6 +36,7 @@ from mindroom.interactive_models import (
 )
 from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, INTERACTIVE_ANSWER_EVENT_TYPE
 from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
 from mindroom.reply_lifecycle import ReplyState, WriteStage
@@ -63,6 +66,7 @@ from tests.test_event_journal_store import (
     sidecar,
 )
 from tests.test_generated_agents import CO_OWNER, OWNER
+from tests.test_matrix_room_state_read import authorization_state_client
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -543,6 +547,7 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
         _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
 
 
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
 @pytest.mark.parametrize("pending_create", [False, True], ids=["projected", "pending-create"])
 async def test_encryption_seen_during_send_state_refuses_before_checking_power(
     tmp_path: Path,
@@ -556,21 +561,50 @@ async def test_encryption_seen_during_send_state_refuses_before_checking_power(
     else:
         await _prompt(bot)
     _set_newcomer_state(bot, client, events_default=50, encrypted=False, history=None)
-    plaintext = client.room_get_state.return_value
+    plaintext = client.room_get_state.return_value.events
     _set_newcomer_state(bot, client, events_default=50, encrypted=True, history=None)
-    client.room_get_state.side_effect = [plaintext, client.room_get_state.return_value]
+    encrypted = client.room_get_state.return_value.events
+    reads: list[str | set[str]] = []
 
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id=_QUESTION,
-        acting_user_id=_NEWCOMER,
-    ) == InteractiveAnswerResult(
-        "not_found",
-    )
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def joined(_request: web.Request) -> web.Response:
+        reads.append("joined")
+        return web.json_response({"joined": {user: {} for user in (bot.matrix_id.full_id, _REQUESTER, _NEWCOMER)}})
+
+    async def state(request: web.Request) -> web.Response:
+        types = set(json.loads(request.query["io.mindroom.types"]))
+        events = plaintext if "m.room.member" in types else encrypted
+        reads.append(types)
+        return web.json_response([event for event in events if event["type"] in types])
+
+    async def unexpected(request: web.Request) -> web.Response:
+        reads.append(request.path)
+        return web.json_response({"errcode": "M_NOT_FOUND", "error": "Unexpected request"}, status=404)
+
+    async with authorization_state_client(
+        versions,
+        state,
+        joined=joined,
+        event=unexpected,
+        send=unexpected,
+        user_id=bot.matrix_id.full_id,
+    ) as live:
+        live.rooms[_ROOM] = client.rooms[_ROOM]
+        bot.client = live
+        assert await answer_interactive_question(
+            _QUESTION,
+            1,
+            revision_event_id=_QUESTION,
+            acting_user_id=_NEWCOMER,
+        ) == InteractiveAnswerResult("not_found")
     assert not await bot.journal_principal().pending()
-    client.room_get_event.assert_not_awaited()
-    client.room_send.assert_not_awaited()
+    assert reads == [
+        "joined",
+        {"m.room.create", "m.room.encryption", "m.room.history_visibility", "m.room.tombstone", "m.room.member"},
+        {"m.room.create", "m.room.encryption", "m.room.power_levels"},
+    ]
 
 
 @pytest.mark.parametrize("joined_at", [1500, 2500, 3500], ids=["before-prompt", "before-edit", "after-edit"])
