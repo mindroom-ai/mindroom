@@ -11,7 +11,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.openrouter import CreatedOpenRouterKey, OpenRouterError
+from backend.pricing import get_plan_details
 from backend.services import provisioner_service
+from backend.services.provisioner_service import (
+    OpenRouterKeyPolicy,
+    openrouter_key_matches_plan,
+    set_instance_openrouter_key_limit,
+)
 from tests.fake_supabase import FakeSupabase
 
 
@@ -99,16 +105,14 @@ def test_matrix_localpart_from_email_escapes_what_matrix_localparts_forbid() -> 
 @pytest.mark.parametrize("stored_limit", ["not-a-number", object()])
 def test_matching_openrouter_metadata_treats_invalid_stored_limit_as_cache_miss(stored_limit: object) -> None:
     """Malformed advisory OpenRouter metadata should not block fresh provisioning."""
-    from backend.services.provisioner_service import _matching_openrouter_metadata
-
     assert (
-        _matching_openrouter_metadata(
+        openrouter_key_matches_plan(
             {
                 "openrouter_key_hash": "hash_123",
                 "openrouter_key_limit_reset": "monthly",
                 "openrouter_key_limit_usd": stored_limit,
             },
-            15,
+            OpenRouterKeyPolicy(15, 15, "monthly"),
         )
         is False
     )
@@ -152,23 +156,25 @@ async def test_a_stored_key_limit_changes_without_replacing_the_key(old_limit: i
             namespace="test",
         )
     assert (key, created) == ("same-key", None)
-    set_limit.assert_called_once_with(management_api_key="test-management", key_hash="old_hash", limit_usd=15)
+    set_limit.assert_called_once_with(
+        management_api_key="test-management", key_hash="old_hash", limit_usd=15, limit_reset="monthly"
+    )
     assert db.row("instances", instance_id="123")["openrouter_key_hash"] == "old_hash"
     assert db.row("instances", instance_id="123")["openrouter_key_limit_usd"] == 15
 
 
 @pytest.mark.asyncio
 async def test_limit_update_repairs_a_missing_reset_schedule() -> None:
-    from backend.services.provisioner_service import openrouter_key_matches_plan, set_instance_openrouter_key_limit
-
     db = _stored_key_db(15)
     row = db.row("instances", instance_id="123")
     row["openrouter_key_limit_reset"] = None
+    policy = OpenRouterKeyPolicy(15, 15, "monthly")
+    assert not openrouter_key_matches_plan(row, policy)
     with (
         patch("backend.services.provisioner_service.OPENROUTER_PROVISIONING_API_KEY", "test-management"),
         patch("backend.openrouter._send_http_request", return_value=(200, b"{}")) as request,
     ):
-        await set_instance_openrouter_key_limit(db, row, 15)
+        await set_instance_openrouter_key_limit(db, row, policy)
 
     method, url, _, body = request.call_args.args
     assert method == "PATCH"
@@ -176,7 +182,63 @@ async def test_limit_update_repairs_a_missing_reset_schedule() -> None:
     assert json.loads(body) == {"limit": 15, "limit_reset": "monthly"}
     assert row["openrouter_key_hash"] == "old_hash"
     assert row["openrouter_key_limit_reset"] == "monthly"
-    assert openrouter_key_matches_plan(row, 15)
+    assert openrouter_key_matches_plan(row, policy)
+
+
+@pytest.mark.asyncio
+async def test_limit_update_does_not_write_metadata_for_a_replacement_key() -> None:
+    db = _stored_key_db(15)
+    snapshot = dict(db.row("instances", instance_id="123"))
+
+    def replace_key(**_kwargs: object) -> None:
+        db.row("instances", instance_id="123").update(openrouter_key_hash="other_hash", openrouter_key_limit_usd=150)
+
+    with patch.object(provisioner_service, "set_openrouter_key_limit", side_effect=replace_key):
+        await set_instance_openrouter_key_limit(db, snapshot, OpenRouterKeyPolicy(5, 5, None))
+
+    row = db.row("instances", instance_id="123")
+    assert (row["openrouter_key_hash"], row["openrouter_key_limit_usd"], row["openrouter_key_limit_reset"]) == (
+        "other_hash",
+        150,
+        "monthly",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tier", "budget", "limit"), [("hobby", 15, 5), ("hobby", 3, 3), ("byok", 0, 0)])
+async def test_trial_key_provisioning_respects_the_smaller_of_trial_and_plan_budget(
+    tier: str, budget: int, limit: int
+) -> None:
+    db = FakeSupabase({"instances": [{"instance_id": "123"}]})
+    plan = get_plan_details(tier).model_copy(update={"included_ai_budget_usd": budget})
+    with (
+        patch.object(provisioner_service, "get_plan_details", return_value=plan),
+        patch.object(
+            provisioner_service,
+            "create_openrouter_key",
+            return_value=CreatedOpenRouterKey("key", "hash", "label", limit, None),
+        ) as create,
+    ):
+        key, created = await provisioner_service._provision_openrouter_key(
+            sb=db,
+            account_id="owner",
+            instance_id="123",
+            tier=tier,
+            existing_instance_row=None,
+            namespace="test",
+            subscription={"status": "trialing", "stripe_subscription_id": "sub_1"},
+        )
+    if not limit:
+        create.assert_not_called()
+        assert (key, created) == ("", None)
+    else:
+        create.assert_called_once()
+        requested = create.call_args.kwargs["plan"]
+        assert (requested.limit_usd, requested.limit_reset) == (limit, None)
+        assert key == "key" and created is not None
+        await provisioner_service._commit_openrouter_key(db, "123", created)
+        row = db.row("instances", instance_id="123")
+        assert (row["openrouter_key_limit_usd"], row["openrouter_key_limit_reset"]) == (limit, "none")
 
 
 @pytest.mark.asyncio
@@ -434,6 +496,7 @@ class TestProvisionerEndpoints:
         mock_config,
     ):
         """Hobby instances get a per-customer $15 monthly OpenRouter key and no shared direct provider keys."""
+        mock_supabase.table().select().eq().limit().execute.return_value = Mock(data=[{"status": "active"}])
         mock_supabase.table().insert().execute.return_value = Mock(data=[{"instance_id": "123"}])
         mock_supabase.table().update().eq().execute.return_value = Mock()
         created_key = CreatedOpenRouterKey(
@@ -466,7 +529,7 @@ class TestProvisionerEndpoints:
 
         assert response.status_code == 200
         plan = create_key.call_args.kwargs["plan"]
-        assert plan.monthly_limit_usd == 15
+        assert (plan.limit_usd, plan.limit_reset) == (15, "monthly")
         assert plan.name == "MindRoom hobby account acc_test_123 instance 123"
         secret_data = _applied_instance_secret_data(apply_secret)
         assert secret_data["openrouter_key"] == "sk-or-v1-hobby-customer"
@@ -568,6 +631,7 @@ class TestProvisionerEndpoints:
         mock_config,
     ):
         """Pro instances should get a $150 OpenRouter limit and larger Kubernetes resources."""
+        mock_supabase.table().select().eq().limit().execute.return_value = Mock(data=[{"status": "active"}])
         mock_supabase.table().insert().execute.return_value = Mock(data=[{"instance_id": "123"}])
         mock_supabase.table().update().eq().execute.return_value = Mock()
         created_key = CreatedOpenRouterKey(
@@ -600,7 +664,7 @@ class TestProvisionerEndpoints:
 
         assert response.status_code == 200
         plan = create_key.call_args.kwargs["plan"]
-        assert plan.monthly_limit_usd == 150
+        assert (plan.limit_usd, plan.limit_reset) == (150, "monthly")
         secret_data = _applied_instance_secret_data(apply_secret)
         assert secret_data["openrouter_key"] == "sk-or-v1-pro-customer"
         set_args = _helm_args(mock_helm.call_args.args[0], "--set")

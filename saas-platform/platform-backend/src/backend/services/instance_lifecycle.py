@@ -26,14 +26,16 @@ import asyncio
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
-import anyio
+from anyio import to_thread
 
 from backend.config import INSTANCE_TEARDOWN_GRACE_DAYS, logger, stripe
 from backend.deps import ensure_supabase
 from backend.entitlements import (
     ENDED_STRIPE_STATUSES,
+    SERVICE_STATUSES,
     is_expired_trial,
     is_subscription_service_active,
     parse_timestamp,
@@ -50,9 +52,9 @@ from backend.services.provisioner_service import (
     InstanceClaimLostError,
     account_pending_deletion,
     account_row_pending_deletion,
-    allowed_openrouter_limit_usd,
     openrouter_key_exceeds_plan,
     openrouter_key_matches_plan,
+    openrouter_key_policy,
     provision_instance,
     set_instance_openrouter_key_disabled,
     set_instance_openrouter_key_limit,
@@ -61,13 +63,18 @@ from backend.services.provisioner_service import (
 )
 from backend.services.subscription_projection import (
     PermanentEventError,
+    has_paid_subscription_payment,
     maybe_timestamp_to_iso,
+    payment_row,
     subscription_fields,
     subscription_status,
+    upsert_payment,
 )
 
 if TYPE_CHECKING:
     from supabase import Client
+
+    from backend.services.provisioner_service import OpenRouterKeyPolicy
 
 LIFECYCLE_INSTANCE_COLUMNS = (
     "instance_id,subscription_id,account_id,status,tier,openrouter_key_hash,openrouter_key_limit_usd,"
@@ -141,28 +148,32 @@ async def reconcile_subscription_instances(
         )
         account_may_run = not account_pending_deletion(sb, subscription["account_id"])
         entitled = account_may_run and is_subscription_service_active(subscription, now=now)
+        policy = openrouter_key_policy(sb, subscription["tier"], subscription, now=now) if entitled else None
         # Looking for legacy soft-deleted deployments costs a Kubernetes call per torn-down instance, so only the
         # nightly run and accounts pending deletion, which a legacy soft delete left running, look for them.
         find_legacy = refresh_from_stripe or not account_may_run
         if account_may_run and (
-            refresh_from_stripe
-            or any(_needs_change(instance, subscription, entitled=entitled) for instance in instances)
+            refresh_from_stripe or any(_needs_change(instance, subscription["tier"], policy) for instance in instances)
         ):
             refreshed = await _refresh_status_from_stripe(sb, subscription_id)
             if refreshed is None:
                 return summary
             subscription = refreshed
-            entitled = is_subscription_service_active(subscription, now=now)
+            policy = (
+                openrouter_key_policy(sb, subscription["tier"], subscription, now=now)
+                if is_subscription_service_active(subscription, now=now)
+                else None
+            )
         for instance in instances:
             try:
                 if find_legacy and await legacy_soft_deleted_deployment_exists(instance):
                     instance = adopt_legacy_soft_deleted_instance(sb, instance)  # noqa: PLW2901
-                if not entitled:
+                if policy is None:
                     await _hold(sb, instance, subscription, now, summary)
                 elif instance.get("lifecycle_stopped_at"):
-                    await _resume(sb, instance, subscription, now, summary)
+                    await _resume(sb, instance, subscription, policy, now, summary)
                 else:
-                    await _align_plan(sb, instance, subscription)
+                    await _align_plan(sb, instance, subscription, policy, now)
             except InstanceClaimLostError:
                 # The run that claimed the instance first owns its deploy, so this run neither enables a key, clears
                 # the hold, nor records an error.
@@ -207,7 +218,7 @@ async def end_account_billing_at_period_end(account_id: str) -> list[ScheduledBi
     recorded. A no-op without a Stripe customer or without Stripe.
     """
     if customer_id := _stripe_customer_id(ensure_supabase(), account_id):
-        return await anyio.to_thread.run_sync(_end_customer_billing_at_period_end, customer_id)
+        return await to_thread.run_sync(_end_customer_billing_at_period_end, customer_id)
     return []
 
 
@@ -217,13 +228,13 @@ async def cancel_unpaid_subscriptions(account_id: str) -> None:
     A Stripe error propagates; the nightly cleanup repeats this for every account inside its grace period.
     """
     if customer_id := _stripe_customer_id(ensure_supabase(), account_id):
-        await anyio.to_thread.run_sync(_cancel_customer_subscriptions, customer_id, _UNBILLED_STRIPE_STATUSES)
+        await to_thread.run_sync(_cancel_customer_subscriptions, customer_id, _UNBILLED_STRIPE_STATUSES)
 
 
 async def resume_account_billing(account_id: str) -> None:
     """Undo `end_account_billing_at_period_end` after an account deletion is cancelled; a Stripe error propagates."""
     if customer_id := _stripe_customer_id(ensure_supabase(), account_id):
-        await anyio.to_thread.run_sync(_resume_customer_billing, customer_id)
+        await to_thread.run_sync(_resume_customer_billing, customer_id)
 
 
 def restart_teardown_grace(account_id: str) -> None:
@@ -244,7 +255,7 @@ def restart_teardown_grace(account_id: str) -> None:
 async def resume_subscriptions(scheduled: list[ScheduledBillingEnd]) -> None:
     """Undo the end that `end_account_billing_at_period_end` set on exactly these subscriptions."""
     for scheduled_end in scheduled:
-        await anyio.to_thread.run_sync(_resume_subscription, scheduled_end)
+        await to_thread.run_sync(_resume_subscription, scheduled_end)
 
 
 async def tear_down_account(account_id: str) -> None:
@@ -271,7 +282,7 @@ async def delete_auth_user(account_id: str) -> None:
     account row, which is what the next attempt retries from.
     """
     sb = ensure_supabase()
-    await anyio.to_thread.run_sync(sb.auth.admin.delete_user, account_id)
+    await to_thread.run_sync(sb.auth.admin.delete_user, account_id)
 
 
 async def verified_subscription(sb: Client, subscription_id: str) -> dict[str, Any] | None:
@@ -319,7 +330,7 @@ def _stripe_customer_id(sb: Client, account_id: str) -> str | None:
 async def _cancel_stripe_subscriptions(sb: Client, account_id: str) -> None:
     """Cancel every Stripe subscription of the account's customer that still bills; a no-op without Stripe."""
     if customer_id := _stripe_customer_id(sb, account_id):
-        await anyio.to_thread.run_sync(_cancel_customer_subscriptions, customer_id)
+        await to_thread.run_sync(_cancel_customer_subscriptions, customer_id)
 
 
 def _customer_subscriptions(customer_id: str) -> list[Any]:
@@ -403,9 +414,21 @@ async def _refresh_status_from_stripe(sb: Client, subscription_id: str) -> dict[
         stripe_subscription_id = subscription.get("stripe_subscription_id")
         if not stripe_subscription_id or not stripe.api_key:
             return subscription
-        remote = await anyio.to_thread.run_sync(stripe.Subscription.retrieve, stripe_subscription_id)
+        remote = await to_thread.run_sync(stripe.Subscription.retrieve, stripe_subscription_id)
+        if (
+            remote.get("trial_end") is not None
+            and remote["status"] in SERVICE_STATUSES
+            and not has_paid_subscription_payment(sb, stripe_subscription_id)
+        ):
+            # Stripe can report active before the first invoice settles, and its payment webhook can arrive late.
+            invoices = await to_thread.run_sync(
+                partial(stripe.Invoice.list, subscription=stripe_subscription_id, status="paid", limit=10)
+            )
+            for invoice in invoices.data:
+                if invoice["amount_paid"] > 0 and (row := payment_row(sb, invoice)) is not None:
+                    upsert_payment(sb, row)
         try:
-            fields = subscription_fields(sb, remote)
+            fields: dict[str, Any] = dict(subscription_fields(sb, remote))
             fields.pop("updated_at")
         except PermanentEventError:
             logger.warning("Unknown price for subscription %s; refreshing status and trial end only", subscription_id)
@@ -504,17 +527,22 @@ def _lifecycle_problem(
 
 
 async def _resume(
-    sb: Client, instance: dict[str, Any], subscription: dict[str, Any], now: datetime, summary: LifecycleSummary
+    sb: Client,
+    instance: dict[str, Any],
+    subscription: dict[str, Any],
+    policy: OpenRouterKeyPolicy,
+    now: datetime,
+    summary: LifecycleSummary,
 ) -> None:
     """Undo a lifecycle hold for an entitled subscription."""
     instance_id = instance["instance_id"]
     torn_down = instance.get("status") == "deprovisioned"
     # Apply the tier's resources and key limit before re-enabling a held instance.
-    plan_mismatch = not _deployed_plan_matches(instance, subscription)
+    plan_mismatch = instance.get("tier") != subscription["tier"] or not openrouter_key_matches_plan(instance, policy)
     # After any failed resume or provision, only a full reprovision republishes the key and deployment.
     failed_before = bool(instance.get("lifecycle_error")) or instance.get("status") == "error"
     if torn_down or plan_mismatch or failed_before or not await check_deployment_exists(str(instance_id)):
-        await _reprovision(sb, instance, subscription, resume_lifecycle_hold=True)
+        await _reprovision(sb, instance, subscription, now, resume_lifecycle_hold=True)
     else:
         await start_instance(instance_id)
     if await _hold_for_pending_deletion(sb, instance_id, subscription, now, summary):
@@ -532,7 +560,7 @@ async def _resume(
             CLEARED_OPENROUTER_KEY_METADATA,
             expected_openrouter_key_hash=current["openrouter_key_hash"],
         )
-        await _reprovision(sb, current, subscription, resume_lifecycle_hold=True)
+        await _reprovision(sb, current, subscription, now, resume_lifecycle_hold=True)
         if await _hold_for_pending_deletion(sb, instance_id, subscription, now, summary):
             return
     update_instance(sb, instance_id, {"lifecycle_stopped_at": None, "teardown_after": None, **_CLEARED_LIFECYCLE_ERROR})
@@ -551,52 +579,48 @@ async def _hold_for_pending_deletion(
     return True
 
 
-def _deployed_plan_matches(instance: dict[str, Any], subscription: dict[str, Any]) -> bool:
-    """Return whether an instance was last deployed for the tier, with exactly the platform-paid key it includes."""
-    tier = subscription["tier"]
-    limit = allowed_openrouter_limit_usd(tier, subscription)
-    return instance.get("tier") == tier and openrouter_key_matches_plan(instance, limit)
-
-
-def _plan_alignment(instance: dict[str, Any], subscription: dict[str, Any]) -> Literal["redeploy", "limit"] | None:
+def _plan_alignment(
+    instance: dict[str, Any], tier: str, policy: OpenRouterKeyPolicy
+) -> Literal["redeploy", "limit"] | None:
     """Return how an instance the lifecycle does not hold must change to run only what its tier pays for."""
-    tier = subscription["tier"]
     status = instance.get("status")
     if status == "error" and instance.get("lifecycle_error"):
         # A redeploy by this function failed, and provisioning marked the instance errored; retry it.
         return "redeploy"
-    if _deployed_plan_matches(instance, subscription):
-        return None
-    if instance.get("tier") == tier and instance.get("openrouter_key_hash"):
-        # Deployed for the tier, so only the key limit differs, as it does around a trial conversion.
-        return "limit"
+    if instance.get("tier") == tier:
+        if openrouter_key_matches_plan(instance, policy):
+            return None
+        if instance.get("openrouter_key_hash"):
+            # Deployed for the tier, so only the key limit differs, as it does around a trial conversion.
+            return "limit"
     if status == "running":
         # Provisioning applies the tier's resources and updates the key limit.
         return "redeploy"
     # Any other instance is not redeployed, which would start a customer-stopped one or race a provision; it only
     # gets a lower key limit when required, and the rest follows once it runs again.
-    return "limit" if openrouter_key_exceeds_plan(instance, allowed_openrouter_limit_usd(tier, subscription)) else None
+    return "limit" if openrouter_key_exceeds_plan(instance, policy) else None
 
 
-def _needs_change(instance: dict[str, Any], subscription: dict[str, Any], *, entitled: bool) -> bool:
-    if not entitled:
+def _needs_change(instance: dict[str, Any], tier: str, policy: OpenRouterKeyPolicy | None) -> bool:
+    if policy is None:
         return instance.get("status") != "deprovisioned"
     if instance.get("lifecycle_stopped_at"):
         return True
-    return _plan_alignment(instance, subscription) is not None
+    return _plan_alignment(instance, tier, policy) is not None
 
 
-async def _align_plan(sb: Client, instance: dict[str, Any], subscription: dict[str, Any]) -> None:
+async def _align_plan(
+    sb: Client, instance: dict[str, Any], subscription: dict[str, Any], policy: OpenRouterKeyPolicy, now: datetime
+) -> None:
     """Keep an entitled instance the lifecycle does not hold on what its subscription tier pays for."""
     instance_id = instance["instance_id"]
-    alignment = _plan_alignment(instance, subscription)
+    alignment = _plan_alignment(instance, subscription["tier"], policy)
     if alignment == "redeploy":
         logger.info("Redeploying instance %s for the %s tier of its subscription", instance_id, subscription["tier"])
-        await _reprovision(sb, instance, subscription, resume_lifecycle_hold=False)
+        await _reprovision(sb, instance, subscription, now, resume_lifecycle_hold=False)
     elif alignment == "limit":
         try:
-            limit = allowed_openrouter_limit_usd(subscription["tier"], subscription)
-            await set_instance_openrouter_key_limit(sb, instance, limit)
+            await set_instance_openrouter_key_limit(sb, instance, policy)
         except OpenRouterKeyNotFoundError:
             # The key is gone on OpenRouter; forget it unless another run recorded a replacement meanwhile, and give a
             # running instance a new key now. A stopped one gets its key when it starts again.
@@ -607,14 +631,14 @@ async def _align_plan(sb: Client, instance: dict[str, Any], subscription: dict[s
                 expected_openrouter_key_hash=instance["openrouter_key_hash"],
             )
             if instance.get("status") == "running":
-                await _reprovision(sb, instance, subscription, resume_lifecycle_hold=False)
+                await _reprovision(sb, instance, subscription, now, resume_lifecycle_hold=False)
     # The instance now carries only what its tier pays for, so an earlier failed step is resolved.
     if instance.get("lifecycle_error"):
         update_instance(sb, instance_id, _CLEARED_LIFECYCLE_ERROR)
 
 
 async def _reprovision(
-    sb: Client, instance: dict[str, Any], subscription: dict[str, Any], *, resume_lifecycle_hold: bool
+    sb: Client, instance: dict[str, Any], subscription: dict[str, Any], now: datetime, *, resume_lifecycle_hold: bool
 ) -> None:
     """Redeploy an instance for its subscription's tier.
 
@@ -634,6 +658,7 @@ async def _reprovision(
         background_tasks=None,
         resume_lifecycle_hold=resume_lifecycle_hold,
         expected_status=instance["status"],
+        now=now,
     )
 
 
@@ -707,7 +732,7 @@ async def _scale_down(instance_id: Any) -> None:
 def _record_error(
     sb: Client, instance: dict[str, Any], exc: Exception, now: datetime, summary: LifecycleSummary
 ) -> None:
-    instance_id = instance.get("instance_id")
+    instance_id = instance["instance_id"]
     message = str(exc) or type(exc).__name__
     logger.error("Instance lifecycle step failed for instance %s: %s", instance_id, message, exc_info=exc)
     summary.errors.append(f"instance {instance_id}: {message}")

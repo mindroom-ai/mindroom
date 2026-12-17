@@ -1,6 +1,6 @@
 """Regression coverage for hosted billing projections and account suspension."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from backend.pricing import get_stripe_price_id
@@ -150,13 +150,52 @@ async def test_refresh_of_an_unchanged_subscription_writes_nothing():
     remote["items"]["data"][0]["price"]["unit_amount"] = 20000
     retrieve = Mock(return_value=remote)
     with (
-        patch.object(instance_lifecycle, "stripe", Mock(api_key="test", Subscription=Mock(retrieve=retrieve))),
+        patch.object(
+            instance_lifecycle,
+            "stripe",
+            Mock(
+                api_key="test",
+                Subscription=Mock(retrieve=retrieve),
+                Invoice=Mock(list=Mock(return_value=Mock(data=[]))),
+            ),
+        ),
         patch.object(instance_lifecycle, "logger") as logger,
     ):
         await instance_lifecycle._refresh_status_from_stripe(db, "local_1")
 
     assert db.row("subscriptions", id="local_1")["updated_at"] == "before"
     logger.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "past_due"])
+async def test_refresh_recovers_positive_invoices_for_converted_trials(status):
+    db = database()
+    remote = subscription(status) | {"trial_end": 1_800_000_000}
+    invoice = {
+        "id": "in_paid",
+        "customer": "cus_1",
+        "amount_paid": 1500,
+        "currency": "usd",
+        "created": 1_800_000_000,
+        "parent": {"subscription_details": {"subscription": "sub_1"}},
+    }
+    retrieve = Mock(return_value=remote)
+    list_invoices = Mock(return_value=Mock(data=[invoice | {"id": "in_trial", "amount_paid": 0}, invoice]))
+    with patch.object(
+        instance_lifecycle,
+        "stripe",
+        Mock(api_key="test", Subscription=Mock(retrieve=retrieve), Invoice=Mock(list=list_invoices)),
+    ):
+        refreshed = await instance_lifecycle._refresh_status_from_stripe(db, "local_1")
+        assert refreshed is not None and refreshed["status"] == status
+        await instance_lifecycle._refresh_status_from_stripe(db, "local_1")
+
+    assert retrieve.call_args_list == [call("sub_1")] * 2
+    list_invoices.assert_called_once_with(subscription="sub_1", status="paid", limit=10)
+    assert [row["invoice_id"] for row in db.tables["payments"]] == ["in_paid"]
+    payment = db.row("payments", invoice_id="in_paid")
+    assert (payment["subscription_id"], payment["amount"], payment["status"]) == ("sub_1", 15, "succeeded")
 
 
 def test_subscription_rebound_during_retrieve_is_not_overwritten():

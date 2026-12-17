@@ -26,10 +26,10 @@ from backend.services.instance_lifecycle import (
 )
 from backend.services.provisioner_service import (
     InstanceClaimLostError,
-    allowed_openrouter_limit_usd,
     provision_instance,
     revoke_instance_openrouter_key,
     set_instance_openrouter_key_disabled,
+    set_instance_openrouter_key_limit,
 )
 from backend.tasks.cleanup import run_cleanup_job
 from fastapi import HTTPException
@@ -131,6 +131,7 @@ def platform() -> Iterator[Platform]:
         background_tasks: Any,  # noqa: ANN401, ARG001
         resume_lifecycle_hold: bool,  # noqa: ARG001
         expected_status: str | None,  # noqa: ARG001
+        now: datetime,  # noqa: ARG001
     ) -> dict[str, Any]:
         # Like provision_instance, a successful deploy records the tier it deployed.
         db.row("instances", instance_id=data["instance_id"]).update(
@@ -518,12 +519,14 @@ async def test_nightly_job_catches_missed_cancellation_and_records_run(platform:
 @pytest.mark.asyncio
 async def test_past_due_subscription_keeps_instance_running(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("past_due"))
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
     platform.db.tables["instances"].append(_instance("running"))
 
     summary = await reconcile_subscription_instances(SUBSCRIPTION_ID)
 
     platform.kubectl.assert_not_awaited()
     platform.set_key_disabled.assert_not_awaited()
+    platform.limit_key.assert_not_awaited()
     assert platform.instance()["status"] == "running"
     assert platform.instance()["teardown_after"] is None
     assert summary.errors == []
@@ -1199,7 +1202,7 @@ async def test_failed_secret_publication_never_leaves_stored_metadata_naming_an_
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
         suffix = next(minted)
         alive.add(f"hash_{suffix}")
-        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
@@ -1255,7 +1258,7 @@ async def test_concurrent_redeploys_keep_only_the_first_recorded_key() -> None:
         alive.update({"hash_other", "hash_ours"})
         db.row("instances", instance_id=7)["openrouter_key_hash"] = "hash_other"
         published["openrouter_key"] = "key_other"
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
@@ -1303,7 +1306,7 @@ async def test_a_recorded_key_whose_secret_publication_fails_is_deleted_and_forg
 
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
         alive.add("hash_ours")
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
@@ -1364,7 +1367,7 @@ async def test_a_recorded_key_whose_secret_publication_fails_stays_recorded_unti
     db = FakeSupabase({"instances": [_instance("running", tier="byok", openrouter_key_hash=None)]})
 
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
 
     data = {"subscription_id": SUBSCRIPTION_ID, "account_id": ACCOUNT_ID, "tier": "hobby", "instance_id": 7}
     with (
@@ -1818,8 +1821,14 @@ def _pvc_listing(size: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limit() -> None:
-    db = FakeSupabase({"instances": [_instance("stopped", tier="pro", **_pro_key())]})
+@pytest.mark.parametrize(("tier", "limit", "reset"), [("byok", 0, "monthly"), ("hobby", 5, None)])
+async def test_reprovisioning_uses_the_claimed_instance_subscription(tier: str, limit: int, reset: str | None) -> None:
+    db = FakeSupabase(
+        {
+            "instances": [_instance("stopped", tier="pro", **_pro_key())],
+            "subscriptions": [_subscription("trialing", tier=tier), _subscription("active", id="different", tier=tier)],
+        }
+    )
     published: dict[str, str] = {}
     set_limit = Mock(return_value=None)
 
@@ -1830,7 +1839,7 @@ async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limi
     with (
         patch(f"{SERVICE}.OPENROUTER_PROVISIONING_API_KEY", "sk-or-v1-management"),
         patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
-        patch(f"{SERVICE}.create_openrouter_key", Mock(side_effect=AssertionError("byok has no budget"))),
+        patch(f"{SERVICE}.create_openrouter_key", Mock(side_effect=AssertionError("the instance already has a key"))),
         patch(f"{SERVICE}.set_openrouter_key_limit", set_limit),
         patch(f"{SERVICE}._existing_instance_secret_value", AsyncMock(return_value="same-key")),
         patch(f"{SERVICE}._apply_instance_secret", apply_secret),
@@ -1839,15 +1848,21 @@ async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limi
         patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
     ):
         await provision_instance(
-            db, data={**_REPROVISION_7, "tier": "byok"}, background_tasks=None, resume_lifecycle_hold=True
+            db,
+            data={**_REPROVISION_7, "tier": tier, "subscription_id": "different"},
+            background_tasks=None,
+            resume_lifecycle_hold=True,
         )
 
-    set_limit.assert_called_once_with(management_api_key="sk-or-v1-management", key_hash="key_hash_pro", limit_usd=0)
+    set_limit.assert_called_once_with(
+        management_api_key="sk-or-v1-management", key_hash="key_hash_pro", limit_usd=limit, limit_reset=reset
+    )
     assert published["openrouter_key"] == "same-key"
     row = db.row("instances", instance_id=7)
     assert row["openrouter_key_hash"] == "key_hash_pro"
-    assert row["openrouter_key_limit_usd"] == 0
-    assert row["tier"] == "byok"
+    assert row["openrouter_key_limit_usd"] == limit
+    assert row["openrouter_key_limit_reset"] == (reset or "none")
+    assert row["tier"] == tier
 
 
 @pytest.mark.asyncio
@@ -2517,46 +2532,143 @@ async def test_a_missing_key_never_clears_the_replacement_another_run_recorded(p
     delete.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("status", "trial_ends_at", "now", "expected_multiple"),
-    [
-        pytest.param(
-            "active", "2026-11-04T00:00:00+00:00", datetime(2026, 11, 30, 23, tzinfo=UTC), 2, id="trial-month"
-        ),
-        pytest.param("active", "2026-11-04T00:00:00+00:00", datetime(2026, 12, 1, tzinfo=UTC), 1, id="next-month"),
-        pytest.param("active", None, datetime(2026, 11, 10, tzinfo=UTC), 1, id="no-trial"),
-        pytest.param("trialing", "2026-11-20T00:00:00+00:00", datetime(2026, 11, 10, tzinfo=UTC), 1, id="not-active"),
-    ],
-)
-def test_allowed_openrouter_limit_doubles_only_in_the_month_a_paid_trial_ended(
-    status: str, trial_ends_at: str | None, now: datetime, expected_multiple: int
-) -> None:
-    subscription = _subscription(status, trial_ends_at=trial_ends_at)
-    budget = get_plan_details("hobby").included_ai_budget_usd
+_UTC_MONTH_START = datetime(2026, 11, 1, tzinfo=UTC)
 
-    assert allowed_openrouter_limit_usd("hobby", subscription, now=now) == expected_multiple * budget
+
+@pytest.fixture
+def key_requests() -> Iterator[Mock]:
+    """Run budget changes through the real reconciler and client, stopping at the provider transport."""
+    with (
+        patch(f"{LIFECYCLE}.set_instance_openrouter_key_limit", set_instance_openrouter_key_limit),
+        patch(f"{SERVICE}.OPENROUTER_PROVISIONING_API_KEY", "test-management"),
+        patch("backend.openrouter._send_http_request", return_value=(200, b"{}")) as requests,
+    ):
+        yield requests
 
 
 @pytest.mark.asyncio
-async def test_converted_trial_key_gets_the_doubled_limit_until_the_next_calendar_month(platform: Platform) -> None:
-    # A customer who used the trial budget converted to paid; OpenRouter still counts the trial's usage this month.
-    budget = get_plan_details("hobby").included_ai_budget_usd
-    trial_end = datetime(2026, 11, 4, tzinfo=UTC)
-    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at=trial_end.isoformat()))
-    platform.db.tables["instances"].append(_instance("running"))
+@pytest.mark.parametrize(
+    ("status", "deployed_tier", "tier", "stale_limit"),
+    [("running", "pro", "pro", 150), ("stopped", "hobby", "hobby", 15), ("stopped", "pro", "hobby", 5)],
+)
+async def test_live_trial_cap_converges_and_does_not_reset_at_month_boundary(
+    platform: Platform, key_requests: Mock, status: str, deployed_tier: str, tier: str, stale_limit: int
+) -> None:
+    platform.db.tables["subscriptions"].append(
+        _subscription("trialing", tier=tier, trial_ends_at="2026-11-02T00:00:00Z")
+    )
+    platform.db.tables["instances"].append(_instance(status, tier=deployed_tier, openrouter_key_limit_usd=stale_limit))
 
-    def record_limit(_sb: Any, instance: dict[str, Any], limit: int) -> None:  # noqa: ANN401
-        platform.db.row("instances", instance_id=instance["instance_id"])["openrouter_key_limit_usd"] = limit
+    for now in (_UTC_MONTH_START - timedelta(hours=1), _UTC_MONTH_START):
+        assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+        assert platform.instance()["openrouter_key_limit_usd"] == 5
+        assert platform.instance()["openrouter_key_limit_reset"] == "none"
 
-    platform.limit_key.side_effect = record_limit
-    with patch(f"{SERVICE}.datetime") as clock:
-        clock.now.return_value = trial_end + timedelta(days=6)
-        await reconcile_subscription_instances(SUBSCRIPTION_ID, now=trial_end + timedelta(days=6))
-        assert platform.instance()["openrouter_key_limit_usd"] == 2 * budget
-
-        clock.now.return_value = datetime(2026, 12, 1, 1, tzinfo=UTC)
-        await reconcile_subscription_instances(SUBSCRIPTION_ID)
-        assert platform.instance()["openrouter_key_limit_usd"] == budget
-
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 5, "limit_reset": None},
+    )
+    assert platform.instance()["status"] == status
     platform.provision.assert_not_awaited()
-    assert platform.limit_key.await_count == 2
+    platform.start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payment", [None, (0, "succeeded"), (10, "failed")], ids=["draft", "zero", "failed"])
+async def test_active_converted_trial_without_positive_payment_stays_running_at_trial_cap(
+    platform: Platform, key_requests: Mock, payment: tuple[int, str] | None
+) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at=_UTC_MONTH_START.isoformat()))
+    platform.db.tables["instances"].append(
+        _instance("running", openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+    )
+    if payment is not None:
+        amount, status = payment
+        platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": amount, "status": status}]
+
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("active") | {
+        "trial_end": int(_UTC_MONTH_START.timestamp())
+    }
+    platform.stripe.Invoice.list.return_value = Mock(data=[])
+    assert not (
+        await reconcile_subscription_instances(SUBSCRIPTION_ID, now=_UTC_MONTH_START, refresh_from_stripe=True)
+    ).errors
+    assert platform.subscription()["status"] == "active"
+
+    key_requests.assert_not_called()
+    assert platform.instance()["status"] == "running"
+    assert not platform.scaled_down()
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tier", "trial_aligned", "usage", "expected_limit"),
+    [
+        pytest.param("hobby", True, 2.1, 20, id="new-trial"),
+        pytest.param("hobby", True, 7.3, 23, id="legacy-cap-before-conversion"),
+        pytest.param("hobby", False, 7.3, 23, id="legacy-cap-after-conversion"),
+        pytest.param("pro", False, 42.1, 193, id="stale-pro-metadata"),
+        pytest.param("hobby", False, 42.1, 30, id="bounded-carryover"),
+    ],
+)
+async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_month(
+    platform: Platform, key_requests: Mock, tier: str, trial_aligned: bool, usage: float, expected_limit: int
+) -> None:
+    budget = get_plan_details(tier).included_ai_budget_usd
+    platform.db.tables["subscriptions"].append(_subscription("active", tier=tier, trial_ends_at="2026-11-04T00:00:00Z"))
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
+    platform.db.tables["instances"].append(
+        _instance(
+            "running",
+            tier=tier,
+            openrouter_key_limit_usd=5 if trial_aligned else budget,
+            openrouter_key_limit_reset="none" if trial_aligned else "monthly",
+        )
+    )
+    # OpenRouter may already have a cap while the DB still reports the former trial limit.
+    key_requests.side_effect = [
+        (200, json.dumps({"data": {"limit": 5, "usage": usage, "usage_monthly": usage}}).encode()),
+        (200, b"{}"),
+        (200, b"{}"),
+    ]
+    url = "https://openrouter.ai/api/v1/keys/key_hash_7"
+    headers = {"Authorization": "Bearer test-management", "Content-Type": "application/json"}
+    now = datetime(2026, 11, 30, 23, 59, tzinfo=UTC)
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    assert (platform.instance()["openrouter_key_limit_usd"], platform.instance()["openrouter_key_limit_reset"]) == (
+        expected_limit,
+        "monthly",
+    )
+    assert key_requests.call_args_list == [
+        call("GET", url, headers, None),
+        call("PATCH", url, headers, json.dumps({"limit": expected_limit, "limit_reset": "monthly"}).encode()),
+    ]
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=datetime(2026, 12, 1, tzinfo=UTC))).errors
+    assert key_requests.call_count == 3
+    assert json.loads(key_requests.call_args.args[3]) == {"limit": budget, "limit_reset": "monthly"}
+    assert platform.instance()["openrouter_key_limit_usd"] == budget
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_conversion_month_downgrade_clamps_without_reading_usage(platform: Platform, key_requests: Mock) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at="2026-11-04T00:00:00Z"))
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
+    platform.db.tables["instances"].append(_instance("stopped", tier="pro", **_pro_key()))
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=datetime(2026, 11, 5, tzinfo=UTC))).errors
+
+    key_requests.assert_called_once()
+    assert key_requests.call_args.args[0] == "PATCH"
+    assert json.loads(key_requests.call_args.args[3]) == {"limit": 20, "limit_reset": "monthly"}
+    assert platform.instance()["status"] == "stopped"
+    platform.provision.assert_not_awaited()

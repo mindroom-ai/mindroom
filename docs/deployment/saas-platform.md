@@ -277,7 +277,11 @@ Admins see the last run, instances pending teardown, and stuck states on the adm
 A failed step is stored in `instances.lifecycle_error` and retried on the next run.
 For Stripe-billed subscriptions the lifecycle rechecks the subscription with Stripe, so a lost or out-of-order webhook converges by the next night; if Stripe cannot be reached, nothing is stopped except the instances of an account pending deletion.
 When a price cannot be mapped to a tier and billing cycle, the lifecycle logs a warning and still refreshes status and trial end so inactive subscriptions are held.
-Changing a plan's `included_ai_budget_usd` redeploys every running instance of that tier, one after another, on its next reconcile.
+A budget-only change updates the existing OpenRouter key in place during reconciliation, without restarting pods.
+Set the non-resetting trial cap with `trial.included_ai_budget_usd` in `saas-platform/pricing-config.yaml`; the cap cannot exceed the plan's included budget.
+A 100%-off coupon on a converted trial leaves the included AI allowance at the trial cap until Stripe records a positive payment, even if the instance is active.
+Before deploying the cap, check that active converted trials that have paid have a `payments` row with `status = 'succeeded'` and `amount > 0` on their current Stripe subscription ID; preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
+The lifecycle also checks recent paid invoices when it refreshes a converted trial from Stripe but has no record of a positive payment.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
 If an instance's OpenRouter key was deleted in OpenRouter or is missing from its instance Secret, re-provisioning replaces it.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.

@@ -19,12 +19,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from math import ceil
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import anyio
 import httpx
+from anyio import to_thread
 from cryptography.fernet import Fernet
 from fastapi import BackgroundTasks, HTTPException
 from supabase import PostgrestAPIError
@@ -62,7 +64,7 @@ from backend.config import (
     logger,
 )
 from backend.deps import ensure_supabase
-from backend.entitlements import parse_timestamp
+from backend.entitlements import SERVICE_STATUSES, parse_timestamp
 from backend.k8s import (
     INSTANCES_NAMESPACE,
     check_deployment_exists,
@@ -80,12 +82,14 @@ from backend.openrouter import (
     OpenRouterError,
     OpenRouterKeyNotFoundError,
     OpenRouterKeyPlan,
+    OpenRouterLimitReset,
     create_openrouter_key,
     delete_openrouter_key,
+    get_openrouter_key,
     set_openrouter_key_disabled,
     set_openrouter_key_limit,
 )
-from backend.pricing import get_plan_details
+from backend.pricing import PRICING_CONFIG_MODEL, get_plan_details
 from backend.process import run_helm
 from backend.services.instances_data import (
     create_instance,
@@ -94,6 +98,7 @@ from backend.services.instances_data import (
     update_instance,
     update_instance_status,
 )
+from backend.services.subscription_projection import has_paid_subscription_payment
 
 _MATRIX_LOCALPART_ALLOWED_CHARS = frozenset("_-./=+abcdefghijklmnopqrstuvwxyz0123456789")
 # Rooms created by the seeded instance config (cluster/k8s/instance/default-config.yaml).
@@ -562,21 +567,6 @@ def _append_storage_helm_args(helm_args: list[str], resource_profile: str, exist
         helm_args += ["--set", f"storage={existing_storage}"]
 
 
-def _matching_openrouter_metadata(row: Mapping[str, Any] | None, monthly_limit_usd: int) -> bool:
-    """Return whether stored OpenRouter metadata matches the requested budget."""
-    if not row:
-        return False
-    try:
-        stored_limit = int(row.get("openrouter_key_limit_usd") or 0)
-    except (TypeError, ValueError):
-        return False
-    return (
-        row.get("openrouter_key_hash") is not None
-        and row.get("openrouter_key_limit_reset") == "monthly"
-        and stored_limit == monthly_limit_usd
-    )
-
-
 def _stored_openrouter_key_hash(row: Mapping[str, Any] | None) -> str | None:
     """Return a stored OpenRouter key hash when it is usable for lifecycle cleanup."""
     if not row:
@@ -596,46 +586,75 @@ CLEARED_OPENROUTER_KEY_METADATA = {
 }
 
 
-def _included_ai_budget_usd(tier: str) -> int:
+def _db_limit_reset(limit_reset: OpenRouterLimitReset) -> str:
+    # SQL NULL marks missing or cleared metadata, not a known non-resetting limit.
+    return "none" if limit_reset is None else limit_reset
+
+
+@dataclass(frozen=True)
+class OpenRouterKeyPolicy:
+    """The acceptable limits and reset schedule for an instance's platform-paid key."""
+
+    min_limit_usd: int
+    max_limit_usd: int
+    limit_reset: OpenRouterLimitReset
+
+
+def openrouter_key_policy(
+    sb: Any, tier: str, subscription: Mapping[str, Any] | None, *, now: datetime | None = None
+) -> OpenRouterKeyPolicy:
+    """Resolve the tier's budget, holding trial spend at a lifetime cap until a positive payment clears."""
     plan = get_plan_details(tier)
-    return plan.included_ai_budget_usd if plan else 0
+    budget = plan.included_ai_budget_usd if plan else 0
+    monthly = OpenRouterKeyPolicy(budget, budget, "monthly")
+    if not budget or subscription is None:
+        return monthly
+
+    trial_cap = min(budget, PRICING_CONFIG_MODEL.trial.included_ai_budget_usd)
+    status = subscription.get("status")
+    if status not in SERVICE_STATUSES:
+        return OpenRouterKeyPolicy(trial_cap, trial_cap, None)
+
+    stripe_id = subscription.get("stripe_subscription_id")
+    trial_end = parse_timestamp(subscription.get("trial_ends_at"))
+    if stripe_id and (trial_end is not None or status == "past_due"):
+        if not has_paid_subscription_payment(sb, stripe_id):
+            return OpenRouterKeyPolicy(trial_cap, trial_cap, None)
+        now = (now or datetime.now(UTC)).astimezone(UTC)
+        if status == "active" and trial_end is not None and (trial_end.year, trial_end.month) == (now.year, now.month):
+            return OpenRouterKeyPolicy(budget + trial_cap, 2 * budget, "monthly")
+    return monthly
 
 
-def allowed_openrouter_limit_usd(
-    tier: str, subscription: Mapping[str, Any] | None, *, now: datetime | None = None
-) -> int:
-    """Return the monthly OpenRouter limit an instance's key may have.
-
-    OpenRouter resets key usage on the first of each UTC calendar month, not when a billing period starts, so the
-    usage of a trial that converted to paid still counts in the month the trial ended. That month the key gets twice
-    the plan budget, so the paid period starts with a full budget whatever the trial spent.
-    """
-    budget = _included_ai_budget_usd(tier)
-    if subscription is None or subscription.get("status") != "active":
-        return budget
-    trial_ends_at = parse_timestamp(subscription.get("trial_ends_at"))
-    now = (now or datetime.now(UTC)).astimezone(UTC)
-    if trial_ends_at is not None and (trial_ends_at.year, trial_ends_at.month) == (now.year, now.month):
-        return 2 * budget
-    return budget
+def _stored_limit_usd(instance_row: Mapping[str, Any]) -> int | None:
+    try:
+        return int(instance_row["openrouter_key_limit_usd"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
-def openrouter_key_matches_plan(instance_row: Mapping[str, Any], limit_usd: int) -> bool:
-    """Return whether an instance holds exactly the platform-paid OpenRouter key with the allowed limit.
+def openrouter_key_matches_plan(instance_row: Mapping[str, Any], policy: OpenRouterKeyPolicy) -> bool:
+    """Return whether the instance's key matches the desired limit range and reset schedule."""
+    if _stored_openrouter_key_hash(instance_row) is None:
+        return policy.max_limit_usd == 0
+    limit = _stored_limit_usd(instance_row)
+    return (
+        limit is not None
+        and policy.min_limit_usd <= limit <= policy.max_limit_usd
+        and instance_row.get("openrouter_key_limit_reset") == _db_limit_reset(policy.limit_reset)
+    )
 
-    A tier without an included AI budget may retain a key with a zero limit.
-    """
-    if limit_usd <= 0 and _stored_openrouter_key_hash(instance_row) is None:
-        return True
-    return _matching_openrouter_metadata(instance_row, limit_usd)
 
-
-def openrouter_key_exceeds_plan(instance_row: Mapping[str, Any], limit_usd: int) -> bool:
-    """Return whether an instance holds a platform-paid key with a larger limit than allowed."""
+def openrouter_key_exceeds_plan(instance_row: Mapping[str, Any], policy: OpenRouterKeyPolicy) -> bool:
+    """Return whether the instance's stored key limit or reset schedule could allow too much spend."""
     if _stored_openrouter_key_hash(instance_row) is None:
         return False
-    limit = instance_row.get("openrouter_key_limit_usd")
-    return limit is None or int(limit) > limit_usd
+    limit = _stored_limit_usd(instance_row)
+    return (
+        limit is None
+        or limit > policy.max_limit_usd
+        or (policy.limit_reset is None and instance_row.get("openrouter_key_limit_reset") == "monthly")
+    )
 
 
 async def set_instance_openrouter_key_disabled(instance_row: Mapping[str, Any], *, disabled: bool) -> None:
@@ -653,25 +672,47 @@ async def set_instance_openrouter_key_disabled(instance_row: Mapping[str, Any], 
         disabled=disabled,
     )
     try:
-        await anyio.to_thread.run_sync(set_disabled)
+        await to_thread.run_sync(set_disabled)
     except OpenRouterKeyNotFoundError:
         if not disabled:
             raise
         logger.info("OpenRouter key %s for instance %s no longer exists", key_hash, instance_row.get("instance_id"))
 
 
-async def set_instance_openrouter_key_limit(sb: Any, instance_row: Mapping[str, Any], limit: int) -> None:
+async def set_instance_openrouter_key_limit(
+    sb: Any, instance_row: Mapping[str, Any], policy: OpenRouterKeyPolicy
+) -> None:
     """Apply the allowed limit to the stored key, preserving its usage and identity."""
-    await anyio.to_thread.run_sync(
+    key_hash = instance_row["openrouter_key_hash"]
+    limit = policy.min_limit_usd
+    if policy.min_limit_usd < policy.max_limit_usd:
+        budget = policy.max_limit_usd // 2  # The conversion window allows at most twice the plan budget.
+        stored_limit = _stored_limit_usd(instance_row)
+        if (
+            stored_limit is None
+            or stored_limit <= budget
+            or (stored_limit <= policy.max_limit_usd and instance_row.get("openrouter_key_limit_reset") != "monthly")
+        ):
+            key = await to_thread.run_sync(
+                partial(get_openrouter_key, management_api_key=OPENROUTER_PROVISIONING_API_KEY, key_hash=key_hash)
+            )
+            # Round the carried usage up to whole dollars, but never compensate more than one plan budget.
+            limit = max(limit, min(budget + ceil(key.usage), policy.max_limit_usd))
+
+    await to_thread.run_sync(
         partial(
             set_openrouter_key_limit,
             management_api_key=OPENROUTER_PROVISIONING_API_KEY,
-            key_hash=instance_row["openrouter_key_hash"],
+            key_hash=key_hash,
             limit_usd=limit,
+            limit_reset=policy.limit_reset,
         )
     )
     update_instance(
-        sb, instance_row["instance_id"], {"openrouter_key_limit_usd": limit, "openrouter_key_limit_reset": "monthly"}
+        sb,
+        instance_row["instance_id"],
+        {"openrouter_key_limit_usd": limit, "openrouter_key_limit_reset": _db_limit_reset(policy.limit_reset)},
+        expected_openrouter_key_hash=key_hash,
     )
 
 
@@ -682,7 +723,7 @@ async def revoke_instance_openrouter_key(sb: Any, instance_id: str | int) -> Non
         return
     delete_key = partial(delete_openrouter_key, management_api_key=OPENROUTER_PROVISIONING_API_KEY, key_hash=key_hash)
     try:
-        await anyio.to_thread.run_sync(delete_key)
+        await to_thread.run_sync(delete_key)
     except OpenRouterKeyNotFoundError:
         logger.info("OpenRouter key %s for instance %s was already deleted", key_hash, instance_id)
     update_instance(sb, instance_id, CLEARED_OPENROUTER_KEY_METADATA, expected_openrouter_key_hash=key_hash)
@@ -703,7 +744,14 @@ def _subscription_row(sb: Any, subscription_id: Any) -> dict[str, Any] | None:
     """Return the subscription fields the allowed OpenRouter limit depends on."""
     if not subscription_id:
         return None
-    rows = sb.table("subscriptions").select("status,trial_ends_at").eq("id", subscription_id).limit(1).execute().data
+    rows = (
+        sb.table("subscriptions")
+        .select("status,trial_ends_at,stripe_subscription_id")
+        .eq("id", subscription_id)
+        .limit(1)
+        .execute()
+        .data
+    )
     return rows[0] if rows else None
 
 
@@ -716,7 +764,7 @@ def _persist_openrouter_key_metadata(sb: Any, instance_id: str, created_key: Cre
             "openrouter_key_hash": created_key.hash,
             "openrouter_key_label": created_key.label,
             "openrouter_key_limit_usd": created_key.limit_usd,
-            "openrouter_key_limit_reset": created_key.limit_reset,
+            "openrouter_key_limit_reset": _db_limit_reset(created_key.limit_reset),
             "openrouter_key_created_at": datetime.now(UTC).isoformat(),
         },
         without_openrouter_key=True,
@@ -741,6 +789,7 @@ async def _provision_openrouter_key(
     existing_instance_row: Mapping[str, Any] | None,
     namespace: str,
     subscription: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
 ) -> tuple[str, CreatedOpenRouterKey | None]:
     """Return the OpenRouter key value this tenant instance should receive, and the key if it was just created.
 
@@ -748,11 +797,11 @@ async def _provision_openrouter_key(
     A created key is recorded before its Secret is published, so a run that loses the record to another run never
     publishes its key; the key is discarded when it cannot be recorded or its publication fails.
     """
-    monthly_limit_usd = allowed_openrouter_limit_usd(tier, subscription)
-    if _stored_openrouter_key_hash(existing_instance_row) is not None:
+    policy = openrouter_key_policy(sb, tier, subscription, now=now)
+    if existing_instance_row and _stored_openrouter_key_hash(existing_instance_row) is not None:
         try:
-            if not _matching_openrouter_metadata(existing_instance_row, monthly_limit_usd):
-                await set_instance_openrouter_key_limit(sb, existing_instance_row, monthly_limit_usd)
+            if not openrouter_key_matches_plan(existing_instance_row, policy):
+                await set_instance_openrouter_key_limit(sb, existing_instance_row, policy)
             existing_key = await _existing_instance_secret_value(instance_id, namespace, "openrouter_key")
         except OpenRouterKeyNotFoundError:
             pass
@@ -760,7 +809,7 @@ async def _provision_openrouter_key(
             if existing_key:
                 return existing_key, None
         await revoke_instance_openrouter_key(sb, instance_id)
-    if monthly_limit_usd <= 0:
+    if policy.min_limit_usd <= 0:
         return "", None
 
     create_key = partial(
@@ -768,11 +817,12 @@ async def _provision_openrouter_key(
         management_api_key=OPENROUTER_PROVISIONING_API_KEY,
         plan=OpenRouterKeyPlan(
             name=f"MindRoom {tier} account {account_id} instance {instance_id}",
-            monthly_limit_usd=monthly_limit_usd,
+            limit_usd=policy.min_limit_usd,
+            limit_reset=policy.limit_reset,
         ),
     )
     try:
-        created_key = await anyio.to_thread.run_sync(create_key)
+        created_key = await to_thread.run_sync(create_key)
     except OpenRouterConfigurationError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except OpenRouterError as exc:
@@ -788,9 +838,7 @@ async def _commit_openrouter_key(sb: Any, instance_id: str, created_key: Created
     others get `InstanceClaimLostError`.
     """
     try:
-        recorded = await anyio.to_thread.run_sync(
-            partial(_persist_openrouter_key_metadata, sb, instance_id, created_key)
-        )
+        recorded = await to_thread.run_sync(partial(_persist_openrouter_key_metadata, sb, instance_id, created_key))
     except Exception:
         await _discard_openrouter_key(created_key, instance_id)
         raise
@@ -805,7 +853,7 @@ async def _discard_openrouter_key(created_key: CreatedOpenRouterKey, instance_id
         delete_openrouter_key, management_api_key=OPENROUTER_PROVISIONING_API_KEY, key_hash=created_key.hash
     )
     try:
-        await anyio.to_thread.run_sync(delete_key)
+        await to_thread.run_sync(delete_key)
     except OpenRouterKeyNotFoundError:
         return True
     except OpenRouterError:
@@ -838,6 +886,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
     background_tasks: BackgroundTasks | None,
     resume_lifecycle_hold: bool = False,
     expected_status: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Provision (or re-provision) a tenant instance and return the portal response payload.
 
@@ -871,6 +920,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
                 msg = f"Instance {customer_id} not found"
                 raise HTTPException(status_code=404, detail=msg)  # noqa: TRY301
             existing_instance_row = updated_rows[0]
+            subscription_id = existing_instance_row.get("subscription_id")
             logger.info("Re-provisioning existing instance %s", customer_id)
         except HTTPException:
             raise
@@ -880,7 +930,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
     else:
         # Insert instance first to get a generated numeric instance_id (as text)
         try:
-            now = datetime.now(UTC).isoformat()
+            created_at = datetime.now(UTC).isoformat()
             created_row = create_instance(
                 sb,
                 {
@@ -888,8 +938,8 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
                     "account_id": account_id,
                     "status": "provisioning",
                     "tier": tier,
-                    "created_at": now,
-                    "updated_at": now,
+                    "created_at": created_at,
+                    "updated_at": created_at,
                 },
             )
             if not created_row:
@@ -974,6 +1024,7 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
             existing_instance_row=existing_instance_row,
             namespace=namespace,
             subscription=_subscription_row(sb, subscription_id),
+            now=now,
         )
         # User BYOK credentials live in tenant storage; hosted budgets use only a scoped OpenRouter key.
         # Tenant workloads are untrusted, so every value here must be scoped to this instance,

@@ -84,7 +84,8 @@ Customer labels and NetworkPolicy rules control the specified instance traffic; 
 - Fixed monthly/yearly subscriptions with trials for configured plans
 - Webhook event processing
 
-Applicable plans use scoped OpenRouter keys configured with a monthly AI spending limit.
+Applicable plans use scoped OpenRouter keys with a non-resetting trial cap and a monthly allowance after a hosted Stripe trial's first positive payment.
+The conversion-month adjustment accounts for retained usage with at most one extra plan budget; the exact plan limit applies again the next UTC month.
 Usage reporting is separate from Stripe checkout, which uses one configured recurring price at quantity one.
 
 ### Supabase Integration
