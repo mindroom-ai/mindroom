@@ -5987,6 +5987,7 @@ visibility = [
     "mindroom.reply_turn.workflow",
     "mindroom.teams",
     "mindroom.history.conversation_text",
+    "mindroom.knowledge_graph.episodes",
     "mindroom.response_turn",
     "mindroom.delegation.continuation",
 ]
@@ -17797,6 +17798,7 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.delegation.state",
     "mindroom.history.conversation_text",
+    "mindroom.history.interrupted_replay",
     "mindroom.history.session_runs",
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",

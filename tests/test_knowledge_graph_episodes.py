@@ -36,6 +36,7 @@ from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.run_metadata_keys import (
     GRAPH_RECALL_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.store import LoggedRun
@@ -188,6 +189,21 @@ def test_recalled_turn_keeps_only_human_conversation_and_no_generic_tool_results
     [conversation] = _render([run], "conversation")
     assert conversation.episode.body == "alice: The crew arrived."
     assert _render([run], "tool_results") == []
+
+
+def test_recalled_selection_keeps_other_human_context() -> None:
+    """Only the selected prompt is excluded; other speakers in the same stored run supply evidence."""
+    run = _run("selection", prompt="The user selected: Review")
+    context = render_msg_tag(sender="@bob:example.test", body="Door is open.")
+    run.messages.insert(0, Message(role="user", content=context))
+    run.metadata = {
+        **(run.metadata or {}),
+        GRAPH_RECALL_RUN_METADATA_KEY: True,
+        INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
+    }
+
+    [conversation] = _render([run], "conversation")
+    assert conversation.episode.body == "bob: Door is open."
 
 
 def test_no_tools_draft_runs_are_not_graph_evidence() -> None:

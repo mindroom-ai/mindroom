@@ -136,6 +136,7 @@ from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
     GRAPH_RECALL_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
@@ -263,7 +264,7 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
-    """Record what started this turn, so stored runs show which automation asked or that MindRoom wrote the prompt.
+    """Record the trusted origin of the turn prompt for readers of the stored run.
 
     The turn recorder gets it too, so a turn stopped before its run starts keeps it.
     """
@@ -271,6 +272,8 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
+    if request.interactive_span_id is not None:
+        recorded[INTERACTIVE_SELECTION_RUN_METADATA_KEY] = True
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:
         recorded[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = automation_origin
     if envelope.origin.restrictions.no_tools:
@@ -1354,8 +1357,6 @@ class ResponseRunner:
                 MessageMeta(runtime_event="wake")
                 if request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
                 and not request.follow_up_prompt_folded
-                else MessageMeta(synthetic_prompt=True)
-                if request.interactive_span_id is not None
                 else EMPTY_META
             ),
             current_timestamp_ms=request.current_timestamp_ms,

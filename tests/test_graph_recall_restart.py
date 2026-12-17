@@ -15,6 +15,7 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.ai import ai_response
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.run_visibility import is_model_history_visible_run
@@ -32,7 +33,8 @@ from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
 from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, tool_call
+from tests.approval_continuation_helpers import dispatch_approval
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.response_runner_helpers import _bot, _plain_request, _target
 from tests.support.composable_graph_memory import GRAPH_TEXT, episode_text
@@ -40,38 +42,74 @@ from tests.support.composable_graph_memory import graph_search as graph_search  
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_ingress_facts
 from tests.support.turn_mocks import install_model_providers
+from tests.test_callable_goal import _accept_published_call
+from tests.test_callable_goal import card_publication as card_publication  # noqa: PLC0414 - pytest fixture
 from tests.test_reply_endings_characterization import _turn
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.ai import AIStreamChunk
+    from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.message_target import MessageTarget
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from tests.test_reply_endings_characterization import _Turn
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["human", "selection", "interrupted-selection"])
+@pytest.mark.parametrize(
+    ("source", "recalled"),
+    [
+        ("human", True),
+        ("selection", False),
+        ("selection", True),
+        ("interrupted-selection", True),
+        ("goal-selection", True),
+        ("goal-human", True),
+    ],
+    ids=["human", "unrecalled-selection", "selection", "interrupted-selection", "goal-selection", "goal-human"],
+)
 async def test_selection_prompt_is_not_human_graph_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
+    recalled: bool,
+    graph_search: AsyncMock,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
 ) -> None:
-    """Generated labels stay synthetic through actual selection dispatch and interrupted record reconstruction."""
+    """Skip a recalled selection only in graph evidence, not ordinary history or an unrecalled graph episode."""
     interrupted = source == "interrupted-selection"
+    goal = source.startswith("goal-")
+    human = source.endswith("human")
 
     async def fail() -> None:
         msg = "Model failed after writing"
         raise ProviderError(msg, provider="openai", status_code=401)
 
     steps = [TextDelta("Partial answer."), Await(fail)] if interrupted else answer("Acknowledged.")
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [steps]}, seed_source=False)
+    scripts = (
+        [
+            calls(tool_call("start_goal", "proposal", goal="Review the Atlas report")),
+            calls(tool_call("wait_goal", "wait", reason="Pending review")),
+            steps,
+        ]
+        if goal
+        else [steps]
+    )
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": scripts}, seed_source=False)
     bot = turn.bot
+    if recalled:
+        bot.config.memory.backend = "knowledge_graph"
+        bot.config.knowledge_graph.model = "default"
+        bot.config.agents["general"].knowledge_graph = True
+    published = card_publication(bot) if goal else None
     target = _target()
     room = bot.client.rooms[target.room_id]
     sender = "@user:localhost"
@@ -89,11 +127,13 @@ async def test_selection_prompt_is_not_human_graph_evidence(
             source={},
         ),
     )
-    selection = InteractiveSelection("$question", "Use the Atlas report?", "1", "Yes", "Yes", None)
+    value = "Atlas internal routing code 731"
+    selection = InteractiveSelection("$question", "Use the Atlas report?", "1", "Yes", value, None)
     prompt = build_selection_prompt(selection)
-    if source == "human":
+    if human:
         request = _plain_request(target)
-        await turn.runner.generate_response(replace(request, prompt=prompt))
+        envelope = replace(request.response_envelope, body=f"The user selected: {value}")
+        await turn.runner.generate_response(replace(request, prompt=prompt, response_envelope=envelope))
     else:
         selections = unwrap_extracted_collaborator(bot._interactive_selections)
         await selections._handle_interactive_selection(
@@ -105,11 +145,37 @@ async def test_selection_prompt_is_not_human_graph_evidence(
         )
 
     storage = turn.runner.deps.state_writer.create_storage(None)
-    [logged] = storage.logged_runs(target.session_id)
+    if published is not None:
+        logged = await _approve_selection_goal(turn, target, published, graph_search)
+    else:
+        [logged] = storage.logged_runs(target.session_id)
     assert is_interrupted_replay_run(logged.run) is interrupted
-    assert any("Use the Atlas report?" in message.get_content_string() for message in logged.run.messages)
+    assert ((logged.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    text = value if goal else "Use the Atlas report?"
+    assert any(text in line.unredacted for line in utterances(logged.run))
     evidence = episode_text(bot.config, [logged], "conversation", agent_name="general")
-    assert ("Use the Atlas report?" in evidence) is (source == "human"), evidence
+    assert (text in evidence) is (human or not recalled), evidence
+
+
+async def _approve_selection_goal(
+    turn: _Turn,
+    target: MessageTarget,
+    cards: asyncio.Queue[tuple[int, dict[str, object]]],
+    graph_search: AsyncMock,
+) -> LoggedRun:
+    """Approve the actual native proposal and read the fresh goal attempt it persisted."""
+    _, card = cards.get_nowait()
+    assert card["tool_name"] == "start_goal"
+    approvals = turn.bot.journal_principal().approvals
+    waiting = await approvals.approval_continuation_for_source("$event")
+    assert waiting is not None
+    assert any(GRAPH_TEXT in m.get_content_string() for m in turn.models["default"].requests[0].messages)
+    graph_search.return_value = []
+    ready = await _accept_published_call(turn.bot, waiting)
+    await dispatch_approval(turn.runner.approvals, ready, target=target)
+    storage = turn.runner.deps.state_writer.create_storage(None)
+    [logged] = [item for item in storage.logged_runs(target.session_id) if item.run.run_id != waiting.run_id]
+    return logged
 
 
 def _agent_context(

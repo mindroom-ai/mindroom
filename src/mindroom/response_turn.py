@@ -1432,7 +1432,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run.record.start(
         user_message=adapter.user_message,
         user_message_is_structured=ctx.current_prompt_is_structured,
-        user_message_is_synthetic=ctx.prompt_meta.synthetic_prompt,
         run_metadata=_interrupted_run_metadata(ctx, run),
     )
     resumed_attempt = resume.attempt

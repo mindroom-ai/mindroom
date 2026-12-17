@@ -34,7 +34,6 @@ class TurnRecorder:
 
     user_message: str = ""
     user_message_is_structured: bool = False
-    user_message_is_synthetic: bool = False
     run_metadata: dict[str, Any] | None = None
     run_id: str | None = None
     assistant_text: str = ""
@@ -52,18 +51,10 @@ class TurnRecorder:
 
     telemetry: TurnTelemetry | None = field(default=None, repr=False)
 
-    def start(
-        self,
-        *,
-        user_message: str,
-        user_message_is_structured: bool,
-        run_metadata: Mapping[str, Any],
-        user_message_is_synthetic: bool = False,
-    ) -> None:
+    def start(self, *, user_message: str, user_message_is_structured: bool, run_metadata: Mapping[str, Any]) -> None:
         """Seed the record of a turn that starts: its user message, and the Matrix metadata it runs with."""
         self.user_message = user_message
         self.user_message_is_structured = user_message_is_structured
-        self.user_message_is_synthetic = user_message_is_synthetic
         self.run_metadata = dict(run_metadata)
 
     def record_folded_tool_calls(self, tool_call_ids: Iterable[str], *, prompt_folded: bool = False) -> None:
@@ -133,7 +124,6 @@ class TurnRecorder:
         return build_interrupted_replay_snapshot(
             user_message=self.user_message,
             user_message_is_structured=self.user_message_is_structured,
-            user_message_is_synthetic=self.user_message_is_synthetic,
             partial_text=self.assistant_text,
             completed_tools=self.completed_tools,
             interrupted_tools=self.interrupted_tools,

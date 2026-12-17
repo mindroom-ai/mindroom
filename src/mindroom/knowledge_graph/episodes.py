@@ -20,11 +20,16 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
+from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY, HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    GRAPH_RECALL_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -271,14 +276,20 @@ def _episode_items(
     """Return pending evidence with its position in the run, line, call description, and speaker."""
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
-    recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    metadata = run.metadata or {}
+    recalled = metadata.get(GRAPH_RECALL_RUN_METADATA_KEY) is True
     if episode_kind == "conversation":
+        selection_prompt = None
+        if recalled and metadata.get(INTERACTIVE_SELECTION_RUN_METADATA_KEY) is True:
+            index = stored_prompt_index(run.messages)
+            if index < len(run.messages):
+                selection_prompt = run.messages[index]
         # Only the original stored reply can be evidence. Matrix copies are context, even if the original is missing
         # or recall has since been disabled. After recall, keep only human speakers, not model prose.
         spoken = [
             (index, speaker(said.sender), said.unredacted)
             for index, said in enumerate(utterances(run))
-            if index >= start and not said.message.meta.own_thread_message
+            if index >= start and said.message is not selection_prompt and not said.message.meta.own_thread_message
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [
