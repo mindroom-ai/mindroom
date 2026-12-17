@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 from itertools import chain, zip_longest
 from typing import TYPE_CHECKING
 
@@ -11,11 +12,13 @@ from mindroom.config.resolution import memory_backend, memory_recall, memory_rer
 from mindroom.graph_recall_policy import GRAPH_RECALL
 from mindroom.knowledge.retrieval import Candidate, o200k_tokens, retrieve
 from mindroom.knowledge.utils import configured_reranker
-from mindroom.llm.messages import without_scoped_recall
+from mindroom.llm.messages import stable_serialize, without_scoped_recall
 from mindroom.prompt_templates import prompt_template_field_names, render_prompt_template
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.workspaces import runs_in_sandbox_runner
 
+from ._policy import team_user_ids
 from .contracts import RecallBatch, RecallContext
 from .file_backend import RECALL_DEADLINE_SECONDS, RECALL_SELECTION
 
@@ -88,6 +91,36 @@ async def recall_batches(query: str, sources: Sequence[RecallSource], ctx: Recal
     return batches
 
 
+def _writer_scope(
+    writer: str,
+    config: Config,
+    agent: str,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> str | None:
+    if agent not in config.agents or memory_backend(config, agent) != writer:
+        return None
+    try:
+        store = resolve_agent_storage(agent, config, paths, identity).state_root
+        return sha256(stable_serialize([store.as_posix(), sorted(team_user_ids(agent, config))]).encode()).hexdigest()
+    except ValueError:
+        return None
+
+
+def _authorized_writer_scope(
+    writer: str,
+    config: Config,
+    agent: str,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> str | None:
+    scope = _writer_scope(writer, config, agent, paths, identity)
+    live = live_runtime_config()
+    if live is not None and live is not config and _writer_scope(writer, live, agent, paths, identity) != scope:
+        return None
+    return scope
+
+
 def reauthorize_paused_recall(
     paused: RunRecord,
     build: AgentBuild,
@@ -106,13 +139,15 @@ def reauthorize_paused_recall(
         if (scope := source.authorize(ctx)) is not None
     }
     writer = memory_backend(config, agent)
-    if writer in _BUILTIN_WRITERS and any(
-        isinstance(scopes := message.meta.recall_scopes, tuple) and (writer, writer) in scopes
-        for message in paused.messages
+    if (
+        writer in _BUILTIN_WRITERS
+        and any(
+            isinstance(scopes := message.meta.recall_scopes, tuple) and writer in dict(scopes)
+            for message in paused.messages
+        )
+        and (scope := _authorized_writer_scope(writer, config, agent, runtime_paths, identity)) is not None
     ):
-        live = live_runtime_config()
-        if live is None or (agent in live.agents and memory_backend(live, agent) == writer):
-            allowed[writer] = writer
+        allowed[writer] = scope
     return replace(paused, messages=list(without_scoped_recall(paused.messages, allowed)))
 
 
@@ -137,6 +172,7 @@ async def render_pooled_recall(
     config: Config,
     runtime_paths: RuntimePaths,
     agent_name: str,
+    identity: ToolExecutionIdentity | None,
 ) -> tuple[str, frozenset[str], tuple[tuple[str, str], ...]]:
     """Interleave provider ranks once, deduplicate by fact, and carry each selected fact's provenance."""
     by_source = {batch.source: batch for batch in batches if batch.still_allowed()}
@@ -183,7 +219,10 @@ async def render_pooled_recall(
         return rendered, frozenset(), ()
     selected_scopes = tuple((source, scope) for source, scope in scopes.items() if source in exposed)
     writer = memory_backend(config, agent_name)
-    # A mixed block replays atomically: every selected contributor must still be authorized.
+    # A mixed block is inseparable: bind selected writer hits to the whole read set, including teams.
     if selected_scopes and writer in exposed and writer in _BUILTIN_WRITERS:
-        selected_scopes += ((writer, writer),)
+        scope = _authorized_writer_scope(writer, config, agent_name, runtime_paths, identity)
+        if scope is None:
+            return "", frozenset(), ()
+        selected_scopes += ((writer, scope),)
     return rendered, exposed, selected_scopes

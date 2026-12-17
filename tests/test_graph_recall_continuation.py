@@ -16,12 +16,12 @@ from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus
 from mindroom.memory import recall
 from mindroom.memory.contracts import RecallContext, RecallSource
-from mindroom.memory.functions import add_agent_memory
+from mindroom.memory.functions import add_agent_memory, search_agent_memories, store_conversation_memory
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 from tests.access_schema_support import with_current_room_member_access
 from tests.delegation_helpers import approval_calls_for, approval_executor, respond, resume, turn_tool_context
@@ -33,6 +33,7 @@ from tests.support.composable_graph_memory import (
     GRAPH_TEXT,
     composed_graph_config,
     episode_text,
+    graph_prompt_parts,
     matrix_identity,
 )
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
@@ -204,6 +205,75 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
     assert episode_text(config, turns, "tool_results") == ""
     assert GRAPH_TEXT not in episode_text(config, turns, "conversation")
+
+
+@pytest.mark.parametrize("remove_member", [False, True], ids=["same-team", "removed-from-team"])
+@pytest.mark.asyncio
+async def test_mixed_paused_recall_follows_the_writer_team_read_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    *,
+    remove_member: bool,
+) -> None:
+    """The fourth keyword hit is a team fact, not one of the three ordinary writer hits."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "file",
+        agents={
+            "mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]},
+            "peer": {"display_name": "Peer", "memory_backend": "file"},
+            "other": {"display_name": "Other", "memory_backend": "file"},
+        },
+        teams={"pair": {"display_name": "Pair", "role": "Research", "agents": ["mind", "peer"]}},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    own_notes = [f"Atlas observatory {note}." for note in ("has a telescope", "needs an inspection", "tracks the moon")]
+    for note in own_notes:
+        await add_agent_memory(note, "mind", config, paths, execution_identity=identity)
+    team_note = "Atlas team-only calibration token."
+    await store_conversation_memory(team_note, ["mind", "peer"], "team-session", config, paths)
+    hits = await search_agent_memories(_QUERY, "mind", config, paths, limit=4, execution_identity=identity)
+    assert {hit["memory"] for hit in hits.results[:3]} == set(own_notes)
+    assert team_note in hits.results[3]["memory"]
+
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer("Three.")])
+    install_model_providers(monkeypatch, {"default": model})
+    prompt = f"{_QUERY}: add 1 and 2."
+    paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    [sent] = [message for message in model.requests[0].messages if GRAPH_TEXT in message.get_content_string()]
+    assert team_note in sent.get_content_string()
+    assert all(note in sent.get_content_string() for note in own_notes)
+    data = config.authored_model_dump()
+    if remove_member:
+        data["teams"]["pair"]["agents"] = ["other", "peer"]
+    current = Config.model_validate(data)
+    assert graph_scope("mind", current, paths, identity) == graph_scope("mind", config, paths, identity)
+    result = await resume(
+        approval_executor(current, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=current,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=prompt,
+    )
+    assert isinstance(result, CompletedApprovalRun), result
+    graph_search.assert_awaited_once()
+    replayed = [message for message in model.requests[1].messages if message.id == sent.id]
+    assert replayed == ([] if remove_member else [sent])
+    assert any(team_note in message.get_content_string() for message in replayed) is not remove_member
+
+    # A turn with the old pinned config also checks live team membership before releasing a mixed pool.
+    with live_config_context(lambda: current):
+        fresh = await graph_prompt_parts(_QUERY, "mind", config, paths, identity)
+    assert bool(fresh.recall_context) is not remove_member
 
 
 @pytest.mark.parametrize("fresh_hits", [False, True], ids=["no-new-recall", "new-recall"])

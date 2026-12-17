@@ -562,6 +562,7 @@ async def build_memory_prompt_parts(
             config=config,
             runtime_paths=runtime_paths,
             agent_name=agent_name,
+            identity=call[1].identity if call is not None else execution_identity,
         )
         return MemoryPromptParts(
             session_preamble,

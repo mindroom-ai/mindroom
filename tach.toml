@@ -7377,6 +7377,7 @@ visibility = [
     "mindroom.memory.file_backend",
     "mindroom.memory._mem0_backend",
     "mindroom.memory.legacy_team_memory",
+    "mindroom.memory.recall",
 ]
 
 [[modules]]
@@ -7463,9 +7464,11 @@ depends_on = [
     "mindroom.knowledge.retrieval",
     "mindroom.knowledge.utils",
     "mindroom.llm",
+    "mindroom.memory._policy",
     "mindroom.memory.contracts",
     "mindroom.memory.file_backend",
     "mindroom.prompt_templates",
+    "mindroom.runtime_resolution",
     "mindroom.tool_system.runtime_context",
     "mindroom.workspaces",
 ]

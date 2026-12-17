@@ -452,10 +452,10 @@ async def test_late_graph_duplicate_keeps_earliest_interleaved_rank_and_graph_pr
     assert text.index(GRAPH_TEXT) < text.index(graph_only[0]) < text.index(_FILE_TEXT) < text.index(graph_only[1])
     assert graph_only[2] in text
     assert graph_only[3] not in text
-    assert parts.recall_scopes == (
-        ("knowledge_graph", graph_scope("mind", config, paths, None).graph_name),
-        ("file", "file"),
-    )
+    graph_stamp, (writer, scope) = parts.recall_scopes
+    assert graph_stamp == ("knowledge_graph", graph_scope("mind", config, paths, None).graph_name)
+    assert writer == "file"
+    assert len(scope) == 64
 
 
 @pytest.mark.asyncio
