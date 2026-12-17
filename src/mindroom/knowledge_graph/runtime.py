@@ -35,15 +35,14 @@ class KnowledgeGraphRuntime:
     def bind_store(self, config: Config) -> GraphitiStore:
         """Bind before serving: live requests can see an enable before ingestion reconciles."""
         if self._store is None:
-            self._store = GraphitiStore(
-                lambda: self.config_provider() or config,
-                self.runtime_paths,
-                asyncio.get_running_loop(),
-            )
+
+            def current_config() -> Config:
+                return self.request_config_provider() or self.config_provider() or config
+
+            self._store = GraphitiStore(current_config, self.runtime_paths, asyncio.get_running_loop())
 
             def enabled_store() -> GraphitiStore | None:
-                live = self.request_config_provider() or self.config_provider() or config
-                return self._store if live.knowledge_graph_agents() else None
+                return self._store if current_config().knowledge_graph_agents() else None
 
             bind_knowledge_graph_store(enabled_store)
         return self._store
