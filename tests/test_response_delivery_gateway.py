@@ -79,6 +79,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
@@ -92,7 +93,7 @@ from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.thread_auto_reopen import extract_auto_reopen_promotion
+from mindroom.thread_auto_reopen import extract_auto_reopen_reply
 from mindroom.tool_system.events import FailedReply, ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
@@ -443,11 +444,10 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         *,
         resolved: bool,
     ) -> None:
-        """Check the actual Matrix create and public edit, including the fallback content."""
-        promotion = MagicMock()
+        """The quiet parent and first public answer use independent, normally routed creates."""
         gateway = _gateway(tmp_path, alice)
-        gateway = replace(gateway, deps=replace(gateway.deps, observe_reply_promotion=promotion))
         client = gateway.deps.runtime.client
+        client.room_send.side_effect = [nio.RoomSendResponse(event, _ROOM_ID) for event in ("$parent", "$finding")]
         target = MessageTarget.resolve(
             _ROOM_ID,
             thread_id,
@@ -461,30 +461,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         schedule = {"task_id": "check", "trigger_event_id": "$cause"}
         request = replace(request, identity=replace(request.identity, silent_schedule=schedule))
-        messages: dict[str, dict[str, object]] = {}
-
-        async def send(
-            *,
-            room_id: str,
-            message_type: str,
-            content: dict[str, object],
-            **_kw: object,
-        ) -> nio.RoomSendResponse:
-            assert message_type == "m.room.message"
-            event_id = "$edit" if messages else "$parent"
-            messages[event_id] = content
-            return nio.RoomSendResponse(event_id, room_id)
-
-        def read(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
-            return _delivered_event_response(
-                room_id,
-                event_id,
-                content=messages[event_id],
-                timestamp=90 if event_id == "$edit" else 10,
-            )
-
-        client.room_send.side_effect = send
-        client.room_get_event.side_effect = read
         async with reply_span(alice, room_id=_ROOM_ID, thread_id=thread_id, source_event_id="$cause") as handle:
             handle.silent_schedule = schedule
             assert (
@@ -506,27 +482,36 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             outcome = await gateway.deliver_final(request)
 
         assert outcome.ending == Completed()
-        assert outcome.event_id == "$parent"
-        edit = client.room_send.await_args.kwargs["content"]
-        assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$parent"}
-        for content in (edit, edit["m.new_content"]):
-            assert content["msgtype"] == "m.text"
-            assert content["io.mindroom.stream_status"] == "completed"
-            assert content["io.mindroom.scheduled_run"] == {"version": 1, **schedule}
-            assert {
-                "io.mindroom.quiet_progress",
-                "io.mindroom.suppress_push",
-                "io.mindroom.silent_scheduled",
-            }.isdisjoint(
-                content,
-            )
-        assert edit["m.new_content"]["body"] == "Disk full."
-        client.room_redact.assert_not_awaited()
-        promotion.assert_called_once()
-        assert extract_auto_reopen_promotion(
-            *promotion.call_args.args,
+        assert outcome.event_id == "$finding"
+        assert outcome.delivery_kind == "sent"
+        finding = client.room_send.await_args.kwargs["content"]
+        assert finding["msgtype"] == "m.text"
+        assert finding["body"] == "Disk full."
+        assert finding[STREAM_STATUS_KEY] == "completed"
+        assert finding[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **schedule}
+        assert {
+            "io.mindroom.quiet_progress",
+            "io.mindroom.suppress_push",
+            "io.mindroom.silent_scheduled",
+            "m.new_content",
+        }.isdisjoint(finding)
+        if thread_id is None:
+            assert "m.relates_to" not in finding
+        else:
+            assert finding["m.relates_to"]["event_id"] == thread_id
+            assert finding["m.relates_to"]["rel_type"] == "m.thread"
+        assert await gateway.settle_reply_debt(handle.reply_id)
+        client.room_redact.assert_awaited_once_with(_ROOM_ID, "$parent", reason="Reply removed")
+        assert extract_auto_reopen_reply(
+            {
+                "type": "m.room.message",
+                "sender": _AGENT_USER_ID,
+                "content": finding,
+                "event_id": "$finding",
+                "origin_server_ts": 90,
+            },
             sender_is_managed=lambda u: u == _AGENT_USER_ID,
-        ) == ((thread_id, "$edit", 90) if thread_id and not resolved else None)
+        ) == ((thread_id, "$finding", 90) if thread_id and not resolved else None)
 
     async def test_a_quiet_model_failure_does_not_publish_the_draft(
         self,
@@ -550,16 +535,17 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 failed_reply=failure,
             )
             outcome = await gateway.deliver_final(replace(request, stream_completion=completion, run_succeeded=False))
-        assert outcome.event_id == "$parent"
-        edit = client.room_send.await_args.kwargs["content"]
-        assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$parent"}
-        for content in (edit, edit["m.new_content"]):
-            assert content["msgtype"] == "m.text"
-            assert content[STREAM_STATUS_KEY] == "error"
-            assert {"io.mindroom.quiet_progress", "io.mindroom.suppress_push", TOOL_TRACE_CONTENT_KEY}.isdisjoint(
-                content,
-            )
-        assert edit["m.new_content"]["body"] == failure.text
+        assert outcome.event_id == "$error"
+        error = client.room_send.await_args.kwargs["content"]
+        assert error["msgtype"] == "m.text"
+        assert error[STREAM_STATUS_KEY] == "error"
+        assert {
+            "io.mindroom.quiet_progress",
+            "io.mindroom.suppress_push",
+            TOOL_TRACE_CONTENT_KEY,
+            "m.new_content",
+        }.isdisjoint(error)
+        assert error["body"] == failure.text
 
     async def test_stop_reaction_on_quiet_parent_is_not_accepted_or_parked(
         self,
@@ -658,6 +644,52 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         reply = await alice.replies.load(handle.reply_id)
         assert reply is not None
         assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
+
+    async def test_a_late_quiet_ack_and_transient_redaction_do_not_take_the_public_binding(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """Ordered delivery resolves the old create first without turning the public write into an edit."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        request = self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+        client.room_redact.return_value = nio.RoomRedactError("try again", status_code="M_UNKNOWN")
+        tx_ids: list[str] = []
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as handle:
+
+            async def send(*, content: dict[str, object], tx_id: str, **_kwargs: object) -> object:
+                tx_ids.append(tx_id)
+                if len(tx_ids) == 1:
+                    return nio.RoomSendError("lost response", status_code="M_UNKNOWN")
+                if len(tx_ids) == 2:
+                    assert content["msgtype"] == "m.notice"
+                    return nio.RoomSendResponse("$quiet", _ROOM_ID)
+                reply = await alice.replies.load(handle.reply_id)
+                assert reply is not None
+                assert reply.event_id is None
+                assert reply.redaction_pending == ("$quiet",)
+                assert "m.new_content" not in content
+                return nio.RoomSendResponse("$finding", _ROOM_ID)
+
+            client.room_send.side_effect = send
+            sent = await gateway.send_reply_placeholder(handle, request.target, "Thinking…", notice=True, quiet=True)
+            assert sent is None
+            result = await gateway.deliver_final(request)
+            assert result.ending == Completed()
+            assert result.event_id == "$finding"
+        old, retry, public = tx_ids
+        assert old == retry != public
+        assert not await alice.is_pending("$cause")
+        assert not await gateway.settle_reply_debt(handle.reply_id)
+        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+        assert (await gateway.recover_deliveries()).complete
+        reply = await alice.replies.load(handle.reply_id)
+        assert reply is not None
+        assert reply.event_id == "$finding"
+        assert not reply.redaction_pending
+        assert {call.args[1] for call in client.room_redact.await_args_list} == {"$quiet"}
+        assert len(tx_ids) == 3
 
     @pytest.mark.parametrize(
         "text",

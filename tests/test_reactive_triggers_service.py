@@ -48,9 +48,12 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix_content_keys import (
+    QUIET_PROGRESS_KEY,
     REACTIVE_TRIGGER_ID_KEY,
+    STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
+    SUPPRESS_PUSH_KEY,
     TRIGGER_HEALTH_KEY,
 )
 from mindroom.message_target import MessageTarget
@@ -2165,6 +2168,72 @@ async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_p
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_human_after"]
     assert store.get_room_cursor("tr_human_only") == RoomCursor(created_ts=20_100, logical_event_id="$m_human_after")
     assert "tr_human_only" not in service._unfinished_waits
+
+
+@pytest.mark.asyncio
+async def test_include_bots_watch_passes_quiet_draft_and_hears_fresh_finding(tmp_path: Path) -> None:
+    """Neither an existing watch nor one started on the quiet cursor misses the public finding."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    config.agents["helper"] = AgentConfig(display_name="Helper")
+    helper = "@mindroom_helper:localhost"
+    quiet = _visible_message(
+        "$quiet",
+        sender=helper,
+        body="draft",
+        created_ts=20_000,
+        content_extra={
+            "msgtype": "m.notice",
+            AGENT_AUTHORED_KEY: True,
+            STREAM_STATUS_KEY: STREAM_STATUS_STREAMING,
+            QUIET_PROGRESS_KEY: True,
+            SUPPRESS_PUSH_KEY: True,
+        },
+    )
+    later = _visible_message("$later", sender=_OTHER, body="unrelated update", created_ts=20_100)
+    finding = _visible_message(
+        "$finding",
+        sender=helper,
+        body="real finding",
+        created_ts=600_000,
+        content_extra={AGENT_AUTHORED_KEY: True, STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED},
+    )
+    reader = _FakeConversationReader()
+    bot = _make_fake_bot(reader=reader)
+    bot.ingress_validator = SimpleNamespace(
+        classify_source=lambda sender, *_args, **_kwargs: SimpleNamespace(run_requester_id=sender),
+        sender_is_trusted_for_ingress_metadata=lambda sender: sender == helper,
+    )
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    store.create_trigger(
+        _room_message_rule("tr_early", include_bots=True),
+        initial_cursor=RoomCursor(created_ts=10_000, logical_event_id="$init"),
+    )
+    snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER, helper])
+    before_finish = RoomPage((quiet, later), (), False, ConversationCursor(20_100, "$later"), None)
+    done = RoomPage((finding,), (), False, ConversationCursor(600_000, "$finding"), None)
+    with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
+        reader.pages.append(before_finish)
+        await service._poll_room_messages_once()
+        assert [f.dedupe_key for f in store.list_due_firings()] == ["$later"]
+        assert store.get_room_cursor("tr_early") == RoomCursor(created_ts=20_100, logical_event_id="$later")
+        store.create_trigger(
+            _room_message_rule("tr_late", include_bots=True),
+            initial_cursor=RoomCursor(created_ts=20_100, logical_event_id="$later"),
+        )
+        reader.pages.extend([done, done])
+        await service._poll_room_messages_once()
+    assert {(f.trigger_id, f.dedupe_key) for f in store.list_due_firings()} == {
+        ("tr_early", "$later"),
+        ("tr_early", "$finding"),
+        ("tr_late", "$finding"),
+    }
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import is_quiet_progress
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.reply_lifecycle import (
     CancelSpan,
@@ -762,6 +763,8 @@ class ReplyRowRequest:
     decide: Decide | None
     # Whether the row shows only the reply's placeholder.
     placeholder_only: bool = False
+    # Use a separate INITIAL slot so a fresh public approval pause can use the usual create.
+    quiet_progress: bool = False
     create: ReplyCreation | None = None
     # The stage the caller rendered for; a span's INITIAL or FINAL is written
     # once, and a retry of either resolves to the row already recorded.
@@ -807,6 +810,7 @@ def _write_facts(delivery: MatrixDelivery) -> rl.WriteFacts:
         sequence=delivery.reply_sequence,
         creates_event=delivery.edits_event_id is None,
         placeholder_only=delivery.reply_row is not None and delivery.reply_row.placeholder_only,
+        quiet_progress=delivery.payload is not None and is_quiet_progress(delivery.payload),
     )
 
 

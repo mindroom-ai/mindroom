@@ -16,13 +16,14 @@ A ciphertext hint does not authenticate quiet progress: classify using the trust
 Chat collapses quiet progress in its normal conversation position, without adding notifications, unread state, or a Stop control.
 Drafts are for expanded progress, not previews or Find.
 Use the existing active-run lease to indicate Working; no separate running metadata is needed.
-Server-side reply counts and thread ordering can move when the parent arrives; completion does not move it again.
+Server-side reply counts and thread ordering can move when the quiet notice arrives and when the public reply is posted.
 
 ## Settlement
 
-A finding or visible error replaces progress with ordinary `m.text` and terminal status; neither the fallback nor `m.new_content` retains the quiet flags.
-The terminal edit keeps applicable schedule attribution and normal notification policy, even when the parent was already read during progress.
-A quiet create does not automatically reopen a thread; a verified managed promotion can reopen it using the edit's timestamp, subject to the same-turn resolution guard.
+A finding, visible error, or approval pause is a fresh ordinary message, with normal routing, attribution and push, and no quiet flags.
+A receipt on the notice cannot mark the finding read; a new event also gives listening and `watch_room` a fresh cursor position instead of holding unrelated work behind a draft or missing its result.
+One reply and one ordered outbox transaction own the transition, including redaction debt for the notice and the first public create.
+A quiet create does not automatically reopen a thread; the first public create follows ordinary rules, including the same-turn resolution guard.
 An explicit reopen on fire is independent.
 
 Suppression retires the progress with the ordinary reply lifecycle and retains the existing immutable audit, grouped as before.

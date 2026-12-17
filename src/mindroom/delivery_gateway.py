@@ -658,7 +658,6 @@ class DeliveryGatewayDeps:
     reply_row_resolved: Callable[[str], None] | None = None
     # Whether a finalized reply should suppress push notifications.
     should_suppress_final_push: Callable[[MessageTarget, ResponseIdentity], Awaitable[bool]] | None = None
-    observe_reply_promotion: Callable[[ProjectedEvent, ProjectedEvent], None] | None = None
 
 
 _MATRIX_DELIVERY_FAILURE_REASONS: dict[MatrixDeliveryFailureKind, str] = {
@@ -893,16 +892,6 @@ class DeliveryGateway:
         )
         if delivered is None:
             return ()
-        if (
-            projections
-            and claimed.result is not None
-            and claimed.result.get("quiet_promotion") is True
-            and self.deps.observe_reply_promotion is not None
-        ):
-            try:
-                self.deps.observe_reply_promotion(projections[0], delivered)
-            except Exception:
-                self.deps.logger.exception("thread_auto_reopen_observe_failed", room_id=claimed.room_id)
         projections.append(delivered)
         return tuple(projections)
 
@@ -1052,8 +1041,8 @@ class DeliveryGateway:
 
     async def _frozen_reply_payload(self, write: ReplyWrite) -> Mapping[str, object] | None:
         """Recognize the same reused rows as the transactional reply decision."""
-        if write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
-            return None  # EDITs are sequenced writes, not the reusable INITIAL/FINAL slots.
+        if write.shown.quiet_progress or write.stage not in {DeliveryStage.INITIAL, DeliveryStage.FINAL}:
+            return None  # Neither sequenced edits nor quiet drafts use the public INITIAL/FINAL slots.
         row = await self._frozen_delivery(write.span.delivery_id, write.stage)
         if row is None or row.reply_id is None:
             return None
@@ -1201,12 +1190,6 @@ class DeliveryGateway:
         The returned event is the one the reply shows on.
         """
         content = self._reply_write_content(write, content)
-        if write.promotes_quiet_progress and content.get(content_keys.STREAM_STATUS_KEY) in (
-            content_keys.STREAM_STATUS_COMPLETED,
-            content_keys.STREAM_STATUS_ERROR,
-        ):
-            # Frozen transport fact: a later regeneration of this same parent is not a promotion.
-            result = {**(result or {}), "quiet_promotion": True}
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1231,6 +1214,7 @@ class DeliveryGateway:
                     span_id=write.span.span_id,
                     decide=write.decide,
                     placeholder_only=write.placeholder_only,
+                    quiet_progress=write.shown.quiet_progress,
                     create=write.create,
                     stage=write.stage,
                     author_generation=None if write.handle is None else write.handle.runtime.generation,
@@ -1406,14 +1390,15 @@ class DeliveryGateway:
 
         sent = await self._send_note(compose)
         reply, rendered, delivered = sent.row.reply, sent.row.rendered, sent.event_id
+        prior_event_id = None if reply.quiet_progress else reply.event_id
         # A transition that wrote no row, such as a restore, may still leave a button or a note owed.
         await self.settle_reply_debt(handle.reply_id)
         return FinalDeliveryOutcome(
             ending=Cancelled("user_stop") if stopped else ending,
-            event_id=reply.event_id or delivered,
-            is_visible_response=(reply.event_id or delivered) is not None,
+            event_id=prior_event_id or delivered,
+            is_visible_response=(prior_event_id or delivered) is not None,
             final_visible_body=rendered.body if delivered is not None else None,
-            delivery_kind=None if delivered is None else ("edited" if reply.event_id else "sent"),
+            delivery_kind=None if delivered is None else ("edited" if prior_event_id else "sent"),
             tool_trace=rendered.tool_trace,
         )
 
@@ -1433,7 +1418,7 @@ class DeliveryGateway:
                     row.write,
                     row.target,
                     row.rendered,
-                    event_id=row.reply.event_id,
+                    event_id=None if row.reply.quiet_progress else row.reply.event_id,
                     model=row.model,
                     error_info=row.error_info,
                     provisional=row.provisional,
@@ -1901,7 +1886,8 @@ class DeliveryGateway:
             # Enqueue clears owed_write before the upload or send. A newly queued note
             # that is still unresolved will not have been counted by this pass's outbox scan.
             settled = sent.event_id is not None or not await self.deps.outbox.unresolved_reply_rows(reply_id)
-            return None if settled else failure
+            remaining_debt = "redaction_pending" if current.redaction_pending else None
+            return remaining_debt if settled else failure
 
         owed = sent.row.reply.owed_write
         if sent.refused or owed is None or current.owed_write != owed:
@@ -2251,7 +2237,7 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         if handle.quiet_progress:
-            edited_event_id = handle.reply.event_id or edited_event_id
+            edited_event_id = None
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         handle.silent_schedule = request.identity.response_envelope.origin.silent_reply_metadata(
             request.identity.silent_schedule,
@@ -2419,7 +2405,7 @@ class DeliveryGateway:
             and (request.run_succeeded is not True or (stream is not None and stream.failed_reply is not None))
         ):
             extra_content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_ERROR
-        elif edited_existing or stream is not None:
+        elif edited_existing or stream is not None or handle.quiet_progress:
             extra_content[content_keys.STREAM_STATUS_KEY] = content_keys.STREAM_STATUS_COMPLETED
 
     async def _prepare_whole_answer(

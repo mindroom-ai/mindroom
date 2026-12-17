@@ -504,6 +504,8 @@ class ListeningService:
             facts = bot.ingress_validator.classify_source(message.sender, {"content": message.content}, room_id=room_id)
             if facts.sender_entity_name is None and carries_agent_authored_marker(message.content):
                 continue
+            if facts.sender_entity_name is not None and is_quiet_progress(message.content):
+                continue
             waited_out = message.timestamp <= waited_out_ms
             try:
                 allowed = is_sender_allowed_for_agent_reply_in_room(
@@ -527,8 +529,6 @@ class ListeningService:
                 continue
             if is_unfinished_reply(message.content) and not waited_out:
                 return heard, messages[:index]
-            if facts.sender_entity_name is not None and is_quiet_progress(message.content):
-                continue  # An expired hold can skip a quiet draft, but never use it as a prompt.
             # An entity's reply written for someone stays its author's; a relayed message is its original sender's.
             speaker = facts.physical_sender if facts.acts_for_requester else facts.run_requester_id
             heard.append(HeardMessage(replace_visible_message(message, sender=speaker), facts.restrictions.derived()))

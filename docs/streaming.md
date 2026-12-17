@@ -89,7 +89,8 @@ A reply that already showed findings keeps them across restarts or [tool approva
 An approval with no findings also finishes in place.
 
 [Explicitly silent wakes](scheduling.md#silent-delivery) show Working without typing. Their reply starts as a collapsed notice you can expand to see permitted progress.
-A finding or failure replaces that notice in place. A run with nothing to report removes the notice.
+A finding, visible failure, or approval pause appears as a normal new message, and the notice goes away.
+A run with nothing to report only removes the notice and leaves its audit.
 After approval, work resumes without streaming drafts into the visible waiting message. The run finishes in that same message.
 Silent wakes use the final-line `NO_REPLY` rule.
 See [Silent Delivery](scheduling.md#silent-delivery) for which no-report audits can show tool details.

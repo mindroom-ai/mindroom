@@ -499,6 +499,9 @@ def _row(
     shown: str,
 ) -> tuple[Reply, _RowIntent]:
     """Allocate the next write sequence for one durable row and record what it may show."""
+    if reply.quiet_progress:
+        # The next durable write is public. Retire the draft in the same commit as its replacement write.
+        reply = replace(_with_redactions(reply, reply.event_id), event_id=None, placeholder_only=False)
     reply, sequence = _next_sequence(reply)
     reply = replace(reply, possibly_shown=shown)
     return reply, _RowIntent(stage=stage, sequence=sequence, span_id=span.span_id)
@@ -878,6 +881,7 @@ class WriteFacts:
     creates_event: bool
     # The row shows only the placeholder.
     placeholder_only: bool
+    quiet_progress: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -949,7 +953,7 @@ def enqueue_initial(
     stale = _stale_span(reply, span)
     if stale is not None:
         return stale
-    if reply.event_id is not None:
+    if reply.event_id is not None and (not reply.quiet_progress or placeholder_only):
         return _unmodeled(reply, span, reason="second_initial_row", now_ns=now_ns)
     recompute = _check_revision(reply, prepared_revision)
     if recompute is not None:
@@ -970,6 +974,10 @@ def write_acknowledged(
     """Apply Matrix's acknowledgement of one durable row."""
     updated = reply
     if write.creates_event:
+        if write.quiet_progress and not reply.quiet_progress:
+            # The public row already detached this notice, even before its Matrix event was known.
+            retired = _with_redactions(reply, event_id if membership_current else None)
+            return Transition(outcome=Outcome.APPLIED, reply=_touch(retired, now_ns))
         if reply.event_id is not None and reply.event_id != event_id:
             # Two creates of one reply: the first binding stands and the stray event goes.
             stray = _touch(_with_redactions(reply, event_id), now_ns)

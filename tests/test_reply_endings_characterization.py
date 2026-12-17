@@ -1361,13 +1361,13 @@ def _silent_job_follow_up(request: ResponseRequest) -> ResponseRequest:
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tool-hidden", "tool-in-quiet-progress"])
-async def test_silent_schedule_checkpoints_and_promotes_the_same_parent(  # noqa: PLR0915
+async def test_silent_schedule_checkpoints_then_publishes_a_new_finding(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     show_tool_calls: bool,
 ) -> None:
-    """Admitted progress can show permitted tools; the same parent becomes a clean public finding."""
+    """Admitted progress can show permitted tools; only a new message publishes the finding."""
     running = asyncio.Event()
     release = asyncio.Event()
     reasoning = "Consider the sample before reporting."
@@ -1432,15 +1432,19 @@ async def test_silent_schedule_checkpoints_and_promotes_the_same_parent(  # noqa
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
-    assert reply.event_id == live
+    assert reply.event_id is not None
+    assert reply.event_id != live
     [finding] = turn.homeserver.writes
-    assert finding["m.relates_to"] == {"rel_type": "m.replace", "event_id": live}
-    assert _body(finding["m.new_content"]).endswith("Disk full.")
-    for content in (finding, finding["m.new_content"]):
-        assert {REASONING_CONTENT_KEY, SUPPRESS_PUSH_KEY, "io.mindroom.quiet_progress"}.isdisjoint(content)
+    assert finding["m.relates_to"]["rel_type"] == "m.thread"
+    assert finding["m.relates_to"]["event_id"] == "$thread"
+    assert finding["msgtype"] == "m.text"
+    assert finding[STREAM_STATUS_KEY] == "completed"
+    assert _body(finding).endswith("Disk full.")
+    assert {REASONING_CONTENT_KEY, SUPPRESS_PUSH_KEY, "io.mindroom.quiet_progress", "m.new_content"}.isdisjoint(finding)
     assert any(_trace_events(content) for content in turn.homeserver.live_writes.values()) is show_tool_calls
     assert turn.hooks.tools_shown == [False]
-    turn.bot.client.room_redact.assert_not_awaited()
+    assert await turn.bot._delivery_gateway.settle_reply_debt(reply.reply_id)
+    turn.bot.client.room_redact.assert_awaited_once_with(_ROOM, live, reason="Reply removed")
     assert not turn.homeserver.audits
 
 
@@ -1485,12 +1489,14 @@ async def test_silent_hook_failure_after_a_substantive_checkpoint_creates_a_publ
     assert reply.event_id is not None
     [error] = turn.homeserver.writes
     assert error[STREAM_STATUS_KEY] == "error"
-    assert error["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
-    for content in (error, error["m.new_content"]):
-        assert content["msgtype"] == "m.text"
-        assert {REASONING_CONTENT_KEY, SUPPRESS_PUSH_KEY, "io.mindroom.quiet_progress"}.isdisjoint(content)
-        assert "Unpublished draft." not in content["body"]
-    turn.bot.client.room_redact.assert_not_awaited()
+    assert error["m.relates_to"]["rel_type"] == "m.thread"
+    assert error["m.relates_to"]["event_id"] == "$thread"
+    assert error["msgtype"] == "m.text"
+    assert {REASONING_CONTENT_KEY, SUPPRESS_PUSH_KEY, "io.mindroom.quiet_progress", "m.new_content"}.isdisjoint(error)
+    assert "Unpublished draft." not in error["body"]
+    [live] = [event_id for event_id, content in turn.homeserver.live_writes.items() if "m.new_content" not in content]
+    assert reply.event_id != live
+    turn.bot.client.room_redact.assert_awaited_once_with(_ROOM, live, reason="Reply removed")
     assert not turn.homeserver.audits
 
 
@@ -1532,7 +1538,7 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
         assert _body(content).endswith(answer_text)
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
-        assert content["m.relates_to"] == {"rel_type": "m.replace", "event_id": (await turn.reply()).event_id}
+        assert "m.relates_to" not in content
         if show_tool_calls:
             [call] = _trace_events(content)
             assert call["result_preview"] == "(redacted)"
@@ -1629,7 +1635,7 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
         assert _body(content) == answer_text
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == expected
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
-        assert content["m.relates_to"]["rel_type"] == "m.replace"
+        assert "m.relates_to" not in content
 
 
 @pytest.mark.parametrize("report", [True, False], ids=["report", "no-report"])
@@ -2813,14 +2819,15 @@ async def test_a_silent_dispatch_error_keeps_only_real_attribution_when_the_owed
     assert (await turn.reply()).owed_write is not None
     assert not turn.homeserver.writes
 
-    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
+    await turn.bot._delivery_gateway.recover_deliveries()
+    assert await turn.bot._delivery_gateway.settle_reply_debt((await turn.reply()).reply_id)
     [content] = turn.homeserver.writes
     if schedule:
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
     else:
         assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in content
     assert "History unavailable" in _body(content)
-    assert content["m.relates_to"] == {"rel_type": "m.replace", "event_id": (await turn.reply()).event_id}
+    assert "m.relates_to" not in content
     assert not turn.homeserver.audits
     assert (await turn.reply()).owed_write is None
 
@@ -2875,6 +2882,12 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
         assert reply.event_id is not None
         assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
         assert turn.homeserver.statuses == ["pending"]
+        [quiet] = [eid for eid, content in turn.homeserver.live_writes.items() if "m.new_content" not in content]
+        assert reply.event_id != quiet
+        [pause] = turn.homeserver.writes
+        assert pause["m.relates_to"]["rel_type"] == "m.thread"
+        assert pause["m.relates_to"]["event_id"] == "$thread"
+        assert "io.mindroom.quiet_progress" not in pause
         quiet_writes_at_resume = len(turn.homeserver.live_writes)
         assert "$thread" in turn.bot.active_working_thread_ids_for_room(_ROOM)
         release.set()
@@ -2895,7 +2908,7 @@ async def test_silent_approved_tool_keeps_the_public_pause_while_running(
     _, final = turn.homeserver.writes
     assert final["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
     assert _body(final).endswith("A finding.")
-    turn.bot.client.room_redact.assert_not_awaited()
+    turn.bot.client.room_redact.assert_awaited_once_with(_ROOM, quiet, reason="Reply removed")
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -2935,7 +2948,7 @@ async def test_a_silent_job_follow_up_public_approval_pause_has_no_schedule_attr
     assert "A finding." in _body(final)
     assert all(SILENT_SCHEDULE_RUN_CONTENT_KEY not in visible_content_from_content(write) for write in (pause, final))
     [quiet_parent] = turn.homeserver.live_writes
-    assert quiet_parent == (await turn.reply()).event_id
+    assert quiet_parent != (await turn.reply()).event_id
     assert SILENT_SCHEDULE_RUN_CONTENT_KEY not in turn.homeserver.live_writes[quiet_parent]
     assert not turn.homeserver.audit_attempts
 
@@ -3311,7 +3324,7 @@ async def test_sync_restart_of_a_silent_replay_keeps_its_approval_reply_pending(
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.ACTIVE
     assert reply.event_id == parent
-    turn.bot.client.room_redact.assert_not_awaited()
+    assert parent not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3993,10 +4006,16 @@ async def test_a_registered_before_response_hook_keeps_a_silent_draft_private(
     assert all(draft not in _body(content) for content in turn.homeserver.live_writes.values())
     assert all(draft not in body for body in turn.homeserver.bodies)
     assert not turn.homeserver.live_checkpoint.is_set()
-    assert live == (await turn.reply()).event_id
-    assert live not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
-    assert (await turn.reply()).state is (rl.ReplyState.FAILED if resume else rl.ReplyState.COMPLETED)
-    if not resume:
+    reply = await turn.reply()
+    assert await turn.bot._delivery_gateway.settle_reply_debt(reply.reply_id)
+    assert reply.state is (rl.ReplyState.FAILED if resume else rl.ReplyState.COMPLETED)
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    if resume:
+        assert reply.event_id == live
+        assert live not in redacted
+    else:
+        assert reply.event_id != live
+        assert live in redacted
         assert turn.homeserver.bodies == ["Public summary."]
 
 

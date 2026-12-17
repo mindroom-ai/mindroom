@@ -50,9 +50,11 @@ from mindroom.matrix.provenance import stamped
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.matrix_content_keys import (
     MEMBER_NOTIFICATION_CONTENT_KEY,
+    QUIET_PROGRESS_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
+    SUPPRESS_PUSH_KEY,
 )
 from mindroom.memory.functions import add_agent_memory, list_all_agent_memories
 from mindroom.response_admission import ResponseAdmissionGate, ResponseAdmissionRefusedError, admitted_response_decision
@@ -1297,6 +1299,29 @@ async def test_a_reply_still_being_written_is_heard_once_it_is_finished(listenin
     prompt = listening.turns.contexts[0].prompt
     assert ("The whole answer." if finished else "Half an ans") in prompt
     assert listening.marker_event() == "$reply"
+
+
+async def test_a_quiet_reply_neither_blocks_later_messages_nor_hides_its_finding(listening: _Listening) -> None:
+    """A live notice cannot hold the listening cursor, even while the agent is still writing."""
+    helper = entity_ids(listening.config, listening.runtime_paths)["helper"].full_id
+    await listening.service._poll_once(T0)
+    finding = {**text("A real finding."), ACTING_REQUESTER_KEY: ALICE, STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}
+    quiet = {
+        **finding,
+        "msgtype": "m.notice",
+        "body": "A private draft",
+        STREAM_STATUS_KEY: STREAM_STATUS_STREAMING,
+        QUIET_PROGRESS_KEY: True,
+        SUPPRESS_PUSH_KEY: True,
+    }
+    await admit(listening.journal, "$quiet", room_id=ROOM, sender=helper, ts=_ms(5), content=quiet)
+    await listening.say("$later", 10)
+    await listening.service._poll_once(T0 + 100)
+    assert listening.turns.heard_in(ROOM) == [["$later"]]
+    assert listening.marker_event() == "$later"
+    await admit(listening.journal, "$finding", room_id=ROOM, sender=helper, ts=_ms(120), content=finding)
+    await listening.service._poll_once(T0 + 200)
+    assert listening.turns.heard_in(ROOM) == [["$later"], ["$finding"]]
 
 
 async def test_a_refetch_that_arrives_on_the_poll_due_to_give_up_on_it_is_heard(listening: _Listening) -> None:

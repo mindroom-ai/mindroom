@@ -1334,6 +1334,10 @@ class ReactiveTriggerService:
             or msg.sender in managed_entity_user_ids(rule.target.agent, config, self.runtime_paths)
             or (sender_is_human and carries_agent_authored_marker(msg.content))
             or (not rule.source.include_bots and not sender_is_human)
+            or (
+                is_quiet_progress(msg.content)
+                and bot.ingress_validator.sender_is_trusted_for_ingress_metadata(msg.sender)
+            )
         ):
             return "skip"
 
@@ -1353,12 +1357,7 @@ class ReactiveTriggerService:
         )
         if sender_decision != "allow":
             return sender_decision
-        if self._should_hold_unfinished_reply(rule.trigger_id, msg):
-            return "hold"
-        quiet = is_quiet_progress(msg.content) and bot.ingress_validator.sender_is_trusted_for_ingress_metadata(
-            msg.sender,
-        )
-        return "skip" if quiet else "allow"
+        return "hold" if self._should_hold_unfinished_reply(rule.trigger_id, msg) else "allow"
 
     def _check_room_message_sender_authorization(
         self,

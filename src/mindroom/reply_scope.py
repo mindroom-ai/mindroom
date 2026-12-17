@@ -901,7 +901,6 @@ class ReplyWrite:
     # ``None`` for a row that creates its reply.
     decide: Callable[[rl.Reply, rl.Span], rl.Transition] | None
     placeholder_only: bool = False
-    promotes_quiet_progress: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
     silent_schedule: Mapping[str, str] | None = None
@@ -1083,7 +1082,6 @@ def terminal_write(
         shown=shown,
         # A note is not a placeholder: a later suppression must not redact it.
         placeholder_only=render_body(shown)[0] == shown.placeholder,
-        promotes_quiet_progress=handle.quiet_progress,
         decide=handle.with_goal(decide, ending or Completed()),
     )
 
@@ -1097,7 +1095,6 @@ def owed_note_write(reply: rl.Reply, span: rl.Span, shown: Presentation, *, span
         stage=rl.WriteStage.EDIT if span_has_final else rl.WriteStage.FINAL,
         shown=shown,
         silent_schedule=None if reply.owed_write is None else reply.owed_write.silent_schedule,
-        promotes_quiet_progress=reply.quiet_progress,
         decide=lambda current, owner: rl.flush_owed_write(
             current,
             owner,

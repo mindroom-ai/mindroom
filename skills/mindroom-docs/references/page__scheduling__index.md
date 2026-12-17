@@ -116,7 +116,8 @@ A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings, failures, and messages that tools send explicitly remain visible.
 A running silent check appears as collapsed progress in its conversation, without typing, a new unread message, a notification, or a Stop control.
 Expand it to inspect the progress the agent is allowed to show.
-If there's nothing to report, the progress entry goes away. A finding or failure replaces it in place and notifies normally.
+The progress entry goes away when the check ends or pauses for approval.
+A finding or failure appears as a new message and notifies normally.
 Progress can move the thread in the conversation list before the run finishes.
 A silent run paused for a foreground [tool approval](https://docs.mindroom.chat/tool-approval/) is not active work: MindRoom Chat shows **Needs you** with approval controls for the approver instead of **Working**.
 **Working** returns when the run actually resumes.

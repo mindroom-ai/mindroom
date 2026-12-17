@@ -484,6 +484,10 @@ def acknowledge_delivery(
     )
 
 
+def _initial_or_final_delivery_id(span: rl.Span, *, quiet_progress: bool) -> str:
+    return f"{span.delivery_id}:quiet:{span.span_id}" if quiet_progress else span.delivery_id
+
+
 def _decide_reply_row(
     transaction: Transaction,
     principal_id: str,
@@ -513,7 +517,9 @@ def _decide_reply_row(
     else:
         assert request.decide is not None
         reply, span = replies.lock_reply_and_span(transaction, principal_id, request.reply_id, request.span_id)
-        earlier = _span_row(transaction, principal_id, reply, span, request.stage)
+        earlier = _span_row(
+            transaction, principal_id, reply, span, request.stage, quiet_progress=request.quiet_progress,
+        )
         if earlier is not None:
             return earlier
         transition = (
@@ -552,13 +558,18 @@ def enqueue_reply_row(
         )
     row = transition.row
     stage = row.stage
-    edits_event_id = None if stage is DeliveryStage.INITIAL else reply.event_id
-    # A row waits for the reply's event only while an earlier row may still create it. With none left, as when
-    # Matrix refused the only create for good, the row creates the event itself.
+    # The reply's transition detaches quiet progress. Its older row still resolves in order,
+    # but is never an edit target for this public write, even if the old create ACK is pending.
+    can_edit = stage is not DeliveryStage.INITIAL and not reply.quiet_progress
+    edits_event_id = reply.event_id if can_edit else None
     edit_target_pending = (
-        edits_event_id is None
-        and stage is not DeliveryStage.INITIAL
-        and replies.has_unresolved_rows(transaction, principal_id, reply.reply_id)
+        can_edit
+        and edits_event_id is None
+        and replies.has_unresolved_rows(
+            transaction,
+            principal_id,
+            reply.reply_id,
+        )
     )
     facts = ReplyRowFacts(placeholder_only=request.placeholder_only)
     if stage is DeliveryStage.EDIT:
@@ -590,7 +601,7 @@ def enqueue_reply_row(
             reply_row=facts,
         )
     else:
-        delivery_id = span.delivery_id
+        delivery_id = _initial_or_final_delivery_id(span, quiet_progress=request.quiet_progress)
         transaction_id = enqueue_delivery(
             transaction,
             principal_id,
@@ -629,6 +640,8 @@ def _span_row(
     reply: rl.Reply,
     span: rl.Span,
     stage: rl.WriteStage | None,
+    *,
+    quiet_progress: bool = False,
 ) -> ReplyRowEnqueue | None:
     """Return the span's INITIAL or FINAL row already recorded, which a retried write resolves to.
 
@@ -638,7 +651,12 @@ def _span_row(
     """
     if stage not in {rl.WriteStage.INITIAL, rl.WriteStage.FINAL}:
         return None
-    stored = outbox.load(transaction, principal_id, delivery_id=span.delivery_id, stage=stage)
+    stored = outbox.load(
+        transaction,
+        principal_id,
+        delivery_id=_initial_or_final_delivery_id(span, quiet_progress=quiet_progress),
+        stage=stage,
+    )
     if stored is None or stored.reply_id != reply.reply_id:
         return None
     if stage is rl.WriteStage.FINAL and stored.span_id != span.span_id:

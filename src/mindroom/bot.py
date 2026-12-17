@@ -655,12 +655,6 @@ class AgentBot:
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
-                observe_reply_promotion=lambda parent, edit: (
-                    self.orchestrator.thread_auto_reopen.observe_reply_promotion(
-                        parent,
-                        edit,
-                    )
-                ),
             ),
         )
         self._post_response_effects_support = PostResponseEffectsSupport(
