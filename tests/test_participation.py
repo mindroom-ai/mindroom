@@ -313,8 +313,9 @@ async def test_decision_failover_records_usage_under_answering_model() -> None:
         primary,
         partial(
             fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "primary"),
+            model_name="primary",
             chain=(ChainModel("fallback", None, lambda: fallback, "fallback"),),
+            cooldown_key="primary",
         ),
     )
 

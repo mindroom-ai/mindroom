@@ -384,7 +384,7 @@ def _build_model_provider(
     fallback_models: Sequence[str] | None = None,
 ) -> ModelProvider:
     bound_scope = current_ai_policy_scope()
-    primary_provider = _build_single_provider(
+    provider = _build_single_provider(
         config,
         runtime_paths,
         model_name,
@@ -392,7 +392,6 @@ def _build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    provider = primary_provider
     chain = _fallback_chain(
         config,
         runtime_paths,
@@ -404,19 +403,15 @@ def _build_model_provider(
     if chain:
         stage = partial(
             fallback_stream,
-            primary=ChainModel(
-                model_name,
-                config.models[model_name].context_window,
-                lambda: primary_provider,
-                cooldown_key=_cooldown_key(
-                    config,
-                    model_name,
-                    runtime_paths=runtime_paths,
-                    execution_identity=execution_identity,
-                ),
-                connection=config.models[model_name].codex_connection,
-            ),
+            model_name=model_name,
             chain=chain,
+            cooldown_key=_cooldown_key(
+                config,
+                model_name,
+                runtime_paths=runtime_paths,
+                execution_identity=execution_identity,
+            ),
+            connection=config.models[model_name].codex_connection,
             allow_fallback=fallback_eligibility(
                 config,
                 runtime_paths,

@@ -620,14 +620,11 @@ class Config(BaseModel):
         # An automatic budget substitution must not enter a named login or leave one for another Codex login.
         chain = (self.models[fallback], *(self.models[ref] for ref in fallback_references(self.models, fallback)))
         priced = {identity for identity, _, _ in configured_model_prices(self.models)}
-        if any(candidate.codex_connection is not None for candidate in chain) or any(
-            model.codex_connection is not None
-            and model_identity(model) in priced
+        if any(candidate.codex_connection is not None for candidate in chain) or (
+            any(provider_route(candidate.provider) == "codex" for candidate in chain)
             and any(
-                provider_route(candidate.provider) == "codex" and candidate.codex_connection != model.codex_connection
-                for candidate in chain
+                model.codex_connection is not None and model_identity(model) in priced for model in self.models.values()
             )
-            for model in self.models.values()
         ):
             msg = "budgets.fallback_model and its fallbacks cannot switch Codex connections"
             raise ValueError(msg)

@@ -473,7 +473,8 @@ async def test_cyber_policy_refusal_calls_configured_fallback(tmp_path: Path) ->
         cli.provider(),
         partial(
             fallback_stream,
-            primary=ChainModel("copilot", None, lambda: cli.provider(), "copilot-cyber-policy"),
+            model_name="copilot",
+            cooldown_key="copilot-cyber-policy",
             chain=(ChainModel("fallback", None, lambda: fallback, "copilot-cyber-policy-fallback"),),
         ),
     )

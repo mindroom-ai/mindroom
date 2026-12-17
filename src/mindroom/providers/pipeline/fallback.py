@@ -282,11 +282,13 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     inner: ModelProvider,
     request: ModelRequest,
     *,
-    primary: ChainModel,
+    model_name: str,
     chain: Sequence[ChainModel],
+    cooldown_key: str,
+    connection: str | None = None,
     allow_fallback: FallbackEligibility | None = None,
 ) -> AsyncIterator[StreamEvent]:
-    """Stream ``request`` on ``inner`` (``primary``), then on eligible ``chain`` members while models fail over.
+    """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
     loop. Warm-cache-only and native compaction requests use only the primary, regardless of cooldown or earlier
@@ -302,6 +304,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield event
         return
 
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
     members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.

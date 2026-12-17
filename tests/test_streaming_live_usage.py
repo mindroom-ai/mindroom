@@ -1374,8 +1374,9 @@ async def test_fallback_wrapped_endpoint_primary_keeps_measured_context_across_f
         turn.models["default"],
         partial(
             fallback_stream,
-            primary=ChainModel("default", None, lambda: turn.models["default"], f"default-{tmp_path.name}"),
+            model_name="default",
             chain=(ChainModel("large", 200_000, lambda: fallback_provider, f"large-{tmp_path.name}"),),
+            cooldown_key=f"default-{tmp_path.name}",
         ),
     )
     install_model_providers(monkeypatch, {**turn.models, "default": wrapped_primary})

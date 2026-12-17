@@ -176,8 +176,9 @@ def _with_fallbacks(primary: _Model, *fallbacks: _Model, context_window: int | N
         primary,
         partial(
             fallback_stream,
-            primary=ChainModel(primary.name, None, lambda: primary, primary.name),
+            model_name=primary.name,
             chain=_chain(*fallbacks, context_window=context_window),
+            cooldown_key=primary.name,
         ),
     )
 
@@ -360,10 +361,7 @@ async def test_terminal_fallback_error_names_the_fallback_and_keeps_primary_refu
     backup = _Model("backup", [[failure]])
     backup.identity = ModelIdentity(id="backup-id", provider="OpenAI")
     chain = (ChainModel("backup", None, lambda: pipeline_provider(backup), "backup"),)
-    provider = WrappedProvider(
-        primary,
-        partial(fallback_stream, primary=ChainModel("primary", None, lambda: primary, "p"), chain=chain),
-    )
+    provider = WrappedProvider(primary, partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="p"))
 
     record = await _persisted_run(provider, raises=type(failure))
 
@@ -426,11 +424,7 @@ async def test_refusal_never_sets_cooldown_or_invokes_sticky_recovery(*, typed: 
         capabilities=Capabilities(sticky_replay_recovery=recovery),
     )
     fallback = _Model("fallback", [_answer("fallback")])
-    chain = partial(
-        fallback_stream,
-        primary=ChainModel(primary.name, None, lambda: primary, primary.name),
-        chain=_chain(fallback),
-    )
+    chain = partial(fallback_stream, model_name=primary.name, chain=_chain(fallback), cooldown_key=primary.name)
     provider = WrappedProvider(pipeline_provider(primary), chain)
     assert _text(await drain(provider, _request())) == "answer"
     assert not fallback_stage._COOLDOWN_UNTIL
@@ -494,8 +488,9 @@ async def test_a_demoted_primary_still_answers_if_the_fallback_is_skipped(skip: 
         primary,
         partial(
             fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "primary"),
+            model_name="primary",
             chain=chain,
+            cooldown_key="primary",
             allow_fallback=lambda _: skip != "ineligible",
         ),
     )
@@ -915,11 +910,10 @@ async def test_every_model_cooling_down_is_still_tried_in_order() -> None:
 async def test_a_fallback_whose_context_window_the_request_exceeds_is_skipped() -> None:
     small = _Model("small", [_answer("small")])
     large = _Model("large", [_answer("large")])
-    primary = _Model("primary", [[_quota()]])
     chain = [*_chain(small, context_window=10), *_chain(large)]
     provider = WrappedProvider(
-        primary,
-        partial(fallback_stream, primary=ChainModel("primary", None, lambda: primary, "primary"), chain=chain),
+        _Model("primary", [[_quota()]]),
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="primary"),
     )
 
     with capture_logs() as logs:
@@ -979,7 +973,7 @@ async def test_tool_free_reply_fails_over_without_sending_the_incompatible_reque
     fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
     chained = WrappedProvider(
         provider,
-        partial(fallback_stream, primary=ChainModel(route, None, lambda: provider, route), chain=_chain(fallback)),
+        partial(fallback_stream, model_name=route, chain=_chain(fallback), cooldown_key=route),
     )
     assert _text(await drain(chained, request)) == "Draft reply"
     [sent] = fallback.requests
@@ -999,11 +993,7 @@ async def test_media_fallback_does_not_retry_a_tool_free_refusal() -> None:
     fallback = _Model("fallback", [_answer("fallback", "Draft reply")])
     provider = WrappedProvider(
         pipeline_provider(primary),
-        partial(
-            fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "primary"),
-            chain=_chain(fallback),
-        ),
+        partial(fallback_stream, model_name="primary", chain=_chain(fallback), cooldown_key="primary"),
     )
     image = Image(content=b"image data", format="png")
     message = Message(role="user", content="Describe the image", images=[image])
@@ -1100,11 +1090,10 @@ def _broken_build() -> _Model:
 @pytest.mark.asyncio
 async def test_a_fallback_that_cannot_be_built_is_skipped_and_the_real_failure_stays() -> None:
     good = _Model("good", [_answer("good")])
-    primary = _Model("primary", [[_quota()]])
     chain = [ChainModel("broken", None, _broken_build, "broken"), *_chain(good)]
     provider = WrappedProvider(
-        primary,
-        partial(fallback_stream, primary=ChainModel("primary", None, lambda: primary, "primary"), chain=chain),
+        _Model("primary", [[_quota()]]),
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="primary"),
     )
 
     with capture_logs() as logs:
@@ -1115,13 +1104,13 @@ async def test_a_fallback_that_cannot_be_built_is_skipped_and_the_real_failure_s
     [skipped] = [log for log in logs if log["event"] == "model_fallback_skipped"]
     assert (skipped["model"], skipped["reason"], skipped["error_type"]) == ("broken", "unavailable", "RuntimeError")
 
-    retry_primary = _Model("primary", [[_quota()]])
     only_broken = WrappedProvider(
-        retry_primary,
+        _Model("primary", [[_quota()]]),
         partial(
             fallback_stream,
-            primary=ChainModel("primary", None, lambda: retry_primary, "primary"),
+            model_name="primary",
             chain=[ChainModel("broken", None, _broken_build, "broken")],
+            cooldown_key="primary",
         ),
     )
     with pytest.raises(ProviderError, match="usage limit"):
@@ -1161,11 +1150,7 @@ async def test_a_rate_limit_fails_over_only_once_the_retry_stage_gave_up(monkeyp
     monkeypatch.setattr(retry_stage, "_retry_delay_seconds", lambda _attempt: 0.0)
     adapter = _Model("primary", [[RateLimited("slow down", provider="P", status_code=429)]])
     fallback = _Model("fallback", [_answer("fallback")])
-    chain = partial(
-        fallback_stream,
-        primary=ChainModel("primary", None, lambda: adapter, "primary"),
-        chain=_chain(fallback),
-    )
+    chain = partial(fallback_stream, model_name="primary", chain=_chain(fallback), cooldown_key="primary")
 
     events = await drain(WrappedProvider(pipeline_provider(adapter), chain), _request())
 
@@ -1649,7 +1634,7 @@ async def test_cooldown_ownership_committed_reset_and_max_deadline(
     for cfg in configs:
         stage = _find_fallback_stage(build_model_provider(cfg, runtime_paths, "default"))
         assert stage is not None
-        keys.append(stage.keywords["primary"].cooldown_key)
+        keys.append(stage.keywords["cooldown_key"])
     assert len(set(keys)) == 4
     assert "bad-cred" not in store_reads
 

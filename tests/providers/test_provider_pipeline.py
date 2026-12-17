@@ -2644,8 +2644,9 @@ async def test_uncommitted_repetition_fails_over_but_does_not_cool_down_the_rout
         pipeline_provider(primary),
         partial(
             fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "repetition-primary"),
+            model_name="primary",
             chain=(ChainModel("backup", None, lambda: backup, "repetition-backup"),),
+            cooldown_key="repetition-primary",
         ),
     )
 

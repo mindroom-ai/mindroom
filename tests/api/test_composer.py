@@ -729,8 +729,9 @@ async def test_failed_fallback_counts_billed_attempts_once(
         pipeline_provider(primary),
         partial(
             fallback_stream,
-            primary=ChainModel("default", None, lambda: primary, "composer-refusal-primary"),
+            model_name="default",
             chain=(ChainModel("backup", None, lambda: pipeline_provider(backup), "composer-refusal-backup"),),
+            cooldown_key="composer-refusal-primary",
         ),
     )
     monitor = BudgetMonitor(runtime_paths=api.paths, config_provider=lambda: config)

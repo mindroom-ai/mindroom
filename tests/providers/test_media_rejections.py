@@ -1365,8 +1365,9 @@ async def test_openrouter_zip_rejection_does_not_cross_same_model_fallback_alias
         primary,
         partial(
             fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "zip-primary"),
+            model_name="primary",
             chain=[ChainModel("backup", None, lambda: backup, "zip-backup")],
+            cooldown_key="zip-primary",
         ),
     )
 

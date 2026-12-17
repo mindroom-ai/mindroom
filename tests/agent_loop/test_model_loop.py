@@ -122,11 +122,7 @@ def _with_refusing_primary(backup: ScriptedModel) -> tuple[WrappedProvider, Scri
 
     primary = ScriptedModel([[Await(refuse)], answer("Primary answers.")])
     chain = (ChainModel("backup", None, lambda: backup, "sticky-refusal-backup"),)
-    stage = partial(
-        fallback_stream,
-        primary=ChainModel("primary", None, lambda: primary, "sticky-refusal-primary"),
-        chain=chain,
-    )
+    stage = partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="sticky-refusal-primary")
     return WrappedProvider(primary, stage), primary
 
 
@@ -1854,11 +1850,7 @@ async def test_optional_tail_is_retried_after_fallback_overflows_following_a_rea
     chain = (ChainModel("backup", None, lambda: backup, "optional-tail-backup"),)
     model = WrappedProvider(
         primary,
-        partial(
-            fallback_stream,
-            primary=ChainModel("primary", None, lambda: primary, "optional-tail-primary"),
-            chain=chain,
-        ),
+        partial(fallback_stream, model_name="primary", chain=chain, cooldown_key="optional-tail-primary"),
     )
     messages = _prompt()
 

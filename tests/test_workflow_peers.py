@@ -296,8 +296,9 @@ def _script_peer_fallbacks(
             model,
             partial(
                 fallback_stream,
-                primary=ChainModel("default", None, lambda: model, key),
+                model_name="default",
                 chain=chain,
+                cooldown_key=key,
             ),
         ),
     )

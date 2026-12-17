@@ -75,13 +75,14 @@ def _model(error: ProviderError, *, turns: int = 1, connection: str | None = Non
         raise error
 
     fallback = ScriptedModel([answer("The fallback answered.") for _ in range(turns)])
-    primary = ScriptedModel([[Await(fail)] for _ in range(turns)])
     return WrappedProvider(
-        primary,
+        ScriptedModel([[Await(fail)] for _ in range(turns)]),
         partial(
             fallback_stream,
-            primary=ChainModel("codex-primary", None, lambda: primary, "login-test-primary", connection=connection),
+            model_name="codex-primary",
             chain=(ChainModel("backup", None, lambda: fallback, "login-test-backup"),),
+            cooldown_key="login-test-primary",
+            connection=connection,
         ),
     )
 
