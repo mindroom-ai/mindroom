@@ -89,6 +89,7 @@ plans:
 trial:
   enabled: true
   days: 3
+  included_ai_budget_usd: 5
   applicable_plans:
   - byok
   - hobby

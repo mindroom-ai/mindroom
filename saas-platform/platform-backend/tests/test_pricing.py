@@ -49,7 +49,7 @@ def fixture_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 "stripe_price_id_yearly_live": "price_byok_yearly_live",
             },
         },
-        "trial": {"enabled": True, "days": 3, "applicable_plans": ["byok"]},
+        "trial": {"enabled": True, "days": 3, "applicable_plans": ["byok"], "included_ai_budget_usd": 5},
         "discounts": {"annual_percentage": 20},
     }
     path = tmp_path / "pricing-config.yaml"
@@ -70,6 +70,17 @@ def test_hosted_seat_limits_are_public() -> None:
     assert "Single user" in plans["byok"]["features"]
     assert "Up to 5 members" in plans["hobby"]["features"]
     assert "Up to 20 members" in plans["pro"]["features"]
+
+
+def test_trial_budget_is_not_in_the_public_pricing_response() -> None:
+    trial = load_pricing_config_model().trial
+    assert trial.included_ai_budget_usd == 5
+
+    app = FastAPI()
+    app.include_router(pricing_router)
+    response = TestClient(app).get("/pricing/config")
+    assert response.status_code == 200
+    assert response.json()["trial"] == trial.model_dump(exclude={"included_ai_budget_usd"})
 
 
 class TestPricingConfig:

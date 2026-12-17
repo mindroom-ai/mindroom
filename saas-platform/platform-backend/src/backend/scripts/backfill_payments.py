@@ -14,7 +14,7 @@ from typing import Any
 
 from backend.config import stripe
 from backend.deps import ensure_supabase
-from backend.routes.webhooks import payment_row, upsert_payment
+from backend.services.subscription_projection import payment_row, upsert_payment
 
 
 @dataclass
