@@ -127,10 +127,21 @@ function WorkspaceScope({
     [request],
   );
   const heading = useRef<HTMLHeadingElement>(null);
+  const { subscribeConnected, onSettled } = useMemo(() => {
+    const events = new EventTarget();
+    return {
+      subscribeConnected(refresh: () => void) {
+        events.addEventListener("settled", refresh);
+        return () => events.removeEventListener("settled", refresh);
+      },
+      onSettled: () => events.dispatchEvent(new Event("settled")),
+    };
+  }, []);
   const { connect, dialog } = useConnectionsConsent(
     send,
     onExternalLink,
     heading,
+    onSettled,
   );
   return (
     <ConnectionsHostContext
@@ -138,6 +149,7 @@ function WorkspaceScope({
         request: send,
         connect,
         authFlow: "return-code",
+        subscribeConnected,
         loadAvatar,
         onExternalLink,
         navigation: { keysEnabled: identity.egress_enabled, navigate },

@@ -154,7 +154,7 @@ export function ConnectionServiceRows({
 
   useEffect(() => () => operation.current?.abort(), []);
 
-  /** Runs connect or disconnect; one abandoned by leaving the page or by Cancel changes nothing. */
+  /** The row owns disconnect and popup refreshes; Chat sign-in settles in the workspace. */
   const run = async (
     kind: "connect" | "disconnect",
     failure: string,
@@ -167,7 +167,11 @@ export function ConnectionServiceRows({
     setError(null);
     try {
       await action(controller.signal);
-      if (!controller.signal.aborted) onConnectionChange();
+      if (
+        !controller.signal.aborted &&
+        (kind === "disconnect" || authFlow === "popup")
+      )
+        onConnectionChange();
     } catch (cause) {
       if (!controller.signal.aborted)
         setError(cause instanceof Error ? cause : new Error(failure));
@@ -190,7 +194,7 @@ export function ConnectionServiceRows({
             body,
             { unavailableDetail: true },
           ),
-        signal,
+        authFlow === "popup" ? signal : undefined,
         // The saved grant cannot confirm a replacement; wait for the popup to report its own result.
         status !== null && hasExistingConnection(status)
           ? undefined
@@ -207,6 +211,7 @@ export function ConnectionServiceRows({
           focusOwner: focusOwner.current,
           ...(consentAudience ? { audience: consentAudience } : {}),
         },
+        authFlow === "return-code" ? signal : undefined,
       ),
     );
   };

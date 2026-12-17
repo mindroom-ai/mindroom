@@ -70,6 +70,7 @@ export function useConnectionsConsent(
   request: typeof requestConnection,
   onExternalLink?: OpenExternalLink,
   heading?: RefObject<HTMLHeadingElement | null>,
+  onSettled?: () => void,
 ) {
   const [panel, setPanel] = useState<Panel | null>(null);
   const [details, setDetails] = useState<ConnectionConsentDetails>();
@@ -112,7 +113,7 @@ export function useConnectionsConsent(
     pendingScope,
     prepare,
   ) => {
-    if (signal.aborted || pendingScope?.aborted) throw new Error(CANCELLED);
+    if (signal?.aborted || pendingScope?.aborted) throw new Error(CANCELLED);
     if (cancelActive.current)
       throw new Error(
         "Resume or cancel the sign-in already in progress first.",
@@ -126,7 +127,7 @@ export function useConnectionsConsent(
       let stopListening: (() => void) | undefined;
       const detach = () => {
         stopListening?.();
-        signal.removeEventListener("abort", close);
+        signal?.removeEventListener("abort", close);
         pendingScope?.removeEventListener("abort", close);
         cancelActive.current = null;
       };
@@ -135,7 +136,12 @@ export function useConnectionsConsent(
         controller.abort();
         reject(new Error(CANCELLED));
       };
-      signal.addEventListener("abort", close, { once: true });
+      signal?.addEventListener("abort", close, { once: true });
+
+      const settle = () => {
+        if (!signal) onSettled?.();
+        resolve();
+      };
 
       const fail = (cause: unknown, fallback: string, retry?: () => void) => {
         if (controller.signal.aborted) return;
@@ -148,7 +154,7 @@ export function useConnectionsConsent(
         if (retry && !stale) return;
         detach();
         if (stale) reject(cause);
-        else resolve(); // Refresh status; the warning stays in the dialog.
+        else settle(); // Refresh status; the warning stays in the dialog.
       };
       const start = async () => {
         if (controller.signal.aborted || starting) return;
@@ -231,11 +237,10 @@ export function useConnectionsConsent(
                 !result.connected.length ||
                 result.skipped.length ||
                 result.missing_capabilities.length;
-              // Refresh the caller even if a partial result stays visible after its row goes away.
               detach();
               if (!showDetails) focusBeforeRemoving(resume.current);
               setPanel(showDetails ? { kind: "result", result } : null);
-              resolve();
+              settle();
             } catch (cause) {
               fail(cause, COMPLETE_FAILED);
             }

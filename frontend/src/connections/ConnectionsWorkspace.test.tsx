@@ -140,6 +140,7 @@ function phoneSectionPicker() {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   document.documentElement.removeAttribute("dir");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -394,48 +395,68 @@ it.each(["disabled", "account_required"] as const)(
   },
 );
 
-it("reloads the saved MCP selection after a rejected write without leaving Agents & tools", async () => {
-  const selectionPath = `${api}/mcp/selection`;
-  let savedAgents: Record<string, string[] | null> = {};
-  const answer = vi.fn<Answer>((path, init) => {
-    if (path !== selectionPath) return baseResponse(path);
-    if (init.method === "POST") return json({ detail: "Unauthorized" }, 401);
-    return json({ enabled: true, agents: savedAgents });
-  });
-  render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
+it.each([true, false])(
+  "reloads the selection in Agents & tools after a rejected write (gateway enabled: %s)",
+  async (enabled) => {
+    const selectionPath = `${api}/mcp/selection`;
+    let selection = { enabled: true, agents: enabled ? {} : { reader: null } };
+    const answer = vi.fn<Answer>((path, init) => {
+      if (path !== selectionPath) return baseResponse(path);
+      if (init.method === "POST") return json({ detail: "Unauthorized" }, 401);
+      return json(selection);
+    });
+    render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
 
-  const workspace = within(screen.getByRole("region", { name: "Connections" }));
-  fireEvent.click(
-    await workspace.findByRole("button", { name: "Expand Reader agent" }),
-  );
-  const choice = await workspace.findByRole("checkbox", {
-    name: "Expose Reader agent through MCP",
-  });
-  fireEvent.click(choice);
-  expect(await workspace.findByRole("alert")).toHaveTextContent(
-    /could not save MCP selection/i,
-  );
-  expect(choice).not.toBeChecked();
-  expect(choice).toBeDisabled();
+    const workspace = within(
+      screen.getByRole("region", { name: "Connections" }),
+    );
+    fireEvent.click(
+      await workspace.findByRole("button", { name: "Expand Reader agent" }),
+    );
+    const choice = await workspace.findByRole("checkbox", {
+      name: "Expose Reader agent through MCP",
+    });
+    const filter = within(
+      workspace.getByRole("radiogroup", { name: "Filter agents" }),
+    );
+    const exposed = filter.getByRole("radio", { name: "On MCP gateway" });
+    if (!enabled) fireEvent.click(exposed);
+    fireEvent.click(choice);
+    expect(await workspace.findByRole("alert")).toHaveTextContent(
+      /could not save MCP selection/i,
+    );
+    expect(choice).toHaveAttribute("aria-checked", String(!enabled));
+    expect(choice).toBeDisabled();
 
-  savedAgents = { reader: null };
-  fireEvent.click(workspace.getByRole("button", { name: "Reload selection" }));
-  await waitFor(() => {
-    expect(choice).toBeChecked();
-    expect(choice).toBeEnabled();
-  });
-  expect(workspace.queryByRole("alert")).not.toBeInTheDocument();
-  expect(
-    workspace.getByRole("heading", { name: "Agents & tools" }),
-  ).toBeVisible();
-  expect(
-    answer.mock.calls
-      .filter(([path]) => path === selectionPath)
-      .map(([, init]) => init.method),
-  ).toEqual(["GET", "POST", "GET"]);
-});
+    selection = { enabled, agents: enabled ? { reader: null } : {} };
+    fireEvent.click(
+      workspace.getByRole("button", { name: "Reload selection" }),
+    );
+    if (enabled) {
+      await waitFor(() => {
+        expect(choice).toBeChecked();
+        expect(choice).toBeEnabled();
+      });
+    } else {
+      await waitFor(() => expect(exposed).not.toBeInTheDocument());
+      expect(filter.getByRole("radio", { name: "All" })).toBeChecked();
+      expect(
+        workspace.getByRole("button", { name: "Collapse Reader agent" }),
+      ).toBeVisible();
+    }
+    expect(workspace.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      workspace.getByRole("heading", { name: "Agents & tools" }),
+    ).toBeVisible();
+    expect(
+      answer.mock.calls
+        .filter(([path]) => path === selectionPath)
+        .map(([, init]) => init.method),
+    ).toEqual(["GET", "POST", "GET"]);
+  },
+);
 
-it("discovers external app access, saves the tool selection and revokes a client at the selected server", async () => {
+it("distinguishes same-name agents when granting external app access and revoking a client", async () => {
   let selected = {};
   let clients = [
     {
@@ -449,6 +470,10 @@ it("discovers external app access, saves the tool selection and revokes a client
     },
   ];
   const props = workspaceProps((path, init) => {
+    if (path === api)
+      return json({
+        agents: [agent, { ...agent, agent_name: "other_reader" }],
+      });
     if (path === `${api}/mcp/selection`) {
       if (init.method === "POST") selected = JSON.parse(init.body!).agents;
       return json({ enabled: true, agents: selected });
@@ -467,12 +492,20 @@ it("discovers external app access, saves the tool selection and revokes a client
       /codex mcp add mindroom --url 'https:\/\/gateway\.example\.test\/mcp'/,
     ),
   ).toBeVisible();
-  fireEvent.click(await screen.findByText("Reader agent"));
+  const summary = { selector: "summary" };
+  fireEvent.click(await screen.findByText("Reader agent (reader)", summary));
+  fireEvent.click(screen.getByText("Reader agent (other_reader)", summary));
+  const other = screen.getByRole("checkbox", {
+    name: "Expose Reader agent (other_reader) through MCP",
+  });
   const choice = await screen.findByRole("checkbox", {
-    name: "Expose Notes for Reader agent through MCP",
+    name: "Expose Notes for Reader agent (reader) through MCP",
   });
   fireEvent.click(choice);
   expect(selected).toEqual({ reader: ["notes"] });
+  await waitFor(() => expect(other).toBeEnabled());
+  fireEvent.click(other);
+  expect(selected).toEqual({ reader: ["notes"], other_reader: null });
   fireEvent.click(
     await screen.findByRole("button", { name: "Disconnect Notes desktop" }),
   );
@@ -674,6 +707,17 @@ const groupedAgent = {
     mcp_available: true,
   })),
 };
+const mixedScopeAgent = {
+  ...groupedAgent,
+  services: [
+    groupedServices[0],
+    {
+      ...groupedServices[1],
+      account_scope: "shared" as const,
+      is_shared: true,
+    },
+  ],
+};
 
 const groupedState = (granted = false) =>
   json({
@@ -701,26 +745,13 @@ it.each(
     );
     const keys = flow === "Agent Keys";
     const writes: string[] = [];
+    let statusReads = 0;
     const props = workspaceProps((path, init) => {
       if (init.method !== "GET")
         writes.push(path.slice(path.lastIndexOf("/") + 1));
       if (path === api)
         return json({
-          agents: [
-            flow === "individual"
-              ? {
-                  ...groupedAgent,
-                  services: [
-                    groupedServices[0],
-                    {
-                      ...groupedServices[1],
-                      account_scope: "shared",
-                      is_shared: true,
-                    },
-                  ],
-                }
-              : groupedAgent,
-          ],
+          agents: [flow === "individual" ? mixedScopeAgent : groupedAgent],
         });
       if (path === `${api}/egress`)
         return json({
@@ -736,12 +767,14 @@ it.each(
           ],
         });
       if (path.endsWith("/state")) return groupedState();
-      if (path.endsWith("/status"))
+      if (path.endsWith("/status")) {
+        statusReads++;
         return json({
           connected: false,
           can_connect: true,
           reset_required: false,
         });
+      }
       if (path.endsWith("/prepare")) return groupReview();
       if (path.endsWith("/oauth-reuse"))
         return new Response(null, { status: 204 });
@@ -767,6 +800,10 @@ it.each(
       await screen.findByRole("button", { name: "Expand Reader agent" }),
     );
     const opener = await screen.findByRole("button", { name });
+    const neighborName = { name: "Connect Notes for Reader agent" };
+    const neighbor =
+      flow === "grouped" && (await screen.findByRole("button", neighborName));
+    const initialStatusReads = statusReads;
     const press = async (button: HTMLElement) => {
       button.focus();
       await user.keyboard("{Enter}");
@@ -818,10 +855,11 @@ it.each(
       },
     );
     if (flow === "grouped") {
+      expect(statusReads, "pre-submit cancel must not refresh statuses").toBe(
+        initialStatusReads,
+      );
       await user.tab();
-      expect(
-        screen.getByRole("button", { name: "Connect Notes for Reader agent" }),
-      ).toHaveFocus();
+      expect(neighbor).toHaveFocus();
     }
   },
 );
@@ -931,73 +969,144 @@ it("discards a late receipt when search removes the sign-in action, not when sea
   ).not.toBeInTheDocument();
 });
 
-it("refreshes a real tool row when a hidden return-code exchange is unconfirmed", async () => {
-  const flowId = "example_files_123";
-  const { receiver } = mockReturnChannel();
-  const warning =
-    "Could not confirm whether the account connected. Check connection status before trying again.";
-  let saved = false;
-  const answer = vi.fn<Answer>((path, init) => {
-    if (path === api) return json({ agents: [groupedAgent] });
-    if (path.endsWith("/state")) return groupedState();
-    if (path.endsWith("/status"))
-      return json({
-        connected: saved && path.endsWith("/files/status"),
-        can_connect: true,
-        reset_required: false,
-        service_account: false,
-      });
-    if (path.endsWith("/files/connect"))
-      return json({
-        provider: "files",
-        auth_url: "https://auth.example.test/consent",
-        completion_origin: window.location.origin,
-        flow_id: flowId,
-        completion_secret: "sample-proof",
-      });
-    if (path === `${api}/oauth/complete` && init.method === "POST") {
-      saved = true;
-      throw new Error(warning);
+it.each(["grouped", "individual", "same row"] as const)(
+  "settles a hidden tool exchange for %s",
+  async (flow) => {
+    const flowId = "example_files_123";
+    const { receiver } = mockReturnChannel();
+    const grouped = flow === "grouped";
+    const provider = grouped ? "notes" : "files";
+    const warning =
+      "Could not confirm whether the account connected. Check connection status before trying again.";
+    let finish!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const completePath = `${api}/oauth/complete`;
+    const connectPath = `${api}/agents/reader/${grouped ? "consent-groups/docs" : "files"}/connect`;
+    let saved = false;
+    const answer = vi.fn<Answer>(async (path, init) => {
+      if (path === api)
+        return json({
+          agents: [flow === "individual" ? mixedScopeAgent : groupedAgent],
+        });
+      if (path.endsWith("/state"))
+        return json({
+          connected: { [provider]: saved },
+          egress_services: null,
+        });
+      if (path.endsWith("/status"))
+        return json({
+          connected: saved && path.endsWith(`/${provider}/status`),
+          can_connect: true,
+          reset_required: false,
+          service_account: false,
+        });
+      if (path.endsWith("/prepare")) return groupReview();
+      if (path === connectPath)
+        return json({
+          provider,
+          auth_url: "https://auth.example.test/consent",
+          completion_origin: window.location.origin,
+          flow_id: flowId,
+          completion_secret: "sample-proof",
+        });
+      if (path === completePath && init.method === "POST") {
+        await deferred;
+        saved = true;
+        if (grouped)
+          return json({
+            connected: [provider],
+            skipped: [{ provider: "files", reason: "Access not granted" }],
+            missing_capabilities: [],
+          });
+        throw new Error(warning);
+      }
+      return baseResponse(path);
+    });
+    render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Expand Reader agent" }),
+    );
+    const connect = {
+      name: `Connect ${grouped ? "Notes" : "Files"} for Reader agent`,
+    };
+    const owner = grouped
+      ? await reviewGroup()
+      : await screen.findByRole("button", connect);
+    if (!grouped) fireEvent.click(owner);
+    if (flow === "individual")
+      fireEvent.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "Continue",
+        }),
+      );
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Continue in browser" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
+    await act(async () => {
+      const data = { flow_id: flowId, receipt: "r".repeat(43) };
+      const origin = window.location.origin;
+      receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
+      receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
+    });
+    expect(screen.getByText(/Finishing sign-in/)).toBeVisible();
+    if (grouped) {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Collapse Reader agent" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Expand Reader agent" }),
+      );
+    } else if (flow === "individual") {
+      fireEvent.click(screen.getByRole("radio", { name: "By service" }));
+      fireEvent.click(screen.getByRole("button", { name: "Expand Files" }));
     }
-    return baseResponse(path);
-  });
-  render(<ConnectionsWorkspace {...workspaceProps(answer)} />);
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Expand Reader agent" }),
-  );
-  const connect = { name: "Connect Files for Reader agent" };
-  fireEvent.click(await screen.findByRole("button", connect));
-  fireEvent.click(
-    await screen.findByRole("link", { name: "Continue in browser" }),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Hide for now" }));
-  await act(async () => {
-    const data = { flow_id: flowId, receipt: "r".repeat(43) };
-    const origin = window.location.origin;
-    receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
-    receiver.dispatchEvent(new MessageEvent("message", { data, origin }));
-  });
-  expect(
-    await screen.findByRole("button", {
-      name: "Disconnect Files for Reader agent",
-    }),
-  ).toBeVisible();
-  expect(screen.queryByRole("button", connect)).not.toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: /^(Cancel|Resume) sign-in$/ }),
-  ).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Review sign-in issue" }));
-  const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByRole("alert")).toHaveTextContent(warning);
-  expect(dialog.queryByRole("button", { name: "Try again" })).toBeNull();
-  fireEvent.click(dialog.getByRole("button", { name: "Done" }));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  expect(
-    answer.mock.calls
-      .filter(([, init]) => init.method === "POST")
-      .map(([path]) => path),
-  ).toEqual([`${api}/agents/reader/files/connect`, `${api}/oauth/complete`]);
-});
+    if (flow !== "same row") expect(owner).not.toBeInTheDocument();
+    await screen.findByRole("button", connect);
+    const posts = () =>
+      answer.mock.calls
+        .filter(([, init]) => init.method === "POST")
+        .map(([path]) => path);
+    const stateReads = () =>
+      answer.mock.calls.filter(([path]) => path.endsWith("/state")).length;
+    const priorReads = stateReads();
+    expect(
+      answer.mock.calls.find(([path]) => path === completePath)?.[1].signal
+        ?.aborted,
+      "submitted exchange must outlive the row",
+    ).toBe(false);
+    await act(async () => finish());
+    expect(
+      await screen.findByRole("button", {
+        name: `Disconnect ${grouped ? "Notes" : "Files"} for Reader agent`,
+      }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", connect)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^(Cancel|Resume) sign-in$/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: grouped ? "Review results" : "Review sign-in issue",
+      }),
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    if (grouped)
+      expect(dialog.getByText("files: Access not granted")).toBeVisible();
+    else expect(dialog.getByRole("alert")).toHaveTextContent(warning);
+    expect(dialog.queryByRole("button", { name: "Try again" })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(posts()).toEqual([
+      ...(grouped ? [`${api}/agents/reader/consent-groups/docs/prepare`] : []),
+      connectPath,
+      completePath,
+    ]);
+    expect(stateReads()).toBe(priorReads + 1);
+  },
+);
 
 it("ends a rejected grouped sign-in and leaves individual Connect actions available", async () => {
   const detail =

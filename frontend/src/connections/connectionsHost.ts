@@ -20,7 +20,10 @@ export interface ConnectionConsentDetails {
   focusOwner?: HTMLButtonElement | null;
 }
 
-/** Share the standalone popup's contract, with optional context for Chat. */
+/**
+ * Chat can omit a hard caller signal when the workspace owns settlement.
+ * In that case pendingScope still cancels the initiating action before submission.
+ */
 export type ConnectAccount = (
   ...args: [
     ...Parameters<typeof connectWithPopup>,
@@ -33,7 +36,7 @@ export type ConnectAccount = (
 interface ConnectionsHost {
   request: typeof requestConnection;
   connect: ConnectAccount;
-  /** Only the cookie portal listens to browser popup completions. */
+  /** Refresh panels after a popup completion or workspace-owned exchange. */
   subscribeConnected?: (refresh: () => void) => () => void;
   authFlow: "popup" | "return-code";
   loadAvatar?: (path: string, signal: AbortSignal) => Promise<Blob | null>;

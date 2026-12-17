@@ -3,6 +3,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { AgentCatalogFeedback, type useAgentCatalog } from "./AgentsPanel";
 import { ConnectedClients } from "./ConnectedClients";
+import { directoryLabel } from "./ConnectionDirectory";
 import { McpAgentChoice, ToolExposure, ToolName } from "./ToolRow";
 import type { McpSelectionState } from "./useMcpSelection";
 
@@ -92,9 +93,14 @@ export function ExternalApps({
   mcp: McpSelectionState;
   catalog: ReturnType<typeof useAgentCatalog>;
 }) {
-  const agents = catalog.connections?.agents.filter(
-    (agent) => agent.can_use && agent.mcp_available,
-  );
+  const allAgents = catalog.connections?.agents;
+  const labels = allAgents?.map((agent) => agent.agent_display_name) ?? [];
+  const agents = allAgents
+    ?.filter((agent) => agent.can_use && agent.mcp_available)
+    .map((agent) => ({
+      agent,
+      label: directoryLabel(agent.agent_display_name, agent.agent_name, labels),
+    }));
   return (
     <>
       <McpSelectionFeedback mcp={mcp} />
@@ -117,20 +123,20 @@ export function ExternalApps({
                 No agents are available through this gateway.
               </p>
             )}
-            {agents?.map((agent) => (
+            {agents?.map(({ agent, label }) => (
               <details
                 key={agent.agent_name}
                 className="group rounded-2xl border bg-card"
               >
                 <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                  {agent.agent_display_name}
+                  {label}
                   <ChevronDown
                     className="size-4 shrink-0 text-muted-foreground group-open:rotate-180"
                     aria-hidden="true"
                   />
                 </summary>
                 <div className="border-t px-4 py-3">
-                  <McpAgentChoice agent={agent} mcp={mcp} />
+                  <McpAgentChoice agent={agent} agentLabel={label} mcp={mcp} />
                 </div>
                 <ul className="divide-y border-t">
                   {agent.tools
@@ -141,7 +147,12 @@ export function ExternalApps({
                         className="flex min-h-12 items-center justify-between gap-3 px-4 py-2"
                       >
                         <ToolName tool={tool} />
-                        <ToolExposure tool={tool} agent={agent} mcp={mcp} />
+                        <ToolExposure
+                          tool={tool}
+                          agent={agent}
+                          agentLabel={label}
+                          mcp={mcp}
+                        />
                       </li>
                     ))}
                 </ul>

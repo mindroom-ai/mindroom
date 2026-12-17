@@ -143,6 +143,7 @@ export function AgentTable({
   };
   const [search, setSearch] = useState("");
   const [scope, setScope] = useState("all");
+  const effectiveScope = !gateway && scope === "exposed" ? "all" : scope;
   const [expanded, setExpanded] = useState(
     () => new Set(agentName ? [agentName] : []),
   );
@@ -158,11 +159,11 @@ export function AgentTable({
     });
   };
   const scoped = agents.filter((agent) =>
-    scope === "personal"
+    effectiveScope === "personal"
       ? !agent.is_shared
-      : scope === "shared"
+      : effectiveScope === "shared"
         ? agent.is_shared
-        : scope === "exposed"
+        : effectiveScope === "exposed"
           ? mcp.selectedTools(agent.agent_name) !== undefined
           : true,
   );
@@ -311,7 +312,7 @@ export function AgentTable({
           type="single"
           aria-label="Filter agents"
           dir={dir}
-          value={scope}
+          value={effectiveScope}
           onValueChange={(next) => next && setScope(next)}
           className={`${segments} grow @lg:grow-0`}
         >

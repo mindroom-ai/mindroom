@@ -57,10 +57,11 @@ function isAllowedOAuthUrl(url: URL, allowLocalHttp: boolean): boolean {
 export async function connectWithPopup(
   provider: string | null,
   authorize: () => Promise<OAuthAuthorization>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   confirmConnected?: (provider: string) => Promise<boolean>,
 ): Promise<void> {
-  if (signal.aborted) throw new Error("Authorization was cancelled.");
+  if (!signal || signal.aborted)
+    throw new Error("Authorization was cancelled.");
   const pageUrl = new URL(window.location.href);
   const allowLocalHttp =
     pageUrl.protocol === "http:" && isLocalHostname(pageUrl.hostname);

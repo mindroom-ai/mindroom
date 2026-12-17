@@ -65,6 +65,7 @@ function ConsentGroupRow({
   onConnectionChange: () => void;
 }) {
   const { request, connect: authorizeConnect, authFlow } = useConnectionsHost();
+  const popup = authFlow === "popup";
   const [pending, setPending] = useState<"checking" | "connecting" | null>(
     null,
   );
@@ -93,7 +94,8 @@ function ConsentGroupRow({
     setPending(action);
     try {
       await task(signal);
-      if (!signal.aborted && action === "connecting") onConnectionChange();
+      if (!signal.aborted && popup && action === "connecting")
+        onConnectionChange();
     } catch (cause) {
       if (signal.aborted) return;
       setError(
@@ -106,6 +108,7 @@ function ConsentGroupRow({
             ),
       );
       if (
+        popup &&
         action === "connecting" &&
         !(cause instanceof PreconditionFailedError)
       )
@@ -184,7 +187,7 @@ function ConsentGroupRow({
             },
             { preconditionOnConflict: true },
           ),
-        signal,
+        popup ? signal : undefined,
         async () => {
           for (const service of review) {
             if (signal.aborted) return false;
@@ -203,12 +206,13 @@ function ConsentGroupRow({
           focusOwner: focusOwner.current,
           ...(audience ? { audience } : {}),
         },
+        popup ? undefined : signal,
       );
     });
   };
 
   const label = `Check ${group.display_name} sign-in options`;
-  const popupPending = pending === "connecting" && authFlow === "popup";
+  const popupPending = pending === "connecting" && popup;
   const held = pending !== null || review !== null;
   const action =
     pending === "checking"
