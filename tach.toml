@@ -11783,6 +11783,7 @@ depends_on = [
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
     "mindroom.response_sources",
+    "mindroom.run_metadata_keys",
     "mindroom.turn_policy",
     "mindroom.turn_record",
     "mindroom.interactive",

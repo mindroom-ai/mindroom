@@ -6,6 +6,7 @@ import asyncio
 import shutil
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -27,7 +28,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.media_inputs import MediaInputs
-from mindroom.reply_presentation import Segment
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Segment
 from mindroom.reply_turn.request import PreparedResponseRuntime
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import build_matrix_run_metadata
@@ -44,7 +45,7 @@ from tests.support.turn_inputs import make_ingress_facts
 from tests.support.turn_mocks import install_model_providers
 from tests.test_callable_goal import _accept_published_call
 from tests.test_callable_goal import card_publication as card_publication  # noqa: PLC0414 - pytest fixture
-from tests.test_reply_endings_characterization import _turn
+from tests.test_reply_endings_characterization import _restart_reply_runtime, _turn
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,10 +72,19 @@ if TYPE_CHECKING:
         ("selection", False),
         ("selection", True),
         ("interrupted-selection", True),
+        ("replayed-selection", True),
         ("goal-selection", True),
         ("goal-human", True),
     ],
-    ids=["human", "unrecalled-selection", "selection", "interrupted-selection", "goal-selection", "goal-human"],
+    ids=[
+        "human",
+        "unrecalled-selection",
+        "selection",
+        "interrupted-selection",
+        "replayed-selection",
+        "goal-selection",
+        "goal-human",
+    ],
 )
 async def test_selection_prompt_is_not_human_graph_evidence(
     tmp_path: Path,
@@ -136,12 +146,15 @@ async def test_selection_prompt_is_not_human_graph_evidence(
         await turn.runner.generate_response(replace(request, prompt=prompt, response_envelope=envelope))
     else:
         selections = unwrap_extracted_collaborator(bot._interactive_selections)
+        selection_target = selections._interactive_selection_target(target.room_id, selection)
+        if source == "replayed-selection":
+            await _retire_selection_acknowledgement(turn, selection, selection_target, sender)
         await selections._handle_interactive_selection(
             room,
             selection=selection,
             facts=make_ingress_facts(sender),
             source_event_id="$event",
-            response_target=selections._interactive_selection_target(target.room_id, selection),
+            response_target=selection_target,
         )
 
     storage = turn.runner.deps.state_writer.create_storage(None)
@@ -155,6 +168,37 @@ async def test_selection_prompt_is_not_human_graph_evidence(
     assert any(text in line.unredacted for line in utterances(logged.run))
     evidence = episode_text(bot.config, [logged], "conversation", agent_name="general")
     assert (text in evidence) is (human or not recalled), evidence
+
+
+async def _retire_selection_acknowledgement(
+    turn: _Turn,
+    selection: InteractiveSelection,
+    target: MessageTarget,
+    sender: str,
+) -> None:
+    """Persist a real acknowledgement, then take over the journal before its selection runs."""
+    bot = turn.bot
+    selections = unwrap_extracted_collaborator(bot._interactive_selections)
+    record = selections._selection_turn_record(
+        selection,
+        facts=make_ingress_facts(sender),
+        source_event_id="$event",
+        response_target=target,
+    )
+    visible = unwrap_extracted_collaborator(bot._visible_responses)
+    ack = partial(
+        visible.deliver_selection_acknowledgement,
+        record,
+        target=target,
+        response_text=PROGRESS_PLACEHOLDER,
+        delivery_turn_id="$event",
+        ai_run_content={},
+    )
+    event_id, adopted_span = await ack()
+    assert event_id is not None
+    assert adopted_span is not None
+    await _restart_reply_runtime(turn)
+    assert await ack() == (event_id, None)
 
 
 async def _approve_selection_goal(
