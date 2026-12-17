@@ -18,7 +18,7 @@ Let unrelated tags import; keep the aggregate until a later recovery establishes
 An occupied canonical key is never free. Existing edits, `{}` removals and draft-reopen removals take precedence regardless of timestamps. Under the existing per-thread mutation lock, check current state before writing a missing pair. Only a confirmed not-found response means absent. Preserve the original setter, date (including millisecond dates), note and data. Check the history policy and the joined or invited audience again for each missing tag: a previous write can outlast a policy change or a federated invite.
 Use single-attempt state PUTs for publication and retirement because a blind retry can overwrite an intervening edit.
 Verify canonical coverage before clearing an unchanged source to `{}`. A refused read, failed write, interruption or unverifiable result leaves the source recoverable; the next pass fills only remaining gaps. A matching original timestamp alone is not coverage: a newer aggregate event may have changed the payload within the same millisecond.
-On servers that ignore `format=event`, do not guess at the current source sender from bare content.
+Before trusting tag point reads, verify `format=event` against the immutable room creation event from authoritative state.
 Matrix has no conditional state PUT. Retire old writers first; a concurrent remote edit between the last read and the write is not fenced. Clearing content does not remove a state key or promise a smaller room.
 
 ## An import is not an action

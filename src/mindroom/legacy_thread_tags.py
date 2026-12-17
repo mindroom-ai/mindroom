@@ -187,7 +187,10 @@ def _local_audience(state: nio.RoomGetStateResponse, writer: str) -> bool:
     )
 
 
-async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _HistoryProof:
+async def _read_history_proof(
+    client: nio.AsyncClient,
+    room_id: str,
+) -> tuple[Mapping[str, Any], Mapping[str, Any] | None, int]:
     response = await read_filtered_room_state(client, room_id, _AUTHORITY_TYPES)
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id or not _ok(response):
         raise _UnreadableStateError
@@ -218,7 +221,15 @@ async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _History
     if required is None or user_power_level(power, writer, privileged_creators(create)) < required:
         raise _UnreadableStateError
     # Default shared covers the whole initial history. An explicit policy covers strictly later events only.
-    return explicit, ts + (explicit is not None)
+    return create, explicit, ts + (explicit is not None)
+
+
+async def _initial_history_proof(client: nio.AsyncClient, room_id: str) -> _HistoryProof:
+    create, policy, floor = await _read_history_proof(client, room_id)
+    # Verify event-envelope support against immutable state before trusting any tag point reads.
+    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
+        raise _UnreadableStateError
+    return policy, floor
 
 
 async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[str, Any]) -> bool:
@@ -314,7 +325,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
             return "source_changed_or_unadmitted"
         # A previous PUT can outlast a change to the history policy or the audience.
         try:
-            current_policy, _ = await _read_history_proof(client, room_id)
+            _, current_policy, _ = await _read_history_proof(client, room_id)
         except (*_READ_ERRORS, ValueError):
             return "unverified_room"
         if not _same_event(current_policy, policy):
@@ -390,7 +401,7 @@ async def _upgrade(
     if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
         return
     try:
-        history = await _read_history_proof(client, room_id)
+        history = await _initial_history_proof(client, room_id)
     except (*_READ_ERRORS, ValueError):
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
