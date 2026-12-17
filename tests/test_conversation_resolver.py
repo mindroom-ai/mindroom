@@ -7,8 +7,10 @@ in the decided thread, target building, and the per-turn cache scope.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
@@ -57,6 +59,8 @@ from tests.support.turn_inputs import make_ingress_facts
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+
+    from mindroom.event_journal.store import PrincipalStore
 
 _ROOM_ID = "!test:localhost"
 _SENDER = "@user:localhost"
@@ -797,6 +801,107 @@ async def _resolver_on_a_cold_journal(
         )
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["success", "failure", "cancel"])
+async def test_wake_waiters_share_only_a_fresh_successful_read(  # noqa: PLR0915 - one overlapping wake sequence
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finish: str,
+) -> None:
+    """Late callers cannot use the first snapshot, but need only one new read between them."""
+    first_snapshot, release_first = asyncio.Event(), asyncio.Event()
+    next_snapshot, release_next = asyncio.Event(), asyncio.Event()
+    pauses = {1: (first_snapshot, release_first), 6: (next_snapshot, release_next)}
+    original_read = ConversationReader.read
+    reads = 0
+
+    async def read(reader: ConversationReader, **kwargs: Any) -> ConversationPage:  # noqa: ANN401
+        nonlocal reads
+        reads += 1
+        read_number = reads
+        page = await original_read(reader, **kwargs)
+        if read_number in pauses:
+            snapshot, release = pauses[read_number]
+            snapshot.set()
+            await release.wait()
+            if read_number == 1 and finish == "failure":
+                msg = "projected read failed"
+                raise RuntimeError(msg)
+        return page
+
+    async def let_checks_enter() -> None:
+        # The tasks were scheduled before this callback; each gets to enter its check.
+        entered = asyncio.Event()
+        asyncio.get_running_loop().call_soon(entered.set)
+        await entered.wait()
+
+    monkeypatch.setattr(ConversationReader, "read", read)
+    async with _resolver_on_a_cold_journal(config, tmp_path) as resolver:
+        reader = resolver.deps.conversation_reader
+        principal = cast("PrincipalStore", reader.store)
+        agent = resolver.deps.matrix_id.full_id
+        count = partial(resolver.consecutive_agent_messages, _ROOM_ID, None, limit=2)
+
+        async def write(event_id: str, sender: str, timestamp: int) -> None:
+            source = _event({"body": "hello"}, event_id=event_id, sender=sender).source
+            event = _parse({**source, "origin_server_ts": timestamp})
+            await principal.admit(
+                _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
+                _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=agent),
+            )
+
+        async def first_check() -> int | None:
+            if finish != "failure":
+                return await count()
+            with pytest.raises(RuntimeError, match="projected read failed"):
+                await count()
+            return None
+
+        await write("$agent:localhost", agent, 2_000_000)
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(first_check())
+            await first_snapshot.wait()
+            other = _resolver(config, conversation_reader=reader)
+            independent = [
+                group.create_task(other.consecutive_agent_messages(_ROOM_ID, None, limit=2)),
+                group.create_task(resolver.consecutive_agent_messages("!other:localhost", None, limit=2)),
+                group.create_task(resolver.consecutive_agent_messages(_ROOM_ID, _THREAD_ROOT, limit=2)),
+                group.create_task(resolver.consecutive_agent_messages(_ROOM_ID, None, limit=1)),
+            ]
+            await let_checks_enter()
+            assert reads == 5  # Different resolver, room, thread and limit do not queue behind the first read.
+            assert [await check for check in independent] == [1, 0, 0, 1]
+
+            await write("$person:localhost", _HUMAN_USER_ID, 3_000_000)
+            waiters = [group.create_task(count()) for _ in range(2)]
+            cancelled = group.create_task(count())
+            await let_checks_enter()
+            cancelled.cancel()
+            if finish == "cancel":
+                first.cancel()
+            release_first.set()
+
+            await next_snapshot.wait()
+            await write("$new-agent:localhost", agent, 4_000_000)
+            late = group.create_task(count())
+            await let_checks_enter()
+            release_next.set()
+
+        assert cancelled.cancelled()
+        if finish == "cancel":
+            assert first.cancelled()
+        else:
+            assert first.result() == (1 if finish == "success" else None)
+        assert [check.result() for check in waiters] == [0, 0]
+        assert late.result() == 1
+        assert reads == 7
+
+        await write("$another-person:localhost", _HUMAN_USER_ID, 5_000_000)
+        assert await count() == 0
+        assert reads == 8
 
 
 @pytest.mark.asyncio
