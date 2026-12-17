@@ -34,6 +34,7 @@ from mindroom.event_journal.history_recovery import HistoryRecoveryState
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventKind
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.media import prepare_media_upload
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -1436,10 +1437,55 @@ def _approval_point_read(source: dict[str, Any], visibility: str) -> nio.RoomGet
     )
 
 
+def _approval_proof_state(room_id: str, sender: str, visibility: str) -> nio.RoomGetStateResponse:
+    events: list[dict[str, Any]] = [
+        {
+            "type": "m.room.member",
+            "state_key": user_id,
+            "event_id": f"$join-{user_id}",
+            "sender": user_id,
+            "origin_server_ts": 5000 if user_id == _REQUESTER and visibility == "late-join" else 3000,
+            "content": {"membership": "join"},
+        }
+        for user_id in (_REQUESTER, sender)
+    ]
+    if visibility != "missing-create":
+        events.append(
+            {
+                "type": "m.room.create",
+                "state_key": "",
+                "event_id": "$create",
+                "sender": sender,
+                "origin_server_ts": 2000,
+                "content": {"room_version": "11"},
+            },
+        )
+    encryption = {
+        "type": "m.room.encryption",
+        "event_id": "$encryption",
+        "sender": sender,
+        "origin_server_ts": 2500,
+        "state_key": "unrelated",
+        "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+    }
+    match visibility:
+        case "nonempty-encryption":
+            events.append(encryption)
+        case "invalid-encryption":
+            return nio.RoomGetStateResponse([*events, {**encryption, "content": []}], room_id)
+        case "dropped-encryption":
+            encryption.pop("state_key")
+            events.append(encryption)
+    response = _RoomStateResponse.from_dict(events, room_id)
+    assert isinstance(response, nio.RoomGetStateResponse)
+    return response
+
+
 @pytest.mark.parametrize(
     "visibility",
     [
         "inline",
+        "nonempty-encryption",
         "sidecar",
         "forbidden",
         "encrypted",
@@ -1450,6 +1496,9 @@ def _approval_point_read(source: dict[str, Any], visibility: str) -> nio.RoomGet
         "mismatch",
         "late-join",
         "plaintext-in-encrypted",
+        "invalid-encryption",
+        "dropped-encryption",
+        "missing-create",
         "during-proof",
     ],
 )
@@ -1474,7 +1523,7 @@ async def test_approval_arguments_require_exact_card_proof_after_an_exhausted_ga
     assert recovery.state is HistoryRecoveryState.TRUNCATED
 
     journal = runtime.event_journal_store()
-    if visibility == "inline":
+    if visibility in {"inline", "nonempty-encryption"}:
         event_id = await _card(journal, manager, "inline", command="exact")
         expected = {"command": "exact"}
     else:
@@ -1499,25 +1548,13 @@ async def test_approval_arguments_require_exact_card_proof_after_an_exhausted_ga
         "content": delivery.payload.copy(),
     }
     response = _approval_point_read(source, visibility)
-    if visibility in {"sidecar", "late-join", "plaintext-in-encrypted"}:
+    if visibility in {"sidecar", "late-join", "plaintext-in-encrypted", "invalid-encryption"}:
         approval_client.rooms[room_id].encrypted = True
         assert isinstance(response, nio.RoomGetEventResponse)
         response.event.decrypted = visibility != "plaintext-in-encrypted"
     approval_client.room_get_event = AsyncMock(return_value=response)
     approval_client.room_get_state = AsyncMock(
-        return_value=nio.RoomGetStateResponse(
-            [
-                {
-                    "type": "m.room.member",
-                    "state_key": user_id,
-                    "sender": user_id,
-                    "origin_server_ts": 5000 if user_id == _REQUESTER and visibility == "late-join" else 3000,
-                    "content": {"membership": "join"},
-                }
-                for user_id in (_REQUESTER, approval_client.user_id)
-            ],
-            room_id,
-        ),
+        return_value=_approval_proof_state(room_id, approval_client.user_id, visibility),
     )
     if visibility == "during-proof":
 
@@ -1535,7 +1572,9 @@ async def test_approval_arguments_require_exact_card_proof_after_an_exhausted_ga
     assert await runtime.audit_redactions((ref,)) == {ref}
     results = [await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) for _ in range(2)]
     assert (await decide_tool_approval(approval_id, acting_user_id=_REQUESTER, approve=False)).status == "decided"
-    assert results == ([expected, expected] if visibility in {"inline", "sidecar"} else [None, None])
+    assert results == (
+        [expected, expected] if visibility in {"inline", "nonempty-encryption", "sidecar"} else [None, None]
+    )
     assert sidecar_download.await_count == {"sidecar": 2, "during-proof": 1}.get(visibility, 0)
     assert await principal.room_history_recovery(room_id) == recovery
     approval_client.room_messages.assert_awaited_once()

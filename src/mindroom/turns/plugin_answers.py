@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -258,21 +257,6 @@ async def _joined_answerers(
     return equivalent_requester_ids(requester, runtime.config, runtime.runtime_paths) & joined
 
 
-def _history_encrypted(response: nio.RoomGetStateResponse) -> bool:
-    if getattr(response, "has_invalid_encryption_state", False) is True:
-        raise RuntimeError(_HISTORY_ERROR)
-    encrypted = False
-    for event in response.events:
-        if event["type"] != "m.room.encryption":
-            continue
-        state_key = event.get("state_key")
-        if not isinstance(state_key, str) or not isinstance(event.get("content"), Mapping):
-            raise RuntimeError(_HISTORY_ERROR)  # noqa: TRY004 - malformed Matrix state is an operational failure
-        if state_key == "":
-            encrypted = True
-    return encrypted
-
-
 def _allows_for_room(history: RoomHistory, *, encrypted: bool) -> Callable[[int], bool]:
     if not encrypted:
         return history.allows_timestamp
@@ -348,7 +332,11 @@ async def _authorize(
     import aiohttp  # noqa: PLC0415
     import nio  # noqa: PLC0415
 
-    from mindroom.matrix.history_visibility import RoomHistoryState, read_authorization_room_state  # noqa: PLC0415
+    from mindroom.matrix.history_visibility import (  # noqa: PLC0415
+        RoomHistoryState,
+        read_authorization_room_state,
+        room_state_encrypted,
+    )
 
     room_id = owner.room_id
     bot_id = bot.matrix_id.full_id
@@ -375,7 +363,8 @@ async def _authorize(
     ):
         # The snapshot needs the create event before we trust the absence of an encryption event.
         raise RuntimeError(_HISTORY_ERROR)
-    history_encrypted = _history_encrypted(history_response)
+    if (history_encrypted := room_state_encrypted(history_response)) is None:
+        raise RuntimeError(_HISTORY_ERROR)
     eligible &= history_state.joined_members.keys()
     if bot_id not in history_state.joined_members or not eligible:
         return None

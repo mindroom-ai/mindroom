@@ -23,7 +23,12 @@ from mindroom.matrix.client_delivery import (
     send_frozen_outcome,
     send_room_event_result,
 )
-from mindroom.matrix.history_visibility import RoomHistoryState, read_authorization_room_state
+from mindroom.matrix.history_visibility import (
+    RoomHistoryState,
+    is_valid_history_timestamp,
+    read_authorization_room_state,
+    room_state_encrypted,
+)
 from mindroom.matrix.large_messages import (
     content_fits_normal_event,
     fits_one_event,
@@ -355,6 +360,7 @@ class ApprovalMatrixTransport:
                     not isinstance(response, nio.RoomGetEventResponse)
                     or not isinstance(event := response.event, nio.UnknownEvent)
                     or event.event_id != event_id
+                    or not is_valid_history_timestamp(event.server_timestamp)
                     or event.sender != sender
                     or event.source.get("room_id", room_id) != room_id
                     or event.type != "io.mindroom.tool_approval"
@@ -368,13 +374,16 @@ class ApprovalMatrixTransport:
                 state = await read_authorization_room_state(client, room_id)
                 if not isinstance(state, nio.RoomGetStateResponse) or state.room_id != room_id:
                     return False
+                snapshot = RoomHistoryState.from_response(state)
                 room = client.rooms.get(room_id)
-                if room is None or (
-                    not event.decrypted
-                    and (room.encrypted or any(item.get("type") == "m.room.encryption" for item in state.events))
+                encrypted = room_state_encrypted(state)
+                if (
+                    snapshot.create_event is None
+                    or room is None
+                    or encrypted is None
+                    or ((room.encrypted or encrypted) and not event.decrypted)
                 ):
                     return False
-                snapshot = RoomHistoryState.from_response(state)
                 # The current join is a conservative floor for every policy, including encrypted history.
                 for requester in requester_ids & snapshot.joined_members.keys():
                     history = await snapshot.history_for(client, room_id, requester)
