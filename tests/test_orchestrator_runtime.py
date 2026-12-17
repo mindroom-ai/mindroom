@@ -132,6 +132,7 @@ from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
+from tests.api.conftest import publish_api_config
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -140,15 +141,21 @@ from tests.bot_helpers import (
     _run_orchestrator_start_until_ready,
     _runtime_bound_config,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
 from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fakes import openai_compat_app
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.composable_graph_memory import composed_graph_config
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
 from tests.support.plugins import cached_plugin_module
 from tests.support.turn_inputs import bound_worker_launch_config
+from tests.support.turn_mocks import install_model_providers
 from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
+from tests.test_knowledge_graph_tool import FACT
 from tests.test_script_run_manager import _context as _script_launch_context
 from tests.tool_job_helpers import start_job
 
@@ -7058,6 +7065,68 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
         await _run_orchestrator_start_until_ready(orchestrator, wait_for_startup_maintenance=True)
 
     assert events == ["wait_for_first_syncs", "startup_maintenance_start"]
+
+
+@pytest.mark.asyncio
+async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first detached completion can read the lazy graph while Matrix and ingestion have not started."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"},
+    )
+    config = bind_runtime_paths(composed_graph_config("knowledge_graph"), paths)
+    persist_entity_accounts(config, paths)
+    app = openai_compat_app(paths)
+    publish_api_config(app, config)
+    monkeypatch.setattr(api_main, "app", app)
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=True)
+    matrix_blocked, shutdown = asyncio.Event(), asyncio.Event()
+
+    async def block_matrix(*, runtime_paths: RuntimePaths) -> None:
+        assert runtime_paths == paths
+        matrix_blocked.set()
+        await shutdown.wait()
+        raise asyncio.CancelledError
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=block_matrix),
+        patch.object(KnowledgeGraphIngestionWorker, "run", new_callable=AsyncMock) as ingest,
+        patch.object(GraphitiStore, "search_facts", return_value=[replace(FACT, invalid_at=None)]) as read,
+    ):
+        api = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+        startup = asyncio.create_task(runtime.start())
+        try:
+            await asyncio.wait_for(matrix_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: runtime.matrix_http_target is not None)
+            address = get_api_server_address()
+            assert address is not None
+            async with httpx.AsyncClient(base_url=address.base_url, trust_env=False) as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={"model": "mind", "messages": [{"role": "user", "content": "What about Atlas?"}]},
+                )
+            assert response.status_code == 200, response.text
+            (request,) = model.requests
+            assert any(FACT.fact in message.get_content_string() for message in request.messages)
+            read.assert_awaited_once()
+            assert read.await_args.kwargs == {"current_only": True}
+            assert not runtime._runtime_ready_event.is_set()
+            ingest.assert_not_called()
+        finally:
+            shutdown.set()
+            startup.cancel()
+            try:
+                await asyncio.wait_for(api, timeout=SETTLE_TIMEOUT_SECONDS)
+            finally:
+                await asyncio.gather(startup, return_exceptions=True)
+                await runtime.stop()
+    assert knowledge_graph_store() is None
 
 
 @pytest.mark.asyncio

@@ -60,7 +60,7 @@ Replies and voice calls already running when you raise the generation keep readi
 
 - Finished turns of the agent's Matrix conversations: what people said, the agent's original stored answers, and independent tool calls and results.
   The agent's own posts replayed as thread context don't count as evidence, even if the original turn is unavailable.
-  When [automatic graph recall](memory.md#automatic-graph-recall) puts facts in a turn's prompt, only what people said and non-graph document hits from `search_knowledge_base` can become new evidence.
+  When [automatic graph recall](memory.md#automatic-graph-recall) puts facts in a turn's prompt, only what people said and independent document hits from `search_knowledge_base` can become new evidence. Graph and semantic file-memory hits are not independent documents.
   The source names the search, not its arguments. Other tool results, even a successful `todo` receipt that repeats a model-written title, and agent prose are excluded. The tools themselves still work as usual.
 - From [`exploration`](scheduling.md#exploration) threads, tasks another agent delegated to it, and an automation's turn inside an ordinary conversation, only the tool calls and their results, never the agent's own summary.
 

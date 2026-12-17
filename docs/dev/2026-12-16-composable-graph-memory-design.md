@@ -20,14 +20,15 @@ Do not transport plugin memory into this path or extend the plugin API.
 
 ## Retrieval and cost
 
-Pool bounded writer and graph candidates once, using the providers' own within-source order, interleaving sources without comparing their scores and skipping duplicates.
+Pool bounded writer and graph candidates once, using the providers' own within-source order, interleaving sources without comparing their scores. A normalized duplicate keeps its first interleaved slot and the graph hit's text and provenance.
 Select at most five entries within the file recall token budget; an opted-in turn can make one reranker pass on the pool, under its existing policy and deadline, rather than running a file reranker first.
 Graph search gets the same short latency budget and supplies current facts with their provenance; superseded facts remain available through explicit lookup.
 File entrypoint framing and caching remain separate from retrieval, and a graph outage must not erase the writer's recall or its degradation signal.
 Automatic graph evidence is turn-local model input. A paused run saves the selected pool only for its own continuation, which keeps it in place after rechecking graph access and scope.
-Finished runs do not store the raw evidence or replay it into later turns. A turn that supplied graph facts to the model, including one continued after approval, is marked so ingestion keeps only human statements and non-graph document hits from `search_knowledge_base`.
+Finished runs do not store the raw evidence or replay it into later turns. A turn that supplied graph facts to the model, including one continued after approval, is marked so ingestion keeps only human statements and independent document hits from `search_knowledge_base`, excluding its graph and semantic file-memory hits.
 Generic tool results can repeat model input (for example a `todo` receipt repeats its title), so they are not evidence on those turns. Keep the document source and tool name, not model-authored arguments or their digests. Preserve original cursor offsets across excluded items; tool use and ingestion of turns that did not see graph facts are unchanged.
 Ingestion takes replies only from their original stored turns; copies of the agent's own posts in later thread context are not observations, regardless of the current recall setting or which original turns are available.
+The embedded API binds the same lazy graph store before serving detached turns, without starting ingestion before Matrix startup maintenance.
 Do not add a graph database lifecycle, indexing path, or enterprise access layer.
 
 ## Verification

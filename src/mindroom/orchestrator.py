@@ -2208,6 +2208,8 @@ async def _run_api_server(  # noqa: PLR0915
     script_runtime = orchestrator.script_runtime
     api_server = _EmbeddedApiServerContext(host=host, port=port)
     embedded_runtime = orchestrator.embedded_runtime()
+    # Detached completions can read before Matrix is ready; startup maintenance still owns ingestion.
+    orchestrator._knowledge_graph.bind_store(orchestrator.config)
     api_main.bind_embedded_runtime(api_main.app, embedded_runtime)
     # The reader picks a running bot at each lookup, so restarts and reloads never need to withdraw it.
     bind_room_members(api_main.app, orchestrator.agent_bots)

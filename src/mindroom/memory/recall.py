@@ -72,9 +72,10 @@ async def render_pooled_recall(
 ) -> tuple[str, bool]:
     """Select and render the pooled evidence, and report whether any selected hit came from the graph."""
     writer = [Candidate(text, f"[{label}] {text}", 0.0) for result in memories if (text := result.get("memory"))]
-    seen: set[str] = set()
-    by_source = (_unique(graph, seen), _unique(writer, seen))
-    pool = [hit for pair in zip_longest(*by_source) for hit in pair if hit is not None]
+    graph_by_key, writer_by_key = _unique(graph), _unique(writer)
+    # First interleaved slot wins the position; the graph hit wins the provenance for a shared key.
+    order = dict.fromkeys(key for pair in zip_longest(graph_by_key, writer_by_key) for key in pair if key is not None)
+    pool = [graph_by_key[key] if key in graph_by_key else writer_by_key[key] for key in order]
     settings = memory_reranker(config, agent_name)
     with agent_ai_policy_scope(config, agent_name):
         selected = await retrieve(
@@ -86,7 +87,7 @@ async def render_pooled_recall(
         )
     if not selected:
         return "", False
-    graph_items = {hit.item for hit in graph}
+    graph_items = {hit.item for hit in graph_by_key.values()}
     has_graph = any(hit.item in graph_items for hit in selected)
     return (
         render_prompt_template(
@@ -98,11 +99,11 @@ async def render_pooled_recall(
     )
 
 
-def _unique(candidates: list[Candidate[str]], seen: set[str]) -> list[Candidate[str]]:
-    unique = []
+def _unique(candidates: list[Candidate[str]]) -> dict[str, Candidate[str]]:
+    """Keep the first usable hit for each normalized key in one source's order."""
+    unique: dict[str, Candidate[str]] = {}
     for hit in candidates:
         key = " ".join(hit.item.casefold().split())
-        if key not in seen and _fits(hit):
-            seen.add(key)
-            unique.append(hit)
+        if key not in unique and _fits(hit):
+            unique[key] = hit
     return unique

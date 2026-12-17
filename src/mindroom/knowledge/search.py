@@ -20,11 +20,19 @@ if TYPE_CHECKING:
     from mindroom.knowledge.rerank import Reranker
     from mindroom.tool_system.tool_function import ToolFunction
 
-__all__ = ["KNOWLEDGE_SEARCH_TOOL_NAME", "AgentKnowledge", "KnowledgeSource", "KnowledgeSourceDescription"]
+__all__ = [
+    "FILE_MEMORY_SOURCE_ID",
+    "KNOWLEDGE_SEARCH_TOOL_NAME",
+    "AgentKnowledge",
+    "KnowledgeSource",
+    "KnowledgeSourceDescription",
+]
 
 logger = get_logger(__name__)
 
 KNOWLEDGE_SEARCH_TOOL_NAME = "search_knowledge_base"
+# The hit's source category, independent of the overlay's per-scope base ID.
+FILE_MEMORY_SOURCE_ID = "file_memory_overlay"
 _DEFAULT_MAX_RESULTS = 10
 _MAX_MERGED_SOURCE_COVERAGE_RESULTS = 20
 #: Hits each source contributes for the reranker to choose from.
@@ -60,6 +68,8 @@ class KnowledgeSource:
 
     description: KnowledgeSourceDescription
     index: _KnowledgeIndex
+    #: Optional category to stamp on the index hits before they enter the search results.
+    hit_source: str | None = None
 
 
 def _knowledge_search_tool_description(
@@ -127,7 +137,10 @@ class AgentKnowledge:
         first_error: Exception | None = None
         for source in self.sources:
             try:
-                answered.append(await source.index.asearch(query, limit=source_limit))
+                hits = await source.index.asearch(query, limit=source_limit)
+                if source.hit_source is not None:
+                    hits = [replace(hit, meta_data={**hit.meta_data, "source": source.hit_source}) for hit in hits]
+                answered.append(hits)
             except Exception as exc:
                 first_error = first_error or exc
                 logger.warning("Knowledge source search failed", base_id=source.description.base_id, exc_info=exc)

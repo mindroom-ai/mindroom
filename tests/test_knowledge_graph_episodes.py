@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import accumulate
 from typing import TYPE_CHECKING, Literal
@@ -14,8 +16,11 @@ from mindroom.config.main import Config
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import own_thread_message
-from mindroom.knowledge.read_protocol import SearchHit
-from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
+from mindroom.knowledge.read_protocol import SOURCE_PATH_KEY, SearchHit
+from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding
+from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge_graph.episodes import (
     RUN_DONE,
     RenderedEpisode,
@@ -35,8 +40,13 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.session_storage.store import LoggedRun
 from mindroom.tool_system.registry import builtin_tool_registry
+from tests.knowledge_test_support import patch_vector_store  # noqa: F401
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.knowledge_graph.store import EpisodeKind
 
 ROOM = "!room:example.test"
@@ -587,44 +597,93 @@ class _Index:
         return [self.hit]
 
 
-@pytest.mark.parametrize("recalled", [False, True], ids=["ordinary", "recalled"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.asyncio
-async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not(*, recalled: bool) -> None:
-    """The documents a knowledge search finds feed the graph, but the graph facts it returns beside them do not."""
-    docs = KnowledgeSource(
-        KnowledgeSourceDescription("docs", "Runbooks."),
-        _Index(SearchHit(content="Bob runs the Atlas launch.", name="atlas.md")),
+@pytest.mark.usefixtures("patch_vector_store")
+async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not(
+    tmp_path: Path,
+    use_async: bool,
+) -> None:
+    """Real overlay hits remain searchable, but aren't independent document evidence after graph recall."""
+    paths = make_runtime_paths(tmp_path)
+    base_id = "file_memory_docs"
+    docs = tmp_path / "docs"
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"mind": {"display_name": "Mind", "knowledge_bases": [base_id]}},
+                "knowledge_bases": {base_id: {"path": str(docs), "watch": False}},
+                "memory": {"backend": "file", "search": {"mode": "semantic"}},
+            },
+        ),
+        paths,
     )
-    graph = KnowledgeSource(
+    overlay = resolve_agent_file_memory_knowledge("mind", config, paths, execution_identity=None)
+    assert overlay is not None
+    relative_path = "memory/notes.md"
+    document = "Bob runs the Atlas launch."
+    memory = "The Atlas launch moved to June."
+    graph_fact = "Alice leads Project Atlas."
+    for root, text in ((docs, document), (overlay.root, f"- [id=m_20260110090000_aaaa1111] {memory}")):
+        file = root / relative_path
+        file.parent.mkdir(parents=True)
+        file.write_text(text + "\n", encoding="utf-8")
+    for base in (base_id, overlay.base_id):
+        assert (await _refresh_knowledge_binding(base, config=overlay.config, runtime_paths=paths)).published
+    resolution = (
+        await resolve_agent_knowledge_access_async("mind", config, paths)
+        if use_async
+        else _resolve_agent_knowledge_access("mind", config, paths)
+    )
+    knowledge = resolution.knowledge
+    assert knowledge is not None
+    overlay_source = next(source for source in knowledge.sources if source.description.base_id == overlay.base_id)
+    graph_source = KnowledgeSource(
         KnowledgeSourceDescription(KNOWLEDGE_GRAPH_SOURCE_ID, "Facts."),
-        _Index(SearchHit(content="- Alice leads Project Atlas", meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID})),
+        _Index(SearchHit(content=graph_fact, meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID})),
     )
-    search = AgentKnowledge(sources=(docs, graph)).search_function(memory_search_available=False)
-    result = await search.entrypoint(query="Atlas")
-    graph_search = AgentKnowledge(sources=(graph,)).search_function(memory_search_available=False)
-    graph_only = await graph_search.entrypoint(query="Atlas")
+    mixed = replace(knowledge, sources=(*knowledge.sources, graph_source))
+    memory_only = AgentKnowledge(sources=(overlay_source,))
+    result = await mixed.search_function(memory_search_available=False).entrypoint(query="Atlas")
+    only_result = await memory_only.search_function(memory_search_available=False).entrypoint(query="Atlas")
+    graph_only = AgentKnowledge(sources=(graph_source,)).search_function(memory_search_available=False)
     run = _run(
         "r1",
         tools=[
+            _tool("search_knowledge_base", only_result, query="Memory by itself"),
             _tool("search_knowledge_base", result, query="Model-authored search"),
-            _tool("search_knowledge_base", graph_only, query="No documents"),
+            _tool("search_knowledge_base", await graph_only.entrypoint(query="Atlas"), query="No documents"),
         ],
     )
-    if recalled:
-        run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+    [ordinary] = _render([run], "tool_results")
+    assert document in ordinary.episode.body
+    assert ordinary.episode.body.count(memory) == 2
+    assert graph_fact not in ordinary.episode.body
+    assert "Model-authored search" in ordinary.episode.body
+    assert "No documents" not in ordinary.episode.body
 
-    _, tool_results = (item.episode for item in _episodes([run], "conversation"))
+    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+    [strict] = _render([run], "tool_results")
+    assert document in strict.episode.body
+    assert memory not in strict.episode.body
+    assert graph_fact not in strict.episode.body
+    assert "Model-authored search" not in strict.episode.body
+    source_description = f"tool_results: room {ROOM} thread {THREAD}; calls: search_knowledge_base"
+    assert strict.episode.source_description == source_description
+    assert [strict] == render_episodes(
+        _logged([run]),
+        thread_kind="conversation",
+        episode_kind="tool_results",
+        agent_name="mind",
+        settings=SETTINGS,
+        names=NAMES,
+        display_names={},
+        first_run_offset=1,
+    )
 
-    assert "Bob runs the Atlas launch." in tool_results.body
-    assert "atlas.md" in tool_results.body
-    assert "Alice leads Project Atlas" not in tool_results.body
-    assert "No documents" not in tool_results.body
-    assert ("Model-authored search" in tool_results.body) is not recalled
-    source = f"tool_results: room {ROOM} thread {THREAD}; calls: search_knowledge_base"
-    if recalled:
-        assert tool_results.source_description == source
-    else:
-        assert tool_results.source_description.startswith(f"{source} ")
+    hits = json.loads(result)
+    assert {hit["meta_data"][SOURCE_PATH_KEY] for hit in hits if "name" in hit} == {relative_path}
+    assert [hit["meta_data"].get("source") for hit in hits] == [None, FILE_MEMORY_SOURCE_ID, KNOWLEDGE_GRAPH_SOURCE_ID]
 
 
 def test_no_knowledge_graph_function_is_evidence() -> None:

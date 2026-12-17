@@ -435,7 +435,7 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
     _semantic_index(monkeypatch, [(_GRAPH_TEXT, 0.99), (_FILE_TEXT, 0.95), ("Oversized " * 1000, 0.94)])
     other_graph = "The Atlas telescope is rented."
     graph_search.return_value.append(replace(FACT, fact=other_graph, invalid_at=None))
-    judge = Mock(ascore=AsyncMock(return_value=[0.85, 0.95, 0.0]))
+    judge = Mock(ascore=AsyncMock(return_value=[0.85, 0.0, 0.95]))
     monkeypatch.setattr("mindroom.knowledge.utils.build_reranker", AsyncMock(return_value=judge))
 
     parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
@@ -450,7 +450,40 @@ async def test_one_selection_pools_graph_and_semantic_file_hits(
         assert other_graph not in text
     else:
         judge.ascore.assert_not_awaited()
-        assert text.index(_GRAPH_TEXT) < text.index(_FILE_TEXT) < text.index(other_graph)
+        assert text.index(_GRAPH_TEXT) < text.index(other_graph) < text.index(_FILE_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_late_graph_duplicate_keeps_earliest_interleaved_rank_and_graph_provenance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """Writer rank one keeps its early slot but carries the real graph rank-six hit and recall marker."""
+    config = composed_graph_config(
+        "file+knowledge_graph",
+        memory={"backend": "file+knowledge_graph", "search": {"mode": "semantic"}},
+    )
+    paths = make_runtime_paths(tmp_path)
+    graph_only = [f"Atlas has feature number {n}." for n in range(5)]
+    graph_search.return_value = [
+        *(replace(FACT, fact=text, invalid_at=None, sources=(), source_count=0) for text in graph_only),
+        replace(FACT, fact=_GRAPH_TEXT, invalid_at=None),
+    ]
+    writer_duplicate = _GRAPH_TEXT.upper().replace(" ", "   ")
+    _semantic_index(monkeypatch, [(writer_duplicate, 0.99), (_FILE_TEXT, 0.95)])
+
+    parts = await build_memory_prompt_parts(_QUERY, "mind", config, paths, recall_graph=True)
+
+    text = parts.ephemeral_recall
+    assert text.count(_GRAPH_TEXT) == 1
+    assert writer_duplicate not in text
+    assert f"[knowledge graph] {_GRAPH_TEXT}" in text
+    assert "tool_results: room" in text
+    assert text.index(graph_only[0]) < text.index(_GRAPH_TEXT) < text.index(graph_only[1]) < text.index(_FILE_TEXT)
+    assert graph_only[2] in text
+    assert graph_only[3] not in text
+    assert parts.graph_recall_scope == graph_scope("mind", config, paths, None).graph_name
 
 
 @pytest.mark.asyncio

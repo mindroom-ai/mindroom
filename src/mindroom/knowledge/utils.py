@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
@@ -31,7 +31,7 @@ from mindroom.knowledge.registry import (
     refresh_target_for_published_index_key,
 )
 from mindroom.knowledge.rerank import build_reranker
-from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
 from mindroom.tool_system.runtime_context import live_runtime_config
@@ -333,6 +333,7 @@ def _resolve_agent_knowledge_access(
         agent_name,
         base_ids,
         resolved_bases,
+        file_memory_base_id=file_memory_base_id,
         reranker=configured_reranker(config, runtime_paths),
     )
 
@@ -381,6 +382,7 @@ async def resolve_agent_knowledge_access_async(
         agent_name,
         base_ids,
         resolved_bases,
+        file_memory_base_id=file_memory_base_id,
         reranker=configured_reranker(config, runtime_paths),
     )
 
@@ -419,6 +421,7 @@ def _merge_agent_knowledge_resolutions(
     base_ids: tuple[str, ...],
     resolved_bases: list[tuple[KnowledgeSource | None, KnowledgeAvailability, str | None]],
     *,
+    file_memory_base_id: str | None,
     reranker: Reranker | None,
 ) -> _KnowledgeResolution:
     """Merge per-base resolution results into one agent knowledge handle."""
@@ -439,7 +442,7 @@ def _merge_agent_knowledge_resolutions(
             else:
                 missing_base_ids.append(base_id)
             continue
-        sources.append(source)
+        sources.append(replace(source, hit_source=FILE_MEMORY_SOURCE_ID) if base_id == file_memory_base_id else source)
 
     if initializing_base_ids:
         logger.info(
