@@ -12,10 +12,10 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.ai_policy_audit import audit_ai_policy
-from mindroom.attachments.storage import _attachment_id_for_event
+from mindroom.attachments.storage import _attachment_id_for_event, mentions_attachments, register_local_attachment
 from mindroom.config.main import Config
+from mindroom.constants import ATTACHMENT_IDS_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventKind
-from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.history.run_checkpoint import link_response_event
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts
 from mindroom.participation_hook import _project_external_decision_messages
@@ -172,13 +172,15 @@ async def test_delayed_ingestion_does_not_mistake_a_retired_peer_for_a_human(
     assert (peer_text in episode.body) is not recalled, episode.body
 
 
+@pytest.mark.parametrize("source", ["file", "voice"])
 @pytest.mark.asyncio
-async def test_captioned_file_keeps_the_caption_but_not_tool_guidance_as_recalled_evidence(
+async def test_attachments_keep_the_authored_text_but_not_generated_guidance_as_recalled_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     graph_search: AsyncMock,
+    source: str,
 ) -> None:
-    """Dispatch and save a real captioned Matrix file, not a string pretending to be a prepared prompt."""
+    """Current attachments reach the model without making the tool guidance someone's words."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -191,53 +193,135 @@ async def test_captioned_file_keeps_the_caption_but_not_tool_guidance_as_recalle
     bot.config.knowledge_graph.model = "default"
     bot.config.agents["general"].knowledge_graph = True
     bot.config.agents["general"].thread_mode = "room"
-    target = _target(reply_to_event_id="$captioned-file")
+    event_id = "$voice-note" if source == "voice" else "$captioned-file"
+    target = _target(reply_to_event_id=event_id)
     client = bot.client
     assert isinstance(client, AsyncMock)
     client.download.return_value = MagicMock(spec=nio.DownloadResponse, body=b"Calibration readings")
     serve_media_from_download(client)
     await admit_room_membership(bot.journal_principal(), target.room_id, "join")
     caption = "The Atlas crew recorded new calibration readings."
+    filename = "calibration.ogg" if source == "voice" else "calibration.txt"
+    if source == "voice":
+        bot.config.voice.enabled = True
+        monkeypatch.setattr("mindroom.voice.handler._transcribe_audio", AsyncMock(return_value=caption))
+        monkeypatch.setattr("mindroom.voice.handler._process_transcription", AsyncMock(return_value=caption))
     await _dispatch_room_message(
         turn,
-        target.reply_to_event_id,
+        event_id,
         int(time.time() * 1000),
         {
-            "msgtype": "m.file",
-            "body": caption,
-            "filename": "calibration.txt",
+            "msgtype": "m.audio" if source == "voice" else "m.file",
+            "body": filename if source == "voice" else caption,
+            "filename": filename,
             "url": "mxc://localhost/calibration",
-            "info": {"mimetype": "text/plain"},
+            "info": {"mimetype": "audio/ogg" if source == "voice" else "text/plain"},
             "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
         },
         kind=EventKind.MEDIA,
     )
     await drain_coalescing(bot)
     graph_search.assert_awaited_once()
+
     [request] = turn.models["default"].requests
     model_text = "\n".join(msg.get_content_string() for msg in request.messages)
-    guidance = "use tool calls to inspect or process them by ID"
-    attachment_id = _attachment_id_for_event(target.reply_to_event_id)
-    assert all(text in model_text for text in (caption, GRAPH_TEXT, guidance, "calibration.txt", attachment_id))
+    generated = {
+        "file": "use tool calls to inspect or process them by ID",
+        "voice": "Only inspect or re-transcribe",
+    }[source]
+    attachment_id = _attachment_id_for_event(event_id)
+    assert mentions_attachments(model_text)
+    for expected in (caption, GRAPH_TEXT, generated, filename, attachment_id):
+        assert expected in model_text
     [saved] = turn.runner.deps.state_writer.create_storage(None).logged_runs(target.session_id)
     assert (saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
-    stored_prompt = saved.run.messages[stored_prompt_index(saved.run.messages)]
-    stored = stored_prompt.get_content_string()
-    assert guidance in stored
-    assert "<msg " in stored
-    [(sender, _, body)] = parse_msg_tags(stored, default_sender="unknown")
+    [attributed] = [msg for msg in saved.run.messages if caption in msg.get_content_string()]
+    [(sender, _, body)] = parse_msg_tags(attributed.get_content_string(), default_sender="unknown")
     assert sender == "@user:localhost"
     assert caption in body
-    assert guidance in body
-    evidence = episode_text(bot.config, [saved], "conversation", agent_name="general")
-    assert evidence == f"user: {caption}"
+    assert generated in body
 
-    projection = _project_external_decision_messages([stored_prompt])
+    evidence = episode_text(bot.config, [saved], "conversation", agent_name="general")
+    authored = f"{VOICE_PREFIX}{caption}" if source == "voice" else caption
+    assert evidence == f"user: {authored}"
+    projection = _project_external_decision_messages([attributed])
+    assert not isinstance(projection, str), projection
+    [judgment] = projection
+    assert caption in judgment.text
+    assert ("[sent audio]" if source == "voice" else "[sent a file]") in judgment.text
+    assert filename not in judgment.text
+    if source != "voice":
+        assert attachment_id not in judgment.text
+
+
+@pytest.mark.asyncio
+async def test_unseen_file_keeps_the_caption_but_not_the_annotation_as_recalled_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """A stored Matrix-context caption is evidence; the annotation that resolves its file is not."""
+    config = composed_graph_config("knowledge_graph")
+    paths = make_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    room, thread, sender = "!room:localhost", "$root", "@alice:localhost"
+    session = create_session_id(room, thread)
+    file_path = tmp_path / "private-calibration.txt"
+    file_path.write_text("Calibration data", encoding="utf-8")
+    attachment_id = "att_unseen_calibration"
+    assert (
+        register_local_attachment(
+            paths.storage_root,
+            file_path,
+            kind="file",
+            attachment_id=attachment_id,
+            room_id=room,
+            thread_id=thread,
+        )
+        is not None
+    )
+    caption = "The Atlas crew measured a temperature change today."
+    seen = make_visible_message(
+        sender=sender,
+        body=caption,
+        event_id="$earlier-file",
+        room_id=room,
+        thread_id=thread,
+        content={"msgtype": "m.file", "filename": file_path.name, ATTACHMENT_IDS_KEY: [attachment_id]},
+    )
+    ctx = make_turn_context(
+        "mind",
+        session_id=session,
+        requester_id=sender,
+        room_id=room,
+        thread_id=thread,
+        reply_to_event_id="$question",
+    )
+    model = ScriptedModel([answer(GRAPH_TEXT)])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await ai_response(replace(ctx, prompt=_PROMPT, thread_history=[seen]), paths, config)
+    assert result.completed is not None, result.text
+    graph_search.assert_awaited_once()
+    [carried] = [
+        msg for msg in model.requests[0].messages if caption in msg.get_content_string() and msg.role == "user"
+    ]
+    assert mentions_attachments(carried.get_content_string())
+    assert attachment_id in carried.get_content_string()
+    assert not carried.files
+    [saved] = create_session_storage("mind", config, paths, None).logged_runs(session)
+    assert (saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    [attributed] = [msg for msg in saved.run.messages if caption in msg.get_content_string()]
+    [(said_by, _, body)] = parse_msg_tags(attributed.get_content_string(), default_sender="unknown")
+    assert said_by == sender
+    assert f'[attachments: {attachment_id} (file, "{file_path.name}")]' in body
+    projection = _project_external_decision_messages([attributed])
     assert not isinstance(projection, str), projection
     [judgment] = projection
     assert caption in judgment.text
     assert "[sent a file]" in judgment.text
-    assert all(text not in judgment.text for text in (guidance, "calibration.txt", attachment_id))
+    assert all(text not in judgment.text for text in (attachment_id, file_path.name))
+    evidence = episode_text(config, [saved], "conversation")
+    assert evidence.splitlines() == [f"alice: {caption}", f"alice: {_PROMPT}"]
 
 
 @pytest.mark.parametrize(

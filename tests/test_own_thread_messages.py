@@ -20,6 +20,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ATTACHMENT_IDS_KEY, resolve_runtime_paths
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
@@ -47,7 +49,9 @@ _SESSION = "session-1"
 _USER = "@user:localhost"
 _POSTER = "thread_poster"
 _CAPTION = "Here is the mockup."
-_ANNOTATION = '[attachments: att_mockup (image, "mockup.png")]'
+_ANNOTATION = render_enrichment_block(
+    [EnrichmentItem(key="attachments", text='[attachments: att_mockup (image, "mockup.png")]', persist=False)],
+)
 
 
 class _PosterTools(Toolkit):

@@ -43,6 +43,8 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -279,6 +281,7 @@ def _context_message_from_visible_message(
     if own and msgtype == "m.audio":
         body = f"[audio message: {body}]"
     if annotation:
+        annotation = render_enrichment_block([EnrichmentItem(key="attachments", text=annotation, persist=False)])
         body = f"{body}\n{annotation}" if body else annotation
     hook_source = hook_source_from_content(message.content)
     if hook_source is not None:

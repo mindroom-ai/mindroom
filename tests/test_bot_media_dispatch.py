@@ -1416,6 +1416,7 @@ class TestAgentBot(AgentBotTestBase):
         assert "MindRoom already transcribed the current voice message." in payload.model_prompt
         assert current_attachment_id in payload.model_prompt
         assert "Only inspect or re-transcribe" in payload.model_prompt
+        assert strip_enrichment_blocks(payload.model_prompt) == ""
         assert [audio.id for audio in payload.media.audio] == [current_attachment_id]
         assert payload.media.audio[0].filepath == current_path
 
@@ -1455,6 +1456,7 @@ class TestAgentBot(AgentBotTestBase):
         assert payload.model_prompt is not None
         assert "Attachments sent with the current message" in payload.model_prompt
         assert "MindRoom already transcribed the current voice message." not in payload.model_prompt
+        assert strip_enrichment_blocks(payload.model_prompt) == ""
 
     @pytest.mark.asyncio
     async def test_message_enrichment_appends_to_existing_model_prompt(

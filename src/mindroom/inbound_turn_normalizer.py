@@ -436,16 +436,14 @@ class InboundTurnNormalizer:
         )
         if request.fallback_images:
             attachment_images = [*attachment_images, *request.fallback_images]
-        attachment_prompt_blocks = []
-        if attachment_listing := format_attachments_prompt(current_records):
-            attachment_prompt_blocks.append(
-                render_enrichment_block(
-                    [EnrichmentItem(key="current_attachments", text=attachment_listing, persist=False)],
-                ),
-            )
+        attachment_prompt_blocks = [format_attachments_prompt(current_records)]
         if request.voice_transcript and not request.raw_audio_fallback:
             attachment_prompt_blocks.append(format_voice_transcript_attachment_guidance(current_records))
         attachment_prompt = "\n\n".join(block for block in attachment_prompt_blocks if block) or None
+        if attachment_prompt:
+            attachment_prompt = render_enrichment_block(
+                [EnrichmentItem(key="current_attachments", text=attachment_prompt, persist=False)],
+            )
         resolved_attachment_ids = [record.attachment_id for record in resolved_records]
         return DispatchPayload(
             prompt=request.prompt,

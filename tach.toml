@@ -5496,6 +5496,8 @@ depends_on = [
     "mindroom.history.tool_pruning",
     "mindroom.reply_presentation",
     "mindroom.memory.prompting",
+    "mindroom.hooks.enrichment",
+    "mindroom.hooks.types",
 ]
 
 [[modules]]
