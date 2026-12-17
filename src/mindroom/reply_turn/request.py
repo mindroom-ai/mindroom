@@ -239,14 +239,19 @@ class ResponseRequest:
         )
 
     @property
-    def quiet(self) -> bool:
-        """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
+    def allows_no_report(self) -> bool:
+        """Whether this origin may end without an answer: a silent wake or a contact turn."""
         return self.response_envelope.origin.silent or self.contact is not None
+
+    @property
+    def unattended(self) -> bool:
+        """Whether progress belongs to an automation rather than a waiting requester."""
+        return self.response_envelope.origin.silent or self.silent_schedule is not None
 
     @property
     def progress_requester_id(self) -> str | None:
         """Use human presence for ordinary replies, not for unattended automation."""
-        return None if self.silent_schedule is not None else self.user_id
+        return None if self.unattended else self.user_id
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:
@@ -282,18 +287,18 @@ async def response_typing_indicator(
     contact_receipt: Callable[[], Awaitable[None]] | None = None,
     active_runs: ActiveRunPublisher | None = None,
 ) -> AsyncIterator[None]:
-    """Expose typing only for a response whose progress may be visible, which a quiet one's never is.
+    """Expose typing only for ordinary visible replies, even when a silent turn publishes progress.
 
     A contact turn, quiet as it is, sends ``contact_receipt`` instead, once its participation lets it become visible,
     unless it runs from a silent wake, whose hidden trigger nobody waits on.
     """
-    if request.response_envelope.origin.silent or (request.quiet and contact_receipt is None):
+    if request.response_envelope.origin.silent or (request.contact is not None and contact_receipt is None):
         yield
         return
 
     lease_cm = (
         active_runs.track(request.room_id, request.thread_id, active=False)
-        if active_runs is not None and not request.quiet
+        if active_runs is not None and request.contact is None
         else nullcontext()
     )
     async with lease_cm as lease:

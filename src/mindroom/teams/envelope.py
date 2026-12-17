@@ -744,6 +744,7 @@ class _TeamTurn:
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
             hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
+            quiet=self.ctx.allow_no_report_response,
         )
         metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
         if live_ai_run is not None:
@@ -889,8 +890,8 @@ class _TeamTurn:
             if quiet or visible_check
             else None
         )
-        # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
-        if not visible_check:
+        # Checks hand off the terminal document separately; a marker must not become a progress snapshot.
+        if not (visible_check or quiet):
             chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
             if (chunk.content or silent_answer is not None) and chunk.content != shown:
                 shown = chunk.content
@@ -963,7 +964,9 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = silent_answer or attempt.presentation.render_body(finished=True) if attempt.hold_no_reply else None
+        terminal = None
+        if attempt.hold_no_reply or attempt.quiet:
+            terminal = silent_answer if silent_answer is not None else attempt.presentation.render_body(finished=True)
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer
@@ -1175,7 +1178,7 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report and not turn.ctx.allow_no_report_response:
+        if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response:
             return StructuredStreamChunk(text, terminal_only=True)
         return text
 

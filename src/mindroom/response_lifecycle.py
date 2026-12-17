@@ -997,6 +997,11 @@ class ResponseHookService:
     # `_emit_after_response` runs under.
     reply_mirror: Callable[[MessageEnvelope, str], Coroutine[Any, Any, None] | None] | None = None
 
+    @property
+    def has_before_response(self) -> bool:
+        """Whether whole-answer hooks may suppress or rewrite a draft."""
+        return self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE)
+
     async def apply_before_response(
         self,
         *,
@@ -1013,7 +1018,7 @@ class ResponseHookService:
             extra_content=deepcopy(extra_content) if extra_content is not None else None,
             envelope=identity.response_envelope,
         )
-        if not self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE):
+        if not self.has_before_response:
             return draft
         context = BeforeResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_BEFORE_RESPONSE, identity.correlation_id),
@@ -1190,13 +1195,7 @@ async def answer_suppression(
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
     if suppression is None and (
-        silent
-        or (
-            run_succeeded
-            and identity.silent_schedule is not None
-            and not identity.contact_turn
-            and not identity.response_envelope.origin.silent
-        )
+        silent or (run_succeeded and identity.silent_schedule is not None and not identity.contact_turn)
     ):
         text = strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ())
         matches = is_silent_schedule_no_report_response if silent else is_standalone_no_reply

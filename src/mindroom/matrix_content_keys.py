@@ -49,6 +49,7 @@ __all__ = [
     "SILENT_SCHEDULE_RUN_CONTENT_KEY",
     "SILENT_SCHEDULE_RUN_EVENT_TYPE",
     "SKILL_REVIEW_NOTICE_CONTENT_KEY",
+    "START_COLLAPSED_KEY",
     "STREAM_STATUS_APPROVAL_PENDING",
     "STREAM_STATUS_CANCELLED",
     "STREAM_STATUS_COMPLETED",
@@ -74,6 +75,7 @@ __all__ = [
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
     "without_no_report_lines",
+    "without_no_report_tail",
 ]
 
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
@@ -143,6 +145,18 @@ def without_no_report_lines(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
 
 
+def without_no_report_tail(text: str, *, partial: bool = False, prose: str | None = None) -> str:
+    """Remove only an ambiguous final prose line, leaving literal examples and tool markers in place."""
+    model_text = (text if prose is None else prose).rstrip()
+    matches = is_no_reply_prefix if partial else is_standalone_no_reply
+    if not model_text or not matches(model_text.splitlines()[-1]):
+        return text
+    lines = text.splitlines(keepends=True)
+    index = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() and matches(lines[i]))
+    return "".join((*lines[:index], *lines[index + 1 :])).rstrip()
+
+
+START_COLLAPSED_KEY = "io.mindroom.start_collapsed"
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
 STREAM_STATUS_PENDING = "pending"
 STREAM_STATUS_STREAMING = "streaming"

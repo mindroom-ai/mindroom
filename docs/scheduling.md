@@ -114,18 +114,20 @@ scheduler(
 )
 ```
 
-A silent schedule does not show its trigger in the room.
-A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line posts no message.
+A silent schedule does not show its trigger in the room or send a typing indicator.
+In MindRoom Chat, the reply starts collapsed while the agent works, and you can open it to see ordinary progress or use Stop.
+Collapsed progress does not send push notifications and is not confidential; other Matrix clients may show the ordinary reply.
+A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line removes its provisional reply if it has shown no finding or approval.
 A final `NO_REPLY` line means do not notify, so a report must not end with it.
-Findings, failures, and messages that tools send explicitly remain visible.
-Silent runs also show no typing indicator, progress placeholder, stop control, or streaming updates.
-When a silent run pauses for a [tool approval](tool-approval.md), it shows a waiting message; when the run continues after the decision with nothing to report, that message ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
+Findings and failures remain visible on the same reply, and tools can still send messages explicitly.
+A `message:before_response` hook can keep the draft from streaming before it decides what to show.
+When a silent run pauses for a [tool approval](tool-approval.md), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
 A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible, without any `NO_REPLY` line, even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
 With `new_thread=True`, a silent schedule posts any finding or failure as a new room-level message.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
-Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
+Outside contact rooms, a silent run with no retained reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
 For eligible visible wakes, `show_tool_calls: false` hides tool details in the no-report audit.
 Genuinely silent runs can still include bounded tool previews in the audit with `show_tool_calls: false`.
 The task text and the audit travel through Matrix and are subject to homeserver retention.

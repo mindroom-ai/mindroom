@@ -55,6 +55,7 @@ class TeamAttempt:
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
     hold_no_reply: bool = False
+    quiet: bool = False
     # A run's reserved prefix, or whether its prose streamed here (True) or was restored (False).
     _run_text: dict[str, DeferredTeamText | bool] = field(default_factory=dict, init=False, repr=False)
 
@@ -192,6 +193,8 @@ class TeamAttempt:
     def chunk(self, *, finished: bool) -> StructuredStreamChunk:
         """Snapshot the document for progress, keeping tool-only activity provisional in visible checks."""
         shown = self.presentation.document(progress=not finished)
+        if self.quiet:
+            shown = shown.without_no_report_tails(partial=not finished)
         return StructuredStreamChunk(
             content=shown.render_body(finished=finished, provisional_tools=self.hold_no_reply),
             tool_trace=shown.tool_trace.copy(),

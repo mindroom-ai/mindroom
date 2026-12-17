@@ -260,8 +260,7 @@ def continued_team_pause(
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
     shown = presentation
     if quiet:
-        shown = replace(presentation)
-        _strip_no_report_lines(shown)
+        shown = presentation.without_no_report_tails()
     return replace(
         paused,
         response_text=shown.render_body(finished=False),
@@ -304,11 +303,9 @@ def settle_team_no_report(
 
 
 def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
-    """Keep the quiet schedule's line-based no-report rule."""
-    presentation.consensus = without_no_report_lines(presentation.consensus)
-    presentation.per_member = {
-        member_id: without_no_report_lines(text) for member_id, text in presentation.per_member.items()
-    }
+    """Keep the quiet schedule's line-based no-report rule without removing a report's examples."""
+    shown = presentation.without_no_report_tails()
+    presentation.consensus, presentation.per_member = shown.consensus, shown.per_member
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -513,6 +510,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             runtime_model_name=model_name,
             prepared_history=None,
             hold_no_reply=allow_standalone_no_report and not quiet,
+            quiet=quiet,
         )
         attempt.restore_paused_text(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.

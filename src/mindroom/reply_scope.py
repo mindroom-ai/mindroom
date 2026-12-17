@@ -130,6 +130,7 @@ class SpanHandle:
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
     silent_schedule: dict[str, str] | None = None
+    start_collapsed: bool = False
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
     replayed_approval: bool = False
 

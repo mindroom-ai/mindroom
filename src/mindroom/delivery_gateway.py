@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import ChainMap
 from collections.abc import Mapping
 from contextlib import suppress
 from copy import deepcopy
@@ -131,6 +132,7 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
+    strip_matching_visible_tool_markers,
     tool_markers_in_text,
 )
 
@@ -167,6 +169,7 @@ if TYPE_CHECKING:
     )
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
+    from mindroom.turn_origin import TurnOrigin
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [
@@ -357,6 +360,11 @@ def _ensure_terminal_ai_run_metadata(
 
 
 type _SilentRunSnapshot = tuple[tuple[ToolTraceEntry, ...], dict[str, Any]]
+
+
+def _collapsed_progress(silent: bool) -> dict[str, Any]:
+    """Mark only live ordinary reply content, not the wake or the finished answer."""
+    return {content_keys.START_COLLAPSED_KEY: True, content_keys.SUPPRESS_PUSH_KEY: True} if silent else {}
 
 
 def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
@@ -1181,6 +1189,8 @@ class DeliveryGateway:
         """
         handle = write.handle
         schedule = handle.silent_schedule if handle is not None else write.silent_schedule
+        if content.get(content_keys.STREAM_STATUS_KEY) in content_keys.NONTERMINAL_STREAM_STATUSES:
+            content.update(_collapsed_progress(handle is not None and handle.start_collapsed))
         if schedule is not None and not write.placeholder_only:
             content[content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
@@ -2066,7 +2076,7 @@ class DeliveryGateway:
             or request.identity.contact_turn
             or not (suppression is Suppression.SILENT_NO_REPORT or (silent and suppression is Suppression.HOOK))
             or reply is None
-            or (reply.event_id is not None and (silent or not handle.can_retire_progress(reply)))
+            or (reply.event_id is not None and not handle.can_retire_progress(reply))
             or reply.unapplied_stop
         ):
             return None
@@ -2381,10 +2391,13 @@ class DeliveryGateway:
         if (
             suppression_reason is Suppression.SILENT_NO_REPORT
             and handle.reply.event_id is not None
-            and (request.identity.response_envelope.origin.silent or not handle.can_retire_progress())
+            and not handle.can_retire_progress()
         ):
-            # Finish existing silent replies, approvals, and shown answers in place without the no-report token.
-            shown = content_keys.without_no_report_lines(draft.response_text)
+            # End an approval or prior finding in place without removing literal examples earlier in the draft.
+            shown = content_keys.without_no_report_tail(
+                draft.response_text,
+                prose=strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ()),
+            )
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
             return await self._suppress_final(
@@ -2468,12 +2481,12 @@ class DeliveryGateway:
             audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
         except Exception:
             self.deps.logger.exception("Could not prepare silent schedule audit", reply_id=handle.reply_id)
-        visible_automation = (
-            request.identity.silent_schedule is not None and not request.identity.response_envelope.origin.silent
+        automation = not request.identity.contact_turn and (
+            request.identity.response_envelope.origin.silent or request.identity.silent_schedule is not None
         )
         return await self._end_unshown(
             handle,
-            suppress_decision(handle, retire_progress=visible_automation),
+            suppress_decision(handle, retire_progress=automation),
             ending=Suppressed(suppression_reason),
             tool_trace=draft.tool_trace,
             extra_content=draft.extra_content,
@@ -2683,6 +2696,10 @@ class DeliveryGateway:
             return
         self.deps.logger.error("Failed to edit compaction lifecycle notice", event_id=event_id, **target.log_context)
 
+    def allows_live_answer(self, origin: TurnOrigin) -> bool:
+        """Keep a silent draft private if a whole-answer hook may change what can be shown."""
+        return not origin.silent or not self.deps.response_hooks.has_before_response
+
     async def deliver_stream(
         self,
         request: StreamingDeliveryRequest,
@@ -2742,7 +2759,8 @@ class DeliveryGateway:
         assert handle is not None, "every reply stream runs in its reply span"
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
         provenance = self._reply_provenance(request.identity, handle)
-        write_ahead, progress_delivered = self._stream_progress_hooks(handle)
+        silent = request.identity.response_envelope.origin.silent
+        write_ahead, progress_delivered = self._stream_progress_hooks(handle, provisional=silent)
 
         async def initial_send(
             _client: nio.AsyncClient,
@@ -2776,12 +2794,19 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply=request.identity.silent_schedule is not None,
+            hold_no_reply="line-prefix"
+            if silent
+            else "prefix"
+            if request.identity.silent_schedule is not None
+            else None,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
             provenance=provenance,
-            extra_content=request.extra_content,
+            extra_content=ChainMap(
+                _collapsed_progress(silent),
+                request.extra_content if request.extra_content is not None else {},
+            ),
             compactions=handle.compactions,
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,
@@ -2802,11 +2827,18 @@ class DeliveryGateway:
         )
 
     @staticmethod
-    def _stream_progress_hooks(handle: SpanHandle) -> tuple[ProgressWriteAhead, ProgressDelivered]:
+    def _stream_progress_hooks(
+        handle: SpanHandle,
+        *,
+        provisional: bool = False,
+    ) -> tuple[ProgressWriteAhead, ProgressDelivered]:
         """Record a stream's direct edits before sending and confirm them when the next write commits."""
 
         async def write_ahead(progress: ProgressState, *, shown_live: bool = False) -> ProgressPermission:
             shown = handle.with_live_ai_run(progress.presentation)
+            if provisional and (answer := current_answer(shown, handle.span_id)) is not None:
+                # A silent attempt's narration is provisional, even across replay. Earlier segments keep their kind.
+                shown = replace(shown, segments=(*shown.segments[:-1], replace(answer, kind="progress")))
             return await handle.runtime.write_ahead(handle, shown, shown_live=shown_live)
 
         def delivered(progress: ProgressState, event_id: str) -> None:
@@ -2838,18 +2870,21 @@ class DeliveryGateway:
         handle.base = handle.base.with_turn_restrictions(identity.response_envelope.origin.restrictions)
         provenance = TurnOutput(handle.base.turn_restrictions)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
-        hold_no_reply = identity.silent_schedule is not None and identity.response_kind != "team"
+        silent = identity.response_envelope.origin.silent
+        hold_no_reply: Literal["prefix", "line-prefix"] | None = None
+        if identity.response_kind != "team":
+            hold_no_reply = "line-prefix" if silent else "prefix" if identity.silent_schedule is not None else None
         return stream_progress_edits(
             self._ready_client(),
             target,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
-            base_presentation=(project_active_answer(handle.base, handle.span_id) if hold_no_reply else handle.base),
+            base_presentation=(project_active_answer(handle.base, handle.span_id, hold_no_reply=hold_no_reply)),
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,
-            extra_content=dict(extra_content) if extra_content is not None else None,
+            extra_content=(extra_content or {}) | _collapsed_progress(silent),
             provenance=provenance,
             active_model=lambda: handle.reply_model,
             ai_run_progress=handle.ai_run_progress,

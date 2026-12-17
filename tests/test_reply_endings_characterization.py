@@ -136,7 +136,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
-from tests.bot_helpers import make_test_agent_bot
+from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
@@ -368,6 +368,7 @@ def _hook_registry(
     hooks: _Hooks,
     *,
     session_started: bool = False,
+    before_response: bool = True,
 ) -> HookRegistry:
     """Publish the bot's plugin, whose response hooks record into ``hooks``, and return its hooks.
 
@@ -429,7 +430,13 @@ def _hook_registry(
     async def on_session_started(ctx: SessionHookContext) -> None:
         hooks.fired.append(("session_started", {"session_id": ctx.session_id}))
 
-    callbacks = [before, transform, after, cancelled, *([on_session_started] if session_started else [])]
+    callbacks = [
+        *([before] if before_response else []),
+        transform,
+        after,
+        cancelled,
+        *([on_session_started] if session_started else []),
+    ]
     return publish_hook_plugin(config, runtime_paths, "reply-endings", callbacks).hooks
 
 
@@ -549,6 +556,7 @@ async def _turn(
     show_tool_calls: bool = True,
     tools: Sequence[str | ToolConfigEntry] = (),
     seed_source: bool = True,
+    before_response: bool = True,
     agent_name: str = "general",
     team: bool = False,
 ) -> _Turn:
@@ -600,7 +608,12 @@ async def _turn(
     presence.last_active_ago = 0
     bot.client.get_presence = AsyncMock(return_value=presence)
     hooks = _Hooks()
-    bot.orchestrator.hook_registry_state.registry = _hook_registry(bot.config, bot.runtime_paths, hooks)
+    bot.orchestrator.hook_registry_state.registry = _hook_registry(
+        bot.config,
+        bot.runtime_paths,
+        hooks,
+        before_response=before_response,
+    )
     return _Turn(
         bot=bot,
         runner=unwrap_extracted_collaborator(bot._response_runner),
@@ -1265,9 +1278,9 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pins a silent schedule whose model answers the no-report token: no placeholder, no write, a gone reply.
+    """Pins a silent schedule whose model answers the no-report token: its pending parent retires.
 
-    The requester is online, so the presence check would stream; a silent schedule never does.
+    The before-response hook keeps its draft off the timeline.
     """
     turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("NO_REPLY")]})
 
@@ -1277,7 +1290,7 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
     assert reply.state is rl.ReplyState.GONE
     assert reply.event_id is None
     assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
-    assert turn.homeserver.writes == []
+    assert turn.homeserver.statuses == ["pending"]
     assert await turn.final() is None
     assert turn.hooks.fired == [
         ("before", {"text": "NO_REPLY", "kind": "ai"}),
@@ -1336,7 +1349,8 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     assert not await turn.pending()
     if outcome is None:
         assert not turn.homeserver.audits
-        [content] = turn.homeserver.writes
+        _, write = turn.homeserver.writes
+        content = visible_content_from_content(write)
         assert _body(content).endswith(answer_text)
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
@@ -1348,7 +1362,7 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
         else:
             assert TOOL_TRACE_CONTENT_KEY not in content
         return
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
     [content] = turn.homeserver.audits.values()
     assert content[SUPPRESS_PUSH_KEY] is content[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
     assert content[SOURCE_KIND_KEY] == SILENT_SCHEDULE_SOURCE_KIND
@@ -1396,6 +1410,7 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
         streaming=True,
         seed_source=False,
         show_tool_calls=False,
+        before_response=False,
         tools=["calculator"],
         scripts={"default": [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer(answer_text)]},
     )
@@ -1422,7 +1437,8 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
     assert turn.bot.client.room_typing.await_args_list == []
     expected = {"version": 1, **task, "trigger_event_id": _SOURCE}
     if answer_text == "NO_REPLY":
-        assert not turn.homeserver.writes
+        assert turn.homeserver.statuses[0] == "pending"
+        assert "completed" not in turn.homeserver.statuses
         [content] = turn.homeserver.audits.values()
         assert content[SOURCE_KIND_KEY] == source_kind
         assert content[SILENT_SCHEDULE_CLEARTEXT_KEY] is content[SUPPRESS_PUSH_KEY] is True
@@ -1431,12 +1447,14 @@ async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
         assert content[AI_RUN_METADATA_KEY]["status"] == "completed"
         [call] = _trace_events(content)
         assert call["tool_call_id"] == "check"
+        assert "42" in call["result_preview"]
     else:
         assert not turn.homeserver.audits
-        [content] = turn.homeserver.writes
+        content = visible_content_from_content(turn.homeserver.writes[-1])
         assert _body(content) == answer_text
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == expected
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+        assert all(not _trace_events(write) for write in turn.homeserver.writes)
     assert "m.relates_to" not in content
 
 
@@ -1528,6 +1546,155 @@ async def test_visible_automation_streams_before_it_knows_whether_it_has_a_repor
         assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
         assert turn.hooks.names == ["before", "cancelled"]
     assert not await turn.pending()
+
+
+@pytest.mark.parametrize("ending", ["report", "no-report", "stop", "hook"])
+async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C901, PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+    ending: str,
+) -> None:
+    """An actual hidden wake owns normal progress and Stop, then keeps or retires that same parent."""
+    in_tool, finish_tool, tool_returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    at_marker, finish_text = asyncio.Event(), asyncio.Event()
+
+    async def echo(_self: _EchoTools, text: str) -> str:
+        """Wait for the test to release the check, then echo the text."""
+        in_tool.set()
+        await finish_tool.wait()
+        tool_returned.set()
+        return text
+
+    monkeypatch.setattr(echo_tool, "echo", echo)
+    example = "```text\nNO_REPLY\n```\n\nDisk full."
+    prefix, suffix = (
+        ("```text\nNO_", "REPLY\n```\n\nDisk full.")
+        if ending in {"report", "hook"}
+        else (
+            "No changes.\n\n  no_",
+            "REpLy  ",
+        )
+    )
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        before_response=ending == "hook",
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [
+                calls(tool_call("echo", "check", text="Boiler status"), content="Checking the boiler."),
+                [TextDelta(prefix), _blocks(at_marker, finish_text), TextDelta(suffix), *answer(prefix + suffix)[-2:]],
+            ],
+        },
+    )
+    if ending == "hook":
+        turn.hooks.rewrite = "Public summary."
+    sender = turn.bot.matrix_id.full_id
+    await _dispatch_room_message(
+        turn,
+        _SOURCE,
+        2,
+        {
+            "body": "Check the boiler",
+            "m.mentions": {"user_ids": [sender]},
+            ORIGINAL_SENDER_KEY: _REQUESTER,
+            SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+            SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "boiler", "description": "Check the boiler"},
+        },
+        sender=sender,
+        kind=EventKind.SCHEDULE_TRIGGER,
+    )
+
+    async def react_stop(event_id: str) -> None:
+        await dispatch_reaction_durably(
+            turn.bot,
+            turn.bot.client.rooms[_ROOM],
+            nio.ReactionEvent.from_dict(
+                {
+                    "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": "🛑"}},
+                    "event_id": "$stop",
+                    "sender": _REQUESTER,
+                    "origin_server_ts": 3,
+                },
+            ),
+        )
+
+    response = asyncio.create_task(drain_coalescing(turn.bot))
+    try:
+        await asyncio.wait_for(in_tool.wait(), timeout=10)
+        assert turn.homeserver.statuses[:1] == ["pending"]
+        if ending == "hook":
+            assert turn.homeserver.statuses == ["pending"]
+        else:
+            await _wait_shown(turn, "Checking the boiler.")
+            await _wait_shown(turn, "`echo`")
+        live = await turn.reply()
+        for write in turn.homeserver.writes:
+            content = visible_content_from_content(write)
+            assert content["io.mindroom.start_collapsed"] is content[SUPPRESS_PUSH_KEY] is True
+            assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+        assert live.event_id is not None
+        assert live.stop_button_event_id is not None
+        assert await turn.bot._delivery_gateway.accepts_reply_stop(live.event_id, _ROOM)
+        assert not turn.bot.client.room_typing.await_args_list
+        assert not turn.homeserver.audits
+        if ending == "stop":
+            await react_stop(live.event_id)
+            await asyncio.wait_for(response, timeout=10)
+            assert not tool_returned.is_set()
+        else:
+            finish_tool.set()
+            await asyncio.wait_for(at_marker.wait(), timeout=10)
+            if ending == "no-report":
+                await _wait_shown(turn, "No changes.")
+            assert all("no_" not in body.casefold() for body in turn.homeserver.bodies)
+    finally:
+        finish_tool.set()
+        finish_text.set()
+        await asyncio.wait_for(response, timeout=10)
+
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+    assert not await turn.pending()
+    final = await turn.reply()
+    redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    assert live.stop_button_event_id in redacted
+    if ending == "no-report":
+        assert final.state is rl.ReplyState.GONE
+        assert final.event_id is None
+        assert live.event_id in redacted
+        assert _SOURCE not in redacted
+        assert all("no_" not in body.casefold() for body in turn.homeserver.bodies)
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+        assert audit[SUPPRESS_PUSH_KEY] is True
+        assert turn.hooks.names == ["cancelled"]
+        return
+
+    assert not turn.homeserver.audits
+    assert final.event_id == live.event_id
+    assert live.event_id not in redacted
+    terminal = turn.homeserver.writes[-1]
+    assert terminal["m.relates_to"]["event_id"] == live.event_id
+    assert "io.mindroom.start_collapsed" not in visible_content_from_content(terminal)
+    if ending == "stop":
+        assert final.state is rl.ReplyState.CANCELLED
+        assert _CANCEL_NOTE in _body(terminal)
+    elif ending == "hook":
+        assert final.state is rl.ReplyState.COMPLETED
+        assert turn.homeserver.statuses == ["pending", "completed"]
+        assert _body(terminal) == "Public summary."
+        assert turn.hooks.payload("before")["text"].endswith(example)
+    else:
+        assert final.state is rl.ReplyState.COMPLETED
+        assert _body(terminal).endswith(example)
+        before_stop = list(turn.homeserver.writes)
+        await react_stop(live.event_id)
+        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+        assert turn.homeserver.writes == before_stop
 
 
 @pytest.mark.parametrize(
@@ -2324,7 +2491,7 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     [call] = _trace_events(content)
     assert call["tool_call_id"] == "check"
     assert "42" in call["result_preview"]
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
     assert (await turn.reply()).event_id is None
     assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
     assert len(turn.models["default"].requests) == 2  # One tool request and one final answer, with no replay.
@@ -2385,7 +2552,7 @@ async def test_silent_schedule_bounds_frozen_audits_for_encrypted_delivery(
         first, retry = turn.homeserver.audit_attempts
         assert first == retry
     assert not await turn.pending()
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
     [content] = turn.homeserver.audits.values()
     assert len(nio.Api.to_json(content).encode()) <= 49_152
     assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY]["truncated"] is True
@@ -2424,7 +2591,7 @@ async def test_silent_schedule_bounds_frozen_audits_for_encrypted_delivery(
         pytest.param("", True, id="withheld_fence"),
     ],
 )
-async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR0915
+async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     earlier_text: str | None,
@@ -2442,7 +2609,7 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         return f"echoed {text}"
 
     monkeypatch.setattr(_EchoTools, "echo", echo)
-    before = calls(tool_call("echo", "before", text="before"), content=earlier_text)
+    before = calls(tool_call("echo", "before", text="before"), content=earlier_text if visible else "Checking again.")
     second_finding = "Second finding." if earlier_text else None
     middle = calls(tool_call("echo", "middle", text="middle"), content=second_finding)
     fence = '```interactive\n{"question": "unfinished"'
@@ -2453,6 +2620,7 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         monkeypatch,
         streaming=False,
         show_tool_calls=visible,
+        before_response=visible,
         tools=[_ECHO_TOOL],
         scripts={"default": [before, second if visible else [_blocks(running)], after, answer("NO_REPLY")]},
     )
@@ -2475,6 +2643,8 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         response = asyncio.create_task(turn.runner.generate_response(request))
         try:
             await asyncio.wait_for(running.wait(), timeout=10)
+            if not visible:
+                await _wait_shown(turn, "Checking again.")
             if visible:
                 await checkpoint()
                 assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
@@ -2545,7 +2715,8 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: PLR091
         assert first == retried
         assert all(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}) for run in turn.agent_runs())
     else:
-        assert not turn.homeserver.writes
+        assert prior.event_id in redacted
+        assert turn.homeserver.statuses[:1] == ["pending"]
     [content] = turn.homeserver.audits.values()
     assert await turn.span_outcomes() == [rl.SpanOutcome.LOST] * (2 if visible else 1) + [rl.SpanOutcome.SUPPRESSED]
     events = _trace_events(content)
@@ -2582,7 +2753,7 @@ async def test_silent_schedule_audit_completes_a_started_record_from_the_capture
     assert call["tool_call_id"] == "check"
     assert call["type"] == "tool_call_completed"
     assert "42" in call["result_preview"]
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
 
 
 async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visible_failure(
@@ -2598,7 +2769,7 @@ async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visibl
     assert not await turn.pending()
     assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
     assert not turn.homeserver.audits
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
 
 
 async def test_silent_schedule_dispatch_error_keeps_attribution_when_the_owed_note_is_recovered(
@@ -2615,13 +2786,14 @@ async def test_silent_schedule_dispatch_error_keeps_attribution_when_the_owed_no
         assert await turn.runner.generate_response(request) == Owned()
     assert not await turn.pending()
     assert (await turn.reply()).owed_write is not None
-    assert not turn.homeserver.writes
+    assert turn.homeserver.statuses == ["pending"]
 
     assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
-    [content] = turn.homeserver.writes
+    _, terminal = turn.homeserver.writes
+    content = visible_content_from_content(terminal)
     assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
     assert "History unavailable" in _body(content)
-    assert "m.relates_to" not in content
+    assert terminal["m.relates_to"]["event_id"] == (await turn.reply()).event_id
     assert not turn.homeserver.audits
     assert (await turn.reply()).owed_write is None
 
@@ -2664,6 +2836,7 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
         monkeypatch,
         streaming=True,
         show_tool_calls=False,
+        before_response=False,
         tools=[_ECHO_TOOL],
         scripts=scripts,
     )
@@ -2683,14 +2856,15 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
         replace(request, response_envelope=replace(envelope, origin=origin), silent_schedule=task),
         team=team,
     )
-    assert turn.homeserver.statuses == ["pending", "completed"]
-    [initial, final] = turn.homeserver.writes
+    assert turn.homeserver.statuses[0] == "pending"
+    assert turn.homeserver.statuses[-1] == "completed"
+    initial, *_, final = turn.homeserver.writes
     assert final["m.relates_to"]["event_id"] == (await turn.reply()).event_id
     assert "NO_REPLY" not in _body(final)
     assert visible_content_from_content(final)[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert initial["body"] != final["m.new_content"]["body"]
     assert not turn.homeserver.audits
-    turn.bot.client.room_redact.assert_not_awaited()
+    assert (await turn.reply()).event_id not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     turn.bot.client.room_typing.assert_not_awaited()
     assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
 
@@ -2700,7 +2874,7 @@ async def test_failed_silent_schedule_approval_stamps_the_terminal_edit_from_its
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The approval failure edit links to the schedule without a live reply write or a separate audit."""
+    """The approval failure edit links to the schedule without a separate audit."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2716,7 +2890,7 @@ async def test_failed_silent_schedule_approval_stamps_the_terminal_edit_from_its
     ):
         await _respond_auto_approved(turn, request)
 
-    pending, terminal = turn.homeserver.writes
+    _, pending, terminal = turn.homeserver.writes
     assert pending[STREAM_STATUS_KEY] == "pending"
     assert terminal["m.relates_to"]["rel_type"] == "m.replace"
     assert terminal["m.relates_to"]["event_id"] == (await turn.reply()).event_id
@@ -2771,7 +2945,7 @@ async def test_a_silent_schedule_sends_an_alert_without_a_normal_reply(
         assert ending["m.relates_to"]["event_id"] == reply.event_id
         assert turn.homeserver.bodies[-1] == "Done."
     else:
-        [sent] = turn.homeserver.writes
+        _, sent = turn.homeserver.writes
         assert reply.state is rl.ReplyState.GONE
         assert await turn.final() is None
     assert sent["body"] == alert
@@ -2835,7 +3009,7 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
 
     The message keeps what its pause showed, its calls finished, and never shows the no-report token; one that showed
     only its placeholder ends with the nothing-to-show note. It stays, so the run stays in history. Every run the
-    resume starts asks for quiet delivery, as the turn's own did, and nothing streams or shows typing.
+    resume starts asks for quiet delivery, as the turn's own did, and never shows typing.
     """
     turn = await _turn(
         tmp_path,
@@ -2853,7 +3027,9 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
     # The pause's message is the only one, and its end is an edit of it.
-    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert turn.homeserver.statuses[0] == "pending"
+    assert turn.homeserver.statuses[-1] == "completed"
+    assert all(write["m.relates_to"]["event_id"] == reply.event_id for write in turn.homeserver.writes[1:])
     assert turn.homeserver.bodies[-1] == (shown_calls if show_tool_calls else "Done.")
     assert not turn.homeserver.audits
     visible = visible_content_from_content(turn.homeserver.writes[-1])
@@ -2861,7 +3037,7 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert {call["tool_name"] for call in _trace_events(visible)} == (
         set(re.findall(r"🔧 `(\w+)`", shown_calls)) if show_tool_calls else set()
     )
-    assert turn.bot.client.room_redact.await_args_list == []
+    assert reply.event_id not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
@@ -3121,7 +3297,7 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
     spans = await turn.bot.journal_principal().replies.spans(reply.reply_id)
     assert [span.kind for span in spans] == [rl.SpanKind.TURN, rl.SpanKind.APPROVAL_RESUME, rl.SpanKind.REPLAY]
     # The waiting message is the only message, and the replay's end is one edit of it.
-    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert turn.homeserver.statuses == ["pending", "pending", "completed"]
     shown, answered = (
         ("Let me check.\n\n🔧 `echo` [1]", answer_calls_shown)
         if show_tool_calls
@@ -3257,7 +3433,7 @@ async def test_a_silent_schedule_whose_answer_ends_with_the_no_report_line_repor
     monkeypatch: pytest.MonkeyPatch,
     show_tool_calls: bool,
 ) -> None:
-    """Pins a silent schedule whose model narrates, calls a tool, and ends with the no-report token: nothing is posted."""
+    """Pins a silent schedule whose model narrates, calls a tool, and ends with the no-report token: nothing is retained."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -3273,7 +3449,7 @@ async def test_a_silent_schedule_whose_answer_ends_with_the_no_report_line_repor
 
     assert (await turn.reply()).state is rl.ReplyState.GONE
     assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
-    assert turn.homeserver.writes == []
+    assert turn.homeserver.statuses == ["pending"]
     assert not await turn.pending()
 
 
@@ -3302,7 +3478,7 @@ async def test_a_silent_schedule_s_waiting_message_keeps_its_narration_without_t
     await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target())))
 
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert turn.homeserver.statuses == ["pending", "pending", "completed"]
     assert turn.homeserver.bodies[-1] == ("Let me check.\n\n🔧 `echo` [1]" if show_tool_calls else "Let me check.")
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
@@ -3370,7 +3546,8 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
     else:
         ended = f"{_TEAM_HEADER}{members_hidden}\n\n\n*No team consensus - showing individual responses only*"
     # The pause's message is the only one, and its end is an edit of it.
-    assert len(turn.homeserver.writes) == 2
+    reply = await turn.reply()
+    assert all(write["m.relates_to"]["event_id"] == reply.event_id for write in turn.homeserver.writes[1:])
     assert turn.homeserver.bodies[-1] == ended
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
@@ -3408,8 +3585,7 @@ async def test_a_silent_schedule_s_team_waiting_message_never_shows_a_member_s_n
     await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target())), team=True)
 
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    # Each pause's waiting message, then the end.
-    assert turn.homeserver.statuses == ["pending", "pending", "completed"]
+    # The parent, each pause, then the end.
     if show_tool_calls:
         consensus = "\n\n\n**Team Consensus**:\n\n🔧 `delegate_task_to_members`"
         waiting = [
@@ -3417,8 +3593,8 @@ async def test_a_silent_schedule_s_team_waiting_message_never_shows_a_member_s_n
             f"{_TEAM_HEADER}**Writer**:\n\n🔧 `echo` [1]\n\n🔧 `echo` [2] ⏳{consensus} [3]",
         ]
     else:
-        waiting = ["Thinking...", "Thinking..."]
-    assert turn.homeserver.bodies == [*waiting, "Done."]
+        waiting = ["Thinking..."]
+    assert turn.homeserver.bodies == [TEAM_PLACEHOLDER, *waiting, "Done."]
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3656,7 +3832,8 @@ async def test_automation_approval_pause_narration(
 
     pending = turn.homeserver.pending_bodies
     assert pending[-1] == ("No" if not visible and prefix == "No" else AGENT_PLACEHOLDER)
-    assert pending[:-1] == [AGENT_PLACEHOLDER] * int(visible or chained)
+    assert pending[0] == AGENT_PLACEHOLDER
+    assert all(body == AGENT_PLACEHOLDER for body in pending[:-1])
     assert (turn.homeserver.statuses[-1], turn.homeserver.bodies[-1]) == ("completed", f"{prefix}\n\nDisk full.")
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not turn.homeserver.audits
@@ -3742,7 +3919,7 @@ async def test_a_silent_schedule_s_resumed_report_is_shown_whole(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pins a silent schedule whose approved run reports a finding while its requester is online: no live progress."""
+    """Pins a silent schedule whose approved run reports a finding while a before-response hook is registered."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -3754,7 +3931,7 @@ async def test_a_silent_schedule_s_resumed_report_is_shown_whole(
     await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target())))
 
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-    assert turn.homeserver.statuses == ["pending", "completed"]
+    assert turn.homeserver.statuses == ["pending", "pending", "completed"]
     assert turn.homeserver.bodies[-1].endswith("A finding.")
 
 

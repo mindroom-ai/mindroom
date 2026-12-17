@@ -13518,7 +13518,7 @@ from = ["mindroom.tool_system.events"]
 [[interfaces]]
 expose = ["strip_matching_visible_tool_markers"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
+visibility = ["mindroom.delivery_gateway", "mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
 
 [[interfaces]]
 expose = ["project_reply_text"]

@@ -9,7 +9,7 @@ and the consensus slot by None, in the document and in each tool call's ``ToolTr
 from __future__ import annotations
 
 from copy import copy, deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
@@ -17,7 +17,7 @@ from mindroom.delegation.state import member_slot_id
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
-from mindroom.matrix_content_keys import is_standalone_no_reply
+from mindroom.matrix_content_keys import is_standalone_no_reply, without_no_report_tail
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
@@ -364,6 +364,22 @@ class TeamStreamPresentation:
         shown.separate_next_slots = {slot for slot in self.separate_next_slots if shown._slot_text(slot)}
         shown._deferred = {}
         return shown
+
+    def without_no_report_tails(self, *, partial: bool = False) -> TeamStreamPresentation:
+        """Project each speaker's final line without altering the restorable team document."""
+        slots = (*self.member_ids, None)
+        body = "\n\n".join(self._slot_text(slot) for slot in slots)
+        verified = self.show_tool_calls and tool_markers_match_trace(body, self.tool_trace)
+
+        def project(text: str) -> str:
+            prose = strip_visible_tool_markers(text) if verified else None
+            return without_no_report_tail(text, partial=partial, prose=prose)
+
+        return replace(
+            self,
+            consensus=project(self.consensus),
+            per_member={slot: project(self.per_member[slot]) for slot in self.member_ids},
+        )
 
     def _align_tool_trace_with_document(self) -> None:
         """Keep trace slots and visible indices in rendered document order."""

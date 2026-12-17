@@ -575,7 +575,7 @@ class LockedTurns:
                 response_function=response_function,
                 existing_event_id=existing_event_id(request),
                 user_id=request.progress_requester_id,
-                show_stop_button=not request.quiet,
+                show_stop_button=request.contact is None,
             )
         except ResponsePausedForApproval as error:
             if approval_suspension_handler is None:
@@ -709,7 +709,7 @@ class LockedTurns:
         if (
             notice is None
             or not outcome.delivered_substantive_content
-            or request.quiet
+            or request.allows_no_report
             or request.participation is not None
             or not origin.may_answer_interactive_prompt
             or origin.effective_automation_origin is not None
@@ -881,7 +881,7 @@ class LockedTurns:
             or handle.stop_button_in_flight
             or handle.reply.stop_button_event_id is not None
             or not handle.reply.running
-            or request.quiet
+            or request.contact is not None
             or not self.deps.runtime.config.defaults.show_stop_button
         ):
             return

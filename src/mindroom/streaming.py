@@ -430,7 +430,7 @@ class _StreamingResponse:
     show_tool_calls: bool = True  # When False, omit inline tool call text and tool-trace metadata
     # Teams yield whole snapshots rather than deltas that continue the body.
     replaces_text: bool = field(default=False, kw_only=True)
-    hold_no_reply: bool = False
+    hold_no_reply: Literal["prefix", "line-prefix"] | None = None
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
@@ -595,15 +595,19 @@ class _StreamingResponse:
         # Team snapshots already hold prefixes in each member's and the leader's text.
         return project_answer(
             span,
-            hold_no_reply="prefix"
+            hold_no_reply=self.hold_no_reply
             if self.hold_no_reply and not self.replaces_text and self._failed_reply is None
             else None,
         )
 
-    def _terminal_answer(self, span: Segment) -> TerminalStreamAnswer | None:
+    def _terminal_answer(self, span: Segment) -> TerminalStreamAnswer | None:  # noqa: PLR0911
         """Use the projection before formatting: an unfinished interactive block still streams its transform."""
         candidate = self._presentation.final_candidate
         has_base = bool(self.base_presentation.segments)
+        if self.hold_no_reply == "line-prefix" and self._failed_reply is None:
+            # Silent checks apply their whole-answer rule and hooks to the raw terminal draft, not its live projection.
+            text = candidate.content if isinstance(candidate, StructuredStreamChunk) else span.text or candidate
+            return TerminalStreamAnswer(text or "")
         visible_check = self.hold_no_reply and self._failed_reply is None
         hold_prefix = visible_check and not self.replaces_text
         _, kind = project_reply_text(span.text, span.tool_trace, hold_no_reply="prefix" if hold_prefix else None)
@@ -2031,7 +2035,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     base_presentation: Presentation | None = None,
     span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
-    hold_no_reply: bool = False,
+    hold_no_reply: Literal["prefix", "line-prefix"] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
     """Stream chunks to a Matrix room and return the drained presentation for terminal delivery.
@@ -2177,7 +2181,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     *,
     event_id: str,
     show_tool_calls: bool,
-    hold_no_reply: bool = False,
+    hold_no_reply: Literal["prefix", "line-prefix"] | None = None,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     provenance: TurnOutput,

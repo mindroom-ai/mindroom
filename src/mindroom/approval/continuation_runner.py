@@ -253,7 +253,7 @@ def _pause_display(
     paused: PausedAttempt,
     *,
     waiting_text: str | None,
-    hold_no_reply: Literal["prefix", "marker"] | None,
+    hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
     # The resume restores this answer and trace even when the pause's Matrix payload hides them.
@@ -472,7 +472,9 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
-                hold_no_reply=("marker" if request.response_envelope.origin.silent else "prefix")
+                hold_no_reply="line-marker"
+                if request.response_envelope.origin.silent
+                else "prefix"
                 if request.silent_schedule is not None
                 else None,
                 target=target,
@@ -607,7 +609,7 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
-        hold_no_reply: Literal["prefix", "marker"] | None,
+        hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None,
         target: MessageTarget,
         stream_status: str,
     ) -> _ShownPause:
@@ -855,7 +857,9 @@ class ApprovalContinuationRunner:
             handle,
             paused,
             waiting_text=plan.waiting_text,
-            hold_no_reply=("marker" if current.origin.silent else "prefix")
+            hold_no_reply="line-marker"
+            if current.origin.silent
+            else "prefix"
             if current.silent_schedule is not None
             else None,
         )
@@ -1020,7 +1024,8 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.quiet
+            if request.contact is None
+            and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin)
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1061,7 +1066,7 @@ class ApprovalContinuationRunner:
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                     live_checkpoint=progress.live_checkpoint if progress is not None else None,
-                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report),
                     run_succeeded=True,
                 ),
             )
@@ -1102,7 +1107,7 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(claimed, target=target)
         lease_cm = (
             self.active_runs.track(request.room_id, request.thread_id)
-            if self.active_runs is not None and not request.quiet
+            if self.active_runs is not None and request.contact is None
             else nullcontext()
         )
         async with lease_cm:
@@ -1557,8 +1562,10 @@ class ApprovalContinuationRunner:
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
-            _matrix_reply_available=request.contact is None and not request.quiet,
+            tool_calls_shown=continuation.show_tool_calls
+            and request.contact is None
+            and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),
+            _matrix_reply_available=not request.allows_no_report,
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
@@ -1612,7 +1619,7 @@ class ApprovalContinuationRunner:
                             turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=system_enrichment_items,
-                            quiet=request.quiet,
+                            quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
                                 span_handle.ai_run_progress if (span_handle := current_span()) is not None else None
@@ -1627,7 +1634,7 @@ class ApprovalContinuationRunner:
                         turn_recorder=recorder,
                         progress=progress,
                         system_enrichment_items=system_enrichment_items,
-                        quiet=request.quiet,
+                        quiet=request.allows_no_report,
                         cli_approval_scope=self._cli_approval_handler_scope(
                             request=request,
                             progress=TurnProgress(),
