@@ -107,6 +107,8 @@ spec:
       environment: {{ .Values.environment }}
   template:
     metadata:
+      annotations:
+        checksum/platform-config: {{ $platformConfigData | sha256sum | quote }}
       labels:
         app: platform-frontend
         environment: {{ .Values.environment }}
