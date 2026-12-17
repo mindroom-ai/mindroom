@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import exception_frames, get_logger
 from mindroom.matrix_rtc.live_relay import LiveRelay, desktop_turn
-from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack
+from mindroom.matrix_rtc.screen_track import LatestScreenFrame, ScreenTrack, media_mode_matches
 from mindroom.matrix_rtc.spoken_turns import merge_spoken_turns
 from mindroom.matrix_rtc.voice_agent import (
     CallVoiceAgentOptions,
@@ -596,12 +596,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         """Reassert encrypted data keys, never infer an unencrypted call from missing keys."""
         if self._e2ee_enabled:
             return self.data_encryption_ready()
-        try:
-            manager = self._room.e2ee_manager
-            unencrypted = manager.enabled is False and manager.options is None
-        except Exception:
-            return False
-        return self._e2ee_enabled is False and unencrypted
+        return media_mode_matches(self._room, media_e2ee=self._e2ee_enabled)
 
     def set_screen(self, identity: str, share_id: str, sid: str, on_frame: Callable[[str, int], None]) -> None:
         """Admit a single publication in this session's original media mode."""

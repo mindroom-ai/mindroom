@@ -1169,14 +1169,7 @@ class CallManager:
                             self._client,
                             target,
                             event_type="io.mindroom.screen_share_ack.v1",
-                            content={
-                                "v": 1,
-                                "room_id": share.room_id,
-                                "device_id": self._client.device_id,
-                                "share_id": share.share_id,
-                                "track_sid": share.track_sid,
-                                "active": healthy,
-                            },
+                            content=share.ack_content(local.device_id, active=healthy),
                             authorize=current,
                         )
                 except (OlmToDeviceError, TimeoutError):
@@ -1495,11 +1488,7 @@ class CallManager:
         # Restrict both media permissions and key distribution, never the roster used to authorize a share.
         if logical_call and logical_call.requester_id == requester_id and logical_call.screen_device_id is not None:
             members = [member for member in members if member.device_id == logical_call.screen_device_id]
-            if not members or room.encrypted is not logical_call.media_e2ee:
-                room_call.clear_reconcile_retry()
-                room_call.pending_keys.clear()
-                await room_call.stop_session()  # Keep the pin until this logical call actually ends.
-                return
+        # A new membership after a terminal close starts a new call, possibly in an upgraded room.
         if (
             logical_call is None
             or logical_call.requester_id != requester_id
@@ -1507,6 +1496,13 @@ class CallManager:
         ):
             room_call.clear_logical_call()
             logical_call = room_call.start_logical_call(requester_id)
+        elif logical_call.screen_device_id is not None and (
+            not members or room.encrypted is not logical_call.media_e2ee
+        ):
+            room_call.clear_reconcile_retry()
+            room_call.pending_keys.clear()
+            await room_call.stop_session()  # Keep the pin until this logical call actually ends.
+            return
         elif logical_call.roster_gap_deadline_ms is not None:
             logical_call.roster_gap_deadline_ms = None
             logger.info("call_roster_gap_closed", room_id=room.room_id, agent=self._agent_name)

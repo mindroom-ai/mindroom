@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-import nio
-
 if TYPE_CHECKING:
     from collections.abc import Collection
+
+    import nio
 
 __all__ = ["AUTHORIZATION_STATE_TYPES", "read_filtered_room_state", "room_state_complete"]
 
@@ -30,6 +30,8 @@ class _RoomStateDropReport(Protocol):
 
 def room_state_complete(response: nio.RoomGetStateResponse, room_id: str, relevant_types: Collection[str]) -> bool:
     """Require the requested room and no dropped events of any type used to authorize access."""
+    import nio  # noqa: PLC0415
+
     if (
         response.room_id != room_id
         or not isinstance(response.events, list)

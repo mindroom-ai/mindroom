@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from livekit import rtc
     from livekit.rtc.room import EventTypes
 
-__all__ = ["LatestScreenFrame", "ScreenTrack"]
+__all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches"]
 
 _PENDING_MS = 15_000
 _MAX_AGE_MS = 5000
@@ -42,6 +42,16 @@ class _Consent:
     identity: str
     share_id: str
     track_sid: str
+
+
+def media_mode_matches(room: rtc.Room, *, media_e2ee: bool) -> bool:
+    """LiveKit supplies a manager even for plain rooms; a disabled encrypted manager is not plain."""
+    with suppress(Exception):
+        manager = room.e2ee_manager
+        if media_e2ee is True:
+            return manager.enabled is True
+        return media_e2ee is False and manager.enabled is False and manager.options is None
+    return False
 
 
 def _now_ms() -> int:
@@ -234,8 +244,7 @@ class ScreenTrack:
         participant = participants.get(consent.identity)
         if (
             self._room.connection_state != self._rtc.ConnectionState.CONN_CONNECTED
-            or self._room.e2ee_manager.enabled is not self._media_e2ee
-            or (not self._media_e2ee and self._room.e2ee_manager.options is not None)
+            or not media_mode_matches(self._room, media_e2ee=self._media_e2ee)
             or len(participants) != 1
             or participant is None
             or participant.identity != consent.identity

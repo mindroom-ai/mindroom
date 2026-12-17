@@ -6366,37 +6366,46 @@ async def test_nonretryable_terminal_close_stays_quarantined_until_next_call(tmp
 
 
 @pytest.mark.asyncio
-async def test_nonretryable_terminal_close_reopens_when_the_caller_rejoins(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("upgrade", [False, True])
+async def test_nonretryable_terminal_close_reopens_when_the_caller_rejoins(tmp_path: Path, upgrade: bool) -> None:
     """A rejoin replaces the membership a closed client left behind, so the agent joins without the call emptying first."""
     created_ts = int(time.time() * 1000)
     client = _client()
-    client.room_get_state.return_value = _state_response(_remote_member_event(created_ts=created_ts))
     bridge = FakeBridge()
     manager = _manager(client, bridge, tmp_path)
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    await _reconcile_roster(manager, client, _room(), _remote_member_event(created_ts=created_ts))
     abandoned_call = _call_state(manager).logical_call
+    assert abandoned_call is not None
     assert bridge.agent_options is not None
     assert bridge.agent_options.on_session_terminated is not None
 
+    if upgrade:
+        abandoned_call.screen_device_id = "ALICEDEV"
     bridge.agent_options.on_session_terminated(False)
     await asyncio.gather(*list(manager._background_tasks))
+    room = _room(encrypted=upgrade)
+    if upgrade:
+        await _reconcile_roster(manager, client, room, _remote_member_event(device="ALICESECOND"))
+        assert _call_state(manager).logical_call is abandoned_call
+        assert _call_state(manager).session is None
+
     # The left-behind membership refreshed with a later expiry is the same membership.
-    client.room_get_state.return_value = _state_response(
-        _remote_member_event(created_ts=created_ts, expires_ms=20_000_000),
-    )
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    refresh = _remote_member_event(created_ts=created_ts, expires_ms=20_000_000)
+    await _reconcile_roster(manager, client, room, refresh)
 
     assert _call_state(manager).session is None
     assert _call_state(manager).logical_call is abandoned_call
 
-    client.room_get_state.return_value = _state_response(_remote_member_event(created_ts=created_ts + 1_000))
-    await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+    await _reconcile_roster(manager, client, room, _remote_member_event(created_ts=created_ts + 1_000))
 
     assert _call_state(manager).session is not None
     rejoined_call = _call_state(manager).logical_call
     assert rejoined_call is not None
     assert rejoined_call is not abandoned_call
     assert rejoined_call.join_block is None
+    assert rejoined_call.screen_device_id is None
+    assert rejoined_call.media_e2ee is upgrade
     await manager.shutdown()
 
 
@@ -9209,6 +9218,10 @@ async def _check_private_reconnect(
     assert rejoins[0].closed
     await _reconcile_roster(manager, client, room, _remote_member_event(device="ALICESECOND"))
     assert len(rejoins) == 1
+    # A reconnect is not a fresh call: even the pinned device cannot change modes.
+    await _reconcile_roster(manager, client, _room(encrypted=not room.encrypted), _remote_member_event())
+    assert len(rejoins) == 1
+    assert _call_state(manager).logical_call is logical
     await _reconcile_roster(manager, client, room, remote, second)
     assert rejoins[1].participant_rosters == [{"@alice:example.org:ALICEDEV"}]
     assert _call_state(manager).logical_call is logical
