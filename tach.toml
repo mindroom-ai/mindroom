@@ -3374,7 +3374,6 @@ depends_on = [
     "mindroom.providers.openai",
     "mindroom.config.models",
     "mindroom.usage.codex_connections",
-    "mindroom.usage.codex_quota",
     "mindroom.usage.limit_store",
     "mindroom.requester_identity",
 ]
@@ -16925,7 +16924,7 @@ depends_on = [
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
 ]
-visibility = ["mindroom.api.connections_model_accounts", "mindroom.usage.codex_connections"]
+visibility = ["mindroom.usage.codex_connections"]
 
 [[modules]]
 path = "mindroom.usage.codex_spend"

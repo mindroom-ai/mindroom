@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -19,7 +17,6 @@ from mindroom.config.models import valid_codex_connection
 from mindroom.providers.openai.codex_login import CODEX_LOGINS, CodexLoginChallenge, CodexLoginUnavailableError
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.usage.codex_connections import configured_codex_connections
-from mindroom.usage.codex_quota import read_codex_quota
 from mindroom.usage.limit_store import PassiveWindow  # noqa: TC001 - FastAPI response model
 
 if TYPE_CHECKING:
@@ -127,25 +124,10 @@ async def _owner(request: Request, response: Response) -> _Owner:
 _CurrentOwner = Annotated[_Owner, Depends(_owner)]
 
 
-async def _current_allowance(owner: _Owner, connection: str | None) -> _Allowance:
-    quota = await asyncio.to_thread(
-        read_codex_quota,
-        owner.paths,
-        owner.user_id,
-        connection,
-        datetime.now(UTC),
-        checkpoint=False,
-    )
-    return _Allowance(
-        tuple(_AllowanceWindow(window.label, window.remaining_percent, window.resets_at) for window in quota.windows),
-        quota.limits_observed_at,
-        quota.stale,
-    )
-
-
 @router.get("")
 async def model_accounts(request: Request, owner: _CurrentOwner) -> ModelAccountsResponse:
     """List configured and existing personal slots without borrowing or refreshing OAuth tokens."""
+    reader = app_state(request.app).codex_usage
     models = configured_codex_connections(owner.config)
     known = await CODEX_LOGINS.known_connections(owner.paths, owner.user_id)
     entries = []
@@ -162,11 +144,18 @@ async def model_accounts(request: Request, owner: _CurrentOwner) -> ModelAccount
                     plan_type=status.plan_type,
                     challenge=challenge,
                     connection=connection,
-                    allowance=await _current_allowance(owner, connection)
-                    if connection in models and status.signed_in
-                    else None,
                 ),
             )
+    if reader is not None:
+        slots = [entry.connection for entry in entries if entry.models and entry.connected]
+        quotas = await reader.read_quotas(owner.paths, owner.user_id, slots, checkpoint=False)
+        for entry in entries:
+            if (quota := quotas.get(entry.connection)) is not None:
+                entry.allowance = _Allowance(
+                    tuple(_AllowanceWindow(w.label, w.remaining_percent, w.resets_at) for w in quota.windows),
+                    quota.limits_observed_at,
+                    quota.stale,
+                )
     await _revalidate_owner(request, owner)
     return ModelAccountsResponse(accounts=entries)
 
