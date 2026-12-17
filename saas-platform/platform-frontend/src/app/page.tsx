@@ -106,11 +106,11 @@ const installOptions: InstallOption[] = [
   },
 ]
 
-const chatApps: { label: string; href?: string; icon: LucideIcon; beta?: boolean }[] = [
+const chatApps: { label: string; href: string; icon: LucideIcon }[] = [
   { label: 'Web', href: chatUrl, icon: Globe },
   { label: 'Mac', href: macAppUrl, icon: Laptop },
   { label: 'iPhone & iPad', href: 'https://apps.apple.com/us/app/mindroom-ai/id6760272172', icon: TabletSmartphone },
-  { label: 'Android', icon: Smartphone, beta: true },
+  { label: 'Android', href: 'https://play.google.com/store/apps/details?id=com.mindroom_ai.app', icon: Smartphone },
 ]
 
 const navLinks = [
@@ -175,7 +175,7 @@ const reasons: Reason[] = [
   },
   {
     title: 'A chat app built for agents',
-    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android (in beta), so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
+    body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
     avatar: 'computer',
     href: `${docsUrl}#a-chat-app-built-for-agents`,
   },
@@ -329,34 +329,19 @@ function CopyCommand({ command, large = false }: { command: string; large?: bool
 }
 
 function ChatAppLinks() {
-  const chipClass = 'inline-flex items-center gap-1.5 rounded-md border border-gray-950/10 bg-white/50 px-2.5 py-1 text-xs font-medium text-gray-700 dark:border-white/12 dark:bg-white/5 dark:text-gray-200'
-
   return (
     <ul className="mt-3 flex flex-wrap gap-2" aria-label="MindRoom Chat apps">
-      {chatApps.map(({ label, href, icon: Icon, beta }) => {
-        const content = (
-          <>
+      {chatApps.map(({ label, href, icon: Icon }) => (
+        <li key={label}>
+          <a
+            href={href}
+            className="inline-flex items-center gap-1.5 rounded-md border border-gray-950/10 bg-white/50 px-2.5 py-1 text-xs font-medium text-gray-700 transition-colors hover:border-gray-950/20 hover:text-gray-950 dark:border-white/12 dark:bg-white/5 dark:text-gray-200 dark:hover:border-white/24 dark:hover:text-white"
+          >
             <Icon className="h-3.5 w-3.5" />
             {label}
-            {beta && (
-              <span className="rounded bg-brand-100 px-1 text-[11px] font-semibold uppercase text-brand-700 dark:bg-brand-400/15 dark:text-brand-300">
-                Beta
-              </span>
-            )}
-          </>
-        )
-        return (
-          <li key={label}>
-            {href ? (
-              <a href={href} className={`${chipClass} transition-colors hover:border-gray-950/20 hover:text-gray-950 dark:hover:border-white/24 dark:hover:text-white`}>
-                {content}
-              </a>
-            ) : (
-              <span className={chipClass}>{content}</span>
-            )}
-          </li>
-        )
-      })}
+          </a>
+        </li>
+      ))}
     </ul>
   )
 }

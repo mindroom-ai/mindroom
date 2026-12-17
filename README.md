@@ -45,7 +45,7 @@ brew install --cask mindroom-ai/tap/mindroom
 A native app that runs your agents on your Mac in the background, with one-click local models.
 Needs an Apple silicon Mac with macOS 14 or later.
 
-Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on Android (in beta).
+Chat with your agents on the [web](https://chat.mindroom.chat), on the [Mac](https://docs.mindroom.chat/installation/macos-app/), on [iPhone and iPad](https://apps.apple.com/us/app/mindroom-ai/id6760272172), and on [Android](https://play.google.com/store/apps/details?id=com.mindroom_ai.app).
 Rather not run it yourself? [Try hosted MindRoom](https://mindroom.chat/#hosted).
 See [Quick start](#quick-start) for every way to run it.
 
@@ -152,7 +152,7 @@ One-tap approval for the actions you choose, sandboxed code execution (on by def
 <td valign="top">
 
 **💬 [A chat app built for agents](https://docs.mindroom.chat/#a-chat-app-built-for-agents)**<br />
-MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android (in beta), so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
+MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.
 
 </td>
 <td valign="top">
