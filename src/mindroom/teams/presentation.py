@@ -303,6 +303,16 @@ class TeamStreamPresentation:
         self._set_slot_text(slot, "")
         return part
 
+    def hold_no_report_tail(self, slot: str | None) -> DeferredTeamText | None:
+        """Reserve just this run's last ambiguous line in its place among text and tools."""
+        text = self._slot_text(slot)
+        before = without_no_report_tail(text, partial=True, prose=None)
+        if before == text:
+            return None
+        part = self.reserve_text(slot)
+        part.before, part.text = before, text[len(before) :]
+        return part
+
     def resolve_prefix(self, slot: str | None, part: DeferredTeamText, *, discard: bool = False) -> bool:
         """Drop a marker, or let prose rejoin its next delta if nothing came between them."""
         parts = self._deferred[slot]

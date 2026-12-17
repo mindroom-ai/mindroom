@@ -2199,7 +2199,7 @@ class DeliveryGateway:
         streamed_answer = (request.progress is not None and request.identity.response_envelope.origin.silent) or (
             terminal is not None and terminal.transforms_stream(handle.can_retire_progress)
         )
-        if (
+        if not (
             streamed_answer
             or stream is None
             or (terminal is not None and terminal.text is not None)
@@ -2207,15 +2207,13 @@ class DeliveryGateway:
             # A successful automation's before-response hook may supply an otherwise empty answer.
             or (stream.failed_reply is None and request.run_succeeded and request.identity.silent_schedule is not None)
         ):
-            prepared = await self._prepare_answer(request, handle, text=text, streamed=streamed_answer)
-            if isinstance(prepared, FinalDeliveryOutcome):
-                return prepared
-            answer = prepared
-        else:
             return FinalDeliveryOutcome(
                 ending=Failed(FailureCause.NOTHING_TO_SHOW),
                 extra_content=request.extra_content,
             )
+        answer = await self._prepare_answer(request, handle, text=text, streamed=streamed_answer)
+        if isinstance(answer, FinalDeliveryOutcome):
+            return answer
 
         reply_write = terminal_write(
             handle,
@@ -2349,10 +2347,7 @@ class DeliveryGateway:
     ) -> _PreparedAnswer | FinalDeliveryOutcome:
         """Classify a silent result before formatting, without a whole-answer hook on streamed work."""
         stream = request.stream_completion
-        if streamed and (
-            not request.identity.response_envelope.origin.silent
-            or (stream is not None and stream.failed_reply is not None)
-        ):
+        if streamed and not request.identity.response_envelope.origin.silent:
             return await self._prepare_streamed_answer(request, handle, text=text)
         trace = (
             request.tool_trace
@@ -2395,6 +2390,7 @@ class DeliveryGateway:
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
             run_succeeded=request.run_succeeded is True,
+            failed_reply=stream is not None and stream.failed_reply is not None,
         )
         if (
             suppression_reason is Suppression.SILENT_NO_REPORT
@@ -2715,9 +2711,9 @@ class DeliveryGateway:
             return
         self.deps.logger.error("Failed to edit compaction lifecycle notice", event_id=event_id, **target.log_context)
 
-    def allows_live_answer(self, origin: TurnOrigin) -> bool:
-        """Keep a silent draft private if a whole-answer hook may change what can be shown."""
-        return not origin.silent or not self.deps.response_hooks.has_before_response
+    def allows_live_answer(self, origin: TurnOrigin, *, contact_turn: bool = False) -> bool:
+        """Contacts stay private, as does a silent draft that a whole-answer hook might change."""
+        return not contact_turn and (not origin.silent or not self.deps.response_hooks.has_before_response)
 
     async def deliver_stream(
         self,
@@ -2813,11 +2809,10 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply="line-prefix"
-            if silent
-            else "prefix"
-            if request.identity.silent_schedule is not None
-            else None,
+            hold_no_reply=content_keys.no_report_hold(
+                silent=silent,
+                visible_check=request.identity.silent_schedule is not None,
+            ),
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
@@ -2890,16 +2885,18 @@ class DeliveryGateway:
         provenance = TurnOutput(handle.base.turn_restrictions)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
         silent = identity.response_envelope.origin.silent
-        hold_no_reply: Literal["prefix", "line-prefix"] | None = None
-        if identity.response_kind != "team":
-            hold_no_reply = "line-prefix" if silent else "prefix" if identity.silent_schedule is not None else None
+        hold_no_reply = (
+            content_keys.no_report_hold(silent=silent, visible_check=identity.silent_schedule is not None)
+            if identity.response_kind != "team"
+            else None
+        )
         return stream_progress_edits(
             self._ready_client(),
             target,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
-            base_presentation=(project_active_answer(handle.base, handle.span_id, hold_no_reply=hold_no_reply)),
+            base_presentation=project_active_answer(handle.base, handle.span_id, hold_no_reply=hold_no_reply),
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,

@@ -16,7 +16,12 @@ from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord
-from mindroom.matrix_content_keys import is_no_reply_prefix, is_standalone_no_reply, without_no_report_lines
+from mindroom.matrix_content_keys import (
+    is_no_reply_prefix,
+    is_standalone_no_reply,
+    without_no_report_lines,
+    without_no_report_tail,
+)
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
@@ -54,12 +59,17 @@ class TeamAttempt:
     # The history preparation of a new run; a resume prepares none.
     prepared_history: PreparedHistoryState | None
     records: TerminalRecord[TeamRunRecord] = field(default_factory=partial(TerminalRecord, TeamRunRecord))
-    hold_no_reply: bool = False
+    allow_standalone_no_report: bool = False
     quiet: bool = False
     # A run's reserved prefix, or whether its prose streamed here (True) or was restored (False).
     _run_text: dict[str, DeferredTeamText | bool] = field(default_factory=dict, init=False, repr=False)
 
     login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
+
+    @property
+    def hold_no_reply(self) -> bool:
+        """Visible checks hold a whole standalone prefix; quiet checks hold a trailing line."""
+        return self.allow_standalone_no_report and not self.quiet
 
     def terminal_record(self) -> TeamRunRecord:
         """Return the team run's terminal record, which the run hands over before its events end."""
@@ -95,7 +105,7 @@ class TeamAttempt:
         baseline: tuple[AnyRunRecord, ...] = (),
     ) -> TeamStreamPresentation:
         """Keep received tool markers in place and settle paused text before adding missing approval markers."""
-        if self.hold_no_reply:
+        if self.hold_no_reply or self.quiet:
             self._finish_run(None, paused, baseline)
             for member in paused.member_responses:
                 slot = self.presentation.resolve_member_id(member.agent_id, member.agent_display_name)
@@ -114,15 +124,20 @@ class TeamAttempt:
 
     def _project_delta(self, slot: str | None, run_id: str, delta: TextDelta) -> TextDelta | None:
         state = self._run_text.get(run_id)
-        if self.hold_no_reply and not isinstance(state, bool):
+        if (self.hold_no_reply and not isinstance(state, bool)) or isinstance(state, DeferredTeamText):
             text = delta.text if state is None else append_stream_text(state.text, delta.text, separate=delta.separate)
             if is_no_reply_prefix(text):
                 state = state or self.presentation.reserve_text(slot)
                 state.text = text
                 self._run_text[run_id] = state
                 return None
-            if state is not None and self.presentation.resolve_prefix(slot, state):
-                delta = replace(delta, text=text)
+            if state is not None:
+                if self.presentation.resolve_prefix(slot, state):
+                    delta = replace(delta, text=text, separate=delta.separate and not self.quiet)
+                elif self.quiet:
+                    # Intervening tools keep their position; rejoin the held line to its original prose.
+                    state.before += state.text
+                    state.text = ""
         if delta.text.strip():
             if self.hold_no_reply and state is not True:
                 self.presentation.show_decided_text(slot)
@@ -132,6 +147,12 @@ class TeamAttempt:
     def _finish_run(self, slot: str | None, run: AnyRunRecord, baseline: tuple[AnyRunRecord, ...]) -> None:
         state = self._run_text.pop(run.run_id, None)
         failed = run.status is RunStatus.error
+        if self.quiet and isinstance(state, DeferredTeamText):
+            # Resolve before another run can write to this slot. A pause still freezes its original prose.
+            if run.status is RunStatus.paused or not is_standalone_no_reply(state.text):
+                state.before += state.text
+            self.presentation.resolve_prefix(slot, state, discard=True)
+            state = True
         if not failed and (state is True or (not self.hold_no_reply and self.prepared_history is not None)):
             return
         part = state if isinstance(state, DeferredTeamText) else None
@@ -140,6 +161,8 @@ class TeamAttempt:
             handover = run.handover_after(carried)
         else:
             handover = run.new_handover_content
+        if self.quiet and run.status is RunStatus.completed and handover:
+            handover = without_no_report_tail(handover, prose=None)
         marker = self.hold_no_reply and state is not False and not failed and is_standalone_no_reply(handover or "")
         if part is not None and (failed or marker or not handover or not part.text.strip()):
             self.presentation.resolve_prefix(slot, part, discard=True)
@@ -188,6 +211,8 @@ class TeamAttempt:
         else:
             return False
         apply_team_event(self.presentation, event)
+        if self.quiet and isinstance(inner, TextDelta) and (part := self.presentation.hold_no_report_tail(slot)):
+            self._run_text[run_id] = part
         return True
 
     def chunk(self, *, finished: bool) -> StructuredStreamChunk:

@@ -1204,6 +1204,7 @@ async def answer_suppression(
     config: Config,
     runtime_paths: RuntimePaths,
     run_succeeded: bool = False,
+    failed_reply: bool = False,
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
@@ -1211,8 +1212,10 @@ async def answer_suppression(
     """
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
-    if suppression is None and (
-        silent or (run_succeeded and identity.silent_schedule is not None and not identity.contact_turn)
+    if (
+        suppression is None
+        and not failed_reply
+        and (silent or (run_succeeded and identity.silent_schedule is not None and not identity.contact_turn))
     ):
         text = strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ())
         matches = is_silent_schedule_no_report_response if silent else is_standalone_no_reply

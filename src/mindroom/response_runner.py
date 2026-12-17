@@ -1342,7 +1342,7 @@ class ResponseRunner:
                 ),
             ),
             system_enrichment_items=tuple(request.system_enrichment_items),
-            # A quiet turn may end without an answer: an empty run is neither retried nor answered with a notice.
+            # A no-report turn may end empty without retrying or posting an answer.
             allow_no_report_response=request.allows_no_report,
             scheduled_history_budget=request.scheduled_history_budget,
             redacted_history_events=partial(self.deps.redacted_history_events, target),
@@ -1649,7 +1649,7 @@ class ResponseRunner:
             STREAM_STATUS_KEY: STREAM_STATUS_PENDING,
             **collapsed_reply_content(request.response_envelope.origin.silent),
         }
-        if request.unattended:
+        if request.unattended and "msgtype" not in extra_content:
             extra_content["msgtype"] = "m.notice"
         if handle.reply_model is not None:
             extra_content.update(streaming_ai_run_content(handle.reply_model))
@@ -2102,16 +2102,13 @@ class ResponseRunner:
             else None,
         )
         activate_run(participation)
+        may_show_placeholder = request.contact is None and request.participation is None
         new_placeholder_event_id = await self._send_placeholder(
             request,
             history_scope=history_scope,
             execution_identity=execution_identity,
             placeholder_message=(
-                None
-                if request.contact is not None or request.participation is not None
-                else AGENT_PLACEHOLDER
-                if team is None
-                else TEAM_PLACEHOLDER
+                None if not may_show_placeholder else AGENT_PLACEHOLDER if team is None else TEAM_PLACEHOLDER
             ),
         )
         self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
@@ -2164,7 +2161,7 @@ class ResponseRunner:
                     error,
                     retry_selection_history=request.selection_thread_id is not None,
                     show_on_reply=new_placeholder_event_id is not None
-                    or (request.unattended and request.contact is None and request.participation is None)
+                    or (request.unattended and may_show_placeholder)
                     or (
                         handle is not None
                         and request.interactive_span_id == handle.span_id
@@ -2288,14 +2285,7 @@ class ResponseRunner:
             active_model_name=team_models.team_model_name,
             budget_fallback_from=team_models.budget_fallback_from,
             show_tool_calls=show_tool_calls,
-            tool_context=replace(
-                tool_context,
-                tool_calls_shown=show_tool_calls
-                and request.contact is None
-                and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),
-                _memory_exposures=[],
-                _matrix_reply_available=not request.allows_no_report,
-            ),
+            tool_context=self._reply_tool_context(tool_context, request, show_tool_calls=show_tool_calls),
         )
         self._set_span_reply_model(runtime.active_model_name)
         run_id = str(uuid4())
@@ -2394,13 +2384,30 @@ class ResponseRunner:
             team_mode=mode.value,
         )
 
+    def _reply_tool_context(
+        self,
+        tool_context: ToolRuntimeContext,
+        request: ResponseRequest,
+        *,
+        show_tool_calls: bool,
+    ) -> ToolRuntimeContext:
+        return replace(
+            tool_context,
+            tool_calls_shown=show_tool_calls
+            and self.deps.delivery_gateway.allows_live_answer(
+                request.response_envelope.origin,
+                contact_turn=request.contact is not None,
+            ),
+            _memory_exposures=[],
+            _matrix_reply_available=not request.allows_no_report,
+        )
+
     async def _generate_and_settle(self, turn: _LockedTurn) -> None:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
-        if (
-            turn.collect_only
-            or request.contact is not None
-            or not self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin)
+        if turn.collect_only or not self.deps.delivery_gateway.allows_live_answer(
+            request.response_envelope.origin,
+            contact_turn=request.contact is not None,
         ):
             use_streaming = False
         elif not request.unattended and _has_stopped_work():
@@ -2890,14 +2897,7 @@ class ResponseRunner:
             model_prompt=resolved_model_prompt,
             active_model_name=active_model_name,
             show_tool_calls=show_tool_calls,
-            tool_context=replace(
-                tool_context,
-                tool_calls_shown=show_tool_calls
-                and request.contact is None
-                and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),
-                _memory_exposures=[],
-                _matrix_reply_available=not request.allows_no_report,
-            ),
+            tool_context=self._reply_tool_context(tool_context, request, show_tool_calls=show_tool_calls),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,
         )

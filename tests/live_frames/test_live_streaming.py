@@ -930,6 +930,7 @@ async def test_no_reply_prefix_stays_out_of_frames_and_checkpoints(
     assert edits.contents
     if narration:
         assert any(narration.strip() in content["body"] for content in edits.contents)
+        assert any(narration.strip() in str(frame) for frame in frames.sent)
     assert all("no_" not in content["body"].casefold() for content in edits.contents)
 
 

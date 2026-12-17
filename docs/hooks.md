@@ -290,7 +290,9 @@ Custom events default to 1000 ms.
   Streamed replies usually show text before they finish, so this hook does not see them; set `defaults.enable_streaming: false` when every reply must pass through it, as with the disclaimer and redaction examples above.
   Once a streamed reply is visible it cannot be suppressed; use `message:final_response_transform` for one text-only replacement after a streamed reply succeeds.
   `message:final_response_transform` cannot suppress, redact, or delete the reply, or change its metadata.
-  A reply resumed after a tool approval runs `message:before_response` on its final text, not `message:final_response_transform`; when the reply streams, its resumed text can show before that hook runs.
+  A collected silent approval resume can pass its final draft to `message:before_response`; a live silent resume instead runs `message:final_response_transform` on a retained report.
+  A before-response hook registered when the silent resume starts keeps the resumed draft from streaming, and registering one after it starts streaming does not give it the draft.
+  For other approval resumes, `message:before_response` handles the final text even if progress was shown.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
 - **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.
   The first valid proposal wins as a whole; explicit models, saved model choices, and explicit `/mode` pins take precedence, and budget fallback still applies.

@@ -20,11 +20,8 @@ Agent workers and sandbox runners do not receive the control state path.
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
 The wake itself is hidden and sends no typing indicator.
-Outside contact rooms, its reply starts collapsed in MindRoom Chat while the agent works.
-Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
-As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run has nothing to report if its final response is blank or has `NO_REPLY` in any case alone on its last non-blank line.
-If the reply has shown no finding or approval, the provisional reply is removed and the run leaves a room-readable audit instead, except in contact rooms.
-Findings, failures, and approvals stay visible on the same reply, and messages sent explicitly by tools still post normally.
+Outside contact rooms, the reply follows [silent delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), including collapsed progress, Stop, and settlement on the same event when it has a finding.
+Open the reply to see ordinary progress, including tool calls only when they are configured to be shown.
 A visible reactive or direct trigger (including a callback) posts its wake in the conversation.
 See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 

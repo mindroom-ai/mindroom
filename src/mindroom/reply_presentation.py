@@ -36,6 +36,8 @@ from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_tur
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.matrix_content_keys import NoReportHold
+
 __all__ = [
     "AGENT_PLACEHOLDER",
     "INTERRUPTED_RESPONSE_NOTE",
@@ -468,7 +470,7 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
 def project_answer(
     answer: Segment,
     *,
-    hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None = None,
+    hold_no_reply: NoReportHold = None,
 ) -> Segment:
     """Give a visible segment its kind before delivery or checkpointing."""
     text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
@@ -479,7 +481,7 @@ def project_active_answer(
     presentation: Presentation,
     span_id: str,
     *,
-    hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None = "prefix",
+    hold_no_reply: NoReportHold,
 ) -> Presentation:
     """Hold no-report text only in the current answer, leaving earlier segments intact."""
     answer = current_answer(presentation, span_id) if hold_no_reply is not None else None

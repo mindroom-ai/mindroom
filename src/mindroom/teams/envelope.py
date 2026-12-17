@@ -743,7 +743,7 @@ class _TeamTurn:
             configured_team_name=self.configured_team_name,
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
-            hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
+            allow_standalone_no_report=self.spec.allow_standalone_no_report,
             quiet=self.ctx.allow_no_report_response,
         )
         metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
@@ -846,8 +846,8 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
-        quiet = self.ctx.allow_no_report_response
-        visible_check = attempt.hold_no_reply
+        quiet = attempt.quiet
+        checks_no_report = quiet or attempt.hold_no_reply
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -887,13 +887,13 @@ class _TeamTurn:
         attempt.presentation = attempt.presentation.document(progress=False)
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
-            if quiet or visible_check
+            if checks_no_report
             else None
         )
         # Checks hand off the terminal document separately; a marker must not become a progress snapshot.
-        if not (visible_check or quiet):
-            chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
-            if (chunk.content or silent_answer is not None) and chunk.content != shown:
+        if not checks_no_report:
+            chunk = attempt.chunk(finished=True)
+            if chunk.content and chunk.content != shown:
                 shown = chunk.content
                 yield chunk
         yield AttemptResolved(

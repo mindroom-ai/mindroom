@@ -25,6 +25,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    NoReportHold,
     is_no_reply_prefix,
     without_no_report_tail,
 )
@@ -541,10 +542,11 @@ class CollectedStreamPresentation:
         return (1,) if self.response_text != previous else ()
 
     def _apply_document(self, chunk: StructuredStreamChunk) -> tuple[int, ...] | None:
+        if chunk.terminal_only and (self.live or not self.replaces_text):
+            # An agent's terminal override is not new prose and must not replace its collected tool markers.
+            self.final_candidate = chunk
+            return None
         if self.live:
-            if chunk.terminal_only:
-                self.final_candidate = chunk
-                return None
             # A normal stream may interleave deltas with structured snapshots. Unlike an approval
             # progress publication, a snapshot is not authoritative over a longer trace.
             if chunk.tool_trace is not None:
@@ -1400,7 +1402,7 @@ def project_reply_text(
     text: str,
     tool_trace: Sequence[ToolTraceEntry],
     *,
-    hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None = None,
+    hold_no_reply: NoReportHold = None,
 ) -> tuple[str, Literal["answer", "held", "progress"]]:
     """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
     if not text.strip():

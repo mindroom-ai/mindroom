@@ -5688,8 +5688,8 @@ A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings and failures keep the same reply event ID.
 Tools can still send messages explicitly.
 A `message:before_response` hook can keep the draft from streaming before it decides what to show.
-When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
-A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible, without any `NO_REPLY` line, even when the leader answers `NO_REPLY`.
+When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and any configured visible tool calls, without the terminal `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
+A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
 With `new_thread=True`, the silent schedule starts its reply on the room timeline rather than creating a thread from the hidden trigger.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
@@ -24593,7 +24593,9 @@ Custom events default to 1000 ms.
   Streamed replies usually show text before they finish, so this hook does not see them; set `defaults.enable_streaming: false` when every reply must pass through it, as with the disclaimer and redaction examples above.
   Once a streamed reply is visible it cannot be suppressed; use `message:final_response_transform` for one text-only replacement after a streamed reply succeeds.
   `message:final_response_transform` cannot suppress, redact, or delete the reply, or change its metadata.
-  A reply resumed after a tool approval runs `message:before_response` on its final text, not `message:final_response_transform`; when the reply streams, its resumed text can show before that hook runs.
+  A collected silent approval resume can pass its final draft to `message:before_response`; a live silent resume instead runs `message:final_response_transform` on a retained report.
+  A before-response hook registered when the silent resume starts keeps the resumed draft from streaming, and registering one after it starts streaming does not give it the draft.
+  For other approval resumes, `message:before_response` handles the final text even if progress was shown.
 - **`message:cancelled`**: `ctx.info.failure_reason` is `cancelled_by_user`, `sync_restart_cancelled`, or `interrupted` for a cancellation; `suppressed_by_hook`, `silent_no_report`, `empty_prompt`, or `contact_turn` for an answer withheld on purpose; and `error`, `hook_failed`, `delivery_failed`, `nothing_to_show`, `reply_write_refused`, or `approval_not_started` for a failure.
 - **Per-turn plans**: Return a `TurnPlan` from an agent-scoped `turn:resolve_plan` hook to propose a model alias (optionally `name@level`) or `standard`/`minimal` mode for this turn only.
   The first valid proposal wins as a whole; explicit models, saved model choices, and explicit `/mode` pins take precedence, and budget fallback still applies.
@@ -25155,11 +25157,8 @@ Agent workers and sandbox runners do not receive the control state path.
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
 The wake itself is hidden and sends no typing indicator.
-Outside contact rooms, its reply starts collapsed in MindRoom Chat while the agent works.
-Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
-As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run has nothing to report if its final response is blank or has `NO_REPLY` in any case alone on its last non-blank line.
-If the reply has shown no finding or approval, the provisional reply is removed and the run leaves a room-readable audit instead, except in contact rooms.
-Findings, failures, and approvals stay visible on the same reply, and messages sent explicitly by tools still post normally.
+Outside contact rooms, the reply follows [silent delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), including collapsed progress, Stop, and settlement on the same event when it has a finding.
+Open the reply to see ordinary progress, including tool calls only when they are configured to be shown.
 A visible reactive or direct trigger (including a callback) posts its wake in the conversation.
 See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 

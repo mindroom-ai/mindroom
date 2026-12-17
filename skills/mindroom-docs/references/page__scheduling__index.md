@@ -119,8 +119,8 @@ A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings and failures keep the same reply event ID.
 Tools can still send messages explicitly.
 A `message:before_response` hook can keep the draft from streaming before it decides what to show.
-When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and tool calls without the `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
-A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible, without any `NO_REPLY` line, even when the leader answers `NO_REPLY`.
+When a silent run pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and any configured visible tool calls, without the terminal `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
+A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
 With `new_thread=True`, the silent schedule starts its reply on the room timeline rather than creating a thread from the hidden trigger.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.

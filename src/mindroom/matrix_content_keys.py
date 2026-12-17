@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 
@@ -49,7 +49,6 @@ __all__ = [
     "SILENT_SCHEDULE_RUN_CONTENT_KEY",
     "SILENT_SCHEDULE_RUN_EVENT_TYPE",
     "SKILL_REVIEW_NOTICE_CONTENT_KEY",
-    "START_COLLAPSED_KEY",
     "STREAM_STATUS_APPROVAL_PENDING",
     "STREAM_STATUS_CANCELLED",
     "STREAM_STATUS_COMPLETED",
@@ -70,11 +69,13 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "NoReportHold",
     "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
+    "no_report_hold",
     "without_no_report_lines",
     "without_no_report_tail",
 ]
@@ -146,7 +147,17 @@ def without_no_report_lines(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
 
 
-def without_no_report_tail(text: str, *, partial: bool = False, prose: str | None = None) -> str:
+type NoReportHold = Literal["prefix", "line-prefix", "line-marker"] | None
+
+
+def no_report_hold(*, silent: bool, visible_check: bool, pause: bool = False) -> NoReportHold:
+    """Hold a possible final line live, only a complete marker at a pause, or a visible whole-answer prefix."""
+    if silent:
+        return "line-marker" if pause else "line-prefix"
+    return "prefix" if visible_check else None
+
+
+def without_no_report_tail(text: str, *, partial: bool = False, prose: str | None) -> str:
     """Remove only an ambiguous final prose line, leaving literal examples and tool markers in place."""
     model_text = (text if prose is None else prose).rstrip()
     matches = is_no_reply_prefix if partial else is_standalone_no_reply
@@ -161,10 +172,14 @@ def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
     """Mark a live silent reply as a conversational notice without sending push notifications."""
     if not silent:
         return {}
-    return {"msgtype": "m.notice", START_COLLAPSED_KEY: True, SUPPRESS_PUSH_KEY: True, CONVERSATION_CONTENT_KEY: True}
+    return {
+        "msgtype": "m.notice",
+        "io.mindroom.start_collapsed": True,
+        SUPPRESS_PUSH_KEY: True,
+        CONVERSATION_CONTENT_KEY: True,
+    }
 
 
-START_COLLAPSED_KEY = "io.mindroom.start_collapsed"
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
 STREAM_STATUS_PENDING = "pending"
 STREAM_STATUS_STREAMING = "streaming"

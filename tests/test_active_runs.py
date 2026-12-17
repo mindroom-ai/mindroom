@@ -413,7 +413,7 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     req = _plain_request(_target(thread_id="$root"))
 
-    # 1. Silent schedule does not publish active runs.
+    # 1. The typing helper stays quiet; the locked silent turn owns the active-run lease.
     silent = replace(
         req,
         response_envelope=replace(
@@ -427,8 +427,8 @@ async def test_response_typing_indicator_hooks_gating_pause_and_participation() 
         response_run_id="r0",
         active_runs=publisher,
     ):
-        await asyncio.sleep(0.01)
-    assert client.puts == []
+        assert not publisher.active_thread_ids_for_room(silent.room_id)
+    client.room_typing.assert_not_awaited()
 
     # 2. Contact turn sends contact_receipt and does not publish active runs.
     contact_req = replace(req, contact=cast("Any", object()))
@@ -1332,7 +1332,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
 
 @pytest.mark.asyncio
 async def test_approval_continuation_tracks_active_run_from_refresh_through_settlement(tmp_path: Path) -> None:
-    """Approval continuation publishes from refresh through settlement, shares pause lease, and skips silent schedules."""
+    """Approval continuation publishes from refresh through settlement, shares the pause lease, and publishes for silent schedules."""
     runner, client, publisher = _runner_with_publisher(tmp_path)
     approvals = runner.approvals
     target = _target(thread_id="$root", reply_to_event_id="$source")
@@ -1375,9 +1375,12 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
     assert _threads_of(client.puts[-1]) == []
 
     before_silent = len(client.puts)
+    typing_before_silent = client.room_typing.await_count
     silent_claimed = replace(claimed, origin=replace(claimed.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
 
     async def silent_settle(_req: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> FinalDeliveryOutcome:
+        await _wait_for_puts(client, before_silent + 1)
+        assert _threads_of(client.puts[-1]) == ["$root"]
         progress.ending = Completed()
         return FinalDeliveryOutcome(ending=progress.ending)
 
@@ -1388,6 +1391,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
         patch.object(approvals, "_run_step", new=AsyncMock(return_value=True)),
         patch("mindroom.approval.continuation_runner.next_step", return_value=object()),
     ):
-        await approvals._run_claimed_approval_lifecycle(silent_claimed, target=target)
+        assert await approvals._run_claimed_approval_lifecycle(silent_claimed, target=target) == Completed()
     await _wait_workers_done(publisher)
-    assert len(client.puts) == before_silent
+    assert _threads_of(client.puts[-1]) == []
+    assert client.room_typing.await_count == typing_before_silent

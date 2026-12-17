@@ -287,7 +287,8 @@ def settle_team_no_report(
             is_silent_schedule_no_report_response(run.handover_content or "") for run in member_runs
         ):
             return answer
-        _strip_no_report_lines(presentation)
+        shown = presentation.without_no_report_tails()
+        presentation.consensus, presentation.per_member = shown.consensus, shown.per_member
     elif (
         record.status is RunStatus.completed
         and answer
@@ -300,12 +301,6 @@ def settle_team_no_report(
     ):
         return answer.splitlines()[-1]
     return None
-
-
-def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
-    """Keep the quiet schedule's line-based no-report rule without removing a report's examples."""
-    shown = presentation.without_no_report_tails()
-    presentation.consensus, presentation.per_member = shown.consensus, shown.per_member
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -509,7 +504,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             configured_team_name=team_name,
             runtime_model_name=model_name,
             prepared_history=None,
-            hold_no_reply=allow_standalone_no_report and not quiet,
+            allow_standalone_no_report=allow_standalone_no_report,
             quiet=quiet,
         )
         attempt.restore_paused_text(persisted)

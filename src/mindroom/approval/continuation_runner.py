@@ -106,7 +106,9 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    NoReportHold,
     collapsed_reply_content,
+    no_report_hold,
 )
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
@@ -254,7 +256,7 @@ def _pause_display(
     paused: PausedAttempt,
     *,
     waiting_text: str | None,
-    hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None,
+    hold_no_reply: NoReportHold,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
     # The resume restores this answer and trace even when the pause's Matrix payload hides them.
@@ -473,11 +475,11 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
-                hold_no_reply="line-marker"
-                if request.response_envelope.origin.silent
-                else "prefix"
-                if request.silent_schedule is not None
-                else None,
+                hold_no_reply=no_report_hold(
+                    silent=request.response_envelope.origin.silent,
+                    visible_check=request.silent_schedule is not None,
+                    pause=True,
+                ),
                 target=target,
                 stream_status=stream_status,
                 silent=request.response_envelope.origin.silent,
@@ -613,7 +615,7 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
-        hold_no_reply: Literal["prefix", "line-prefix", "line-marker"] | None,
+        hold_no_reply: NoReportHold,
         target: MessageTarget,
         stream_status: str,
         silent: bool,
@@ -868,11 +870,11 @@ class ApprovalContinuationRunner:
             handle,
             paused,
             waiting_text=plan.waiting_text,
-            hold_no_reply="line-marker"
-            if current.origin.silent
-            else "prefix"
-            if current.silent_schedule is not None
-            else None,
+            hold_no_reply=no_report_hold(
+                silent=current.origin.silent,
+                visible_check=current.silent_schedule is not None,
+                pause=True,
+            ),
         )
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
@@ -1036,8 +1038,7 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if request.contact is None
-            and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin)
+            if self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin)
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1119,7 +1120,7 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(claimed, target=target)
         lease_cm = (
             self.active_runs.track(request.room_id, request.thread_id)
-            if self.active_runs is not None and request.contact is None
+            if self.active_runs is not None
             else nullcontext()
         )
         async with lease_cm:
@@ -1575,7 +1576,6 @@ class ApprovalContinuationRunner:
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
             tool_calls_shown=continuation.show_tool_calls
-            and request.contact is None
             and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),
             _matrix_reply_available=not request.allows_no_report,
         )

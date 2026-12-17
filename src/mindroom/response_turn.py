@@ -1301,7 +1301,11 @@ def _settle_completed_attempt(
     if resolution.is_empty:
         if followup.quiet_empty:
             # An explicit empty terminal result overrides the progress of a spent attempt.
-            return _CompletionSettle(keep_going=False, continuation=continuation, reports_nothing=True)
+            return _CompletionSettle(
+                keep_going=False,
+                continuation=continuation,
+                reports_nothing=ctx.allow_no_report_response,
+            )
         _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
         if followup.retry_empty:
             return _CompletionSettle(keep_going=True, continuation=continuation._next_attempt())
