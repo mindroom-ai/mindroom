@@ -4169,6 +4169,24 @@ async def test_upgrade_outbox_for_sent_prompt_event_ids(journal_database: Callab
     assert await reopened.interactive_question_owner("$matrix") == QuestionOwner(alice.principal_id, ROOM)
 
 
+async def test_upgrade_journal_events_lost_interactive_text(journal_database: Callable[[], EventJournalStore]) -> None:
+    """An existing pending digit survives the additive upgrade without inventing a loss."""
+    store = journal_database()
+    principal_id = "agent@alice"
+    await admit(store.principal(principal_id), "$digit", content=text("1"))
+    await store.backend.write(lambda tx: tx.execute("ALTER TABLE journal_events DROP COLUMN lost_interactive_text"))
+    await store.close()
+
+    reopened = journal_database()
+    assert await reopened.principal(principal_id).is_pending("$digit")
+    assert await reopened.principal(principal_id).claim_interactive_text(source_event_id="$digit") is None
+    row = await reopened.backend.read(
+        lambda tx: tx.fetchone("SELECT lost_interactive_text FROM journal_events WHERE event_id = '$digit'"),
+    )
+    assert row is not None
+    assert row["lost_interactive_text"] == 0
+
+
 class TestInteractiveQuestionClaims:
     """A journal source owns an immutable replayable selection."""
 
@@ -4619,10 +4637,12 @@ class TestInteractiveQuestionClaims:
             for event_id, claim in zip(("$first-answer", "$second-answer"), claims, strict=True)
             if claim == "lost"
         ]
+        (winner,) = [event_id for event_id in ("$first-answer", "$second-answer") if event_id != loser]
+        assert await alice.claim_interactive_text(source_event_id=winner) == await alice.stored_selection(winner)
         assert await alice.claim_interactive_text(source_event_id=loser) == "lost"
         assert await alice.stored_selection(loser) is None
         assert await alice.stored_selection_revision(loser) is None
-        assert any(row["source_event_id"] == loser for row in await _interactive_selection_rows(journal_store))
+        assert [row["source_event_id"] for row in await _interactive_selection_rows(journal_store)] == [winner]
         await alice.settle(loser)
         assert all(row["source_event_id"] != loser for row in await _interactive_selection_rows(journal_store))
         assert await journal_store.has_open_interactive_text_prompt(
@@ -4637,7 +4657,7 @@ class TestInteractiveQuestionClaims:
 class TestInteractiveQuestionConsumption:
     """Terminal sources and membership changes retire derived interactive state."""
 
-    async def test_redacting_a_competing_digit_releases_its_snapshot(
+    async def test_redacting_a_competing_digit_clears_its_passive_loss(
         self,
         alice: PrincipalStore,
         journal_store: EventJournalStore,
@@ -4649,10 +4669,16 @@ class TestInteractiveQuestionConsumption:
             await admit(alice, event_id, thread_id="$thread", content=text("1"), ts=2_500)
         assert isinstance(await alice.claim_interactive_text(source_event_id="$winner"), InteractiveSelection)
         snapshots = await _interactive_selection_rows(journal_store)
-        assert {row["source_event_id"] for row in snapshots} == {"$winner", "$loser"}
+        assert [row["source_event_id"] for row in snapshots] == ["$winner"]
         await admit(alice, "$redaction", kind=EventKind.REDACTION, redacts="$loser", ts=3_000)
         assert await alice.is_settled("$loser")
-        assert [row["source_event_id"] for row in await _interactive_selection_rows(journal_store)] == ["$winner"]
+        row = await journal_store.backend.read(
+            lambda tx: tx.fetchone(
+                "SELECT lost_interactive_text, source_json FROM journal_events WHERE event_id = '$loser'",
+            ),
+        )
+        assert row is not None
+        assert (row["lost_interactive_text"], row["source_json"]) == (0, "")
 
     async def test_settling_a_selected_source_consumes_only_its_selection(
         self,

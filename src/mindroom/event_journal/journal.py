@@ -857,7 +857,7 @@ def _advance_membership_epoch(
     transaction.execute(
         f"""
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', semantic_consumer = NULL, lost_interactive_text = 0
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
             kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS}, ?)
@@ -1162,7 +1162,7 @@ def _settle_redacted_turn_source(
     retired = transaction.fetchone(
         f"""
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', semantic_consumer = NULL, lost_interactive_text = 0
         WHERE principal_id = ? AND room_id = ? AND event_id = ? AND state = ?
           AND kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
           AND NOT EXISTS (
@@ -1644,7 +1644,8 @@ def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
     transaction.execute(
         """
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
+        SET state = ?, source_json = '', lost_interactive_text = 0,
+            semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
         WHERE principal_id = ? AND event_id = ? AND state = 'pending'
         """,
         (SETTLED_STATE, SemanticConsumer.INTERACTIVE_TEXT_LOST.value, principal_id, event_id),

@@ -84,10 +84,6 @@ class _StoredSelection:
 
     selection: InteractiveSelection
     revision_event_id: str
-    consumed_by: str | None = None
-
-    def lost(self, source_event_id: str) -> bool:
-        return self.consumed_by not in (None, source_event_id)
 
 
 def _consume_selection_revision(
@@ -96,7 +92,7 @@ def _consume_selection_revision(
     source_event_id: str,
     stored: _StoredSelection,
 ) -> bool:
-    """Claim one immutable revision; only text losers need their snapshots at dispatch."""
+    """Claim one immutable revision and preserve only the fact that competing text lost."""
     claimed = transaction.fetchone(
         """
         UPDATE interactive_questions
@@ -115,22 +111,31 @@ def _consume_selection_revision(
     )
     if claimed is None:
         return False
+    competing = (principal_id, stored.selection.question_event_id, stored.revision_event_id, source_event_id)
+    # Lock source rows before deleting their snapshots, like ordinary source settlement does.
+    for row in transaction.fetchall(
+        """
+        SELECT source_event_id FROM interactive_selections
+        WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ?
+          AND source_event_id != ?
+        ORDER BY source_event_id
+        """,
+        competing,
+    ):
+        transaction.execute(
+            """
+            UPDATE journal_events SET lost_interactive_text = 1
+            WHERE principal_id = ? AND event_id = ? AND kind = 'message' AND state = 'pending'
+              AND semantic_consumer IS NULL
+            """,
+            (principal_id, row["source_event_id"]),
+        )
     transaction.execute(
         """
         DELETE FROM interactive_selections
-        WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ?
-          AND source_event_id != ? AND EXISTS (
-              SELECT 1 FROM journal_events AS source WHERE source.principal_id = interactive_selections.principal_id
-                AND source.event_id = interactive_selections.source_event_id AND source.kind = ?
-          )
+        WHERE principal_id = ? AND question_event_id = ? AND revision_event_id = ? AND source_event_id != ?
         """,
-        (
-            principal_id,
-            stored.selection.question_event_id,
-            stored.revision_event_id,
-            source_event_id,
-            EventKind.REACTION.value,
-        ),
+        competing,
     )
     return True
 
@@ -290,9 +295,9 @@ def _selection_from_row(row: Row, key: str) -> InteractiveSelection | None:
     )
 
 
-def _stored_selection_from_row(row: Row, key: str, *, consumed_by: str | None = None) -> _StoredSelection | None:
+def _stored_selection_from_row(row: Row, key: str) -> _StoredSelection | None:
     selection = _selection_from_row(row, key)
-    return None if selection is None else _StoredSelection(selection, str(row["revision_event_id"]), consumed_by)
+    return None if selection is None else _StoredSelection(selection, str(row["revision_event_id"]))
 
 
 def _stored_selection(
@@ -304,8 +309,7 @@ def _stored_selection(
     row = transaction.fetchone(
         """
         SELECT selected.question_event_id, selected.revision_event_id,
-               selected.selection_key, question.question_json, visible.thread_id,
-               question.consumed_by_source_event_id AS consumed_by
+               selected.selection_key, question.question_json, visible.thread_id
         FROM interactive_selections AS selected
         JOIN interactive_questions AS question
           ON question.principal_id = selected.principal_id
@@ -319,21 +323,19 @@ def _stored_selection(
         """,
         (principal_id, source_event_id),
     )
-    if row is None:
-        return None
-    return _stored_selection_from_row(row, str(row["selection_key"]), consumed_by=row["consumed_by"])
+    return None if row is None else _stored_selection_from_row(row, str(row["selection_key"]))
 
 
 def stored_selection(transaction: Transaction, principal_id: str, source_event_id: str) -> InteractiveSelection | None:
     """Read the source's replayable selection, if it has not lost the revision."""
     stored = _stored_selection(transaction, principal_id, source_event_id)
-    return None if stored is None or stored.lost(source_event_id) else stored.selection
+    return None if stored is None else stored.selection
 
 
 def stored_selection_revision(transaction: Transaction, principal_id: str, source_event_id: str) -> str | None:
     """Return the physical prompt event a replay source selected."""
     stored = _stored_selection(transaction, principal_id, source_event_id)
-    return None if stored is None or stored.lost(source_event_id) else stored.revision_event_id
+    return None if stored is None else stored.revision_event_id
 
 
 def _snapshot_selection(
@@ -469,14 +471,19 @@ def has_open_text_prompt(
           ON q.principal_id = s.principal_id
          AND q.question_event_id = s.question_event_id
          AND q.revision_event_id = s.revision_event_id
-        WHERE s.source_event_id = ? AND q.room_id = ?
+        WHERE s.source_event_id = ? AND q.room_id = ? AND q.consumed_by_source_event_id IS NULL
           AND s.principal_id IN ({placeholders})
         UNION ALL
         SELECT 1 FROM interactive_questions WHERE consumed_by_source_event_id = ? AND room_id = ?
         UNION ALL
         SELECT 1 FROM room_membership AS m JOIN journal_events AS source
           ON source.principal_id = m.principal_id AND source.room_id = m.room_id AND source.event_id = ?
-        WHERE m.room_id = ? AND source.semantic_consumer = ?
+        WHERE m.room_id = ? AND (
+            source.semantic_consumer = ?
+            OR (source.principal_id IN ({placeholders}) AND source.state = 'pending'
+                AND source.lost_interactive_text = 1 AND source.semantic_consumer IS NULL
+                AND m.membership_epoch = source.membership_epoch AND m.departure_fenced = 0)
+        )
         LIMIT 1
         """,  # noqa: S608 - only the placeholder count varies; IDs are bound
             (
@@ -488,6 +495,7 @@ def has_open_text_prompt(
                 source_event_id,
                 room_id,
                 SemanticConsumer.INTERACTIVE_TEXT_LOST.value,
+                *eligible_principal_ids,
             ),
         )
         is not None
@@ -558,7 +566,7 @@ def _source_row(transaction: Transaction, principal_id: str, source_event_id: st
         UPDATE journal_events
         SET state = state
         WHERE principal_id = ? AND event_id = ? AND state = ?
-        RETURNING room_id, thread_id, kind, membership_epoch, semantic_consumer
+        RETURNING room_id, thread_id, kind, membership_epoch, semantic_consumer, lost_interactive_text
         """,
         (principal_id, source_event_id, PENDING_STATE),
     )
@@ -634,26 +642,25 @@ def _claim_selection(
         or source["semantic_consumer"] not in (None, consumer_value)
     ):
         return None
-    stored = _stored_selection(transaction, principal_id, source_event_id)
-    if stored is None:
-        return "lost" if source["semantic_consumer"] == lost_consumer.value else None
-    lost = stored.lost(source_event_id)
-    if (lost and expected_kind is EventKind.REACTION) or (
-        not lost and not _consume_selection_revision(transaction, principal_id, source_event_id, stored)
+    if source["semantic_consumer"] == lost_consumer.value:
+        return "lost"
+    lost = expected_kind is EventKind.MESSAGE and bool(source["lost_interactive_text"])
+    stored = None if lost else _stored_selection(transaction, principal_id, source_event_id)
+    if not lost and (
+        stored is None or not _consume_selection_revision(transaction, principal_id, source_event_id, stored)
     ):
         return None
-    if lost:
-        claimed_consumer = lost_consumer
-    if claimed_consumer is not None and source["semantic_consumer"] is None:
+    consumer = lost_consumer if lost else claimed_consumer
+    if consumer is not None and source["semantic_consumer"] is None:
         transaction.execute(
             """
             UPDATE journal_events
-            SET semantic_consumer = ?
+            SET semantic_consumer = ?, lost_interactive_text = 0
             WHERE principal_id = ? AND event_id = ?
             """,
-            (claimed_consumer.value, principal_id, source_event_id),
+            (consumer.value, principal_id, source_event_id),
         )
-    return "lost" if claimed_consumer is lost_consumer else stored.selection
+    return "lost" if lost else None if stored is None else stored.selection
 
 
 def claim_reaction(

@@ -25,7 +25,7 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.event_journal.history_recovery import HistoryRecoveryState
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind
+from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind, SemanticConsumer
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.goal_admission import admit_goal
 from mindroom.hooks.decorators import hook
@@ -70,7 +70,7 @@ from tests.test_generated_agents import CO_OWNER, OWNER
 from tests.test_matrix_room_state_read import authorization_state_client
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.interactive_questions import QuestionOwner
     from mindroom.event_journal.models import JournalEvent, MatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.turn_rows import PendingTurn
     from mindroom.hooks.context import ConfigReloadedContext
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
@@ -654,7 +655,7 @@ async def test_answer_selects_one_alias_with_both_history_and_send_power(tmp_pat
     client.room_send.assert_not_awaited()
 
 
-async def _pending_prompt_edit(bot: AgentBot) -> dict[str, object]:
+async def _pending_prompt_edit(bot: AgentBot, *, thread_id: str | None = _THREAD) -> dict[str, object]:
     """Stage a prompt edit whose projection is waiting on delivery."""
     principal = bot.journal_principal()
     edited = interactive_edit(_QUESTION, "Choose a shape", "circle", source_event_id="$turn")
@@ -663,7 +664,7 @@ async def _pending_prompt_edit(bot: AgentBot) -> dict[str, object]:
         delivery_id="$edit",
         stage=WriteStage.FINAL,
         room_id=_ROOM,
-        thread_id=_THREAD,
+        thread_id=thread_id,
         payload=edited,
         edits_event_id=_QUESTION,
     )
@@ -1222,33 +1223,93 @@ async def test_answer_waits_for_edit_and_contends_with_native_answer(tmp_path: P
         _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
 
 
-async def test_digit_admitted_before_plugin_winner_does_not_dispatch_as_text(
+async def _admit_dispatch_input(
+    principal: PrincipalStore,
+    event_id: str,
+    ts: int,
+    content: dict[str, object],
+    *,
+    redacts: str | None = None,
+) -> None:
+    """Admit a full wire envelope so the journal dispatcher can replay it."""
+    event, projected = message(
+        event_id,
+        room_id=_ROOM,
+        sender=_REQUESTER,
+        ts=ts,
+        kind=EventKind.REDACTION if redacts is not None else EventKind.MESSAGE,
+        content=content,
+        redacts=redacts,
+    )
+    wire_type = "m.room.redaction" if redacts is not None else "m.room.message"
+    source = event.source | {"type": wire_type, "sender": _REQUESTER, "origin_server_ts": ts}
+    if redacts is not None:
+        source["redacts"] = redacts
+    await principal.admit(replace(event, source=source), projected)
+
+
+@pytest.mark.parametrize("journey", ["control", "redact-question", "redact-edit", "approval-reply"])
+async def test_digit_admitted_before_plugin_winner_does_not_dispatch_as_text(  # noqa: PLR0915 - one dispatch journey
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    journal_store: EventJournalStore,
+    journey: str,
 ) -> None:
     """The real ingress drains one answer and still sends unbound digits through ordinary ingress."""
-    bot, client = _served_bot(tmp_path)
+    bot = _bot(tmp_path, journal_store=journal_store)
+    client = _serve(bot, _ROOM, _REQUESTER)
     await _prompt(bot, thread_id=None)
     principal = bot.journal_principal()
-
-    async def admit_digit(event_id: str, ts: int) -> None:
-        digit, projected = message(
-            event_id,
-            room_id=_ROOM,
-            sender=_REQUESTER,
-            ts=ts,
-            content={"msgtype": "m.text", "body": "1"},
+    revision = _QUESTION
+    if journey == "redact-edit":
+        revision = "$revision"
+        edited = await _pending_prompt_edit(bot, thread_id=None)
+        assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
+        await principal.acknowledge_matrix_delivery(
+            delivery_id="$edit",
+            stage=WriteStage.FINAL,
+            event_id=revision,
+            delivered_projections=(
+                projection(revision, room_id=_ROOM, sender=bot.matrix_id.full_id, ts=2500, content=edited),
+            ),
         )
-        source = digit.source | {"type": "m.room.message", "sender": _REQUESTER, "origin_server_ts": ts}
-        await principal.admit(replace(digit, source=source), projected)
 
-    await admit_digit("$digit", 3000)
-    assert await principal.stored_selection_revision("$digit") == _QUESTION
-    assert (await _click(2)).status == "answered"
-    _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="2")
+    digit: dict[str, object] = {"msgtype": "m.text", "body": "1"}
+    approval_reply = journey == "approval-reply"
+    bound = digit | {"m.relates_to": {"m.in_reply_to": {"event_id": "$card"}}} if approval_reply else digit
+    await _admit_dispatch_input(principal, "$digit", 3000, bound)
+    assert await principal.stored_selection_revision("$digit") == revision
+    choice = 1 if journey == "redact-edit" else 2
+    assert (await _click(choice, revision=revision)).status == "answered"
+    _assert_receipt(client, _REQUESTER, revision=revision, key=str(choice))
     assert await principal.is_pending("$digit")
     assert await principal.stored_selection("$digit") is None
     assert await principal.stored_selection_revision("$digit") is None
+    (synthetic,) = [event for event in await principal.pending() if event.kind is EventKind.INTERACTIVE_ANSWER]
+    redact = journey.startswith("redact-")
+    if redact:
+        await _admit_dispatch_input(principal, "$redaction", 4000, {"redacts": revision}, redacts=revision)
+        assert await principal.is_pending("$digit")
+        assert await principal.stored_selection_revision(synthetic.event_id) is None
+
+    approved: list[str] = []
+
+    async def approval_effect(
+        *,
+        event: nio.RoomMessageText,
+        before_consume: Callable[[], Awaitable[None]] | None,
+        **_kwargs: object,
+    ) -> bool:
+        if event.event_id != "$digit":
+            return False
+        assert before_consume is not None
+        await before_consume()
+        assert bot._journal_dispatcher.semantic_consumer() is SemanticConsumer.APPROVAL_REPLY
+        approved.append(event.body)
+        return True
+
+    if approval_reply:
+        monkeypatch.setattr("mindroom.turns.ingress.maybe_handle_tool_approval_reply", approval_effect)
 
     runner = unwrap_extracted_collaborator(bot._response_runner)
     generated = AsyncMock(return_value=Unclaimed(UnclaimedReason.DECLINED))
@@ -1257,15 +1318,25 @@ async def test_digit_admitted_before_plugin_winner_does_not_dispatch_as_text(
         await bot._journal_dispatcher.drain_once()
         await _drain_selections(bot)
     requests: list[ResponseRequest] = [call.args[0] for call in generated.await_args_list]
-    assert [request.interactive_prompt_source_event_id for request in requests] == ["$turn"]
+    assert [(request.response_envelope.body, request.interactive_prompt_source_event_id) for request in requests] == (
+        [] if redact else [("The user selected: red", "$turn")]
+    )
+    assert approved == (["1"] if approval_reply else [])
     assert await principal.is_settled("$digit")
+    assert await principal.is_settled(synthetic.event_id)
     assert not await principal.pending()
     sent_types = [call.kwargs.get("message_type") for call in client.room_send.await_args_list]
     assert sent_types.count(INTERACTIVE_ANSWER_EVENT_TYPE) == 1
-    await admit_digit("$unbound", 4000)
+    receipt = await principal.load_matrix_delivery(
+        delivery_id=interactive_answer_delivery_id(revision),
+        stage=WriteStage.FINAL,
+    )
+    assert receipt is not None
+    assert receipt.acknowledged_event_id is not None
+    await _admit_dispatch_input(principal, "$unbound", 5000, digit)
     await bot._journal_dispatcher.drain_once()
     await _drain_selections(bot)
-    assert [call.args[0].response_envelope.body for call in generated.await_args_list[1:]] == ["1"]
+    assert [call.args[0].response_envelope.body for call in generated.await_args_list[len(requests) :]] == ["1"]
 
 
 async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: Path) -> None:

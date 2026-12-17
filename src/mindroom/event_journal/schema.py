@@ -362,6 +362,7 @@ _TABLES = (
         origin_server_ts BIGINT NOT NULL,
         source_json TEXT NOT NULL,
         semantic_consumer TEXT,
+        lost_interactive_text INTEGER NOT NULL DEFAULT 0 CHECK (lost_interactive_text IN (0, 1)),
         -- The membership this event was admitted under, which is what refuses
         -- an answer written for a conversation the bot has since left. The
         -- delivery enqueue transaction derives its immutable owner here.
