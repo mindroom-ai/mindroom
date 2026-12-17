@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
@@ -20,7 +20,7 @@ from mindroom.automations.threads import automation_threads
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
-from mindroom.entity_resolution import prepared_entity_names_by_user_id
+from mindroom.entity_resolution import persisted_bot_user_ids, prepared_entity_names_by_user_id
 from mindroom.history.session_runs import (
     Cursor,
     back_off,
@@ -280,6 +280,9 @@ class KnowledgeGraphIngestionWorker:
             automation_thread_ids = await asyncio.to_thread(automation_threads, self.runtime_paths)
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
+            # Keep retired bots out of strict evidence without changing how ordinary episodes name speakers.
+            bot_ids = await asyncio.to_thread(persisted_bot_user_ids, self.runtime_paths)
+            names = replace(names, nonhuman_ids=names.nonhuman_ids | bot_ids)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
             state = await asyncio.to_thread(self._load_state, scope.graph_name, now)
             storage = await asyncio.to_thread(

@@ -4266,7 +4266,8 @@ Graph recall does not run on narrowed, minimal, persona, or team turns, or when 
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
 The whole pool sent with graph facts, including any writer matches, is omitted from completed session history and compaction summaries.
 When a turn uses graph recall, MindRoom keeps independent human statements as conversation evidence, including trusted voice transcripts and authenticated handoffs of a person's messages.
-Managed agents, accounts listed in `bot_accounts`, and forwarded, moved, or reconstructed text whose human authorship isn't established are left out. Display names and aliases do not establish authorship.
+Managed bot accounts, including retired accounts still recorded by MindRoom, and forwarded, moved, or reconstructed text whose human authorship isn't established are left out.
+List third-party bots in [`bot_accounts`](https://docs.mindroom.chat/authorization/#bot-accounts) to exclude them too. Unlisted bot accounts whose messages carry no recognized agent-authored marker can look like people. Display names and aliases do not establish authorship.
 Opt-in [LLM request logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging) (`debug.log_llm_requests`) still records the raw pool sent to the provider; protect those logs as sensitive data.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
@@ -5291,7 +5292,11 @@ When later evidence contradicts a fact, the graph records when it stopped holdin
 An ongoing fact can also have a known future end date.
 Facts are extracted by a model, so they can be wrong; check a fact's source before relying on it.
 A message redacted before its conversation is added stays out of the graph, and so do the turn that read it and every later turn its redaction removes from [history](https://docs.mindroom.chat/configuration/history/#compacted-history-and-redaction).
-Redacting a message later does not remove facts already extracted from it; to stop new replies and calls from reading them, raise `knowledge_graph.generation`, or, to delete them too, instead stop MindRoom and delete `knowledge_graph/` in the storage directory, and either way the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
+Redacting a message later does not remove facts already extracted from it. Raise `knowledge_graph.generation` to stop new replies and calls from reading the old graphs.
+To also delete the old graph data, stop MindRoom, delete `knowledge_graph/` in the storage directory, and raise `knowledge_graph.generation` before restarting.
+Paused automatic recall is saved in the session store and checked against the scoped graph name, not the contents of its directory. Deleting the directory alone does not prevent a paused turn from reusing that evidence.
+Raising the generation prevents that reuse but does not erase saved session records, logs, or copies already sent to models or people.
+In either case the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
 
 ## Names
 

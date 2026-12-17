@@ -5,25 +5,37 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import nio
 import pytest
 
 from mindroom.ai import ai_response
 from mindroom.ai_policy_audit import audit_ai_policy
+from mindroom.attachments.storage import _attachment_id_for_event
 from mindroom.config.main import Config
+from mindroom.event_journal.models import EventKind
+from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.history.run_checkpoint import link_response_event
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts
+from mindroom.participation_hook import _project_external_decision_messages
+from mindroom.prompt_message_tags import parse_msg_tags
+from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_membership_helpers import admit_room_membership
+from tests.response_runner_helpers import _target
+from tests.runtime_fixture_helpers import serve_media_from_download
 from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
-from tests.support.composable_graph_memory import GRAPH_TEXT
+from tests.support.composable_graph_memory import GRAPH_TEXT, composed_graph_config, episode_text
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
+from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.test_knowledge_graph_ingestion import _FakeStore, _pass, _worker
 from tests.test_memory_file_backend import _semantic_index
+from tests.test_reply_endings_characterization import _dispatch_room_message, _turn
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -103,6 +115,129 @@ async def test_thread_fallback_cannot_reingest_a_graph_informed_reply_behind_the
     assert "A new dome arrived today" in later_bodies
     assert '"result": 5.0' in later_bodies
     assert "Mind: Five." in later_bodies
+
+
+@pytest.mark.parametrize("recalled", [True, False], ids=["strict", "ordinary"])
+@pytest.mark.asyncio
+async def test_delayed_ingestion_does_not_mistake_a_retired_peer_for_a_human(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    recalled: bool,
+) -> None:
+    """A peer account still belongs to a bot when graph ingestion first sees its stored text after reload."""
+    config = composed_graph_config(
+        "knowledge_graph" if recalled else "none",
+        agents={
+            "mind": {"display_name": "Mind", "knowledge_graph": True},
+            "peer": {"display_name": "Atlas Peer", "memory_backend": "none"},
+        },
+        knowledge_graph={"model": "default", "ingest": {"idle_seconds": 1}},
+        mindroom_user={"username": "local_human"},
+    )
+    paths = make_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths, usernames={"peer": "actual_atlas_peer"})
+    now = int(time.time())
+    room = "!room:localhost"
+    session_id = create_session_id(room, "$root")
+    peer_text, human_text = "The spare lens is stored in cupboard three.", "I moved the telescope to the west dome."
+    seen = [
+        make_visible_message(sender="@actual_atlas_peer:localhost", body=peer_text, event_id="$peer"),
+        make_visible_message(sender="@local_human:localhost", body=human_text, event_id="$human"),
+    ]
+    ctx = make_turn_context(
+        "mind",
+        session_id=session_id,
+        requester_id="@alice:localhost",
+        room_id=room,
+        thread_id="$root",
+        reply_to_event_id="$root",
+    )
+    model = ScriptedModel([answer("One observation recorded.")])
+    install_model_providers(monkeypatch, {"default": model})
+    result = await ai_response(replace(ctx, prompt=_PROMPT, thread_history=seen), paths, config)
+    assert result.completed is not None, result.text
+    assert graph_search.await_count == int(recalled)
+    [saved] = create_session_storage("mind", config, paths, None).logged_runs(session_id)
+    assert ((saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True) is recalled
+    assert any(peer_text in msg.get_content_string() for msg in saved.run.messages)
+
+    authored = config.authored_model_dump()
+    del authored["agents"]["peer"]
+    reloaded = Config.model_validate(authored)
+    graph = _FakeStore()
+    assert await _pass(_worker(reloaded, paths, graph), reloaded, now=now + 5)
+    [episode] = [episode for _, episode, _ in graph.episodes if episode.kind == "conversation"]
+    assert f"local_human: {human_text}" in episode.body
+    assert (peer_text in episode.body) is not recalled, episode.body
+
+
+@pytest.mark.asyncio
+async def test_captioned_file_keeps_the_caption_but_not_tool_guidance_as_recalled_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """Dispatch and save a real captioned Matrix file, not a string pretending to be a prepared prompt."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer(GRAPH_TEXT)]},
+    )
+    bot = turn.bot
+    bot.config.memory.backend = "knowledge_graph"
+    bot.config.knowledge_graph.model = "default"
+    bot.config.agents["general"].knowledge_graph = True
+    bot.config.agents["general"].thread_mode = "room"
+    target = _target(reply_to_event_id="$captioned-file")
+    client = bot.client
+    assert isinstance(client, AsyncMock)
+    client.download.return_value = MagicMock(spec=nio.DownloadResponse, body=b"Calibration readings")
+    serve_media_from_download(client)
+    await admit_room_membership(bot.journal_principal(), target.room_id, "join")
+    caption = "The Atlas crew recorded new calibration readings."
+    await _dispatch_room_message(
+        turn,
+        target.reply_to_event_id,
+        int(time.time() * 1000),
+        {
+            "msgtype": "m.file",
+            "body": caption,
+            "filename": "calibration.txt",
+            "url": "mxc://localhost/calibration",
+            "info": {"mimetype": "text/plain"},
+            "m.mentions": {"user_ids": [bot.matrix_id.full_id]},
+        },
+        kind=EventKind.MEDIA,
+    )
+    await drain_coalescing(bot)
+    graph_search.assert_awaited_once()
+    [request] = turn.models["default"].requests
+    model_text = "\n".join(msg.get_content_string() for msg in request.messages)
+    guidance = "use tool calls to inspect or process them by ID"
+    attachment_id = _attachment_id_for_event(target.reply_to_event_id)
+    assert all(text in model_text for text in (caption, GRAPH_TEXT, guidance, "calibration.txt", attachment_id))
+    [saved] = turn.runner.deps.state_writer.create_storage(None).logged_runs(target.session_id)
+    assert (saved.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    stored_prompt = saved.run.messages[stored_prompt_index(saved.run.messages)]
+    stored = stored_prompt.get_content_string()
+    assert guidance in stored
+    assert "<msg " in stored
+    [(sender, _, body)] = parse_msg_tags(stored, default_sender="unknown")
+    assert sender == "@user:localhost"
+    assert caption in body
+    assert guidance in body
+    evidence = episode_text(bot.config, [saved], "conversation", agent_name="general")
+    assert evidence == f"user: {caption}"
+
+    projection = _project_external_decision_messages([stored_prompt])
+    assert not isinstance(projection, str), projection
+    [judgment] = projection
+    assert caption in judgment.text
+    assert "[sent a file]" in judgment.text
+    assert all(text not in judgment.text for text in (guidance, "calibration.txt", attachment_id))
 
 
 @pytest.mark.parametrize(

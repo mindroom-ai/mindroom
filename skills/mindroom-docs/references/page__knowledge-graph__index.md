@@ -73,7 +73,11 @@ When later evidence contradicts a fact, the graph records when it stopped holdin
 An ongoing fact can also have a known future end date.
 Facts are extracted by a model, so they can be wrong; check a fact's source before relying on it.
 A message redacted before its conversation is added stays out of the graph, and so do the turn that read it and every later turn its redaction removes from [history](https://docs.mindroom.chat/configuration/history/#compacted-history-and-redaction).
-Redacting a message later does not remove facts already extracted from it; to stop new replies and calls from reading them, raise `knowledge_graph.generation`, or, to delete them too, instead stop MindRoom and delete `knowledge_graph/` in the storage directory, and either way the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
+Redacting a message later does not remove facts already extracted from it. Raise `knowledge_graph.generation` to stop new replies and calls from reading the old graphs.
+To also delete the old graph data, stop MindRoom, delete `knowledge_graph/` in the storage directory, and raise `knowledge_graph.generation` before restarting.
+Paused automatic recall is saved in the session store and checked against the scoped graph name, not the contents of its directory. Deleting the directory alone does not prevent a paused turn from reusing that evidence.
+Raising the generation prevents that reuse but does not erase saved session records, logs, or copies already sent to models or people.
+In either case the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
 
 ## Names
 

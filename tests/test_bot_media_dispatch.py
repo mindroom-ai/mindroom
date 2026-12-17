@@ -25,6 +25,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.history.types import HistoryScope
+from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.inbound_turn_normalizer import (
     DispatchPayload,
@@ -781,7 +782,8 @@ class TestAgentBot(AgentBotTestBase):
         assert history_attachment_id not in generate_kwargs["prompt"]
         assert generate_kwargs["model_prompt"] is not None
         model_prompt = generate_kwargs["model_prompt"]
-        assert model_prompt.startswith("Attachments sent with the current message")
+        assert "Attachments sent with the current message" in model_prompt
+        assert strip_enrichment_blocks(model_prompt) == ""
         assert current_attachment_id in model_prompt
         assert history_attachment_id not in model_prompt
         await assert_turn_answered(

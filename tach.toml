@@ -11938,6 +11938,8 @@ depends_on = [
     "mindroom.attachments.storage",
     "mindroom.dispatch_handoff",
     "mindroom.dispatch_source",
+    "mindroom.hooks.enrichment",
+    "mindroom.hooks.types",
     "mindroom.logging_config",
     "mindroom.media_inputs",
     "mindroom.timing",
