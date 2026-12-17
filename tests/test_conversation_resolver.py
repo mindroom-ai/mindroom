@@ -808,7 +808,20 @@ async def _resolver_on_a_cold_journal(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("trail", "expected"), [("aqa", 2), ("aaqq", 2), ("ahaqq", 1), ("aaaqqqq", 2)])
+@pytest.mark.parametrize(
+    ("trail", "expected"),
+    [
+        ("aqa", 2),
+        ("aaqq", 2),
+        ("ahaqq", 1),
+        ("hqqqa", 1),
+        ("aqqqa", 2),
+        ("qqqq", 0),
+        ("aaaqqqq", 2),
+        ("paqqa", 2),
+        ("apqqa", 1),
+    ],
+)
 async def test_quiet_drafts_do_not_spend_the_reply_guard_budget(
     config: Config,
     tmp_path: Path,
@@ -822,13 +835,21 @@ async def test_quiet_drafts_do_not_spend_the_reply_guard_budget(
         agent = resolver.deps.matrix_id.full_id
         quiet = {"body": "Unfinished check", STREAM_STATUS_KEY: "pending"}
         stamp_quiet_progress(quiet)
+        pending = {
+            "msgtype": "m.file",
+            "body": "Unresolved preview",
+            "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+            "url": "mxc://localhost/public-reply",
+        }
+        other = {"msgtype": "m.text", "body": "Hello"}
+        bodies = {"q": quiet, "p": pending, "a": other, "h": other}
         poll = PollStart("A poll?", (PollAnswer("a", "Yes"), PollAnswer("b", "No")), event_type=STABLE_POLL_START_TYPE)
         await admit_live(
             principal,
             *(
                 wire_event(
                     f"${ts}",
-                    quiet if kind == "q" else {"msgtype": "m.text", "body": "Hello"},
+                    bodies[kind],
                     sender=_HUMAN_USER_ID if kind == "h" else agent,
                     ts=ts,
                     event_type="m.room.message",

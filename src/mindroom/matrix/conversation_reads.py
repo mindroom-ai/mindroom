@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from functools import partial
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -506,8 +507,8 @@ async def read_reply_senders(
     room_id: str,
     thread_id: str | None,
     limit: int,
-) -> Iterator[str | None]:
-    """Read reply senders newest first; ``None`` marks a quiet-obscured slot beyond the lookback."""
+) -> Iterator[str]:
+    """Read reply senders newest first, looking past quiet drafts within the local history window."""
     read_page = partial(
         reader.read,
         room_id=room_id,
@@ -516,27 +517,33 @@ async def read_reply_senders(
         include_quiet_progress=True,
     )
     page = await read_page(limit=limit)
-    slots = len(page.messages)
-    budget = limit  # Read at most one more window's worth of rows, only to replace known quiet drafts.
-    senders: list[str | None] = []
-    while True:
-        public = _public_page(reader, page).messages
-        senders.extend(message.sender for message in reversed(public))
-        slots -= len(public)
-        if not slots or page.next_cursor is None:
-            return iter(senders)
-        if not budget:
-            # Do not grant another wake or contact send just because quiet work obscures older replies.
-            senders.extend([None] * slots)
-            return iter(senders)
-        size = min(slots, budget)
+    public = _public_page(reader, page).messages
+    senders = [message.sender for message in reversed(public)]
+    slots = len(page.messages) - len(public)
+    budget = HYDRATED_PROMPT_WINDOW_MESSAGES
+    batch = slots
+    while slots and budget and (cursor := page.next_cursor) is not None:
+        size = min(budget, batch)
+        page = await read_page(limit=size, before=cursor)
         budget -= size
-        page = await read_page(limit=size, before=page.next_cursor)
-        slots -= len(page.refresh_pending)  # Refetch debt still consumes a slot and never blocks this read.
+        if size > slots and page.refresh_pending:
+            # Refetch requests have no position within this page. Use the exact slot window when they matter.
+            size = min(slots, budget)
+            if not size:
+                break
+            page = await read_page(limit=size, before=cursor)
+            budget -= size
+        public = _public_page(reader, page).messages
+        available = slots - len(page.refresh_pending)
+        senders.extend(message.sender for message in islice(reversed(public), available))
+        slots = max(0, available - len(public))
+        # Do not turn a long run of drafts into one SQL read per row.
+        batch = size * 2 if not public and not page.refresh_pending else slots
+    return iter(senders)
 
 
 def count_consecutive_agent_senders(
-    newest_first_senders: Iterable[str | None],
+    newest_first_senders: Iterable[str],
     config: Config,
     runtime_paths: RuntimePaths,
     *,
@@ -549,11 +556,7 @@ def count_consecutive_agent_senders(
     registry = entity_identity_registry(config, runtime_paths)
     count = 0
     for sender in newest_first_senders:
-        if (
-            sender is not None
-            and sender not in agent_ids
-            and not registry.is_managed_user_id(sender, include_router=False)
-        ):
+        if sender not in agent_ids and registry.current_entity_name_for_user_id(sender, include_router=False) is None:
             break
         count += 1
     return count
