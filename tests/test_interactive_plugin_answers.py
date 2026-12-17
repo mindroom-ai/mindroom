@@ -19,6 +19,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.load_attempt import ConfigLoad
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
+from mindroom.event_journal.history_recovery import HistoryRecoveryState
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
@@ -1218,7 +1219,7 @@ async def test_plugin_answer_repairs_sync_gap_before_claiming(
     redacted: str | None,
     repair_available: bool,
 ) -> None:
-    """Only a repaired room whose prompt survives the gap may produce a selection or receipt."""
+    """A repairable gap must be walked before the surviving prompt can be answered."""
     bot, client = _served_bot(tmp_path)
     await _project_sdk_prompt(bot, edited=redacted == "$revision")
     principal = bot.journal_principal()
@@ -1264,7 +1265,7 @@ async def test_plugin_answer_repairs_sync_gap_before_claiming(
     client.room_messages.assert_awaited_once()
 
 
-@pytest.mark.parametrize("block", ["first-sync", "truncated", "unreadable"])
+@pytest.mark.parametrize("block", ["first-sync", "unreadable"])
 async def test_plugin_answer_does_not_consume_without_complete_room_history(tmp_path: Path, block: str) -> None:
     """Unfinished history fails closed; a hidden question cannot reveal or trigger a repair."""
     bot = _bot(tmp_path)
@@ -1278,23 +1279,82 @@ async def test_plugin_answer_does_not_consume_without_complete_room_history(tmp_
         assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
             "not_found",
         )
-    elif block == "first-sync":
+    else:
         bot._first_sync_done = False
         with pytest.raises(RuntimeError, match="first sync"):
-            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
-    else:
-        await principal.settle_room_history_recovery(
-            recovery,
-            exhausted_server=False,
-            unreadable=False,
-            attempted_policy_rank=1,
-            expected_membership_epoch=await principal.membership_epoch(_ROOM),
-        )
-        with pytest.raises(RuntimeError, match="Interactive question room history recovery is pending"):
             await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
     client.room_messages.assert_not_awaited()
+
+
+async def test_plugin_answer_retries_when_a_sync_gap_arrives_before_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new repairable gap fences the claim even after the preflight repair check."""
+    bot, client = await _served_prompt(tmp_path)
+    principal = bot.journal_principal()
+    hydrator = bot.conversation_reader.hydrator
+    repair = hydrator.repair_room_history
+
+    async def repair_then_record_gap(room_id: str) -> None:
+        await repair(room_id)
+        assert await record_room_history_recovery(principal, room_id) is not None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hydrator, "repair_room_history", repair_then_record_gap)
+        with pytest.raises(RuntimeError, match=r"^Interactive question room history recovery is pending$"):
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert not await principal.pending()
+    client.room_send.assert_not_awaited()
+    client.room_messages.assert_not_awaited()
+
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [], "start", None)
+    answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert (answer.status, answer.selected_value) == ("answered", "blue")
+    assert await principal.room_history_recovery(_ROOM) is None
+    client.room_messages.assert_awaited_once()
+    _assert_receipt(client, bot.matrix_id.full_id)
+
+
+async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery(tmp_path: Path) -> None:
+    """Spending the room repair budget does not permanently fence interactive answers."""
+    bot, client = await _served_prompt(tmp_path)
+    principal = bot.journal_principal()
+    assert await record_room_history_recovery(principal, _ROOM) is not None
+    hydrator = bot.conversation_reader.hydrator
+    hydrator.max_requests = 1
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [], "start", "more")
+    await hydrator.repair_room_history(_ROOM)
+    recovery = await principal.room_history_recovery(_ROOM)
+    assert recovery is not None
+    assert recovery.state is HistoryRecoveryState.TRUNCATED
+    client.room_messages.assert_awaited_once()
+
+    new_source = "$new-turn"
+    new_question = "$new-question"
+    await admit(principal, new_source, room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER, ts=60_000)
+    await principal.settle(new_source)
+    content = interactive_prompt("Pick a shape", "circle", source_event_id=new_source)
+    cast("dict[str, object]", content[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+    await admit(
+        principal,
+        new_question,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        sender=bot.matrix_id.full_id,
+        ts=61_000,
+        event_class=EventClass.CONTEXT_ONLY,
+        content=content,
+    )
+    surviving = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert (surviving.status, surviving.selected_value) == ("answered", "blue")
+    new = await answer_interactive_question(new_question, 1, acting_user_id=_REQUESTER)
+    assert (new.status, new.selected_value) == ("answered", "circle")
+    assert client.room_send.await_count == 2
+    assert await principal.room_history_recovery(_ROOM) == recovery
+    client.room_messages.assert_awaited_once()
 
 
 @pytest.mark.parametrize("changed", ["first sync", "configuration"])

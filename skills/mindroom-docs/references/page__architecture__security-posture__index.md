@@ -528,7 +528,8 @@ Do not report or "fix" these; they are deliberate.
   Interactive answers require the same joined Matrix identity to be able to read the prompt and its current edit under room history visibility, have send power, and pass the responder and contact rules.
   Encrypted prompts and edits also require the identity to have been joined when they were posted, because the agent's decryption does not prove the requester has historical keys.
   Full approval arguments are returned only to the current approval's authorized requester.
-  Unverified room history masks approval arguments and prevents MindRoom from accepting an interactive answer.
+  Unverified room history masks approval arguments.
+  A sync gap that still needs repair blocks interactive answers, but a gap that exhausted the repair budget does not.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
 - Inviting an agent to a shared directory makes it readable to every requester of that agent.
   An invitation from a user who may use that agent takes effect at once, because that user could already relay the files in chat; any other invitation waits until a user who may use the invited agent accepts it through that agent, and declining needs such a user too.

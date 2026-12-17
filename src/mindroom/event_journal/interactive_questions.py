@@ -16,6 +16,7 @@ from mindroom.interactive_models import (
 from mindroom.matrix_identifiers import storable_matrix_id
 
 from . import outbox
+from .history_recovery import HistoryRecoveryState
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id, journal_principal_id
 from .membership_state import admitted_membership_owner, claim_active_membership_epoch, claim_membership_epoch
 from .models import DeliveryProjectionPendingError, EventClass, EventKind, SemanticConsumer
@@ -749,7 +750,11 @@ def _require_current_answer_projection(
         target_event_id=question_event_id,
         allow_unbound_create=False,
     )
-    if recovery is not None and (has_visible_message or pending_delivery):
+    if (
+        recovery is not None
+        and recovery.state is HistoryRecoveryState.REPAIRABLE
+        and (has_visible_message or pending_delivery)
+    ):
         msg = "Interactive question room history recovery is pending"
         raise RuntimeError(msg)
     if pending_delivery:
