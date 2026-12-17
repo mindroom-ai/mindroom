@@ -191,7 +191,9 @@ def test_quiet_team_progress_hides_split_no_report_markers_before_rendering_labe
             assert "**Writer**: NO_RE" in attempt.chunk(finished=True, quiet=True).content
 
     attempt.apply(MemberEvent("writer", "Writer", "writer-run", TextDelta("\nNo")))
-    assert "**Writer**: No" in attempt.chunk(finished=False, quiet=True).content
+    assert attempt.chunk(finished=False, quiet=True).content == ""
+    attempt.apply(MemberEvent("writer", "Writer", "writer-run", TextDelta(" alerts today.")))
+    assert "**Writer**: No alerts today." in attempt.chunk(finished=False, quiet=True).content
 
 
 def test_hidden_tool_calls_separate_the_text_that_follows_them_and_survive_the_snapshot() -> None:

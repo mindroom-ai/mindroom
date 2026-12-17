@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.logging_config import get_logger
-from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.message_target import ResponseLifecycleKey
 from mindroom.reply_lifecycle import (
     CancelSpan,
@@ -518,7 +517,7 @@ def _record_stop(
             now_ns=now_ns,
         )
         return True
-    if found.room_id != room_id:
+    if found.room_id != room_id or found.quiet_progress:
         return False
     stopped = _stop_reply(transaction, principal_id, found.reply_id, receipt_order=receipt_order, now_ns=now_ns)
     assert stopped is not None
@@ -767,7 +766,6 @@ class ReplyRowRequest:
     # The stage the caller rendered for; a span's INITIAL or FINAL is written
     # once, and a retry of either resolves to the row already recorded.
     stage: rl.WriteStage | None = None
-    provisional: bool = False
     # The bot instance of the span's own task, when it writes the row.
     author_generation: str | None = None
 
@@ -809,7 +807,6 @@ def _write_facts(delivery: MatrixDelivery) -> rl.WriteFacts:
         sequence=delivery.reply_sequence,
         creates_event=delivery.edits_event_id is None,
         placeholder_only=delivery.reply_row is not None and delivery.reply_row.placeholder_only,
-        provisional_span_id=delivery.span_id if delivery.event_type == SILENT_SCHEDULE_RUN_EVENT_TYPE else None,
     )
 
 
@@ -828,22 +825,14 @@ def acknowledge_row(
     if reply is None:
         return None
     now_ns = time.time_ns()
-    facts = _write_facts(delivery)
-    span_live = facts.provisional_span_id is None or _runs_here(
-        transaction,
-        principal_id,
-        reply,
-        reply_spans.load(transaction, principal_id, delivery.span_id),
-    )
     applied = apply(
         transaction,
         principal_id,
         rl.write_acknowledged(
             reply,
-            facts,
+            _write_facts(delivery),
             event_id=event_id,
             membership_current=membership_current,
-            live_span_owned=span_live,
             now_ns=now_ns,
         ),
     )
@@ -857,7 +846,7 @@ def acknowledge_row(
         else None
     )
     reply_messages.drop_unbindable_stops(transaction, principal_id, bound.room_id)
-    if receipt_order is None:
+    if receipt_order is None or bound.quiet_progress:
         return applied
     # An interactive selection's acknowledgement span is not current yet, but the Stop ends it too.
     current = reply_spans.load(transaction, principal_id, bound.current_span_id or bound.last_span_id)
@@ -986,7 +975,7 @@ def _accepts_stop(transaction: Transaction, principal_id: str, event_id: str, ro
     """Return whether a Stop on this event reaches a reply: a running one bound to it, or a create in its room."""
     found = reply_messages.for_event(transaction, principal_id, event_id)
     if found is not None:
-        return found.room_id == room_id and not found.terminal
+        return found.room_id == room_id and not found.terminal and not found.quiet_progress
     return reply_messages.has_unresolved_create(transaction, principal_id, room_id)
 
 
@@ -1014,16 +1003,6 @@ class ReplyStore(PrincipalRows):
     async def span(self, span_id: str) -> Span | None:
         """Return one span."""
         return await self._read(reply_spans.load, span_id)
-
-    async def span_runs_here(self, reply_id: str, span_id: str) -> bool:
-        """Check whether an optional live delivery still belongs to the active generation."""
-        return await self._read(
-            lambda tx, principal: (
-                (reply := reply_messages.load(tx, principal, reply_id)) is not None
-                and reply.running
-                and _runs_here(tx, principal, reply, reply_spans.load(tx, principal, span_id))
-            ),
-        )
 
     async def spans(self, reply_id: str) -> tuple[Span, ...]:
         """Return every span of one reply, oldest first."""

@@ -1131,39 +1131,6 @@ async def test_progress_edits_update_the_existing_reply_and_leave_its_terminal_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["hidden", "shown"])
-async def test_quiet_progress_edits_only_report_permitted_tool_traces(config: Config, *, show_tool_calls: bool) -> None:
-    """Hidden tools stay out of both the quiet edit and its recorded presentation."""
-    gateway = _FakeGateway()
-    records = FakeReplyRecords()
-    trace = [ToolTraceEntry(type="tool_call_completed", tool_name="inspect", result_preview="private result")]
-
-    with patch("mindroom.streaming.edit_message_result", new=gateway.edit):
-        async with stream_progress_edits(
-            make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
-            MessageTarget.resolve("!test:localhost", "$thread", "$original_123"),
-            config,
-            runtime_paths_for(config),
-            provenance=UNRESTRICTED_OUTPUT,
-            event_id="$waiting",
-            quiet_progress={},
-            show_tool_calls=show_tool_calls,
-            **records.progress_hooks(),
-        ) as publish:
-            await publish(StructuredStreamChunk(content="Checking the input.", tool_trace=trace))
-
-    [checkpoint] = (write.progress.presentation for write in records.writes if write.kind == "progress")
-    [span] = checkpoint.segments
-    assert bool(span.tool_trace) is show_tool_calls
-    [edit] = gateway.ops
-    assert edit.display_text == "Checking the input."
-    if show_tool_calls:
-        assert edit.content[_TOOL_TRACE_KEY]["events"][0]["tool_name"] == "inspect"
-    else:
-        assert _TOOL_TRACE_KEY not in edit.content
-
-
-@pytest.mark.asyncio
 async def test_first_progress_publication_replaces_the_prior_reply_state_at_once(config: Config) -> None:
     """An empty restored body still leaves the previous state immediately instead of waiting on a throttle."""
     gateway = _FakeGateway()

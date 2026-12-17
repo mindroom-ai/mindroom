@@ -47,12 +47,10 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 ### Writes and restarts
 
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
-- A silent span has a separate provisional `live_event_id` for display-only progress.
-  It does not project an answer or occupy the public initial create slot.
-  Quiet checkpoints do not change what the public reply may show.
-  A public approval and the resumed span's quiet reference can coexist; the terminal edit targets the approval, not the reference.
-  When the span ends, the reply clears its live reference and queues it for redaction.
-  A late create for a retired span can only add redaction debt.
+- Silent progress uses the same initial reply and streaming edits, with live quiet markers and no public Stop control.
+  Its checkpoints are drafts, not retained answer segments: a replay reuses the parent without quoting the drafts.
+  A finding, error, or visible approval edits that parent in place. An approval resume leaves the public pause untouched until settlement.
+  If the reply is suppressed, the ordinary retirement rule removes the parent; a late acknowledgement cannot rebind it.
 - No progress edit is written ahead once a Stop is committed, so only an edit already in flight may land before the Stop's note; what live frames already showed is still recorded, for that note to keep.
 - A span's rows, and the Matrix transaction IDs derived from them, are named by every message of the turn it answers, not by its newest message, because a retry can answer a coalesced turn's messages one by one and a one-message turn must never resolve to the rows the coalesced turn wrote (4).
   Naming every reply's rows by the reply was rejected because it renames every reply's rows for this one path, and renaming only the later reply's rows depends on the earlier reply's records still being kept.

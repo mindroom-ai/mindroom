@@ -91,6 +91,20 @@ _IGNORED = [
     ("managed-resolved-in-turn", _reply(sender=BOT, content=_msg(**{RESOLVED_IN_TURN_KEY: True}))),
     ("managed-voice-echo", _reply(sender=BOT, content=_msg(**{VISIBLE_ROUTER_VOICE_ECHO_KEY: True}))),
     ("managed-plain-notice", _reply(sender=BOT, content=_msg("m.notice"))),
+    (
+        "quiet-managed-progress",
+        _reply(
+            sender=BOT,
+            content=_msg(
+                "m.notice",
+                **{
+                    STREAM_STATUS_KEY: STREAM_STATUS_PENDING,
+                    "io.mindroom.quiet_progress": True,
+                    "io.mindroom.suppress_push": True,
+                },
+            ),
+        ),
+    ),
     ("completed-notice", _reply(sender=BOT, content=_msg("m.notice", **{STREAM_STATUS_KEY: STREAM_STATUS_COMPLETED}))),
     (
         "saved-secret",

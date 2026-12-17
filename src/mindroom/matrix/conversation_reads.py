@@ -9,7 +9,7 @@ revision, because the store never returns it to anyone.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -28,9 +28,10 @@ from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_SOURCE_DIAGNOSTIC,
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
+from mindroom.matrix_content_keys import is_quiet_progress
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -235,6 +236,24 @@ class ConversationReader:
 
     store: ConversationReadView
     hydrator: ConversationHydrator
+    sender_is_managed: Callable[[str], bool] | None = None
+
+    def _public_page(self, page: ConversationPage) -> ConversationPage:
+        """Keep quiet drafts out of history while preserving the storage cursor and any refetches."""
+        return replace(
+            page,
+            messages=tuple(
+                message
+                for message in page.messages
+                if not (
+                    is_quiet_progress(message.content)
+                    and (
+                        message.sender == self.hydrator.self_sender
+                        or (self.sender_is_managed is not None and self.sender_is_managed(message.sender))
+                    )
+                )
+            ),
+        )
 
     async def may_have_unread_history(self, *, room_id: str, thread_id: str | None) -> bool:
         """Return whether local absence cannot prove this conversation is fresh.
@@ -310,13 +329,14 @@ class ConversationReader:
         Never blocks and never serves stale content: a message whose revision
         was redacted is simply absent until a strict read repairs it.
         """
-        return await self.store.read_conversation(
+        page = await self.store.read_conversation(
             room_id=room_id,
             thread_id=thread_id,
             limit=limit,
             before=before,
             exclude_event_types=exclude_event_types,
         )
+        return self._public_page(page)
 
     async def read_room_after(
         self,
@@ -404,7 +424,7 @@ class ConversationReader:
         )
         for _ in range(_MAX_STRICT_READ_REFRESH_PASSES):
             if not page.refresh_pending:
-                return page
+                return self._public_page(page)
             pending = page.refresh_pending
             with _homeserver_failure_fails_the_read(room_id, thread_id):
                 await self.hydrator.resolve_refreshes(pending)
@@ -422,7 +442,7 @@ class ConversationReader:
                 f"{len(page.refresh_pending)} message(s) awaiting a server refetch"
             )
             raise ConversationReadError(msg)
-        return page
+        return self._public_page(page)
 
 
 async def latest_agent_message_snapshot(

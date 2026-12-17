@@ -1233,7 +1233,6 @@ async def edit_message_outcome(
     extra_content: dict[str, Any] | None = None,
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
-    message_type: str = "m.room.message",
     write_allowed: Callable[[], bool] | None = None,
 ) -> MatrixSendOutcome:
     """Edit an existing Matrix message and return the delivered payload or a typed failure."""
@@ -1250,7 +1249,6 @@ async def edit_message_outcome(
         edit_content,
         provenance=provenance,
         operation="edit_message",
-        message_type=message_type,
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
         write_allowed=write_allowed,
@@ -1268,7 +1266,6 @@ async def edit_message_result(
     extra_content: dict[str, Any] | None = None,
     transaction_id: str | None = None,
     transient_failure_recoverable: bool = False,
-    message_type: str = "m.room.message",
     write_allowed: Callable[[], bool] | None = None,
 ) -> DeliveredMatrixEvent | None:
     """Edit an existing Matrix message and return the prepared delivered payload."""
@@ -1282,7 +1279,6 @@ async def edit_message_result(
         extra_content=extra_content,
         transaction_id=transaction_id,
         transient_failure_recoverable=transient_failure_recoverable,
-        message_type=message_type,
         write_allowed=write_allowed,
     )
     return outcome if isinstance(outcome, DeliveredMatrixEvent) else None

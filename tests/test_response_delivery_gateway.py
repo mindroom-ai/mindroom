@@ -75,10 +75,10 @@ from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_content_keys import (
     DURABLE_DELIVERY_ID_KEY,
+    RESOLVED_IN_TURN_KEY,
     ROUTE_EVENT_TYPE,
     SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
-    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     TOOL_TRACE_CONTENT_KEY,
@@ -87,16 +87,16 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
-from mindroom.reply_scope import current_span, initial_write, terminal_write
+from mindroom.reply_scope import current_span, initial_write, suppress_decision, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.thread_auto_reopen import extract_auto_reopen_promotion
+from mindroom.tool_system.events import FailedReply, ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
-from tests.approval_continuation_helpers import approval_continuation
 from tests.identity_helpers import entity_ids
 from tests.journal_helpers import admit_room_event
 from tests.journal_membership_helpers import admit_room_membership
@@ -104,7 +104,6 @@ from tests.reply_span_helpers import (
     end_span_as_locked_turn,
     final_in_resume_span,
     final_in_span,
-    pause_shown_reply,
     reply_span,
 )
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -431,7 +430,138 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             extra_content=None,
         )
 
-    async def test_stop_reaction_on_quiet_reference_is_not_accepted_or_parked(
+    @pytest.mark.parametrize(
+        ("thread_id", "resolved"),
+        [(None, False), ("$root", False), ("$root", True)],
+        ids=["room", "thread", "resolved-thread"],
+    )
+    async def test_quiet_progress_parent_is_an_ordinary_notice(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        thread_id: str | None,
+        *,
+        resolved: bool,
+    ) -> None:
+        """Check the actual Matrix create and public edit, including the fallback content."""
+        promotion = MagicMock()
+        gateway = _gateway(tmp_path, alice)
+        gateway = replace(gateway, deps=replace(gateway.deps, observe_reply_promotion=promotion))
+        client = gateway.deps.runtime.client
+        target = MessageTarget.resolve(
+            _ROOM_ID,
+            thread_id,
+            "$cause" if thread_id else None,
+            room_mode=thread_id is None,
+        )
+        request = replace(
+            self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND),
+            target=target,
+            extra_content={RESOLVED_IN_TURN_KEY: True} if resolved else None,
+        )
+        schedule = {"task_id": "check", "trigger_event_id": "$cause"}
+        request = replace(request, identity=replace(request.identity, silent_schedule=schedule))
+        messages: dict[str, dict[str, object]] = {}
+
+        async def send(
+            *,
+            room_id: str,
+            message_type: str,
+            content: dict[str, object],
+            **_kw: object,
+        ) -> nio.RoomSendResponse:
+            assert message_type == "m.room.message"
+            event_id = "$edit" if messages else "$parent"
+            messages[event_id] = content
+            return nio.RoomSendResponse(event_id, room_id)
+
+        def read(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
+            return _delivered_event_response(
+                room_id,
+                event_id,
+                content=messages[event_id],
+                timestamp=90 if event_id == "$edit" else 10,
+            )
+
+        client.room_send.side_effect = send
+        client.room_get_event.side_effect = read
+        async with reply_span(alice, room_id=_ROOM_ID, thread_id=thread_id, source_event_id="$cause") as handle:
+            handle.silent_schedule = schedule
+            assert (
+                await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True) == "$parent"
+            )
+            initial = client.room_send.await_args.kwargs
+            assert initial["message_type"] == "m.room.message"
+            content = initial["content"]
+            assert content["msgtype"] == "m.notice"
+            assert content["io.mindroom.stream_status"] == "pending"
+            assert content["io.mindroom.quiet_progress"] is content["io.mindroom.suppress_push"] is True
+            assert "io.mindroom.silent_scheduled" not in content
+            assert "io.mindroom.scheduled_run" not in content
+            if thread_id is None:
+                assert "m.relates_to" not in content
+            else:
+                assert content["m.relates_to"]["event_id"] == thread_id
+                assert content["m.relates_to"]["rel_type"] == "m.thread"
+            outcome = await gateway.deliver_final(request)
+
+        assert outcome.ending == Completed()
+        assert outcome.event_id == "$parent"
+        edit = client.room_send.await_args.kwargs["content"]
+        assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$parent"}
+        for content in (edit, edit["m.new_content"]):
+            assert content["msgtype"] == "m.text"
+            assert content["io.mindroom.stream_status"] == "completed"
+            assert content["io.mindroom.scheduled_run"] == {"version": 1, **schedule}
+            assert {
+                "io.mindroom.quiet_progress",
+                "io.mindroom.suppress_push",
+                "io.mindroom.silent_scheduled",
+            }.isdisjoint(
+                content,
+            )
+        assert edit["m.new_content"]["body"] == "Disk full."
+        client.room_redact.assert_not_awaited()
+        promotion.assert_called_once()
+        assert extract_auto_reopen_promotion(
+            *promotion.call_args.args,
+            sender_is_managed=lambda u: u == _AGENT_USER_ID,
+        ) == ((thread_id, "$edit", 90) if thread_id and not resolved else None)
+
+    async def test_a_quiet_model_failure_does_not_publish_the_draft(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """Even a previously checkpointed draft and tool trace stay out of a public error."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        client.room_send.side_effect = [
+            nio.RoomSendResponse("$parent", _ROOM_ID),
+            nio.RoomSendResponse("$error", _ROOM_ID),
+        ]
+        request = self._final_request("", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+        failure = FailedReply("Could not check the inbox.", RuntimeError("model failed"))
+        async with reply_span(alice, room_id=_ROOM_ID, thread_id="$root", source_event_id="$cause") as handle:
+            assert await gateway.send_reply_placeholder(handle, request.target, "Thinking…", notice=True, quiet=True)
+            completion = StreamCompletion(
+                event_id="$parent",
+                span=Segment(kind="answer", text="Unfinished draft.\n\nNO_REPLY", tool_trace=(_SHELL,)),
+                failed_reply=failure,
+            )
+            outcome = await gateway.deliver_final(replace(request, stream_completion=completion, run_succeeded=False))
+        assert outcome.event_id == "$parent"
+        edit = client.room_send.await_args.kwargs["content"]
+        assert edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$parent"}
+        for content in (edit, edit["m.new_content"]):
+            assert content["msgtype"] == "m.text"
+            assert content[STREAM_STATUS_KEY] == "error"
+            assert {"io.mindroom.quiet_progress", "io.mindroom.suppress_push", TOOL_TRACE_CONTENT_KEY}.isdisjoint(
+                content,
+            )
+        assert edit["m.new_content"]["body"] == failure.text
+
+    async def test_stop_reaction_on_quiet_parent_is_not_accepted_or_parked(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
@@ -461,179 +591,73 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         async with reply_span(alice, room_id=_ROOM_ID, thread_id="$root", source_event_id="$cause") as handle:
             handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
             gateway.deps.runtime.client.room_send.side_effect = acknowledge
-            assert await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True) == "$live"
+            assert await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True) == "$live"
             await reject_stop()
             reply = await alice.replies.load(handle.reply_id)
             assert reply is not None
-            assert reply.live_event_id == "$live"
-            assert reply.event_id is None
-            assert reply.possibly_shown is None
+            assert reply.event_id == "$live"
+            assert reply.placeholder_only
             assert reply.stop_receipt_order is None
 
     @pytest.mark.parametrize("sources_pending", [True, False], ids=["replay", "orphan"])
-    async def test_takeover_retires_an_acknowledged_quiet_reference(
+    async def test_takeover_keeps_quiet_parent_only_if_the_source_can_replay(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
         *,
         sources_pending: bool,
     ) -> None:
-        """Restart retires a running reference without publishing a note, even when replay has no source."""
+        """Replay uses the same parent; an orphan gets no public restart note."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
-        client.room_send.return_value = nio.RoomSendResponse("$old-live", _ROOM_ID)
+        client.room_send.return_value = nio.RoomSendResponse("$parent", _ROOM_ID)
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
         async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
-            old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True) == "$old-live"
+            old.silent_schedule = {}
+            assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True, quiet=True) == "$parent"
         if not sources_pending:
-            # Settling a source outside its reply does not end the still-current span.
             assert await alice.settle("$cause") == ()
 
         old.runtime.generation += "-restarted"
         assert ("$cause" in await old.runtime.start()) is sources_pending
         assert (await gateway.recover_deliveries()).complete
-        assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
-        assert [call.kwargs["message_type"] for call in client.room_send.await_args_list] == [
-            SILENT_SCHEDULE_RUN_EVENT_TYPE,
-        ]
+        client.room_send.assert_awaited_once()
         reply = await alice.replies.load(old.reply_id)
         assert reply is not None
-        assert reply.state is (rl.ReplyState.ACTIVE if sources_pending else rl.ReplyState.GONE)
-        assert reply.event_id is None
-        assert reply.live_event_id is None
+        if sources_pending:
+            assert (reply.state, reply.event_id) == (rl.ReplyState.ACTIVE, "$parent")
+            client.room_redact.assert_not_awaited()
+        else:
+            assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
+            assert [call.args[1] for call in client.room_redact.await_args_list] == ["$parent"]
         assert not reply.redaction_pending
-        assert await alice.is_pending("$cause") is sources_pending
 
-    async def test_unresolved_quiet_create_does_not_block_a_finding_after_restart(
+    async def test_late_ack_redacts_instead_of_rebinding_a_retired_quiet_parent(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
     ) -> None:
-        """After replay finishes, recovery retires the old create if it had reached Matrix."""
+        """A send can commit at Matrix after its automation has already retired progress."""
         gateway = _gateway(tmp_path, alice)
         client = gateway.deps.runtime.client
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
-        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as old:
-            old.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            with patch("mindroom.delivery_gateway.send_frozen_outcome", return_value=_failed_delivery()):
-                assert await gateway.send_reply_placeholder(old, target, "Thinking…", notice=True) is None
+        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as handle:
+            handle.silent_schedule = {}
 
-        old.runtime.generation += "-restarted"
-        assert "$cause" in await old.runtime.start()
-        finding = self._final_request("Disk full.", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
-        with (
-            patch(
-                "mindroom.delivery_gateway.send_frozen_outcome",
-                return_value=DeliveredMatrixEvent("$public", {}),
-            ) as send,
-            patch(
-                "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages",
-                return_value="$old-live",
-            ),
-        ):
-            async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", runtime=old.runtime):
-                assert (await gateway.deliver_final(finding)).ending == Completed()
-            assert (await gateway.recover_deliveries()).complete
-        send.assert_awaited_once()
-        assert send.await_args.kwargs["message_type"] == "m.room.message"
-        assert "m.relates_to" not in send.await_args.args[2]
-        assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
-        reply = await alice.replies.load(old.reply_id)
+            async def late_ack(*_args: object, **_kwargs: object) -> nio.RoomSendResponse:
+                await gateway.end_reply_span(handle, suppress_decision(handle, retire_progress=True))
+                assert handle.reply.state is rl.ReplyState.GONE
+                return nio.RoomSendResponse("$late", _ROOM_ID)
+
+            client.room_send.side_effect = late_ack
+            assert await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True) is None
+        assert (await gateway.recover_deliveries()).complete
+        assert [call.args[1] for call in client.room_redact.await_args_list] == ["$late"]
+        reply = await alice.replies.load(handle.reply_id)
         assert reply is not None
-        assert reply.event_id == "$public"
-        assert reply.live_event_id is None
-        assert reply.state is rl.ReplyState.COMPLETED
-
-    @pytest.mark.parametrize("arrival", ["missing", "reconciled", "late-ack"])
-    async def test_a_quiet_create_cannot_rebind_to_an_approval_resume_from_an_old_generation(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-        arrival: str,
-    ) -> None:
-        """Approval recovery can leave the dead span current, but never sends or revives its quiet reference."""
-        gateway = _gateway(tmp_path, alice)
-        client = gateway.deps.runtime.client
-        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
-        async with reply_span(
-            alice,
-            room_id=_ROOM_ID,
-            source_event_id="$cause",
-            placeholder_event_id="$waiting",
-        ) as first:
-            paused = await pause_shown_reply(
-                alice,
-                approval_continuation(
-                    room_id=_ROOM_ID,
-                    thread_id=None,
-                    response_event_id="$waiting",
-                    sources=first.span.sources,
-                ),
-                first.span,
-            )
-        assert paused is not None
-        runtime = first.runtime
-        async with runtime.span_scope() as slot:
-            _claimed, resumed = await runtime.claim_approval_resume(paused, placeholder="Thinking...")
-            assert resumed is not None
-            slot.handle = resumed
-            resumed.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-
-            async def take_over() -> None:
-                runtime.generation += "-restarted"
-                await runtime.start()
-                current = await alice.replies.load(resumed.reply_id)
-                assert current is not None
-                assert current.current_span_id == resumed.span_id
-
-            async def lose_attempt(*_a: object, **_kw: object) -> DeliveredMatrixEvent | MatrixDeliveryFailure:
-                if arrival == "missing":
-                    return _failed_delivery()
-                if arrival == "late-ack":
-                    await take_over()
-                    return DeliveredMatrixEvent("$old-live", {})
-                return _failed_delivery()
-
-            with patch("mindroom.delivery_gateway.send_frozen_outcome", side_effect=lose_attempt):
-                assert (
-                    await gateway.send_text(
-                        SendTextRequest(
-                            MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True),
-                            "Thinking...",
-                            provenance=SYSTEM_OUTPUT,
-                            reply_write=initial_write(resumed, resumed.base, placeholder_only=True),
-                        ),
-                    )
-                    is None
-                )
-            if arrival != "late-ack":
-                await take_over()
-            with (
-                patch(
-                    "mindroom.delivery_gateway.send_frozen_outcome",
-                    return_value=DeliveredMatrixEvent("$bad-resend", {}),
-                ) as resend,
-                patch(
-                    "mindroom.delivery_gateway.find_outbox_delivery_event_id_via_room_messages",
-                    return_value="$old-live" if arrival == "reconciled" else None,
-                ) as resolve,
-            ):
-                assert (await gateway.recover_deliveries()).complete
-            resend.assert_not_awaited()
-            if arrival != "late-ack":
-                resolve.assert_awaited_once()
-            row = await _turn_row(alice, DeliveryStage.INITIAL, f"{resumed.span.delivery_id}:live:{resumed.span_id}")
-            assert row.retired is (arrival == "missing")
-            reply = await alice.replies.load(resumed.reply_id)
-            assert reply is not None
-            assert reply.event_id == "$waiting"
-            assert reply.live_event_id is None
-            if arrival != "missing":
-                assert row.acknowledged_event_id == "$old-live"
-                assert "$old-live" in {call.args[1] for call in client.room_redact.await_args_list}
+        assert (reply.state, reply.event_id) == (rl.ReplyState.GONE, None)
 
     @pytest.mark.parametrize(
         "text",
@@ -883,8 +907,11 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             request,
             identity=identity,
             stream_completion=StreamCompletion(
-                span=Segment(kind="answer", text=""),
-                audit_tool_trace=(ToolTraceEntry(type="tool_call_completed", tool_name="job"),),
+                span=Segment(
+                    kind="answer",
+                    text="",
+                    tool_trace=(ToolTraceEntry(type="tool_call_completed", tool_name="job"),),
+                ),
             ),
             run_succeeded=True,
         )
@@ -2783,35 +2810,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert retried.recovered == 1
         assert not await alice.unresolved_reply_rows(final.reply_id)
         client.room_send.assert_awaited_once()
-
-    async def test_a_final_ack_stays_completed_if_clearing_quiet_redaction_debt_fails(
-        self,
-        tmp_path: Path,
-        alice: PrincipalStore,
-    ) -> None:
-        """The acknowledged finding succeeds; recovery still owes removal of its quiet reference."""
-        gateway = _gateway(tmp_path, alice)
-        client = gateway.deps.runtime.client
-        request = self._final_request("Finding", source_kind=SILENT_SCHEDULE_SOURCE_KIND)
-        async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause", thread_id="$root") as handle:
-            handle.silent_schedule = {"task_id": "check", "trigger_event_id": "$cause"}
-            client.room_send.return_value = nio.RoomSendResponse("$live", _ROOM_ID)
-            assert await gateway.send_reply_placeholder(handle, request.target, "Thinking…", notice=True) == "$live"
-            client.room_send.return_value = nio.RoomSendResponse("$finding", _ROOM_ID)
-            with patch.object(DeliveryGateway, "settle_reply_debt", side_effect=RuntimeError("cannot clear debt")):
-                outcome = await gateway.deliver_final(request)
-
-        assert outcome.ending == Completed()
-        assert outcome.event_id == "$finding"
-        final = await _turn_row(alice, DeliveryStage.FINAL)
-        assert final.acknowledged_event_id == "$finding"
-        stored = await alice.replies.load(handle.reply_id)
-        assert stored is not None
-        assert stored.redaction_pending == ("$live",)
-        client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
-        assert (await gateway.recover_deliveries()).complete
-        client.room_redact.assert_awaited_once()
-        assert client.room_send.await_count == 2
 
     async def test_recovery_stays_incomplete_while_redaction_debt_is_busy_or_fails(
         self,

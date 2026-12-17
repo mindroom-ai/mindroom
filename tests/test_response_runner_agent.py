@@ -2179,14 +2179,14 @@ class TestAgentBot(AgentBotTestBase):
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, False),
         ],
     )
-    async def test_silent_schedule_agent_retires_live_reference_and_creates_finding_or_audit(  # noqa: PLR0915
+    async def test_silent_schedule_agent_promotes_or_retires_the_quiet_parent(  # noqa: PLR0915
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         response_text: str,
         reported: bool,
     ) -> None:
-        """Quiet progress has its own reference; a finding creates a normal message, not an edit."""
+        """A finding edits the quiet parent; no report retires it and writes an immutable audit."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -2246,43 +2246,29 @@ class TestAgentBot(AgentBotTestBase):
         writes = [send.kwargs for send in bot.client.room_send.await_args_list]
         assert all(write["message_type"] != "m.reaction" for write in writes)
         initial, *updates = writes
-        assert initial["message_type"] == "io.mindroom.scheduled.run"
+        assert initial["message_type"] == "m.room.message"
         content = initial["content"]
-        assert content["io.mindroom.silent_scheduled"] is True
-        assert content["io.mindroom.suppress_push"] is True
-        assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
-        metadata = content["io.mindroom.scheduled_run"]
-        assert metadata == {
-            "version": 1,
-            "outcome": "running",
-            "started_at_ms": reply.created_at_ns // 1_000_000,
-            "agent_name": "calculator",
-            **schedule,
-        }
+        assert content["io.mindroom.quiet_progress"] is content["io.mindroom.suppress_push"] is True
+        assert content["m.relates_to"]["event_id"] == "$root"
         assert "Check for updates" not in json.dumps(content)
-        assert any(redact.args[1] == "$response1" for redact in bot.client.room_redact.await_args_list)
-        assert reply.live_event_id is None
+        redacted = {redact.args[1] for redact in bot.client.room_redact.await_args_list}
         if reported:
-            [finding] = [write for write in updates if write["message_type"] == "m.room.message"]
-            assert finding["content"]["body"] == "Finding"
-            assert finding["content"]["m.relates_to"]["rel_type"] == "m.thread"
-            assert "m.new_content" not in finding["content"]
-            assert "io.mindroom.suppress_push" not in finding["content"]
-            assert reply.event_id not in {None, "$response1"}
+            [finding] = [
+                write["content"]
+                for write in updates
+                if write["content"].get("io.mindroom.stream_status") == "completed"
+            ]
+            assert finding["m.new_content"]["body"] == "Finding"
+            assert finding["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$response1"}
+            assert "io.mindroom.suppress_push" not in finding
+            assert reply.event_id == "$response1"
+            assert "$response1" not in redacted
         else:
             assert reply.event_id is None
-            assert all(write["message_type"] == "io.mindroom.scheduled.run" for write in updates)
-            [audit] = [
-                write
-                for write in updates
-                if write["content"]
-                .get("io.mindroom.scheduled_run", {})
-                .get(
-                    "outcome",
-                )
-                == "no_report"
-            ]
-            assert audit["content"]["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
+            assert "$response1" in redacted
+            [audit] = [write["content"] for write in updates if write["message_type"] == "io.mindroom.scheduled.run"]
+            assert audit["io.mindroom.scheduled_run"]["outcome"] == "no_report"
+            assert audit["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
         receipt_path = (
             runtime_paths_for(config).storage_root
             / "agents"

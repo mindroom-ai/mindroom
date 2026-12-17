@@ -484,11 +484,6 @@ def acknowledge_delivery(
     )
 
 
-def _row_delivery_id(span: rl.Span, *, provisional: bool) -> str:
-    # Replay must not bind the retired target (or its old Matrix transaction) to the new span.
-    return f"{span.delivery_id}:live:{span.span_id}" if provisional else span.delivery_id
-
-
 def _decide_reply_row(
     transaction: Transaction,
     principal_id: str,
@@ -518,7 +513,7 @@ def _decide_reply_row(
     else:
         assert request.decide is not None
         reply, span = replies.lock_reply_and_span(transaction, principal_id, request.reply_id, request.span_id)
-        earlier = _span_row(transaction, principal_id, reply, span, request.stage, provisional=request.provisional)
+        earlier = _span_row(transaction, principal_id, reply, span, request.stage)
         if earlier is not None:
             return earlier
         transition = (
@@ -527,6 +522,10 @@ def _decide_reply_row(
             else request.decide(reply, span)
         )
     return reply, span, transition
+
+
+# Every reply row is a room message.
+_REPLY_ROW_EVENT_TYPE = "m.room.message"
 
 
 def enqueue_reply_row(
@@ -553,7 +552,6 @@ def enqueue_reply_row(
         )
     row = transition.row
     stage = row.stage
-    event_type = SILENT_SCHEDULE_RUN_EVENT_TYPE if request.provisional else "m.room.message"
     edits_event_id = None if stage is DeliveryStage.INITIAL else reply.event_id
     # A row waits for the reply's event only while an earlier row may still create it. With none left, as when
     # Matrix refused the only create for good, the row creates the event itself.
@@ -577,7 +575,7 @@ def enqueue_reply_row(
             principal_id,
             delivery_id=delivery_id,
             stage=stage,
-            event_type=event_type,
+            event_type=_REPLY_ROW_EVENT_TYPE,
             room_id=reply.room_id,
             membership_epoch=reply.membership_epoch,
             thread_id=reply.thread_id,
@@ -592,7 +590,7 @@ def enqueue_reply_row(
             reply_row=facts,
         )
     else:
-        delivery_id = _row_delivery_id(span, provisional=request.provisional)
+        delivery_id = span.delivery_id
         transaction_id = enqueue_delivery(
             transaction,
             principal_id,
@@ -600,7 +598,7 @@ def enqueue_reply_row(
             # The message driving the span authorized its rows, whatever names them.
             admitted_event_id=span.sources.pending_event_ids[0],
             stage=stage,
-            event_type=event_type,
+            event_type=_REPLY_ROW_EVENT_TYPE,
             room_id=reply.room_id,
             thread_id=reply.thread_id,
             payload=prepared.payload,
@@ -631,8 +629,6 @@ def _span_row(
     reply: rl.Reply,
     span: rl.Span,
     stage: rl.WriteStage | None,
-    *,
-    provisional: bool = False,
 ) -> ReplyRowEnqueue | None:
     """Return the span's INITIAL or FINAL row already recorded, which a retried write resolves to.
 
@@ -642,12 +638,7 @@ def _span_row(
     """
     if stage not in {rl.WriteStage.INITIAL, rl.WriteStage.FINAL}:
         return None
-    stored = outbox.load(
-        transaction,
-        principal_id,
-        delivery_id=_row_delivery_id(span, provisional=provisional),
-        stage=stage,
-    )
+    stored = outbox.load(transaction, principal_id, delivery_id=span.delivery_id, stage=stage)
     if stored is None or stored.reply_id != reply.reply_id:
         return None
     if stage is rl.WriteStage.FINAL and stored.span_id != span.span_id:

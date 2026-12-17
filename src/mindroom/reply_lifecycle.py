@@ -7,14 +7,15 @@ span's write-once outcome, which durable write a transition owes, and which
 effects the caller runs inside the same transaction or after it commits.
 
 Nothing here performs I/O or reads a clock. Presentations cross this boundary
-as opaque JSON strings: callers render and prepare payloads before the
-transaction, and every prepared payload names the reply ``revision`` it was
+as opaque JSON strings except for the quiet placeholder bit. Callers render
+and prepare payloads before the transaction, and each names the reply ``revision`` it was
 rendered for, so a transition can refuse content that a Stop, deletion, or
 departure committed meanwhile has made wrong (``Outcome.RECOMPUTE``).
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -66,6 +67,7 @@ __all__ = [
     "finish",
     "flush_owed_write",
     "interactive_acknowledgement",
+    "is_quiet_placeholder",
     "owed_write_refused",
     "owner_lost",
     "pause",
@@ -256,6 +258,11 @@ class OwedWrite:
     silent_schedule: Mapping[str, str] | None = None
 
 
+def is_quiet_placeholder(*, placeholder_only: bool, possibly_shown: str | None) -> bool:
+    """Read only the quiet bit of an offered placeholder, not its rendered contents."""
+    return placeholder_only and possibly_shown is not None and json.loads(possibly_shown).get("quiet_progress") is True
+
+
 @dataclass(frozen=True, slots=True)
 class Reply:
     """Durable record of one reply."""
@@ -273,8 +280,6 @@ class Reply:
     created_at_ns: int
     updated_at_ns: int
     event_id: str | None = None
-    # Separate reference for quiet progress, retained so the span can retire it durably.
-    live_event_id: str | None = None
     current_span_id: str | None = None
     possibly_shown: str | None = None
     confirmed_seq: int | None = None
@@ -285,6 +290,11 @@ class Reply:
     redaction_pending: tuple[str, ...] = ()
     approval_id: str | None = None
     owed_write: OwedWrite | None = None
+
+    @property
+    def quiet_progress(self) -> bool:
+        """Whether the reply has offered a quiet parent, not yet a public answer or pause."""
+        return is_quiet_placeholder(placeholder_only=self.placeholder_only, possibly_shown=self.possibly_shown)
 
     @property
     def terminal(self) -> bool:
@@ -403,7 +413,7 @@ def _end(span: Span, outcome: SpanOutcome) -> Span:
 def _clear_current(reply: Reply, span_id: str) -> Reply:
     if reply.current_span_id != span_id:
         return reply
-    cleared = _retire_live_reference(replace(reply, current_span_id=None))
+    cleared = replace(reply, current_span_id=None)
     # A reply that waited in place keeps its Stop button only while its span runs (I8).
     return cleared if cleared.state is ReplyState.ACTIVE else _leaves_active(cleared, cleared.state)
 
@@ -444,23 +454,13 @@ def _with_redactions(reply: Reply, *event_ids: str | None) -> Reply:
     return replace(reply, redaction_pending=tuple(pending))
 
 
-def _retire_live_reference(reply: Reply) -> Reply:
-    """Forget the provisional reference and queue it for redaction."""
-    if reply.live_event_id is None:
-        return reply
-    return replace(_with_redactions(reply, reply.live_event_id), live_event_id=None)
-
-
 def _leaves_active(reply: Reply, new_state: ReplyState) -> Reply:
     """Queue the Stop button's redaction when the reply stops being active (I8).
 
     A span that waits in place for approval keeps running, so its reply keeps
     the button through the wait (``pause(in_place)`` keeps it).
     """
-    if new_state is ReplyState.ACTIVE:
-        return reply
-    reply = _retire_live_reference(reply)
-    if reply.stop_button_event_id:
+    if new_state is not ReplyState.ACTIVE and reply.stop_button_event_id:
         return replace(_with_redactions(reply, reply.stop_button_event_id), stop_button_event_id=None)
     return reply
 
@@ -496,12 +496,11 @@ def _row(
     span: Span,
     stage: WriteStage,
     *,
-    shown: str | None,
+    shown: str,
 ) -> tuple[Reply, _RowIntent]:
     """Allocate the next write sequence for one durable row and record what it may show."""
     reply, sequence = _next_sequence(reply)
-    if shown is not None:
-        reply = replace(reply, possibly_shown=shown)
+    reply = replace(reply, possibly_shown=shown)
     return reply, _RowIntent(stage=stage, sequence=sequence, span_id=span.span_id)
 
 
@@ -879,7 +878,6 @@ class WriteFacts:
     creates_event: bool
     # The row shows only the placeholder.
     placeholder_only: bool
-    provisional_span_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -896,14 +894,14 @@ def confirm_progress(reply: Reply, confirmation: ProgressConfirmation | None) ->
     """Record that the latest direct edit landed, as the next write-ahead or durable transition does."""
     if confirmation is None or reply.reply_sequence == 0:
         return reply
-    updated = replace(reply, confirmed_seq=max(reply.confirmed_seq or 0, reply.reply_sequence))
-    if confirmation.event_id == reply.live_event_id:
-        return updated
-    return replace(
-        updated,
-        event_id=reply.event_id or confirmation.event_id,
+    updated = replace(
+        reply,
+        confirmed_seq=max(reply.confirmed_seq or 0, reply.reply_sequence),
         placeholder_only=confirmation.placeholder_only,
     )
+    if updated.event_id is None:
+        updated = replace(updated, event_id=confirmation.event_id)
+    return updated
 
 
 def write_ahead(
@@ -934,8 +932,7 @@ def write_ahead(
     if durable_write_debt:
         return _unchanged(Outcome.DEFERRED, reply)
     updated, _ = _next_sequence(confirm_progress(reply, previous))
-    # Quiet checkpoints are inspectable progress, not a public answer or anything a public note should retain.
-    updated = _touch(updated, now_ns, possibly_shown=shown if reply.live_event_id is None else reply.possibly_shown)
+    updated = _touch(updated, now_ns, possibly_shown=shown)
     return Transition(outcome=Outcome.APPLIED, reply=updated)
 
 
@@ -947,46 +944,19 @@ def enqueue_initial(
     placeholder_only: bool,
     prepared_revision: int,
     now_ns: int,
-    provisional: bool = False,
 ) -> Transition:
     """Enqueue the reply's first visible create as the span's INITIAL row."""
     stale = _stale_span(reply, span)
     if stale is not None:
         return stale
-    if provisional:
-        if reply.unapplied_stop:
-            return _unchanged(Outcome.STOPPED, reply)
-    elif reply.event_id is not None:
+    if reply.event_id is not None:
         return _unmodeled(reply, span, reason="second_initial_row", now_ns=now_ns)
     recompute = _check_revision(reply, prepared_revision)
     if recompute is not None:
         return recompute
-    updated, row = _row(reply, span, WriteStage.INITIAL, shown=None if provisional else shown)
-    updated = _touch(updated, now_ns, placeholder_only=reply.placeholder_only if provisional else placeholder_only)
+    updated, row = _row(reply, span, WriteStage.INITIAL, shown=shown)
+    updated = _touch(updated, now_ns, placeholder_only=placeholder_only)
     return Transition(outcome=Outcome.APPLIED, reply=updated, row=row)
-
-
-def _live_reference_acknowledged(
-    reply: Reply,
-    span_id: str | None,
-    *,
-    event_id: str,
-    membership_current: bool,
-    now_ns: int,
-) -> Transition:
-    """Bind a quiet target only to the span that sent it; otherwise retire the late arrival."""
-    if not membership_current:
-        return _unchanged(Outcome.STALE, reply)
-    if (
-        span_id is None
-        or span_id != reply.current_span_id
-        or not reply.running
-        or reply.live_event_id not in {None, event_id}
-    ):
-        updated = _with_redactions(reply, event_id)
-    else:
-        updated = replace(reply, live_event_id=event_id)
-    return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns))
 
 
 def write_acknowledged(
@@ -996,17 +966,8 @@ def write_acknowledged(
     event_id: str,
     membership_current: bool,
     now_ns: int,
-    live_span_owned: bool = True,
 ) -> Transition:
     """Apply Matrix's acknowledgement of one durable row."""
-    if write.provisional_span_id is not None:
-        return _live_reference_acknowledged(
-            reply,
-            write.provisional_span_id if live_span_owned else None,
-            event_id=event_id,
-            membership_current=membership_current,
-            now_ns=now_ns,
-        )
     updated = reply
     if write.creates_event:
         if reply.event_id is not None and reply.event_id != event_id:
@@ -1031,8 +992,6 @@ def write_acknowledged(
 
 def write_failed(reply: Reply, span: Span, write: WriteFacts, *, now_ns: int) -> Transition:
     """Apply a permanent refusal of one of the span's rows."""
-    if write.provisional_span_id is not None:
-        return _unchanged(Outcome.APPLIED, reply)
     if write.stage is WriteStage.FINAL:
         return _terminal_write_failed(reply, span, now_ns=now_ns)
     if (
@@ -1828,6 +1787,12 @@ def owner_lost(reply: Reply, last: Span, facts: OwnerLostFacts, *, now_ns: int) 
     if facts.sources_pending:
         # Replay claims it; the lost span marks where the claim continues.
         return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns), spans=tuple(spans))
+    if reply.quiet_progress:
+        return Transition(
+            outcome=Outcome.APPLIED,
+            reply=replace(_gone(updated, now_ns), event_id=None),
+            spans=tuple(spans),
+        )
     return _ended_by_restart(reply, updated, last, tuple(spans), now_ns)
 
 
@@ -1835,8 +1800,8 @@ def _ended_by_restart(reply: Reply, updated: Reply, last: Span, ended: tuple[Spa
     """End a reply whose sources settled while no instance ran its span."""
     if (kept := _kept_answer(reply, last)) is not None:
         return Transition(outcome=Outcome.APPLIED, reply=_restore(updated, last, kept, now_ns), spans=ended)
-    if reply.event_id is None and reply.possibly_shown is None:
-        # It never offered a public reply: a restart note would be a message of its own.
+    if reply.event_id is None and reply.reply_sequence == 0:
+        # It never wrote anything: a restart note would be a message of its own.
         return Transition(outcome=Outcome.APPLIED, reply=_set_state(updated, ReplyState.GONE, now_ns), spans=ended)
     owed = OwedWrite(last.span_id, NoteKind.RESTART)
     return Transition(

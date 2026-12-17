@@ -38,7 +38,7 @@ from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.matrix.transport_progress import is_unfinished_reply
-from mindroom.matrix_content_keys import is_member_notification
+from mindroom.matrix_content_keys import is_member_notification, is_quiet_progress
 from mindroom.response_admission import ResponseAdmissionRefusedError
 
 if TYPE_CHECKING:
@@ -527,6 +527,8 @@ class ListeningService:
                 continue
             if is_unfinished_reply(message.content) and not waited_out:
                 return heard, messages[:index]
+            if facts.sender_entity_name is not None and is_quiet_progress(message.content):
+                continue  # An expired hold can skip a quiet draft, but never use it as a prompt.
             # An entity's reply written for someone stays its author's; a relayed message is its original sender's.
             speaker = facts.physical_sender if facts.acts_for_requester else facts.run_requester_id
             heard.append(HeardMessage(replace_visible_message(message, sender=speaker), facts.restrictions.derived()))

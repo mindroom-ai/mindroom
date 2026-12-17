@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 from mindroom.logging_config import get_logger
 from mindroom.requester_identity import is_persisted_managed_entity_id
 from mindroom.room_steward import room_steward
-from mindroom.thread_auto_reopen import extract_auto_reopen_reply
+from mindroom.thread_auto_reopen import extract_auto_reopen_promotion, extract_auto_reopen_reply
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     THREAD_TAGS_EVENT_TYPE,
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.thread_tags import ThreadTagRecord
 
 __all__ = ["ThreadAutoReopenCoordinator"]
@@ -87,6 +88,35 @@ class ThreadAutoReopenCoordinator:
         reply = extract_auto_reopen_reply(source, sender_is_managed=self._is_managed_sender)
         if reply is None:
             return
+        self._queue_reply(
+            room_id,
+            reply,
+            cast("str", source["sender"]),
+            cast("Mapping[str, object]", source["content"]),
+        )
+
+    def observe_reply_promotion(self, parent: ProjectedEvent, edit: ProjectedEvent) -> None:
+        """Observe a reply outbox edit which verified its quiet parent on Matrix."""
+        if (
+            not self._stopped
+            and (
+                reply := extract_auto_reopen_promotion(
+                    parent,
+                    edit,
+                    sender_is_managed=self._is_managed_sender,
+                )
+            )
+            is not None
+        ):
+            self._queue_reply(edit.room_id, reply, edit.sender, edit.content)
+
+    def _queue_reply(
+        self,
+        room_id: str,
+        reply: tuple[str, str, int],
+        sender: str,
+        content: Mapping[str, object],
+    ) -> None:
         root, event_id, origin_server_ts = reply
         if (event_key := (room_id, event_id)) in self._seen_events:
             return
@@ -94,9 +124,6 @@ class ThreadAutoReopenCoordinator:
             del self._seen_events[next(iter(self._seen_events))]
         self._seen_events[event_key] = None
 
-        # The reply extractor checked the types of both fields.
-        sender = cast("str", source["sender"])
-        content = cast("Mapping[str, object]", source["content"])
         no_tools = authenticated_content_denials(sender, content, self._is_managed_sender).no_tools
         key = (room_id, root)
         self._pending[key] = _PendingReply(origin_server_ts, no_tools).coalesce(self._pending.get(key))

@@ -837,7 +837,7 @@ class ResponseRunner:
                     span,
                     error_text=error_text,
                     error_info=error_info,
-                    silent_schedule=handle.silent_schedule or None,
+                    silent_schedule=handle.silent_schedule,
                     now_ns=now_ns,
                 ),
             )
@@ -884,11 +884,7 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
-        if request.response_envelope.origin.silent and request.progress_allowed:
-            handle.silent_schedule = request.silent_schedule or {}
-            if handle.reply.event_id is None and handle.span.kind is rl.SpanKind.REPLAY:
-                # Work from a retired quiet reference was never part of a public answer.
-                handle.base = replace(handle.base, segments=(), ai_run=None)
+        handle.silent_schedule = request.response_envelope.origin.silent_reply_metadata(request.silent_schedule)
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope
@@ -1637,7 +1633,7 @@ class ResponseRunner:
         target = request.response_envelope.target
         if (
             placeholder_message is None
-            or (existing_event_id(request) is not None and not request.response_envelope.origin.silent)
+            or existing_event_id(request) is not None
             or (
                 request.silent_schedule is None
                 and not request.response_envelope.origin.silent
@@ -1652,6 +1648,7 @@ class ResponseRunner:
             target,
             placeholder_message,
             notice=request.silent_schedule is not None,
+            quiet=request.response_envelope.origin.silent,
         )
         if placeholder_event_id is not None and request.pipeline_timing is not None:
             request.pipeline_timing.mark("placeholder_sent")
@@ -2373,6 +2370,12 @@ class ResponseRunner:
         if (
             turn.collect_only
             or not request.progress_allowed
+            or (
+                request.response_envelope.origin.silent
+                and (active := current_span()) is not None
+                and active.reply.event_id is not None
+                and not active.quiet_progress
+            )
             or self.deps.delivery_gateway.deps.response_hooks.requires_whole_silent_reply(
                 silent=request.response_envelope.origin.silent,
             )
@@ -2396,23 +2399,15 @@ class ResponseRunner:
             use_streaming = streaming_decision
         if (
             use_streaming
+            and (request.silent_schedule is not None or request.response_envelope.origin.silent)
             and (handle := current_span()) is not None
-            and (
-                (handle.silent_schedule is not None and handle.reply.live_event_id is None)
-                or (
-                    request.silent_schedule is not None
-                    and handle.reply.placeholder_only
-                    and handle.reply.event_id is None
-                )
-            )
-            and request.participation is None
+            and handle.reply.placeholder_only
+            and handle.reply.event_id is None
         ):
             # The outbox owns the frozen create. Collect unless recovery bound it during preparation.
             if (reply := await handle.runtime.store.replies.load(handle.reply_id)) is not None:
                 handle.note_reply(reply)
-            use_streaming = (
-                handle.reply.live_event_id if handle.silent_schedule is not None else handle.reply.event_id
-            ) is not None
+            use_streaming = handle.reply.event_id is not None
         if request.pipeline_timing is not None:
             request.pipeline_timing.note(
                 response_kind="agent" if turn.response_kind == "ai" else "team",

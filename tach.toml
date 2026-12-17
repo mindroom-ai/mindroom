@@ -886,6 +886,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.conversation_reads"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.matrix.agent_message_snapshot",
     "mindroom.matrix.client_visible_messages",
@@ -920,7 +921,6 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.background_tasks",
     "mindroom.logging_config",
-    "mindroom.matrix_content_keys",
     "mindroom.reply_lifecycle",
 ]
 visibility = [
@@ -9004,6 +9004,7 @@ visibility = [
 [[modules]]
 path = "mindroom.thread_export.projected_history"
 depends_on = [
+    "mindroom.entity_resolution",
     "mindroom.event_journal",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.conversation_reads",
@@ -18583,6 +18584,7 @@ visibility = ["mindroom.reactive_triggers.service"]
 [[modules]]
 path = "mindroom.reactive_triggers.service"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.agent_activity.recorder",
     "mindroom.event_journal",
     "mindroom.matrix.agent_authored",

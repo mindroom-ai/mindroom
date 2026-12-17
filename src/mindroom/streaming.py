@@ -32,14 +32,15 @@ from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
+    QUIET_PROGRESS_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
-    SILENT_SCHEDULE_RUN_EVENT_TYPE,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
+    SUPPRESS_PUSH_KEY,
     is_standalone_no_reply,
     quiet_progress_text,
 )
@@ -136,7 +137,6 @@ class StreamCompletion:
     live_checkpoint: dict[str, Any] | None = None
     failed_reply: FailedReply | None = None
     record_live_presentation: Callable[[], Awaitable[None]] | None = None
-    audit_tool_trace: tuple[ToolTraceEntry, ...] = ()
 
     def answer(self) -> TerminalStreamAnswer:
         """A stream without a separate terminal draft answers with its span."""
@@ -434,7 +434,7 @@ class _StreamingResponse:
     # Teams yield whole snapshots rather than deltas that continue the body.
     replaces_text: bool = field(default=False, kw_only=True)
     hold_no_reply: bool = False
-    quiet_progress: Mapping[str, Any] | None = None
+    quiet_progress: bool = False
     withhold_draft: Callable[[], bool] | None = None
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
@@ -516,7 +516,7 @@ class _StreamingResponse:
         """Derive Matrix delivery fields from the canonical target."""
         self._presentation = CollectedStreamPresentation(
             show_tool_calls=self.show_tool_calls,
-            track_hidden_tools=self.quiet_progress is not None,
+            track_hidden_tools=self.quiet_progress,
             replaces_text=self.replaces_text,
             preview_limits=self.config.defaults.tool_trace_preview.to_limits(),
             live=True,
@@ -543,18 +543,13 @@ class _StreamingResponse:
         self._presentation.response_text = text
 
     @property
-    def _hides_tool_trace(self) -> bool:
-        return self.quiet_progress is not None and not self.show_tool_calls
-
-    @property
     def tool_trace(self) -> list[ToolTraceEntry]:
-        """The span-local trace that can appear in progress."""
-        return [] if self._hides_tool_trace else self._presentation.tool_trace
+        """The span-local tool trace, including calls only its audit may use."""
+        return self._presentation.tool_trace
 
     @tool_trace.setter
     def tool_trace(self, trace: list[ToolTraceEntry]) -> None:
-        if not self._hides_tool_trace:
-            self._presentation.tool_trace = trace
+        self._presentation.tool_trace = trace
 
     @property
     def presentation_state(self) -> dict[str, object] | None:
@@ -572,7 +567,7 @@ class _StreamingResponse:
 
     @property
     def _tool_trace_version(self) -> int:
-        return 0 if self._hides_tool_trace else self._presentation.tool_trace_version
+        return self._presentation.tool_trace_version
 
     @property
     def _tool_progress_version(self) -> int:
@@ -603,15 +598,13 @@ class _StreamingResponse:
         )
 
     def _visible_span(self, span: Segment) -> Segment:
-        if self.quiet_progress is not None:
+        if self.quiet_progress:
             span = replace(span, text=quiet_progress_text(span.text))
         # Team snapshots already project each slot before its label is rendered.
         return project_answer(
             span,
-            hold_no_reply=("marker" if self.quiet_progress is not None else "prefix")
-            if (self.hold_no_reply or self.quiet_progress is not None)
-            and not self.replaces_text
-            and self._failed_reply is None
+            hold_no_reply=("marker" if self.quiet_progress else "prefix")
+            if (self.hold_no_reply or self.quiet_progress) and not self.replaces_text and self._failed_reply is None
             else None,
         )
 
@@ -1083,7 +1076,7 @@ class _StreamingResponse:
         itself: nothing is committed, so the next edit is still owed, and the throttle clock advances so an outage is
         retried at the update cadence rather than on every streamed token.
         """
-        if is_initial_send and self.quiet_progress is None:
+        if is_initial_send and not self.quiet_progress:
             msg = "Failed to send initial streaming message"
             raise RuntimeError(msg)
         logger.warning(
@@ -1138,7 +1131,10 @@ class _StreamingResponse:
         allow_empty_progress: bool,
     ) -> _StreamingDeliverySnapshot | None:
         """Freeze all mutable stream state needed for one formatting pass."""
-        warmup_suffix_lines = self._warmup_state.render_lines(show_tool_calls=self.show_tool_calls)
+        quiet_create = self.quiet_progress and self.event_id is None
+        warmup_suffix_lines = (
+            () if quiet_create else self._warmup_state.render_lines(show_tool_calls=self.show_tool_calls)
+        )
         if (
             not self.base_presentation.segments
             and not self.accumulated_text.strip()
@@ -1151,7 +1147,7 @@ class _StreamingResponse:
         span = _copy_span(self._span_answer())
         visible = self._visible_span(span)
         presentation = with_answer(self.base_presentation, visible)
-        body, trace = self._body_and_trace(presentation, visible)
+        body, trace = (PROGRESS_PLACEHOLDER, ()) if quiet_create else self._body_and_trace(presentation, visible)
         return _StreamingDeliverySnapshot(
             config=self.config,
             runtime_paths=self.runtime_paths,
@@ -1222,8 +1218,9 @@ class _StreamingResponse:
             extra_content[RESOLVED_IN_TURN_KEY] = True
         if self.event_id is not None and not self.live_active and (reasoning := self._reasoning_content()) is not None:
             extra_content[REASONING_CONTENT_KEY] = reasoning
-        if self.quiet_progress is not None:
-            extra_content.update(self.quiet_progress)
+        if self.quiet_progress:
+            extra_content.update(msgtype="m.notice")
+            extra_content[QUIET_PROGRESS_KEY] = extra_content[SUPPRESS_PUSH_KEY] = True
         return extra_content
 
     def _reasoning_content(self) -> dict[str, Any] | None:
@@ -1254,11 +1251,10 @@ class _StreamingResponse:
             terminal=self._terminal_answer(span),
             acknowledged_body=body,
             acknowledged_visible_state=state,
-            reasoning_content=None if self.draft_progress_blocked else self._reasoning_content(),
+            reasoning_content=None if self.quiet_progress else self._reasoning_content(),
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
             failed_reply=self._failed_reply,
             record_live_presentation=self.record_live_presentation if self.live is not None else None,
-            audit_tool_trace=tuple(self._presentation.tool_trace) if self._hides_tool_trace else (),
         )
 
     async def _prepare_delivery_async(
@@ -1439,14 +1435,13 @@ class _StreamingResponse:
             display_text,
             provenance=self.provenance,
             transient_failure_recoverable=True,
-            message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE if self.quiet_progress is not None else "m.room.message",
             write_allowed=write_allowed if self.withhold_draft is not None else None,
         )
         if delivered is None and withheld:
             return None
         # A quiet checkpoint may show an idle compaction, but only public delivery acknowledges it.
         if (
-            self.quiet_progress is None
+            not self.quiet_progress
             and delivered is not None
             and self.compactions is not None
             and not progress.placeholder_only
@@ -2078,7 +2073,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
     hold_no_reply: bool = False,
-    quiet_progress: Mapping[str, Any] | None = None,
+    quiet_progress: bool = False,
     withhold_draft: Callable[[], bool] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
 ) -> StreamCompletion:
@@ -2187,7 +2182,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             raise
         except StreamingLifecycleSuspensionError as exc:
             _log_progress_task_errors(task_errors, event_id=streaming.event_id, room_id=target.room_id)
-            if streaming.quiet_progress is not None:
+            if streaming.quiet_progress:
                 # A public pause does not depend on delivery of the quiet checkpoint. A team already
                 # hands over its canonical document; an agent hands over the ordered stream and tool markers.
                 if not streaming.replaces_text:
@@ -2237,8 +2232,6 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     event_id: str,
     show_tool_calls: bool,
     hold_no_reply: bool = False,
-    quiet_progress: Mapping[str, Any] | None = None,
-    withhold_draft: Callable[[], bool] | None = None,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     provenance: TurnOutput,
@@ -2280,9 +2273,6 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         max_idle=stream_config.max_idle,
         show_tool_calls=show_tool_calls,
         hold_no_reply=hold_no_reply,
-        quiet_progress=quiet_progress,
-        withhold_draft=withhold_draft,
-        placeholder_progress_sent=quiet_progress is not None,
         provenance=provenance,
         extra_content=extra_content,
         active_model=active_model,
@@ -2293,7 +2283,6 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
         progress_write_ahead=progress_write_ahead,
         progress_delivered=progress_delivered,
     )
-    streaming._shows_stream = quiet_progress is not None
     published = False
 
     worker_progress_queue: asyncio.Queue[WorkerProgressEvent] = asyncio.Queue()
@@ -2316,11 +2305,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
                 streaming._presentation.replace_tool_progress(chunk.tool_progress)
             # Callers keep mutating their trace entries; hold an owned copy of the published state.
             trace = chunk.tool_trace
-            trace_changed = (
-                trace is not None
-                and not streaming._hides_tool_trace
-                and streaming._presentation.replace_tool_trace(trace)
-            )
+            trace_changed = trace is not None and streaming._presentation.replace_tool_trace(trace)
             if not published:
                 published = True
                 streaming.accumulated_text = chunk.content

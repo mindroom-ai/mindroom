@@ -552,9 +552,8 @@ _TABLES = (
         room_id TEXT NOT NULL,
         thread_id TEXT,
         membership_epoch BIGINT NOT NULL,
-        -- Public event and short-lived quiet progress reference are different creates.
+        -- Bound by the first acknowledged create, in any state.
         event_id TEXT,
-        live_event_id TEXT,
         state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'completed', 'cancelled', 'failed', 'gone')),
         current_span_id TEXT,
         last_span_id TEXT NOT NULL,

@@ -127,7 +127,6 @@ class SpanHandle:
     # Live provisional, status-less io.mindroom.ai_run progress for this span's writes.
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
-    # None has no quiet progress; an empty mapping has quiet progress but no schedule attribution.
     silent_schedule: dict[str, str] | None = None
     goal_effect: Callable[[TurnEnding], rl.SettleGoal | None] | None = None
     replayed_approval: bool = False
@@ -197,6 +196,11 @@ class SpanHandle:
             # A durable write recorded the last progress edit's confirmation.
             self.unconfirmed_progress = None
 
+    @property
+    def quiet_progress(self) -> bool:
+        """Whether this reply has offered a quiet parent but not a public answer or pause."""
+        return self.reply.quiet_progress
+
     def can_retire_progress(self, reply: rl.Reply | None = None) -> bool:
         """Whether this span can retire the recorded display without removing an answer or approval."""
         reply = self.reply if reply is None else reply
@@ -256,7 +260,7 @@ def current_span() -> SpanHandle | None:
 def current_reply_event_id() -> str | None:
     """Return the event the current span's reply shows, if any."""
     handle = current_span()
-    return None if handle is None else handle.reply.event_id
+    return None if handle is None or handle.quiet_progress else handle.reply.event_id
 
 
 def current_span_stopped() -> bool:
@@ -861,6 +865,8 @@ def _handle_for(
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
+    if shown.quiet_progress:
+        return SpanHandle(runtime=runtime, span=span, reply=reply, base=empty)
     restarted = after_restart(shown, config_change=config_change)
     base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
     return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
@@ -895,7 +901,7 @@ class ReplyWrite:
     # ``None`` for a row that creates its reply.
     decide: Callable[[rl.Reply, rl.Span], rl.Transition] | None
     placeholder_only: bool = False
-    provisional: bool = False
+    promotes_quiet_progress: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
     silent_schedule: Mapping[str, str] | None = None
@@ -1014,19 +1020,21 @@ def initial_write(
     shown: Presentation,
     *,
     placeholder_only: bool,
-    provisional: bool = False,
+    quiet: bool = False,
 ) -> ReplyWrite:
     """Return the reply's first visible create as the span's ``INITIAL`` row."""
+    if quiet:
+        # Drafts have normal wire checkpoints, but are not retained answer segments.
+        shown = replace(handle.base, segments=(), quiet_progress=True)
+        placeholder_only = True
     encoded = encode_presentation(shown)
     revision = handle.reply.revision
-    provisional = provisional or (placeholder_only and handle.silent_schedule is not None)
     return ReplyWrite(
         span=handle.span,
         handle=handle,
         stage=rl.WriteStage.INITIAL,
         shown=shown,
         placeholder_only=placeholder_only,
-        provisional=provisional,
         decide=lambda reply, span: rl.enqueue_initial(
             reply,
             span,
@@ -1034,7 +1042,6 @@ def initial_write(
             placeholder_only=placeholder_only,
             prepared_revision=revision,
             now_ns=time.time_ns(),
-            provisional=provisional,
         ),
     )
 
@@ -1076,6 +1083,7 @@ def terminal_write(
         shown=shown,
         # A note is not a placeholder: a later suppression must not redact it.
         placeholder_only=render_body(shown)[0] == shown.placeholder,
+        promotes_quiet_progress=handle.quiet_progress,
         decide=handle.with_goal(decide, ending or Completed()),
     )
 
@@ -1089,6 +1097,7 @@ def owed_note_write(reply: rl.Reply, span: rl.Span, shown: Presentation, *, span
         stage=rl.WriteStage.EDIT if span_has_final else rl.WriteStage.FINAL,
         shown=shown,
         silent_schedule=None if reply.owed_write is None else reply.owed_write.silent_schedule,
+        promotes_quiet_progress=reply.quiet_progress,
         decide=lambda current, owner: rl.flush_owed_write(
             current,
             owner,
@@ -1173,7 +1182,7 @@ def interrupted_end(
             return _NotedEnd(rl.ReplyState.FAILED, note_segment(kind))
         detail = "" if ending.detail is None else redact_sensitive_text(ending.detail)
         return _NotedEnd(rl.ReplyState.FAILED, note_segment(NoteKind.ERROR, format_error_note(detail)))
-    if reply.event_id is None:
+    if reply.event_id is None or (ending.source == "sync_restart" and reply.quiet_progress):
         return None
     note = note_segment(_interruption_note(ending.source))
     return _NotedEnd(rl.ReplyState.FAILED if delivery_started else rl.ReplyState.ACTIVE, note)

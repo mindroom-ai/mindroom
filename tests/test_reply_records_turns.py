@@ -1705,7 +1705,7 @@ async def test_a_suppressed_reply_settles_its_sources_through_its_records_alone(
 
 
 async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: Path) -> None:
-    """A before-response failure creates one public reply, which never edits the provisional reference."""
+    """A silent schedule's before-response hook failure promotes its quiet parent without exposing the draft."""
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
@@ -1729,10 +1729,14 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     reply = await _reply(bot)
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
-    [sent] = [call for call in bot.client.room_send.await_args_list if call.kwargs["message_type"] == "m.room.message"]
-    assert sent.kwargs["content"]["body"] == "Response failed. Please retry."
-    assert "m.new_content" not in sent.kwargs["content"]
-    assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    assert _sent_bodies(bot) == ["Thinking...", "Response failed. Please retry."]
+    parent, sent = bot.client.room_send.await_args_list
+    assert parent.kwargs["content"]["io.mindroom.quiet_progress"] is True
+    assert sent.kwargs["message_type"] == "m.room.message"
+    content = sent.kwargs["content"]
+    assert content["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent1"}
+    assert content["m.new_content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    assert "io.mindroom.quiet_progress" not in content["m.new_content"]
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 

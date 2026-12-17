@@ -179,6 +179,7 @@ class WorkspaceThreadExportRunner:
                     group.rooms,
                     None,
                     config,
+                    runtime_paths=self._deps.runtime_paths,
                     membership_index=self._deps.agent_reply_memberships,
                 )
 
@@ -317,6 +318,7 @@ class WorkspaceThreadExportRunner:
                     tuple(rooms),
                     agent_targets,
                     config,
+                    runtime_paths=self._deps.runtime_paths,
                     membership_index=self._deps.agent_reply_memberships,
                     exported=self._exported.setdefault(agent_name, {}),
                 ),
@@ -362,6 +364,7 @@ def _source_for_bot(
     targets: tuple[ThreadExportTarget, ...] | None,
     config: Config,
     *,
+    runtime_paths: RuntimePaths,
     membership_index: AgentReplyMembershipIndex,
     exported: ExportedThreads | None = None,
 ) -> ThreadExportSource:
@@ -375,6 +378,7 @@ def _source_for_bot(
             config=config,
             store=bot.journal_principal(),
             self_sender=bot.matrix_id.full_id,
+            runtime_paths=runtime_paths,
         ),
         rooms=rooms,
         entity_name=bot.agent_name,

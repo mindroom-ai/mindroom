@@ -484,6 +484,7 @@ class AgentBot:
         )
         self._conversation_reader = ConversationReader(
             store=principal,
+            sender_is_managed=lambda sender: self._ingress_validator.sender_is_trusted_for_ingress_metadata(sender),
             hydrator=ConversationHydrator(
                 store=principal,
                 runtime=self._runtime_view,
@@ -654,6 +655,12 @@ class AgentBot:
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
+                observe_reply_promotion=lambda parent, edit: (
+                    self.orchestrator.thread_auto_reopen.observe_reply_promotion(
+                        parent,
+                        edit,
+                    )
+                ),
             ),
         )
         self._post_response_effects_support = PostResponseEffectsSupport(

@@ -28,6 +28,7 @@ from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.transport_progress import is_unfinished_reply
+from mindroom.matrix_content_keys import is_quiet_progress
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
@@ -1352,7 +1353,12 @@ class ReactiveTriggerService:
         )
         if sender_decision != "allow":
             return sender_decision
-        return "hold" if self._should_hold_unfinished_reply(rule.trigger_id, msg) else "allow"
+        if self._should_hold_unfinished_reply(rule.trigger_id, msg):
+            return "hold"
+        quiet = is_quiet_progress(msg.content) and bot.ingress_validator.sender_is_trusted_for_ingress_metadata(
+            msg.sender,
+        )
+        return "skip" if quiet else "allow"
 
     def _check_room_message_sender_authorization(
         self,

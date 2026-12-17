@@ -200,6 +200,7 @@ class Presentation:
     trailing_note: Segment | None = None
     placeholder: str = AGENT_PLACEHOLDER
     show_tool_calls: bool = True
+    quiet_progress: bool = False
     # Frozen provisional, status-less io.mindroom.ai_run payload last shown on this reply.
     ai_run: Mapping[str, Any] | None = None
     turn_restrictions: TurnRestrictions = UNRESTRICTED
@@ -477,6 +478,8 @@ def encode_presentation(presentation: Presentation) -> str:
         encoded["trailing_note"] = _encode_segment(presentation.trailing_note)
     if presentation.ai_run is not None:
         encoded["ai_run"] = dict(presentation.ai_run)
+    if presentation.quiet_progress:
+        encoded["quiet_progress"] = True
     if presentation.mention_names:
         encoded["mention_names"] = presentation.mention_names
     if (restrictions := presentation.turn_restrictions.to_dict()) is not None:
@@ -515,6 +518,7 @@ def decode_presentation(stored: str) -> Presentation:
         trailing_note=_decode_segment(trailing) if trailing is not None else None,
         placeholder=placeholder,
         show_tool_calls=show_tool_calls,
+        quiet_progress=data.get("quiet_progress") is True,
         mention_names=tuple(mention_names),
         ai_run=cast("dict[str, Any] | None", ai_run),
         # An absent field has no denials; a present null is malformed just like any other invalid payload.

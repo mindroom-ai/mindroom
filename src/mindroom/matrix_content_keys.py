@@ -22,6 +22,7 @@ __all__ = [
     "MEMBER_NOTIFICATION_CONTENT_KEY",
     "NONTERMINAL_STREAM_STATUSES",
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
+    "QUIET_PROGRESS_KEY",
     "REACTIVE_TRIGGER_ID_KEY",
     "REASONING_CONTENT_KEY",
     "RESOLVED_IN_TURN_KEY",
@@ -71,6 +72,7 @@ __all__ = [
     "UNREADABLE_SIDECAR_NOTICE",
     "is_member_notification",
     "is_no_reply_prefix",
+    "is_quiet_progress",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
     "quiet_progress_text",
@@ -144,16 +146,17 @@ def without_no_report_lines(text: str, *, hold_fragment: bool = False) -> str:
     lines = text.splitlines()
     if hold_fragment and lines:
         last_line = lines[-1]
-        if "_" in last_line and text.endswith(last_line) and is_no_reply_prefix(last_line):
+        if text.endswith(last_line) and is_no_reply_prefix(last_line):
             lines.pop()
     return "\n".join(line for line in lines if not is_standalone_no_reply(line)).rstrip()
 
 
 def quiet_progress_text(text: str) -> str:
-    """Hide no-report lines and hold a token-shaped trailing fragment, but not ordinary narration such as "No"."""
+    """Hide no-report lines and hold an unfinished token-shaped trailing line."""
     return without_no_report_lines(text, hold_fragment=True)
 
 
+QUIET_PROGRESS_KEY = "io.mindroom.quiet_progress"
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
 STREAM_STATUS_PENDING = "pending"
 STREAM_STATUS_STREAMING = "streaming"
@@ -168,6 +171,18 @@ NONTERMINAL_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_ST
 UNFINISHED_REPLY_STATUSES = frozenset(
     {STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING, STREAM_STATUS_APPROVAL_PENDING},
 )
+
+
+def is_quiet_progress(content: Mapping[str, object]) -> bool:
+    """Recognize live quiet content. Callers must establish its sender and cleartext provenance."""
+    return (
+        content.get(QUIET_PROGRESS_KEY) is True
+        and content.get(SUPPRESS_PUSH_KEY) is True
+        and content.get("msgtype") == "m.notice"
+        and content.get(STREAM_STATUS_KEY) in (STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING)
+    )
+
+
 STREAM_VISIBLE_BODY_KEY = "io.mindroom.visible_body"
 STREAM_WARMUP_SUFFIX_KEY = "io.mindroom.warmup_suffix"
 # The identity of the outbox row a payload was frozen for; a write sent outside the outbox carries none.

@@ -58,7 +58,7 @@ from mindroom.matrix.history_visibility import read_authorization_room_state
 from mindroom.matrix.large_messages import MatrixSidecarUploadError, prepare_large_message, upload_json_sidecar
 from mindroom.matrix.provenance import FrozenContent, TurnOutput, stamped
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT, TurnSource
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import QUIET_PROGRESS_KEY, STREAM_STATUS_KEY, SUPPRESS_PUSH_KEY
 from mindroom.tool_system.context_scope import tool_runtime_context
 from mindroom.turn_restrictions import (
     AUTOMATION_WRITE_CAPABILITY,
@@ -569,6 +569,9 @@ def test_encryption_exposes_only_mindroom_recovery_markers(
             "m.mentions": {"user_ids": ["@private:example.org"]},
             "msgtype": "m.notice",
             STREAM_STATUS_KEY: "streaming",
+            QUIET_PROGRESS_KEY: True,
+            SUPPRESS_PUSH_KEY: True,
+            "io.mindroom.scheduled_run": {"task_id": "private schedule"},
             VISIBLE_ROUTER_VOICE_ECHO_KEY: True,
             CONFIG_CONFIRMATION_REACTION_KEY: "$reaction",
         },
@@ -580,6 +583,8 @@ def test_encryption_exposes_only_mindroom_recovery_markers(
         "ciphertext": "encrypted payload",
         "m.relates_to": relation,
         STREAM_STATUS_KEY: "streaming",
+        QUIET_PROGRESS_KEY: True,
+        SUPPRESS_PUSH_KEY: True,
         VISIBLE_ROUTER_VOICE_ECHO_KEY: True,
         CONFIG_CONFIRMATION_REACTION_KEY: "$reaction",
     }

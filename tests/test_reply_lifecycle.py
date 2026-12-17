@@ -1721,21 +1721,10 @@ def test_owner_lost_fails_settled_orphans_with_a_restart_note() -> None:
     reply, span = _turn()
     stale = replace(span, bot_generation=OLD_GEN)
     facts = rl.OwnerLostFacts(active_generation=GEN, sources_pending=False)
-    public = rl.enqueue_initial(
-        reply,
-        stale,
-        shown="ph",
-        placeholder_only=True,
-        prepared_revision=reply.revision,
-        now_ns=NOW,
-    )
-    assert public.reply is not None
-    assert public.reply.event_id is None  # The create may already be visible even without its acknowledgement.
-    for offered in (public.reply, replace(public.reply, event_id="$reply")):
-        transition = rl.owner_lost(offered, stale, facts, now_ns=NOW)
-        assert transition.reply is not None
-        assert transition.reply.state is ReplyState.FAILED
-        assert transition.reply.owed_write == rl.OwedWrite(span.span_id, rl.NoteKind.RESTART)
+    transition = rl.owner_lost(replace(reply, event_id="$reply"), stale, facts, now_ns=NOW)
+    assert transition.reply is not None
+    assert transition.reply.state is ReplyState.FAILED
+    assert transition.reply.owed_write == rl.OwedWrite(span.span_id, rl.NoteKind.RESTART)
     silent = rl.owner_lost(reply, stale, facts, now_ns=NOW)
     assert silent.reply is not None
     assert silent.reply.state is ReplyState.GONE

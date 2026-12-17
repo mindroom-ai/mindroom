@@ -487,6 +487,33 @@ def stream_ending(event_id: str, *, replaces: str, ts: int) -> dict[str, Any]:
     return ending
 
 
+async def test_export_keeps_quiet_drafts_out_but_preserves_the_promoted_reply(router: PrincipalStore) -> None:
+    """The authoritative current edit wins; another sender cannot borrow the marker to disappear."""
+    marker = {
+        "msgtype": "m.notice",
+        "io.mindroom.quiet_progress": True,
+        "io.mindroom.suppress_push": True,
+        STREAM_STATUS_KEY: STREAM_STATUS_PENDING,
+    }
+    homeserver = FakeHomeserver()
+    serve_thread(
+        homeserver,
+        raw(ROOT, "root", ts=100),
+        [
+            raw("$draft", "draft only", ts=200, sender=ROUTER, thread_id=ROOT, extra_content=marker),
+            raw("$promoted", "old draft", ts=300, sender=ROUTER, thread_id=ROOT, extra_content=marker),
+            raw("$other", "other notice", ts=400, thread_id=ROOT, extra_content=marker),
+            raw("$edit", "finding", ts=500, sender=ROUTER, replaces="$promoted"),
+        ],
+    )
+
+    assert [(message.event_id, message.body) for message in await export(reader_for(router, homeserver))] == [
+        (ROOT, "root"),
+        ("$promoted", "finding"),
+        ("$other", "other notice"),
+    ]
+
+
 async def test_a_reply_ending_the_thread_walk_missed_is_exported(router: PrincipalStore) -> None:
     """A recursive walk that left out how a reply ended still exports the ending, not its placeholder."""
     homeserver = FakeHomeserver()

@@ -638,7 +638,8 @@ class ApprovalContinuationRunner:
             if created is None or not handle.reply.placeholder_only:
                 return _ShownPause(created, "sent", handle, display)
             reply = handle.reply
-        if not shows_text:
+        handle.note_reply(reply)
+        if not shows_text and not handle.quiet_progress:
             return _ShownPause(reply.event_id, None, handle, display)
         return _ShownPause(reply.event_id, "edited", handle, display)
 
@@ -1003,32 +1004,18 @@ class ApprovalContinuationRunner:
             provisional_ai_run = streaming_ai_run_content(model)
             if (handle := current_span()) is not None:
                 handle.set_reply_model(model)
-        quiet = request.response_envelope.origin.silent
-        progress_event_id: str | None = claimed.response_event_id
-        if quiet:
-            handle = current_span()
-            assert handle is not None
-            handle.silent_schedule = request.silent_schedule or {}
-            progress_event_id = await self.deps.delivery_gateway.send_reply_placeholder(
-                handle,
-                target,
-                handle.base.placeholder,
-                notice=True,
-            )
-        # A quiet resume keeps the public pause intact, even while its live reference shows updates.
+        # Don't publish an unchecked silent continuation into its already public pause.
         progress_scope: AbstractAsyncContextManager[ProgressStream | None] = (
             self.deps.delivery_gateway.stream_progress(
                 target=target,
-                event_id=progress_event_id,
+                event_id=claimed.response_event_id,
                 identity=identity,
                 show_tool_calls=claimed.show_tool_calls,
                 extra_content=merge_response_extra_content(provisional_ai_run, claimed.attachment_ids),
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if progress_event_id is not None
-            and request.progress_allowed
-            and not self.deps.delivery_gateway.deps.response_hooks.requires_whole_silent_reply(silent=quiet)
+            if not request.quiet
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1068,7 +1055,7 @@ class ApprovalContinuationRunner:
                         tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
                     ),
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                    live_checkpoint=progress.live_checkpoint if progress is not None and not quiet else None,
+                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                     run_succeeded=True,
                 ),

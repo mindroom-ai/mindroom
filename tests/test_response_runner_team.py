@@ -1364,12 +1364,12 @@ class TestAgentBot(AgentBotTestBase):
         assert send_kwargs["adopt_existing_placeholder"] is True
 
     @pytest.mark.asyncio
-    async def test_silent_schedule_team_response_starts_quietly_and_creates_finding(
+    async def test_silent_schedule_team_response_promotes_its_quiet_parent(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """A team shows quiet progress on the same path as an agent and creates a finding."""
+        """A team shows quiet progress and promotes it in place, like an agent."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -1424,14 +1424,14 @@ class TestAgentBot(AgentBotTestBase):
         [initial, *updates] = [
             send.kwargs for send in bot.client.room_send.await_args_list if send.kwargs["message_type"] != "m.reaction"
         ]
-        assert initial["message_type"] == "io.mindroom.scheduled.run"
-        assert initial["content"]["io.mindroom.scheduled_run"]["outcome"] == "running"
-        assert initial["content"]["io.mindroom.suppress_push"] is True
-        assert initial["content"]["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$root"}
-        [finding] = [write for write in updates if write["message_type"] == "m.room.message"]
-        assert finding["content"]["body"] == "Finding"
-        assert finding["content"]["m.relates_to"]["rel_type"] == "m.thread"
-        assert "m.new_content" not in finding["content"]
+        assert initial["message_type"] == "m.room.message"
+        assert initial["content"]["io.mindroom.quiet_progress"] is True
+        assert initial["content"]["m.relates_to"]["rel_type"] == "m.thread"
+        [finding] = [
+            write["content"] for write in updates if write["content"].get("io.mindroom.stream_status") == "completed"
+        ]
+        assert finding["m.new_content"]["body"] == "Finding"
+        assert finding["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$response1"}
 
     @pytest.mark.asyncio
     async def test_silent_schedule_ad_hoc_team_writes_receipt_to_each_member(

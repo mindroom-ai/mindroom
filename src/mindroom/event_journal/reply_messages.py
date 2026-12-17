@@ -10,7 +10,6 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.matrix_content_keys import SILENT_SCHEDULE_RUN_EVENT_TYPE
 from mindroom.matrix_identifiers import storable_matrix_id
 from mindroom.reply_lifecycle import (
     NoteKind,
@@ -18,6 +17,7 @@ from mindroom.reply_lifecycle import (
     Reply,
     ReplyState,
     departed,
+    is_quiet_placeholder,
 )
 
 from . import reply_spans
@@ -72,7 +72,7 @@ _HELD_BY = """(
 
 _REPLY_COLUMNS = f"""
     reply_id, entity_name, room_id, thread_id, membership_epoch,
-    event_id, live_event_id, state, current_span_id, last_span_id, presentation_json,
+    event_id, state, current_span_id, last_span_id, presentation_json,
     possibly_shown_json, confirmed_seq, revision,
     placeholder_only, stop_receipt_order, stop_applied_receipt_order, stop_button_event_id,
     redaction_pending_json, owed_write_json, reply_sequence, {_HELD_BY} AS approval_id, created_at_ns, updated_at_ns
@@ -147,7 +147,6 @@ def _reply(row: Row) -> Reply:
         created_at_ns=int(row["created_at_ns"]),
         updated_at_ns=int(row["updated_at_ns"]),
         event_id=cast("str | None", row["event_id"]),
-        live_event_id=cast("str | None", row["live_event_id"]),
         current_span_id=cast("str | None", row["current_span_id"]),
         possibly_shown=cast("str | None", row["possibly_shown_json"]),
         confirmed_seq=_optional_int(row["confirmed_seq"]),
@@ -476,16 +475,15 @@ def _save(transaction: Transaction, principal_id: str, reply: Reply) -> None:
     transaction.execute(
         """
         INSERT INTO reply_messages (
-            principal_id, reply_id, entity_name, room_id, thread_id, membership_epoch, event_id, live_event_id, state,
+            principal_id, reply_id, entity_name, room_id, thread_id, membership_epoch, event_id, state,
             current_span_id, last_span_id, presentation_json, possibly_shown_json,
             confirmed_seq, revision, placeholder_only, stop_receipt_order,
             stop_applied_receipt_order, stop_button_event_id, redaction_pending_json,
             owed_write_json, reply_sequence, created_at_ns, updated_at_ns
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal_id, reply_id) DO UPDATE SET
             membership_epoch = excluded.membership_epoch,
             event_id = excluded.event_id,
-            live_event_id = excluded.live_event_id,
             state = excluded.state,
             current_span_id = excluded.current_span_id,
             last_span_id = excluded.last_span_id,
@@ -510,7 +508,6 @@ def _save(transaction: Transaction, principal_id: str, reply: Reply) -> None:
             reply.thread_id,
             reply.membership_epoch,
             reply.event_id,
-            reply.live_event_id,
             reply.state.value,
             reply.current_span_id,
             reply.last_span_id,
@@ -547,29 +544,33 @@ def persist(transaction: Transaction, principal_id: str, transition: Transition)
 
 
 def has_unresolved_create(transaction: Transaction, principal_id: str, room_id: str) -> bool:
-    """Return whether a running reply in the room offered a public create the homeserver has not acknowledged yet.
+    """Return whether a running reply in the room offered a create the homeserver has not acknowledged yet.
 
     Only then can a Stop name an event no reply is bound to: the user saw the
     event before this bot learned which one it was.
     """
-    row = transaction.fetchone(
+    rows = transaction.fetchall(
         """
-        SELECT 1 AS present FROM reply_messages AS reply
+        SELECT reply.placeholder_only, reply.possibly_shown_json FROM reply_messages AS reply
         WHERE reply.principal_id = ? AND reply.room_id = ? AND reply.event_id IS NULL
           AND reply.state IN ('active', 'paused')
           AND EXISTS (
             SELECT 1 FROM matrix_delivery_outbox AS row
             WHERE row.principal_id = reply.principal_id AND row.reply_id = reply.reply_id
-              AND row.event_type <> ?
               AND row.stage IN ('initial', 'final') AND row.edits_event_id IS NULL
               AND row.attempted = 1 AND row.acknowledged_event_id IS NULL
               AND row.retired = 0 AND row.permanent_failure_reason IS NULL
           )
-        LIMIT 1
         """,
-        (principal_id, room_id, SILENT_SCHEDULE_RUN_EVENT_TYPE),
+        (principal_id, room_id),
     )
-    return row is not None
+    return any(
+        not is_quiet_placeholder(
+            placeholder_only=bool(row["placeholder_only"]),
+            possibly_shown=row["possibly_shown_json"],
+        )
+        for row in rows
+    )
 
 
 def record_pending_stop(

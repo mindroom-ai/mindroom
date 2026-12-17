@@ -40,6 +40,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import HydrationPolicy
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader, projected_visible_messages
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.views import ExportProjectionView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
@@ -107,6 +109,7 @@ def export_conversation_reader(
     config: Config,
     store: ExportProjectionView,
     self_sender: str,
+    runtime_paths: RuntimePaths | None = None,
 ) -> ProjectedThreadReader:
     """Return an export reader borrowing the running owner's client and principal.
 
@@ -118,6 +121,9 @@ def export_conversation_reader(
     return ProjectedThreadReader(
         reader=ConversationReader(
             store=store,
+            sender_is_managed=(
+                None if runtime_paths is None else entity_identity_registry(config, runtime_paths).is_managed_user_id
+            ),
             hydrator=ConversationHydrator(
                 store=store,
                 runtime=_ExportClientRuntime(client=client, config=config),
