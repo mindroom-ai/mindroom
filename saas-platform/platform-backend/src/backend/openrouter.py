@@ -53,9 +53,8 @@ class CreatedOpenRouterKey:
 
 @dataclass(frozen=True)
 class OpenRouterKeyUsage:
-    """Lifetime and calendar-month spend reported by OpenRouter, in USD."""
+    """Calendar-month spend reported by OpenRouter, in USD."""
 
-    usage: float
     usage_monthly: float
 
 
@@ -165,13 +164,13 @@ def _raise_for_key_status(status: int, response_body: bytes, action: str) -> Non
 def get_openrouter_key(
     *, management_api_key: str, key_hash: str, http_get: HttpGet = _default_http_get
 ) -> OpenRouterKeyUsage:
-    """Read current key spend from the OpenRouter management API."""
+    """Read the key's current UTC month spend from the OpenRouter management API."""
     url, headers = _key_request_target(management_api_key, key_hash, "read")
     status, response_body = http_get(url, headers)
     _raise_for_key_status(status, response_body, "read")
     try:
         data = json.loads(response_body)["data"]
-        return OpenRouterKeyUsage(usage=float(data["usage"]), usage_monthly=float(data["usage_monthly"]))
+        return OpenRouterKeyUsage(usage_monthly=float(data["usage_monthly"]))
     except (KeyError, TypeError, ValueError) as exc:
         msg = "OpenRouter key read response has invalid usage metadata"
         raise OpenRouterError(msg) from exc

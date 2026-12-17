@@ -312,12 +312,12 @@ def test_set_openrouter_key_limit_patches_spend_limit(limit_reset: Literal["mont
     )
 
 
-def test_get_openrouter_key_parses_provider_usage() -> None:
+def test_get_openrouter_key_parses_monthly_usage() -> None:
     def http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
         assert url == "https://openrouter.ai/api/v1/keys/hash_123"
         assert headers["Authorization"] == "Bearer test-management"
         return 200, b'{"data":{"usage":8.25,"usage_monthly":2.05}}'
 
     assert get_openrouter_key(management_api_key="test-management", key_hash="hash_123", http_get=http_get) == (
-        OpenRouterKeyUsage(usage=8.25, usage_monthly=2.05)
+        OpenRouterKeyUsage(usage_monthly=2.05)
     )

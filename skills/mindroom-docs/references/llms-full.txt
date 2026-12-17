@@ -33129,6 +33129,7 @@ Hosted trials include up to $5 of AI usage total (less if the plan includes less
 Plans without an included AI budget, including BYOK, get no included usage during the trial or after it.
 A hosted Stripe trial unlocks its plan's monthly AI allowance only after the first successful payment for a positive amount; the instance can stay running at the trial limit while Stripe finalizes its first invoice.
 Paid allowances reset on the first day of each UTC month, not on the Stripe billing date.
+Plan changes keep the instance's existing OpenRouter key and its accumulated usage.
 Downgrading never shrinks an instance's storage volumes, so a downgrade from `pro` keeps its larger volumes.
 Each Stripe customer gets a plan's trial only once, so cancelling and checking out again starts a paid subscription.
 

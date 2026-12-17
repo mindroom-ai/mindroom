@@ -2608,20 +2608,28 @@ async def test_active_converted_trial_without_positive_payment_stays_running_at_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tier", "trial_aligned", "usage", "expected_limit"),
+    ("tier", "trial_aligned", "usage", "usage_monthly", "expected_limit"),
     [
-        pytest.param("hobby", True, 2.1, 20, id="new-trial"),
-        pytest.param("hobby", True, 7.3, 23, id="legacy-cap-before-conversion"),
-        pytest.param("hobby", False, 7.3, 23, id="legacy-cap-after-conversion"),
-        pytest.param("pro", False, 42.1, 193, id="stale-pro-metadata"),
-        pytest.param("hobby", False, 42.1, 30, id="bounded-carryover"),
+        pytest.param("hobby", True, 2.1, 2.1, 20, id="new-trial"),
+        pytest.param("hobby", True, 7.3, 7.3, 23, id="legacy-cap-before-conversion"),
+        pytest.param("hobby", False, 7.3, 7.3, 23, id="legacy-cap-after-conversion"),
+        pytest.param("pro", False, 42.1, 42.1, 193, id="stale-pro-metadata"),
+        pytest.param("hobby", False, 42.1, 42.1, 30, id="bounded-carryover"),
+        # A trial that began in October spent $11.20 then and $7.30 in November before the cap was applied.
+        pytest.param("hobby", False, 18.5, 7.3, 23, id="legacy-trial-crosses-month-boundary"),
     ],
 )
 async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_month(
-    platform: Platform, key_requests: Mock, tier: str, trial_aligned: bool, usage: float, expected_limit: int
+    platform: Platform,
+    key_requests: Mock,
+    tier: str,
+    trial_aligned: bool,
+    usage: float,
+    usage_monthly: float,
+    expected_limit: int,
 ) -> None:
     budget = get_plan_details(tier).included_ai_budget_usd
-    platform.db.tables["subscriptions"].append(_subscription("active", tier=tier, trial_ends_at="2026-11-04T00:00:00Z"))
+    platform.db.tables["subscriptions"].append(_subscription("active", tier=tier, trial_ends_at="2026-11-02T00:00:00Z"))
     platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
     platform.db.tables["instances"].append(
         _instance(
@@ -2633,13 +2641,13 @@ async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_mo
     )
     # OpenRouter may already have a cap while the DB still reports the former trial limit.
     key_requests.side_effect = [
-        (200, json.dumps({"data": {"limit": 5, "usage": usage, "usage_monthly": usage}}).encode()),
+        (200, json.dumps({"data": {"limit": 5, "usage": usage, "usage_monthly": usage_monthly}}).encode()),
         (200, b"{}"),
         (200, b"{}"),
     ]
     url = "https://openrouter.ai/api/v1/keys/key_hash_7"
     headers = {"Authorization": "Bearer test-management", "Content-Type": "application/json"}
-    now = datetime(2026, 11, 30, 23, 59, tzinfo=UTC)
+    now = datetime(2026, 11, 2, 1, tzinfo=UTC)
 
     assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
     assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors

@@ -696,8 +696,8 @@ async def set_instance_openrouter_key_limit(
             key = await to_thread.run_sync(
                 partial(get_openrouter_key, management_api_key=OPENROUTER_PROVISIONING_API_KEY, key_hash=key_hash)
             )
-            # Round the carried usage up to whole dollars, but never compensate more than one plan budget.
-            limit = max(limit, min(budget + ceil(key.usage), policy.max_limit_usd))
+            # Monthly limits subtract only this UTC month's usage, even if the trial spanned two months.
+            limit = max(limit, min(budget + ceil(key.usage_monthly), policy.max_limit_usd))
 
     await to_thread.run_sync(
         partial(
