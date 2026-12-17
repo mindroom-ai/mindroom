@@ -345,7 +345,8 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
 `extra_kwargs.auth_scope` is `shared` by default: requests from users and agents using shared models consume the connected ChatGPT account's Codex plan limits.
-Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts), which never fall back to shared credentials.
+Set it to `user` for [personal sign-ins in Connections](../connections-portal.md#model-accounts).
+Credential resolution for a personal alias never falls back to shared credentials; an explicitly configured [fallback alias](#fallback-models) uses its own configured credentials.
 For shared models, MindRoom uses an explicit `extra_kwargs.codex_home` first, then an administrator's shared dashboard connection, then the server's Codex CLI login (`CODEX_HOME` or `~/.codex`).
 Set `CODEX_HOME` in the process environment or the `.env` beside `config.yaml` to change the host fallback; `~` prefixes are expanded.
 In the Admin Dashboard, open **Credentials → Shared Model Connections** and choose **Connect Codex** or **Reconnect**, then enter the displayed code on OpenAI's sign-in page.
@@ -457,7 +458,8 @@ If OpenAI reports additional limits, all must permit the request because MindRoo
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
 
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
-It tries the exhausted route last until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
+An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
 An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
 Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
