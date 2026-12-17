@@ -37,7 +37,7 @@ from tests.bot_helpers import unique_room_send_responses
 from tests.contacts.test_admission import CAROL, CONTACT_ROOM, _contact, _setup
 from tests.contacts.test_turns import _bot as _contact_bot
 from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import paused_for_approval
+from tests.reply_span_helpers import pause_shown_reply, paused_for_approval
 from tests.response_runner_helpers import _bot, streamed_answer
 from tests.runtime_fixture_helpers import _make_room_get_event_response
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -917,7 +917,7 @@ async def test_redacted_prompt_cannot_replay_after_restart(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
 ) -> None:
-    """Redaction settles the pending answer and discards the selected revision before restart."""
+    """Redaction discards the selected revision, and replay settles the pending answer without it."""
     path = tmp_path / "answers.sqlite3"
     store = EventJournalStore.open_sqlite(path)
     bot = _bot(tmp_path, journal_store=store)
@@ -927,7 +927,9 @@ async def test_redacted_prompt_cannot_replay_after_restart(
     (source,) = await bot.journal_principal().pending()
     await _redact_sdk_prompt(bot, target)
     try:
-        await _assert_scrubbed_answer(bot, source.event_id)
+        principal = bot.journal_principal()
+        assert await principal.stored_selection(source.event_id) is None
+        assert await principal.is_pending(source.event_id)
     finally:
         await store.close()
 
@@ -939,7 +941,8 @@ async def test_redacted_prompt_cannot_replay_after_restart(
         monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
         runner = unwrap_extracted_collaborator(restarted._response_runner)
         await restarted._journal_dispatcher.drain_once()
-        # Simulate a replay that read the pending source just before redaction committed.
+        await _assert_scrubbed_answer(restarted, source.event_id)
+        # A replay that read the source just before redaction must be harmless too.
         await runner.handoff_runtime_source(source)
         await restarted._coalescing_gate.drain_all()
         await runner.inbox.wait_for_source_owned_inbox_responses()
@@ -999,8 +1002,8 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
     client.room_send.assert_not_awaited()
 
 
-async def _record_interrupted_plugin_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
-    """Persist what a crashed selection left: its pending source and confirmed placeholder with an open span."""
+async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
+    """Start a plugin answer's reply with a pending source, confirmed placeholder, and open span."""
     await _project_sdk_prompt(bot, edited=True)
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
     principal = bot.journal_principal()
@@ -1063,7 +1066,7 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
     try:
         bot = _bot(tmp_path, journal_store=store)
         client = _serve(bot, _ROOM, _REQUESTER)
-        source_event_id, placeholder, reply_id = await _record_interrupted_plugin_reply(bot, client)
+        source_event_id, placeholder, reply_id = await _start_plugin_answer_reply(bot, client)
     finally:
         await store.close()
 
@@ -1080,24 +1083,20 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
         assert await principal.is_pending(source_event_id)
 
         await _redact_sdk_prompt(restarted, target)
-        await _assert_scrubbed_answer(restarted, source_event_id)
-        ended = await principal.replies.load(reply_id)
-        assert ended is not None
-        assert (ended.state, ended.redaction_pending) == (ReplyState.GONE, (placeholder,))
-        assert await restarted._reply_runtime.deletions_ended() == (reply_id,)
-        restarted._replies_ended((reply_id,))
-        assert await wait_for_background_tasks(timeout=5, owner=restarted._runtime_view)
-        client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
-        cleaned = await principal.replies.load(reply_id)
-        assert cleaned is not None
-        assert cleaned.redaction_pending == ()
-        assert await restarted._reply_runtime.deletions_ended() == ()
+        assert await principal.stored_selection(source_event_id) is None
+        assert await principal.is_pending(source_event_id)
 
         model = AsyncMock(return_value="deleted prompt should not run")
         monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
         await restarted._journal_dispatcher.drain_once()
         await restarted._coalescing_gate.drain_all()
         await restarted._response_runner.inbox.wait_for_source_owned_inbox_responses()
+        assert await wait_for_background_tasks(timeout=5, owner=restarted._runtime_view)
+        await _assert_scrubbed_answer(restarted, source_event_id)
+        client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
+        cleaned = await principal.replies.load(reply_id)
+        assert cleaned is not None
+        assert (cleaned.state, cleaned.redaction_pending) == (ReplyState.GONE, ())
         model.assert_not_awaited()
         client.room_send.assert_not_awaited()
         assert await principal.pending() == ()
@@ -1134,3 +1133,40 @@ async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path
     assert await principal.is_pending(source.event_id)
     assert await principal.approvals.approval_continuation(continuation.approval_id) is not None
     assert await bot._reply_runtime.deletions_ended() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
+async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: Path, target: str) -> None:
+    """Deleting the replay snapshot must not take a pending source away from its live reply span."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    source_event_id, placeholder, reply_id = await _start_plugin_answer_reply(bot, client)
+    principal = bot.journal_principal()
+    reply = await principal.replies.load(reply_id)
+    assert reply is not None
+    assert reply.state == ReplyState.ACTIVE
+    assert reply.current_span_id is not None
+    span = await principal.replies.span(reply.current_span_id)
+    assert span is not None
+
+    await _redact_sdk_prompt(bot, target)
+    assert await principal.stored_selection(source_event_id) is None
+    assert await principal.is_pending(source_event_id)
+    continuation = await pause_shown_reply(
+        principal,
+        approval_continuation(
+            entity_name=bot.agent_name,
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            response_event_id=placeholder,
+            requester_id=_REQUESTER,
+            sources=span.sources,
+        ),
+        span,
+    )
+    assert continuation is not None
+    assert continuation.sources.pending_event_ids == (source_event_id,)
+    paused = await principal.replies.load(reply_id)
+    assert paused is not None
+    assert paused.state == ReplyState.PAUSED

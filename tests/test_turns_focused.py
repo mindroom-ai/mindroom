@@ -913,6 +913,7 @@ def _build_harness(
             visible_responses=visible_responses,
             retry_dispatch_sources=_retry_dispatch_sources,
             settle_dispatch_sources=_settle_ignored_dispatch_sources,
+            read_selection=AsyncMock(return_value=None),
             dispatch_source_is_terminal=_dispatch_source_is_terminal,
         ),
     )

@@ -88,6 +88,7 @@ class InteractiveSelectionsDeps:
     visible_responses: VisibleResponseReconciler
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     settle_dispatch_sources: Callable[[tuple[str, ...]], Awaitable[None]]
+    read_selection: Callable[[str], Awaitable[InteractiveSelection | None]]
     dispatch_source_is_terminal: Callable[[str], Coroutine[Any, Any, bool]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
@@ -144,11 +145,10 @@ class InteractiveSelections:
         room: nio.MatrixRoom,
         event: JournalEvent,
         reserve_ingress: Callable[[nio.MatrixRoom, str], IngressTicket],
-        read_selection: Callable[[str], Awaitable[InteractiveSelection | None]],
     ) -> None:
         """Place one journaled choice behind earlier work in the requester's lane."""
         source = event.source
-        selection = await read_selection(event.event_id)
+        selection = await self.deps.read_selection(event.event_id)
         if selection is None:
             await self.deps.settle_dispatch_sources((event.event_id,))
             return
@@ -374,7 +374,10 @@ class InteractiveSelections:
         interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
-        if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
+        plugin_answer = interactive_prompt_source_event_id is not None
+        if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id) or (
+            plugin_answer and await self._settle_missing_plugin_selection(source_event_id)
+        ):
             return False
         selection_handled_turn = self._selection_turn_record(
             selection,
@@ -383,14 +386,12 @@ class InteractiveSelections:
             response_target=response_target,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(selection_handled_turn)
+        # Redaction can discard an edited revision while leaving the logical question visible.
+        # Check before retrying a missing turn, and even if the turn record succeeded.
+        if plugin_answer and await self._settle_missing_plugin_selection(source_event_id):
+            return False
         if pending_turn is None or pending_turn.deleted_sources:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
-            return False
-        # Editing in place gives the turn no separate revision source; a redaction racing the
-        # record above can retire a plugin answer even if its logical question is still visible.
-        if interactive_prompt_source_event_id is not None and await self.deps.dispatch_source_is_terminal(
-            source_event_id,
-        ):
             return False
         selection_handled_turn = pending_turn.record
         lease_cm = (
@@ -482,6 +483,13 @@ class InteractiveSelections:
             # No answer took the acknowledgement's reply, so end it rather than leave it saying it is still processing.
             await self.deps.delivery_gateway.settle_unclaimed_reply(pending_event_ids, source_deleted=False)
             return False
+
+    async def _settle_missing_plugin_selection(self, source_event_id: str) -> bool:
+        """A queued answer with no revision left to run must give up its source."""
+        if await self.deps.read_selection(source_event_id) is not None:
+            return False
+        await self.deps.settle_dispatch_sources((source_event_id,))
+        return True
 
     async def _interactive_selection_is_durably_terminal(self, room_id: str, source_event_id: str) -> bool:
         """Return whether the exact selection source is durably terminal.

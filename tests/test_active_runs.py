@@ -1246,6 +1246,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
                 ),
                 retry_dispatch_sources=lambda *_a: None,
                 settle_dispatch_sources=AsyncMock(),
+                read_selection=AsyncMock(return_value=None),
                 dispatch_source_is_terminal=AsyncMock(return_value=terminal),
                 active_runs=cast("ActiveRunPublisher | None", kw.get("active_runs", publisher)),
                 can_publish_active_run=cast("Callable[[str], bool]", kw.get("can_publish", lambda _r: True)),
