@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,7 @@ from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     ThreadTagsError,
     is_thread_tag_tombstone,
+    is_valid_thread_tag_original_ts,
     normalize_tag_name,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.thread_tags import ThreadTagRecord
 
 __all__ = ["prepare_thread_tag_upgrade"]
 
@@ -101,10 +104,8 @@ def _plan(
         date = payload.get("set_at")
         if type(date) is int:
             date = (_EPOCH + timedelta(milliseconds=date)).isoformat()
-        if not isinstance(date, str) or not _ISO_DATE.fullmatch(date):
-            return {}
         normalized = {**payload, "set_at": date}
-        record = parse_thread_tag_record(tag, normalized)
+        record = _parse_chat_readable_tag(tag, normalized)
         if (
             record is None
             or try_parse_historical_matrix_user_id(record.set_by) is None
@@ -168,16 +169,12 @@ def _ok(response: nio.Response) -> bool:
     return transport is None or transport.status == 200
 
 
-def _same_event(current: dict[str, Any] | None, expected: Mapping[str, Any] | None, room_id: str) -> bool:
+def _same_event(current: dict[str, Any] | None, expected: Mapping[str, Any] | None) -> bool:
     if expected is None:
         return current is None
-    return (
-        current is not None
-        and current.get("room_id", room_id) == room_id
-        and all(
-            current.get(field) == expected[field]
-            for field in ("type", "state_key", "event_id", "sender", "origin_server_ts", "content")
-        )
+    return current is not None and all(
+        current[field] == expected[field]
+        for field in ("type", "state_key", "event_id", "sender", "origin_server_ts", "content")
     )
 
 
@@ -222,7 +219,7 @@ async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _History
     if required is None or user_power_level(power, writer, privileged_creators(create)) < required:
         raise _UnreadableStateError
     # Prove the server honours format=event by matching the immutable create event from authoritative state.
-    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create, room_id):
+    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
         raise _UnreadableStateError
     # Default shared covers the whole initial history. An explicit policy covers strictly later events only.
     return explicit, ts + (explicit is not None)
@@ -239,12 +236,11 @@ async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[st
     return isinstance(result, nio.RoomPutStateResponse)
 
 
-def _canonical_coverage(tag: str, current: Mapping[str, Any]) -> bool:
-    # Only retire fallback data when Chat as well as the backend can read the occupying record.
-    date = current.get("set_at")
-    return (
-        isinstance(date, str) and bool(_ISO_DATE.fullmatch(date)) and parse_thread_tag_record(tag, current) is not None
-    )
+def _parse_chat_readable_tag(tag: str, content: Mapping[str, Any]) -> ThreadTagRecord | None:
+    # Chat needs an ISO date on per-tag records even when the historical date was an integer.
+    if isinstance(date := content.get("set_at"), str) and _ISO_DATE.fullmatch(date):
+        return parse_thread_tag_record(tag, content)
+    return None
 
 
 def _old_snooze_tombstone(event: Mapping[str, Any], cutoff: int) -> bool:
@@ -278,21 +274,21 @@ async def _can_import_resolution(
 async def _observe_coverage(
     event: dict[str, Any] | None,
     tag: str,
-    source_ts: int,
+    planned: dict[str, Any],
     observe_import: Callable[[Mapping[str, Any]], Awaitable[None]],
 ) -> str | None:
     if event is None:
         return "destination_unverified"
     current = event["content"]
-    canonical = _canonical_coverage(tag, current)
+    canonical = _parse_chat_readable_tag(tag, current) is not None
     if not canonical and not is_thread_tag_tombstone(current):
         return "destination_unverified"
     imported_at = current.get(THREAD_TAG_ORIGINAL_TS)
-    if type(imported_at) is int:
-        if canonical and 0 <= imported_at <= min(event["origin_server_ts"], 2**53 - 1):
-            await observe_import(event)
-        if imported_at != source_ts:
-            return "source_changed_since_import"
+    if canonical and is_valid_thread_tag_original_ts(imported_at, event["origin_server_ts"]):
+        await observe_import(event)
+    # Compare JSON payloads: Python dict equality would conflate booleans and numbers in tag data.
+    if type(imported_at) is int and json.dumps(current, sort_keys=True) != json.dumps(planned, sort_keys=True):
+        return "source_changed_since_import"
     return None
 
 
@@ -312,13 +308,13 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
         return "source_not_covered_by_shared_history"
 
     async def unchanged() -> bool:
-        return _same_event(await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, root), source, room_id)
+        return _same_event(await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, root), source)
 
     async def write_blocker() -> str | None:
         if not await unchanged():
             return "source_changed_or_unadmitted"
         current_policy = await _read_key(client, room_id, "m.room.history_visibility", "")
-        if not _same_event(current_policy, policy, room_id):
+        if not _same_event(current_policy, policy):
             return "history_changed"
         return None if await admitted() else "source_changed_or_unadmitted"
 
@@ -351,7 +347,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
                         failure = failure or "publish_failed"
                         continue
                     event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
-                reason = await _observe_coverage(event, tag, source["origin_server_ts"], observe_import)
+                reason = await _observe_coverage(event, tag, plan[tag], observe_import)
             except _READ_ERRORS:
                 reason = "invalid_or_unverified_state"
             failure = failure or reason

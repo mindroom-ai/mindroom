@@ -343,24 +343,20 @@ async def test_retained_import_arms_removal_watch_without_a_sync_echo(native_bot
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [False, True])
-async def test_partial_upgrade_keeps_source_and_does_not_reverse_a_removal(
-    native_bot: AgentBot,
-    *,
-    changed: bool,
-) -> None:
-    """A failed second write leaves a retryable source; a newer source revision cannot be cleared by stale work."""
+@pytest.mark.parametrize("revision", ["removed", "new-clock", "same-clock"])
+async def test_partial_upgrade_keeps_source_and_does_not_reverse_a_removal(native_bot: AgentBot, revision: str) -> None:
+    """A half-finished import is not coverage for a different source, even within the same millisecond."""
     room = ThreadTagRoom(native_bot)
     room.events.pop(("m.room.history_visibility", ""))  # Proven default shared since creation.
-    legacy = {"tags": {"resolved": metadata(), "waiting": metadata()}}
+    legacy = {"tags": {"resolved": metadata(data={"ack": 1}), "waiting": metadata()}}
     room.tag(ROOT, legacy)
     put = room.matrix_client.room_put_state.side_effect
     waiting = '["$thread","waiting"]'
 
     async def interrupt(**kwargs: Any) -> nio.Response:  # noqa: ANN401 - mirrors the Matrix transport
         if kwargs["state_key"] == waiting:
-            if changed:
-                # A real edit: same legacy bytes and sender, different event (hence a new resolution clock).
+            if revision == "new-clock":
+                room.tag(ROOT, legacy)
                 room.events[THREAD_TAGS_EVENT_TYPE, ROOT].update(event_id="$revised", origin_server_ts=TS + 1)
                 return await put(**kwargs)
             return nio.RoomPutStateError("temporarily unavailable", "M_UNKNOWN", http_status=503)
@@ -369,19 +365,25 @@ async def test_partial_upgrade_keeps_source_and_does_not_reverse_a_removal(
     room.matrix_client.room_put_state.side_effect = interrupt
     await room.recover("inline")
     assert room.content(ROOT) == legacy
-    assert room.content(RESOLVED)["io.mindroom.original_ts"] == TS
+    imported = room.content(RESOLVED)
+    assert imported["io.mindroom.original_ts"] == TS
     room.matrix_client.room_put_state.side_effect = put
-    if not changed:
+    if revision == "removed":
         room.tag(RESOLVED, draft_reopen_tombstone())
+    elif revision == "same-clock":
+        legacy = {"tags": {**legacy["tags"], "resolved": metadata(data={"ack": True})}}
+        room.tag(ROOT, legacy)
+        room.events[THREAD_TAGS_EVENT_TYPE, ROOT]["event_id"] = "$revised-within-millisecond"
 
     await room.recover("inline")
 
-    if changed:
-        assert room.content(ROOT) == legacy
-    else:
+    if revision == "removed":
         assert room.content(ROOT) == {}
         assert room.content(RESOLVED) == draft_reopen_tombstone()
-        assert room.content(waiting)["io.mindroom.original_ts"] == TS
+    else:
+        assert room.content(ROOT) == legacy
+        assert room.content(RESOLVED) == imported
+    assert room.content(waiting)["io.mindroom.original_ts"] == TS
     assert [c.kwargs["state_key"] for c in room.matrix_client.room_put_state.await_args_list].count(RESOLVED) == 1
 
 

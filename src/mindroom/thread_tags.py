@@ -63,6 +63,7 @@ __all__ = [
     "get_thread_tag_content",
     "get_thread_tags",
     "is_thread_tag_tombstone",
+    "is_valid_thread_tag_original_ts",
     "list_tagged_threads",
     "normalize_tag_name",
     "parse_thread_tag_record",
@@ -473,6 +474,11 @@ def parse_thread_tag_state_key(state_key: object) -> tuple[str, str] | None:
 def is_thread_tag_tombstone(content: Mapping[str, object]) -> bool:
     """Recognize an empty removal or the provenance-only removal emitted by a draft reopen."""
     return not content or is_draft_reopen_tombstone(content)
+
+
+def is_valid_thread_tag_original_ts(stamp: object, event_ts: object) -> bool:
+    """Validate a canonical tag's claimed original clock, without authenticating its sender."""
+    return type(stamp) is int and type(event_ts) is int and 0 <= stamp <= min(event_ts, 2**53 - 1)
 
 
 def _thread_tag_record_content(record: ThreadTagRecord) -> dict[str, object]:

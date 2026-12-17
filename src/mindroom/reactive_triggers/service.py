@@ -72,6 +72,7 @@ from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     THREAD_TAG_ORIGINAL_TS,
     THREAD_TAGS_EVENT_TYPE,
+    is_valid_thread_tag_original_ts,
     parse_thread_tag_record,
     parse_thread_tag_state_key,
 )
@@ -215,13 +216,10 @@ def _extract_thread_tag_observation(source: Mapping[str, object]) -> _ThreadTagO
     # Handling: Sync and recovery checkpoint an authenticated republication without firing an addition.
     # Coverage: tests/test_reactive_triggers_service.py::test_tag_import_checkpoints_without_replaying_and_rearms.
     stamp = content.get(THREAD_TAG_ORIGINAL_TS) if isinstance(content, Mapping) else None
-    event_ts = source.get("origin_server_ts")
     claims_import = (
         tag_present
         and state_event_id is not None
-        and type(stamp) is int
-        and type(event_ts) is int
-        and 0 <= stamp <= min(event_ts, 2**53 - 1)
+        and is_valid_thread_tag_original_ts(stamp, source.get("origin_server_ts"))
     )
     return _ThreadTagObservation(
         thread_root_id,
