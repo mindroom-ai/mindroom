@@ -34,7 +34,7 @@ from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
-from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND, is_automation_source_kind
+from mindroom.dispatch_source import VOICE_SOURCE_KIND, is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import EventKind
@@ -170,7 +170,7 @@ from mindroom.turn_model import (
     resolve_team_turn_models,
     resolve_turn_model,
 )
-from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
@@ -272,15 +272,12 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     origin = envelope.origin
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: origin.intent.value}
     # A promoted requester authorizes a relay; it does not attest that they wrote it.
-    # Reruns also reconstruct stored source text without its physical author.
-    if (
-        origin.source_kind == "rerun"
-        or (origin.intent is TurnIntent.MANAGED_MESSAGE and origin.source_kind != VOICE_SOURCE_KIND)
-        or (
-            origin.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-            and (origin.intent is not TurnIntent.ROUTER_HANDOFF or not request.prompt_source_event_ids)
-        )
-    ):
+    authored = (
+        (origin.intent is TurnIntent.USER_MESSAGE and origin.source_kind != "rerun")
+        or (origin.source_kind == VOICE_SOURCE_KIND and origin.trust is TurnTrust.TRUSTED_USER_RELAY)
+        or (origin.intent is TurnIntent.ROUTER_HANDOFF and bool(request.prompt_source_event_ids))
+    )
+    if not authored or origin.effective_automation_origin is not None:
         recorded[GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY] = True
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source

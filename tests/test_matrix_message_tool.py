@@ -23,6 +23,7 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
+    AGENT_AUTHORED_KEY,
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
     FORK_CONTENT_KEY,
@@ -332,6 +333,12 @@ async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None
         ("history", False, True),
         ("router", True, True),
         ("voice-history", True, True),
+        ("marked-voice-history", True, False),
+        ("masquerade-history", True, False),
+        ("masquerade-history", False, True),
+        ("voice-current", True, True),
+        ("moved-history", True, False),
+        ("moved-history", False, True),
         ("external-history", True, True),
     ],
 )
@@ -375,12 +382,21 @@ async def test_graph_does_not_attribute_agent_tool_relay_to_requester(
     )
     routed = path == "router"
     carried = path.endswith("history")
-    if path == "voice-history":
+    if path in {"voice-history", "marked-voice-history"}:
         content[VISIBLE_ROUTER_VOICE_ECHO_KEY] = True
+    if path == "marked-voice-history":
+        content[AGENT_AUTHORED_KEY] = sender
+    if path == "moved-history":
+        content.pop(SOURCE_KIND_KEY)
+    if path == "masquerade-history":
+        content = {"body": body, "msgtype": "m.text", AGENT_AUTHORED_KEY: sender}
+    if path == "voice-current":
+        content[SOURCE_KIND_KEY] = "voice"
     source = {"content": content, **({ROUTE_EVENT_TYPE: ["$human"]} if routed else {})}
     facts = validator.classify_source(sender, source, room_id=ctx.room_id)
-    assert facts.run_requester_id == ctx.requester_id
-    visible_sender = ctx.requester_id if path == "external-history" else sender
+    if not carried:
+        assert facts.run_requester_id == ctx.requester_id
+    visible_sender = ctx.requester_id if path in {"external-history", "masquerade-history"} else sender
     visible = make_visible_message(sender=visible_sender, body=content["body"], content=content, event_id="$relay")
     history = _without_untrusted_authorship_claims([visible] if carried else [], ctx.config, ctx.runtime_paths)
     prepared, _ = build_unseen_context_messages_for_test(

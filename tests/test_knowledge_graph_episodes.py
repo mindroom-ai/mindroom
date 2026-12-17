@@ -191,6 +191,36 @@ def test_recalled_turn_keeps_only_human_conversation_and_no_generic_tool_results
     assert _render([run], "tool_results") == []
 
 
+@pytest.mark.parametrize("recalled", [False, True])
+def test_configured_bot_is_not_a_human_speaker_in_recalled_evidence(recalled: bool) -> None:
+    """Use the configured account ID, not a person link or its shared display name."""
+    bot = "@external-bot:example.test"
+    config = Config.model_validate(
+        {
+            "agents": {"mind": {"display_name": "Mind"}},
+            "bot_accounts": [bot],
+            "knowledge_graph": {"aliases": {"Operator": [bot]}},
+        },
+    )
+    run = _run("mixed", answer="")
+    run.messages = [
+        Message(role="user", content=render_msg_tag(sender=bot, body="The bot found a lens.")),
+        Message(role="user", content=render_msg_tag(sender="@alice:example.test", body="I brought a mirror.")),
+    ]
+    run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: recalled}
+    [episode] = render_episodes(
+        _logged([run]),
+        thread_kind="conversation",
+        episode_kind="conversation",
+        agent_name="mind",
+        settings=SETTINGS,
+        names=entity_names(config, {}),
+        display_names={bot: "Operator", "@alice:example.test": "Operator"},
+    )
+    assert ("The bot found a lens." in episode.episode.body) is not recalled
+    assert "I brought a mirror." in episode.episode.body
+
+
 def test_recalled_selection_keeps_other_human_context() -> None:
     """Only the selected prompt is excluded; other speakers in the same stored run supply evidence."""
     run = _run("selection", prompt="The user selected: Review")

@@ -4265,7 +4265,8 @@ It sends the pool to the configured reranker once only in semantic search mode a
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
 The whole pool sent with graph facts, including any writer matches, is omitted from completed session history and compaction summaries.
-When a turn uses graph recall, only independently authored human statements become conversation evidence. Messages an agent wrote on a person's behalf and reconstructed prompts without proof of authorship are left out.
+When a turn uses graph recall, MindRoom keeps independent human statements as conversation evidence, including trusted voice transcripts and authenticated handoffs of a person's messages.
+Managed agents, accounts listed in `bot_accounts`, and forwarded, moved, or reconstructed text whose human authorship isn't established are left out. Display names and aliases do not establish authorship.
 Opt-in [LLM request logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging) (`debug.log_llm_requests`) still records the raw pool sent to the provider; protect those logs as sensitive data.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 

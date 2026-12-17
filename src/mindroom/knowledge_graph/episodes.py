@@ -221,7 +221,14 @@ def render_episodes(
     speaker = partial(names.speaker, display_names=display_names, own_agent=agent_name)
     cap = settings.max_episode_chars
     for index, (seq, run) in enumerate(turns):
-        items = _episode_items(run, episode_kind, settings, speaker, start=first_run_offset if index == 0 else 0)
+        items = _episode_items(
+            run,
+            episode_kind,
+            settings,
+            speaker,
+            names.is_human_sender,
+            start=first_run_offset if index == 0 else 0,
+        )
         if not items:
             continue
         # Runs stay whole where they fit and share an episode only with the same day and requester, so relative dates
@@ -271,6 +278,7 @@ def _episode_items(
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig,
     speaker: Callable[[str | None], KnownEntity],
+    is_human_sender: Callable[[str | None], bool],
     *,
     start: int,
 ) -> list[tuple[int, str, str | None, KnownEntity]]:
@@ -297,13 +305,12 @@ def _episode_items(
             and said.message is not unproven_prompt
             and not said.message.meta.own_thread_message
             and said.message.meta.agent_relay != "own"
-            and not (recalled and said.message.meta.agent_relay is not None)
+            and (not recalled or (said.message.meta.agent_relay is None and is_human_sender(said.sender)))
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [
             (index, f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by)
             for index, by, text in spoken
-            if not recalled or by.kind == "person"
         ]
     executions = (execution for execution in run.tools or [] if is_evidence(execution))
     items = []

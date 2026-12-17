@@ -46,6 +46,7 @@ from mindroom.history.types import NO_STORED_HISTORY
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix_content_keys import (
@@ -283,7 +284,8 @@ def _context_message_from_visible_message(
     if hook_source is not None:
         body = f"{_HOOK_OUTPUT_LABEL.format(hook_source=hook_source)}\n{body}"
     event_id = message.event_id or None
-    speaker_label = _relayed_sender(message) or message.sender or missing_sender_label
+    relayed_sender = _relayed_sender(message)
+    speaker_label = relayed_sender or message.sender or missing_sender_label
     if speaker_label == _IN_PROGRESS_REPLY_LABEL and response_sender_id is not None:
         # The turn still writing this reply stores it, so this copy is context, not the agent's words.
         return thread_context_note(
@@ -302,10 +304,11 @@ def _context_message_from_visible_message(
         # that into the answer before it, and the model then ends its answers with what it sent.
         return own_thread_message(content, media_msgtype=media_msgtype)
     relay = None
-    if source_kind_from_content(message.content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND and not (
-        _relayed_sender(message) and is_visible_router_voice_echo_content(message.content)
-    ):
-        relay = "own" if message.sender == response_sender_id else "peer"
+    internal_relay = source_kind_from_content(message.content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    voice_echo = relayed_sender is not None and is_visible_router_voice_echo_content(message.content)
+    if carries_agent_authored_marker(message.content) or ((relayed_sender or internal_relay) and not voice_echo):
+        # Only known own relay copies are deduped in ordinary episodes. Other copies lack authorship proof.
+        relay = "own" if internal_relay and not voice_echo and message.sender == response_sender_id else "peer"
     return Message(
         role="user",
         content=content,
