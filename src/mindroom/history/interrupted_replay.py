@@ -413,6 +413,7 @@ def build_interrupted_replay_snapshot(
     *,
     user_message: str | None,
     user_message_is_structured: bool = False,
+    user_message_is_synthetic: bool = False,
     partial_text: str | None,
     completed_tools: Sequence[ToolTraceEntry],
     interrupted_tools: Sequence[ToolTraceEntry],
@@ -431,9 +432,9 @@ def build_interrupted_replay_snapshot(
         # Keep a later attempt's stored prompt verbatim, not the original wake that a fold already covered.
         user_message = turn_input.prompt_text
         user_message_is_structured |= user_message is not None
-    elif turn_input.prompt_is_synthetic:
-        # This replay records the original user message, not the attempt's synthetic prompt.
-        turn_input = replace(turn_input, prompt_is_synthetic=False)
+    elif turn_input.prompt_is_synthetic != user_message_is_synthetic:
+        # This replay records the original prompt, not a later attempt's notice.
+        turn_input = replace(turn_input, prompt_is_synthetic=user_message_is_synthetic)
     metadata = dict(run_metadata or {})
     raw_response_event_id = response_event_id or metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY)
     if isinstance(raw_response_event_id, str) and raw_response_event_id:

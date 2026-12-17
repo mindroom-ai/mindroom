@@ -1354,6 +1354,8 @@ class ResponseRunner:
                 MessageMeta(runtime_event="wake")
                 if request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
                 and not request.follow_up_prompt_folded
+                else MessageMeta(synthetic_prompt=True)
+                if request.interactive_span_id is not None
                 else EMPTY_META
             ),
             current_timestamp_ms=request.current_timestamp_ms,

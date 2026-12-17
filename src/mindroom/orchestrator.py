@@ -921,6 +921,13 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
+            if (
+                service is self._knowledge_graph
+                and (not self._runtime_ready_event.is_set() or self._startup_maintenance.replay_pending)
+                and config.knowledge_graph_agents()
+            ):
+                # Leave first ingestion to maintenance; this does not defer OFF or withdraw lazy reads.
+                continue
             if service is self.reactive_triggers:
                 if not self._runtime_ready_event.is_set():
                     # A reload during the initial first-sync wait must not start reactive work before publication.

@@ -59,7 +59,7 @@ OpenClaw-compatible agents use this same backend selection.
 
 Use `knowledge_graph` for graph recall with no writable memory, `file+knowledge_graph` to keep writable Markdown memory, or `mem0+knowledge_graph` to keep writable vector memory.
 An agent override replaces the whole selection; plugins cannot be combined with graph recall.
-The agent must also enable [`knowledge_graph`](knowledge-graph.md#enable-it) and the graph needs a configured model.
+Every agent using a graph recall selector must also have [`knowledge_graph: true`](knowledge-graph.md#enable-it), either set on the agent or inherited from agent defaults. Setting `memory.backend` globally does not enable graphs for those agents. The graph also needs a configured model.
 
 ```yaml
 knowledge_graph:
@@ -76,7 +76,7 @@ Use a [private agent](configuration/agents.md#private-instances) when requesters
 On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
 It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
-If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph; later turns do not replay the raw evidence.
+If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph. The raw recall is not replayed in later turns or included in compaction summaries.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
 ## Memory Scopes

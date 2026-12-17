@@ -1011,7 +1011,7 @@ depends_on = [
     "mindroom.memory.functions",
     "mindroom.memory.entrypoint_snapshots",
     "mindroom.memory.prompting",
-    "mindroom.memory.recall_policy",
+    "mindroom.graph_recall_policy",
     "mindroom.tool_system.context_scope",
     "mindroom.hooks.enrichment",
     "mindroom.usage.turn",
@@ -1827,7 +1827,7 @@ depends_on = [
     "mindroom.history.request_messages",
     "mindroom.llm",
     "mindroom.loop_hooks",
-    "mindroom.memory.recall_policy",
+    "mindroom.graph_recall_policy",
     "mindroom.providers.pipeline",
     "mindroom.response_turn",
     "mindroom.run_storage",
@@ -2088,7 +2088,7 @@ depends_on = [
     "mindroom.tool_approval_grants",
 ]
 visibility = [
-    "mindroom.memory.recall_policy",
+    "mindroom.graph_recall_policy",
     "mindroom.owner_run_options",
     "mindroom._headless_approvals",
     "mindroom.workflow_runs.peer_delivery",
@@ -7393,7 +7393,7 @@ depends_on = [
 visibility = ["mindroom.memory.functions"]
 
 [[modules]]
-path = "mindroom.memory.recall_policy"
+path = "mindroom.graph_recall_policy"
 depends_on = [
     "mindroom.approval.tool_approval",
     "mindroom.config.resolution",
@@ -10310,7 +10310,7 @@ visibility = [
     "mindroom.agent_cli.minimal_agent",
     "mindroom.agents",
     "mindroom.ai",
-    "mindroom.memory.recall_policy",
+    "mindroom.graph_recall_policy",
     "mindroom.api.openai_compat",
     "mindroom.approval.resume",
     "mindroom.contacts.policy",
@@ -13423,7 +13423,7 @@ visibility = ["mindroom.custom_tools.code_mode", "mindroom.tool_jobs.execution"]
 [[interfaces]]
 expose = ["implicit_tool_read_allowed"]
 from = ["mindroom.tool_system.tool_hooks"]
-visibility = ["mindroom.memory.recall_policy", "mindroom.workflow_runs.peer_delivery"]
+visibility = ["mindroom.graph_recall_policy", "mindroom.workflow_runs.peer_delivery"]
 
 [[interfaces]]
 expose = ["given_secret_masker"]

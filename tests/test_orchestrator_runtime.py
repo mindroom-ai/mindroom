@@ -7854,6 +7854,76 @@ async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_replay", [False, True], ids=["first-sync", "pending-maintenance"])
+async def test_reload_defers_graph_ingestion_until_startup_maintenance(tmp_path: Path, *, during_replay: bool) -> None:
+    """Reload enables lazy reads immediately but must leave the first ingestion worker to startup."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"general": AgentConfig(display_name="General", model="default")},
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            knowledge_graph={"model": "default"},
+            server_emoji={"enabled": True},
+        ),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    slow = _startable_bot("general", synced=False)
+    slow.prepare_for_sync_shutdown = AsyncMock()
+    slow.refresh_server_state = AsyncMock()
+    router = _startable_bot("router")
+    router.prepare_for_sync_shutdown = AsyncMock()
+    router.refresh_server_state = AsyncMock()
+    bots = {"general": slow, "router": router}
+    install_bots(orchestrator, bots)
+    room_setup, resume_maintenance, worker_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sync_support = orchestrator._sync_runtime_support_services
+
+    async def rooms(_bots: object) -> None:
+        room_setup.set()
+        await resume_maintenance.wait()
+
+    async def worker() -> None:
+        worker_started.set()
+        await asyncio.Event().wait()
+
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", rooms),
+        patch.object(KnowledgeGraphIngestionWorker, "run", side_effect=worker),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            new=AsyncMock(return_value={name: bot.agent_user for name, bot in bots.items()}),
+        ),
+        patch.object(orchestrator, "_create_managed_bot", side_effect=lambda name, _user: bots[name]),
+        patch.object(orchestrator, "_cleanup_orphaned_bots", new=AsyncMock()),
+        patch.object(orchestrator._startup_maintenance, "cleanup_orphaned_bots", new=AsyncMock()),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await _await_until(lambda: orchestrator.running)
+            if during_replay:
+                slow.first_sync_complete = True
+                await asyncio.wait_for(room_setup.wait(), SETTLE_TIMEOUT_SECONDS)
+            reloaded = orchestrator.config.model_copy(deep=True)
+            reloaded.agents["general"].knowledge_graph = True
+            with patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)):
+                applied = await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+            assert applied is not None
+            assert orchestrator.config.knowledge_graph_agents()
+            assert knowledge_graph_store() is not None
+            assert orchestrator._knowledge_graph._loop is None
+            assert not worker_started.is_set()
+            slow.first_sync_complete = True
+            resume_maintenance.set()
+            await asyncio.wait_for(worker_started.wait(), SETTLE_TIMEOUT_SECONDS)
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+    assert knowledge_graph_store() is None
+
+
+@pytest.mark.asyncio
 async def test_a_reload_that_fails_during_startups_first_sync_wait_keeps_the_last_good_config(tmp_path: Path) -> None:
     """Startup acknowledges under the apply lock: a reload that published its config and then failed is not last-good."""
     orchestrator, startup_config, slow = _startup_waiting_for_first_sync(tmp_path)

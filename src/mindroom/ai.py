@@ -50,6 +50,7 @@ from mindroom.execution_preparation import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
+from mindroom.graph_recall_policy import allows_graph_recall, graph_recall_turn, reauthorize_paused_recall
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
@@ -82,7 +83,6 @@ from mindroom.memory.functions import (
     memory_capabilities,
 )
 from mindroom.memory.prompting import strip_user_turn_time_prefix
-from mindroom.memory.recall_policy import allows_graph_recall, graph_recall_turn, reauthorize_paused_recall
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
