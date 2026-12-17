@@ -993,13 +993,26 @@ class DesktopBridge:
         """
         status = self._bridge_status()
         remaining, expires_at_ms = self._top_level_lease_summary()
+        # The live scope arms Esc before consent. Only local approval binds the answer route;
+        # keep Stop available between packets without announcing control over the opt-in prompt.
+        with self._control_lock:
+            live_key = self._active_controls.get("live")
+            live = (
+                live_key is not None
+                and self.live_answer is not None
+                and not self._user_interrupted_event.is_set()
+                and self._control_available(live_key)
+            )
         return {
             **status,
             "file_roots": self.filesystem.list_folders()["folders"] if self.filesystem is not None else [],
             "gui_mode": status["gui_mode"] if self._accepting else "stopped",
             "lease_expires_at_ms": expires_at_ms,
             "lease_remaining_seconds": remaining,
-            "active_action": next((cmd.action for cmd in self._in_flight.values() if cmd.action != "run_shell"), None),
+            "active_action": next(
+                (cmd.action for cmd in self._in_flight.values() if cmd.action != "run_shell"),
+                "live" if live else None,
+            ),
             "shell": shell_status(self.shell),
             "controllers": {key: self._controller_local_status(key) for key in self._controllers},
         }

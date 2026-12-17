@@ -66,11 +66,13 @@ class _Session:
         await self.host.handle(_rpc("overlay_event", account_key=_ACCOUNT, event={"type": kind, **params}))
 
     async def prompt(self) -> tuple[asyncio.Task[None], str]:
+        assert self.runtime.status()["active_action"] is None
         self.link.helper = LiveHelper(self.runtime.live_bridge(), self.link.parameters, self.link.emit)
         opening = asyncio.create_task(self.link.helper.open())
         pill = await self.frame("confirm_show")
         assert "Enable live control" in pill["summary"]
         assert self.link.host.bridge.live_answer is None
+        assert self.runtime.status()["active_action"] is None
         return opening, pill["requestId"]
 
     async def start(self) -> None:
@@ -103,6 +105,21 @@ async def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         live.link.helper.close()
         live.link.agent.close()
         live.link.host.bridge.close()
+
+
+@pytest.mark.parametrize("end", ["close", "stop", "escape"])
+async def test_live_stop_hud_tracks_local_authority(session: _Session, end: str) -> None:
+    """Keep Stop available between packets, but never advertise control during opt-in or after Stop."""
+    assert session.runtime.status()["active_action"] == "live"
+    assert await session.link.agent.observe()
+    assert session.runtime.status()["active_action"] == "live"
+    if end == "stop":
+        assert session.runtime.revoke_control()["active_action"] is None
+    elif end == "escape":
+        session.link.host.bridge._on_physical_escape()
+        assert session.runtime.status()["active_action"] is None
+    session.link.helper.close()
+    assert session.runtime.status()["active_action"] is None
 
 
 @pytest.mark.parametrize("decision", ["approve", "cancel", "revoke", "escape"])
@@ -151,13 +168,15 @@ async def test_escape_recovery_requires_fresh_live_consent(
     click = {"action": "click", "x": 0, "y": 1000}
     assert not (await link.helper._live.execute({**click, "state_id": image.state_id}))["ok"]
     fresh = await link.agent.observe()
-    assert fresh and fresh.state_id != image.state_id
+    assert fresh
+    assert fresh.state_id != image.state_id
     task = asyncio.create_task(link.agent.act(fresh, click))
     action = await session.frame("confirm_show")
     assert not skylight.posts
     await session.event("confirm_result", requestId=action["requestId"], decision="approve")
     assert await task == {"ok": True}
-    assert skylight.posts and not quartz.posted
+    assert skylight.posts
+    assert not quartz.posted
     assert not old.valid()
     assert bridge._policy_error(ordinary, key) == os_safety.USER_INTERRUPTED_ERROR
     with pytest.raises(DesktopProtocolError, match="User interrupted control"):

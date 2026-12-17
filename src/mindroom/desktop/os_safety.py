@@ -345,11 +345,47 @@ def _is_visible_window(info: Mapping[object, Any], alpha_key: object, bounds_key
     )
 
 
+def _reserved_menu_item(info: Mapping[object, Any], quartz: Any, appkit: Any) -> bool:  # noqa: ANN401
+    """Match Chat's capture picker per window, never per process or by an assumed menu height."""
+    layer = info.get(quartz.kCGWindowLayer)
+    if not isinstance(layer, int) or layer not in (appkit.NSStatusWindowLevel, appkit.NSMainMenuWindowLevel):
+        return False
+    bounds = info.get(quartz.kCGWindowBounds)
+    if not isinstance(bounds, Mapping):
+        return False
+    rect = [bounds.get(key, math.nan) for key in ("X", "Y", "Width", "Height")]
+    alpha = info.get(quartz.kCGWindowAlpha, math.nan)
+    if not all(isinstance(n, (int, float)) and not isinstance(n, bool) and math.isfinite(n) for n in (*rect, alpha)):
+        return False
+    if not 0 < alpha <= 1:
+        return False
+    x, y, width, height = rect
+    # Quartz Y increases down from the primary screen's top; AppKit Y increases up.
+    screens = appkit.NSScreen.screens()
+    (_, base), (_, primary_height) = screens[0].frame()
+    top = base + primary_height
+    for screen in screens:
+        (left, bottom), (w, h) = screen.frame()
+        (vx, vy), (vw, vh) = screen.visibleFrame()
+        right, upper = left + w, bottom + h
+        if (
+            all(map(math.isfinite, (top, left, bottom, right, upper)))
+            and left <= vx < vx + vw <= right
+            and bottom <= vy < vy + vh < upper
+            and left <= x < x + width <= right
+            and top - upper <= y < y + height <= top - (vy + vh)
+        ):
+            return True
+    return False
+
+
 def _find_onscreen_protected_window(
     quartz_loader: Callable[[], Any] | None,
     pid_to_bundle: dict[int, str],
     appkit: Any,  # noqa: ANN401
     protected: Callable[[str], bool],
+    *,
+    allow_menu_items: bool,
 ) -> str | None:
     try:
         quartz = (quartz_loader or _load_quartz)()
@@ -364,6 +400,8 @@ def _find_onscreen_protected_window(
                 continue
             bid = _resolve_owner_bundle_id(info, pid_key, name_key, pid_to_bundle, appkit)
             if bid is not None and protected(bid):
+                if allow_menu_items and not is_protected_system_app(bid) and _reserved_menu_item(info, quartz, appkit):
+                    continue
                 return bid
     except Exception:
         logger.warning("desktop_protected_app_window_check_failed", exc_info=True)
@@ -383,6 +421,7 @@ def find_visible_protected_security_app(
     protected = is_protected_app if include_password_managers else is_protected_system_app
     appkit: Any = None
     pid_to_bundle: dict[int, str] = {}
+    allow_menu_items = False
     if appkit_loader is not None or sys.platform == "darwin":
         try:
             appkit = (appkit_loader or _load_appkit)()
@@ -390,8 +429,10 @@ def find_visible_protected_security_app(
             on_main_thread = threading.current_thread() is threading.main_thread()
             if on_main_thread:
                 frontmost = workspace.frontmostApplication()
-                if frontmost is not None and isinstance(bid := frontmost.bundleIdentifier(), str) and protected(bid):
+                bid = frontmost.bundleIdentifier() if frontmost is not None else None
+                if isinstance(bid, str) and protected(bid):
                     return bid
+                allow_menu_items = include_password_managers and isinstance(bid, str) and bool(bid.strip())
             # Apple documents runningApplications and NSRunningApplication reads as thread-safe.
             # Their cached state refreshes on the main run loop, which the bridge pumps.
             for app in workspace.runningApplications() or ():
@@ -403,7 +444,13 @@ def find_visible_protected_security_app(
             logger.warning("desktop_protected_app_frontmost_check_failed", exc_info=True)
             return _SECURITY_CHECK_UNAVAILABLE
     if quartz_loader is not None or sys.platform == "darwin":
-        return _find_onscreen_protected_window(quartz_loader, pid_to_bundle, appkit, protected)
+        return _find_onscreen_protected_window(
+            quartz_loader,
+            pid_to_bundle,
+            appkit,
+            protected,
+            allow_menu_items=allow_menu_items,
+        )
     return None
 
 

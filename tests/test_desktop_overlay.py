@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -18,6 +19,7 @@ from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.native_host import _NativeDesktopHost, _serve_native_stream
 from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest, parse_native_request
 from mindroom.desktop.os_safety import DisplaySleepAssertion
+from mindroom.desktop.overlay import _safe_screen
 from mindroom.desktop.shell import DesktopShellError
 from tests.desktop_helpers import APP_ID, NOW_SECONDS, STATE, FakeProvider, _command
 from tests.test_desktop_bridge import _ArmedEscapeMonitor, _event, _handle, _policy, _response
@@ -470,6 +472,60 @@ def test_overlay_refuses_password_manager_without_changing_observation_policy() 
         )
         == "com.bitwarden.desktop"
     )
+
+
+def test_overlay_allows_only_manager_items_inside_a_reserved_menu_strip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Match the capture picker: the same PID's popup, even one point below the bar, still blocks."""
+    manager = _fake_app("com.1password.1password", 43)
+    auth = _fake_app("com.apple.LocalAuthentication.UIAgent", 44)
+    passwords = _fake_app("com.apple.Passwords", 45)
+    appkit = _fake_appkit(frontmost=_fake_app(APP_ID, 42), running=[manager, auth, passwords])
+    appkit.NSStatusWindowLevel = 25
+    appkit.NSMainMenuWindowLevel = 24
+    primary = SimpleNamespace(frame=lambda: ((0, 0), (1440, 900)), visibleFrame=lambda: ((0, 0), (1440, 876)))
+    left = SimpleNamespace(
+        frame=lambda: ((-1200, -100), (1200, 1000)),
+        visibleFrame=lambda: ((-1200, -100), (1200, 972)),
+    )
+    appkit.NSScreen = SimpleNamespace(screens=lambda: [primary, left])
+    bounds = {"X": -70, "Y": 0, "Width": 24, "Height": 28}
+    item = {"kCGWindowOwnerPID": 43, "kCGWindowLayer": 25, "kCGWindowAlpha": 1.0, "kCGWindowBounds": bounds}
+    windows = [item]
+    quartz = _fake_window_quartz(windows)
+    quartz.kCGWindowLayer = "kCGWindowLayer"
+    quartz.CGSessionCopyCurrentDictionary = lambda: {"CGSSessionScreenIsLocked": False}
+    monkeypatch.setattr(os_safety, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(os_safety, "_load_quartz", lambda: quartz)
+    monkeypatch.setattr(os_safety, "_load_appkit", lambda: appkit)
+    assert _safe_screen()
+    item["kCGWindowLayer"] = 24
+    assert _safe_screen()
+    for extra in (
+        {"kCGWindowLayer": 0},
+        {"kCGWindowLayer": 101},
+        {"kCGWindowOwnerPID": 44},
+        {"kCGWindowOwnerPID": 45},
+        {"kCGWindowAlpha": float("nan")},
+        {"kCGWindowBounds": {**bounds, "Y": 1}},
+        {"kCGWindowBounds": {**bounds, "X": -12}},
+        {"kCGWindowBounds": {**bounds, "Width": float("nan")}},
+        {"kCGWindowBounds": {"Width": 24, "Height": 28}},
+    ):
+        windows.append({**item, **extra})
+        assert not _safe_screen()
+        windows.pop()
+    appkit.NSWorkspace.sharedWorkspace().frontmostApplication = lambda: manager
+    assert not _safe_screen()
+    appkit.NSWorkspace.sharedWorkspace().frontmostApplication = lambda: None
+    assert not _safe_screen()
+    appkit.NSWorkspace.sharedWorkspace().frontmostApplication = lambda: _fake_app(APP_ID, 42)
+    left.frame = lambda: ((-1200, 0), (1200, 1000))
+    left.visibleFrame = lambda: ((-1200, 0), (1200, 972))
+    assert not _safe_screen()
+    bounds["Y"] = -100
+    assert _safe_screen()
+    left.visibleFrame = left.frame
+    assert not _safe_screen()
 
 
 class _WireOutput(io.BytesIO):
