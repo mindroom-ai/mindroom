@@ -254,6 +254,19 @@ def _reply_body(
     return body, trace if shown.show_tool_calls else ()
 
 
+def _stream_progress_presentation(
+    handle: SpanHandle,
+    presentation: Presentation,
+    *,
+    provisional: bool,
+) -> Presentation:
+    """Keep a silent attempt's narration provisional across replay without reclassifying earlier segments."""
+    shown = handle.with_live_ai_run(presentation)
+    if provisional and (answer := current_answer(shown, handle.span_id)) is not None:
+        return replace(shown, segments=(*shown.segments[:-1], replace(answer, kind="progress")))
+    return shown
+
+
 def _with_note(
     shown: Presentation,
     note: Segment,
@@ -2785,7 +2798,7 @@ class DeliveryGateway:
             *,
             progress: ProgressState,
         ) -> DeliveredMatrixEvent | None:
-            shown = handle.with_live_ai_run(progress.presentation)
+            shown = _stream_progress_presentation(handle, progress.presentation, provisional=silent)
             try:
                 outcome = await self._deliver_reply_write(
                     initial_write(handle, shown, placeholder_only=progress.placeholder_only),
@@ -2849,10 +2862,7 @@ class DeliveryGateway:
         """Record a stream's direct edits before sending and confirm them when the next write commits."""
 
         async def write_ahead(progress: ProgressState, *, shown_live: bool = False) -> ProgressPermission:
-            shown = handle.with_live_ai_run(progress.presentation)
-            if provisional and (answer := current_answer(shown, handle.span_id)) is not None:
-                # A silent attempt's narration is provisional, even across replay. Earlier segments keep their kind.
-                shown = replace(shown, segments=(*shown.segments[:-1], replace(answer, kind="progress")))
+            shown = _stream_progress_presentation(handle, progress.presentation, provisional=provisional)
             return await handle.runtime.write_ahead(handle, shown, shown_live=shown_live)
 
         def delivered(progress: ProgressState, event_id: str) -> None:

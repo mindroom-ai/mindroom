@@ -5682,7 +5682,8 @@ scheduler(
 A silent schedule does not show its trigger in the room or send a typing indicator.
 Outside contact rooms, the reply starts collapsed in MindRoom Chat while the agent works.
 Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
-Collapsed progress does not send push notifications and is not confidential; other Matrix clients may show the ordinary reply.
+On supporting homeservers, collapsed progress does not send push notifications.
+Collapsed progress is not confidential; other Matrix clients may show the ordinary reply.
 A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line removes its provisional reply if it has shown no finding or approval.
 A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings and failures keep the same reply event ID.

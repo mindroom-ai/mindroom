@@ -40,7 +40,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, StreamingConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
@@ -96,6 +96,7 @@ from mindroom.matrix_content_keys import (
     SILENT_SCHEDULE_RUN_EVENT_TYPE,
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
+    STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     SUPPRESS_PUSH_KEY,
     TOOL_TRACE_CONTENT_KEY,
@@ -1717,6 +1718,81 @@ async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C9
         await react_stop(live.event_id)
         assert (await turn.reply()).state is rl.ReplyState.COMPLETED
         assert turn.homeserver.writes == before_stop
+
+
+async def test_silent_automation_retires_its_first_stream_write_when_the_placeholder_cannot_prepare(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transient encryption lookup can leave the narration itself to create the provisional reply."""
+    narration = "Checking the boiler."
+
+    async def sync_room() -> None:
+        # The eager create failed before enqueue; the next sync fills the client room cache.
+        get_state_mock.assert_any_await(_ROOM, "m.room.encryption")
+        principal = turn.bot.journal_principal()
+        assert await principal.load_matrix_delivery(delivery_id=_SOURCE, stage=DeliveryStage.INITIAL) is None
+        reply = await turn.reply()
+        assert reply.event_id is None
+        assert not reply.placeholder_only
+        turn.bot.client.rooms[_ROOM] = nio.MatrixRoom(_ROOM, turn.bot.matrix_id.full_id)
+
+    async def wait_for_narration() -> None:
+        await _wait_shown(turn, narration)
+
+    terminal = "\n\nNO_REPLY"
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        scripts={
+            "default": [
+                [
+                    Await(sync_room),
+                    TextDelta(narration),
+                    Await(wait_for_narration),
+                    TextDelta(terminal),
+                    *answer(narration + terminal)[-2:],
+                ],
+            ],
+        },
+    )
+    # End the run before the next checkpoint; the first stream write is always immediate.
+    turn.bot.config.defaults.streaming = StreamingConfig(
+        update_interval=60,
+        min_update_interval=60,
+        max_idle=60,
+        live_frames=False,
+    )
+    turn.bot.client.rooms = {}
+    unavailable = nio.RoomGetStateEventError("unavailable", "M_UNKNOWN", http_status=503)
+    missing = nio.RoomGetStateEventError("not found", "M_NOT_FOUND")
+
+    def get_state(_room_id: str, event_type: str, _state_key: str = "") -> nio.RoomGetStateEventError:
+        return unavailable if event_type == "m.room.encryption" else missing
+
+    get_state_mock = AsyncMock(side_effect=get_state)
+    turn.bot.client.room_get_state_event = get_state_mock
+    request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
+    assert await turn.runner.generate_response(request) == Owned()
+
+    assert turn.homeserver.statuses[:1] == [STREAM_STATUS_PENDING]
+    assert turn.homeserver.bodies[0] == narration
+    assert turn.homeserver.writes[0][SUPPRESS_PUSH_KEY] is True
+    assert turn.homeserver.writes[0]["io.mindroom.start_collapsed"] is True
+    parent = next(iter(turn.homeserver.events.values()))
+    final = await turn.reply()
+    assert final.state is rl.ReplyState.GONE
+    assert final.event_id is None
+    assert not await turn.pending()
+    assert turn.homeserver.statuses == [STREAM_STATUS_PENDING]
+    assert parent in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
+    [audit] = turn.homeserver.audits.values()
+    assert audit[SUPPRESS_PUSH_KEY] is True
+    assert audit["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$thread"}
+    expected = {"outcome": "no_report", "trigger_event_id": _SOURCE, "reply_id": final.reply_id}
+    assert expected.items() <= audit[SILENT_SCHEDULE_RUN_CONTENT_KEY].items()
 
 
 @pytest.mark.parametrize(
