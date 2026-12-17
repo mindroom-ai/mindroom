@@ -23,9 +23,11 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
+from mindroom.custom_tools.terminal import TerminalTools
 from mindroom.llm.messages import system_text
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
+from mindroom.terminal.resolution import agent_terminals
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
@@ -1438,34 +1440,38 @@ def test_the_shell_offers_named_workers_only_to_an_agent_that_may_run_them(
 
 @pytest.mark.parametrize("named_workers", [0, 2])
 @pytest.mark.parametrize("deferred", [False, True], ids=["eager", "deferred"])
+@pytest.mark.parametrize("off_cluster", [False, True], ids=["workspace", "scratch"])
 def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
     runtime_paths: RuntimePaths,
+    scratch_paths: RuntimePaths,
     named_workers: int,
     deferred: bool,
+    off_cluster: bool,
 ) -> None:
     """Minimal Bash has no ``worker`` argument, so its prompt names the command that runs in a named worker."""
+    paths = scratch_paths if off_cluster else runtime_paths
     config = Config(
         models={"default": ModelConfig(provider="openai", id="test-model")},
         agents={
             "code": AgentConfig(
                 display_name="Code",
                 tools=[{"shell": {"defer": True}}] if deferred else ["shell"],
-                worker_tools=["shell"],
+                worker_tools=[] if off_cluster else ["shell"],
                 named_workers=named_workers,
                 worker_scope="user_agent",
             ),
         },
     )
-    persist_entity_accounts(config, runtime_paths)
+    persist_entity_accounts(config, paths)
     build = agents.create_agent(
         "code",
         config,
-        runtime_paths,
+        paths,
         _identity(),
         agent_mode="minimal",
         knowledge=None,
-        model=turn_model(config, runtime_paths, "code"),
-        plugins=config_plugins(config, runtime_paths),
+        model=turn_model(config, paths, "code"),
+        plugins=config_plugins(config, paths),
     )
     turn = minimal_turn(
         build,
@@ -1475,8 +1481,14 @@ def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
         transient_enrichment=(),
     )
 
-    told = "mindroom-agent workers run NAME -- COMMAND" in system_text(turn.system_messages)
-    assert told is bool(named_workers)
+    prompt = system_text(turn.system_messages)
+    assert ("mindroom-agent workers run NAME -- COMMAND" in prompt) is bool(named_workers)
+    assert ("on the same workspace" in prompt) is bool(named_workers and not off_cluster)
+    if off_cluster and named_workers:
+        assert "empty Kubernetes scratch" in prompt
+        assert "Mounts are unavailable" in prompt
+        assert "Supply inputs explicitly" in prompt
+        assert "ordinary Bash commands stay local" in prompt
 
 
 @pytest.mark.asyncio
@@ -2255,6 +2267,18 @@ def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Tool
         worker_target=target,
     )
     return shell, config
+
+
+def test_hybrid_scratch_shell_has_no_agent_terminals(scratch_paths: RuntimePaths) -> None:
+    """Named shell stand-ins do not give an otherwise local shell persistent worker terminals."""
+    _, config = _scratch_shell(scratch_paths)
+    config.agents["code"].tools = ["shell"]
+    identity = _identity()
+    target = resolve_worker_target("user_agent", "code", identity, private_agent_names=frozenset())
+    terminals = agent_terminals("code", config, scratch_paths, identity, create=False)
+    terminal_toolkit = TerminalTools(scratch_paths, config, target)
+    assert terminals is None
+    assert not terminal_toolkit.functions
 
 
 @pytest.mark.asyncio

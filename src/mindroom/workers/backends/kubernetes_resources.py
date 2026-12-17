@@ -1634,13 +1634,6 @@ class KubernetesResourceManager:
             {"name": name, "value": value}
             for name, value in dedicated_worker_runner_env(layout, worker_key=worker_key).items()
         ]
-        extra_env = (
-            {}
-            if self.config.scratch_url_template is not None
-            else sandbox_worker_extra_env(self.config.extra_env)
-            if sandbox is not None
-            else worker_extra_env(self.config.extra_env)
-        )
         resource_limit_env: list[dict[str, object]] = [
             {
                 "name": name,
@@ -1660,7 +1653,7 @@ class KubernetesResourceManager:
             self._worker_token_env(worker_id=worker_id),
             *resource_limit_env,
         ]
-        for name, value in sorted(extra_env.items()):
+        for name, value in sorted(self._worker_extra_env(sandbox).items()):
             env.append({"name": name, "value": value})
         for name, value in sorted(VENDOR_TELEMETRY_ENV_VALUES.items()):
             env.append({"name": name, "value": value})
@@ -1738,6 +1731,12 @@ class KubernetesResourceManager:
             worker_port=self.config.worker_port,
         )
 
+    def _worker_extra_env(self, sandbox: WorkerSandboxConfig | None) -> dict[str, str]:
+        if self.config.scratch_url_template is not None:
+            return {}
+        filter_env = sandbox_worker_extra_env if sandbox is not None else worker_extra_env
+        return filter_env(self.config.extra_env)
+
     def _worker_runtime_paths(
         self,
         *,
@@ -1747,16 +1746,9 @@ class KubernetesResourceManager:
     ) -> RuntimePaths:
         # Kubernetes passes on only what isolated workers may inherit, so its manifests keep fewer
         # provider settings than Docker's; the runner recovers the shared storage root from the subpath prefix.
-        extra_env = (
-            {}
-            if self.config.scratch_url_template is not None
-            else sandbox_worker_extra_env(self.config.extra_env)
-            if sandbox is not None
-            else worker_extra_env(self.config.extra_env)
-        )
         worker_env = {
             _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV: self.config.storage_subpath_prefix,
-            **extra_env,
+            **self._worker_extra_env(sandbox),
             **VENDOR_TELEMETRY_ENV_VALUES,
         }
         worker_runtime_env = isolated_worker_runtime_env(worker_env)

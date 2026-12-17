@@ -11,6 +11,23 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 
+def test_expiry_runs_outside_the_full_worker_namespace() -> None:
+    """Scratch pods cannot consume the CronJob's namespace quota or widen its API grants."""
+    account, role, binding, job = yaml.safe_load_all(Path("cluster/k8s/scratch-workers/expiry.yaml").read_text())
+    worker_namespace = role["metadata"]["namespace"]
+    job_namespace = job["metadata"]["namespace"]
+    pod = job["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    assert job_namespace != worker_namespace
+    assert account["metadata"]["namespace"] == job_namespace
+    assert pod["serviceAccountName"] == account["metadata"]["name"]
+    assert binding["metadata"]["namespace"] == worker_namespace
+    assert binding["roleRef"]["name"] == role["metadata"]["name"]
+    assert binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": pod["serviceAccountName"], "namespace": job_namespace},
+    ]
+    assert pod["containers"][0]["args"][-1] == worker_namespace
+
+
 def test_expiry_reaps_each_old_scratch_object_with_a_uid_fence(tmp_path: Path) -> None:
     """A disappeared primary and a missing Deployment do not prevent independent cleanup."""
     _, role, _, job = yaml.safe_load_all(Path("cluster/k8s/scratch-workers/expiry.yaml").read_text())

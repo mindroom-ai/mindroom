@@ -2291,7 +2291,6 @@ def _create_sandbox_agent(
         toolkit_names=(),
         memory_root=None,
         runtime_context="",
-        named_workers=False,
         minimal_instructions=(),
         interactive_prompt="",
         output_file_policy=None,
@@ -2767,7 +2766,9 @@ def create_agent(
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
             # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
-            named_workers=tool_assembly.named_workers,
+            named_worker_mode=("scratch" if scratch_workers_enabled(runtime_paths) else "workspace")
+            if tool_assembly.named_workers
+            else None,
             minimal_instructions=tuple(agent_config.minimal_instructions) if persona is None else (),
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions

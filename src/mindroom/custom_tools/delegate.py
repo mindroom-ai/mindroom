@@ -153,6 +153,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
+        if self._scratch_workers and "dedicated_worker" in properties:
+            properties["dedicated_worker"] = {
+                **properties["dedicated_worker"],
+                "description": "Run the child in its own empty Kubernetes scratch. Supply inputs explicitly. "
+                "Mounts are unavailable. Waits for startup; follow-ups reuse it until idle timeout.",
+            }
         default = self._config.get_agent(self._agent_name).default_subagent_model
         catalog = format_model_catalog(
             self._config,
@@ -233,15 +239,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mode = "" if self._background_jobs_available() else "Waits inline. "
         if matrix:
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
-        scratch_note = (
-            " dedicated_worker=true runs the child in empty Kubernetes scratch."
-            if self._scratch_workers and self._dedicated_workers
-            else ""
-        )
+        workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
         return (
-            f"Fresh child; allowed: {available_targets}. Keeps configured tools/workspace/memory, not this conversation. "
+            f"Fresh child; allowed: {available_targets}. "
+            f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
             f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent; "
-            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "") + scratch_note
+            "model/mode/prompt persist." + (" Matrix approvals pause the child." if matrix else "")
         )
 
     async def run_subagent(

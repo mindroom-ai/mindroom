@@ -138,6 +138,7 @@ _K8S_ENV = {
     "MINDROOM_KUBERNETES_STORAGE_PVC_NAME": "mindroom-storage",
     "MINDROOM_KUBERNETES_NAMED_WORKERS_MAX": "4",
 }
+_SCRATCH_ENV = {**_K8S_ENV, "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"}
 _DOCKER_ENV = {
     "MINDROOM_WORKER_BACKEND": "docker",
     "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
@@ -992,7 +993,7 @@ def test_sandbox_create_agent_uses_allowlist_prompt_and_strips_ambient_context(
     )
     assert disabled_build.tool_jobs is None
     assert build.surface.cli_shell is False
-    assert build.surface.named_workers is False
+    assert build.surface.named_worker_mode is None
     assert build.surface.deferred == ()
     assert build.surface.skill_toolkit is None
     assert build.surface.knowledge_sources == ()
@@ -1961,6 +1962,8 @@ def _record_sandbox_proxy_requests(monkeypatch: pytest.MonkeyPatch) -> list[tupl
 
 async def _start_sandbox_child_job_coordinator(
     tmp_path: Path,
+    *,
+    scratch: bool,
 ) -> tuple[
     RuntimePaths,
     list[Config],
@@ -1969,8 +1972,11 @@ async def _start_sandbox_child_job_coordinator(
     DelegationChild,
     ToolExecutionIdentity,
 ]:
-    paths = _paths(tmp_path, _K8S_ENV)
+    paths = _paths(tmp_path, _SCRATCH_ENV if scratch else _K8S_ENV)
+    child_name = "leader" if scratch else "helper"
     cfg = _config(paths, background_tool_jobs=BackgroundToolJobsConfig(enabled=True))
+    if scratch:
+        cfg.agents[child_name].worker_tools = []
     config_box = [cfg]
     coordinator = ToolJobRuntimeCoordinator(
         runtime_paths=paths,
@@ -1984,7 +1990,7 @@ async def _start_sandbox_child_job_coordinator(
     caller_identity = replace(_identity("leader", session_id="parent-sess-1"), transport_agent_name="leader")
     child = prepare_child_turn(
         "leader",
-        "helper",
+        child_name,
         "Run sandboxed check",
         owner=caller_identity,
         config=cfg,
@@ -2009,19 +2015,23 @@ async def _start_sandbox_child_job_coordinator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace-worker", "off-cluster-self-copy"])
 async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # noqa: PLR0915 - reuse the same live sandbox across revocations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
 ) -> None:
     """Standard sandboxed children retain JobActor authorization middleware while keeping all calls inline."""
     paths, config_box, coordinator, caller_identity, child, child_identity = await _start_sandbox_child_job_coordinator(
         tmp_path,
+        scratch=scratch,
     )
+    child_name = child_identity.agent_name
     cfg = config_box[0]
     sandbox = WorkerSandboxConfig()
     child_context = replace(
         _delegate_runtime_context(cfg, paths, execution_identity=child_identity),
-        agent_name="helper",
+        agent_name=child_name,
         transport_agent_name="leader",
         plugins=config_plugins(cfg, paths),
     )
@@ -2032,8 +2042,8 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # no
         "plugins": config_plugins(cfg, paths),
         "worker_sandbox": sandbox,
     }
-    child_build = create_agent("helper", cfg, paths, child_identity, delegation_depth=1, **build_kwargs)
-    depth0_build = create_agent("helper", cfg, paths, child_identity, delegation_depth=0, **build_kwargs)
+    child_build = create_agent(child_name, cfg, paths, child_identity, delegation_depth=1, **build_kwargs)
+    depth0_build = create_agent(child_name, cfg, paths, child_identity, delegation_depth=0, **build_kwargs)
     assert child_build.tool_jobs is not None
     assert child_build.tool_jobs.inline_only is True
     assert depth0_build.tool_jobs is not None
@@ -2082,10 +2092,11 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(  # no
                 assert isinstance(bad_wait.error, ValueError)
                 assert len(worker_requests) == 2
 
-                # Revoke shell from helper while leaving leader -> helper delegation authorized.
+                # Revoke shell without changing the placement or dedicated-worker grant.
                 revoked_cfg = cfg.model_copy(deep=True)
-                revoked_cfg.agents["helper"].tools = ["filesystem"]
-                revoked_cfg.agents["helper"].worker_tools = ["filesystem"]
+                revoked_cfg.agents[child_name].tools = ["filesystem"]
+                if not scratch:
+                    revoked_cfg.agents[child_name].worker_tools = ["filesystem"]
                 config_box[0] = revoked_cfg
 
                 refused = await run_tool_call(
@@ -2346,14 +2357,20 @@ def test_resolve_locked_worker_options_policy() -> None:
 @pytest.mark.asyncio
 async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools(tmp_path: Path) -> None:
     """Admission and construction agree on explicit remote placement without changing the primary's worker_tools."""
-    paths = _paths(
-        tmp_path,
-        {**_K8S_ENV, "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"},
-    )
+    paths = _paths(tmp_path, _SCRATCH_ENV)
     cfg = _config(paths)
     cfg.agents["leader"].worker_tools = []
     cfg.defaults.allow_shell_without_worker = True
     identity = _identity()
+    delegate = adapt_toolkit(
+        DelegateTools("leader", paths, cfg, tmp_path, identity, delegation_depth=0),
+        key="delegate",
+    )
+    function = next(fn for fn in delegate.functions if fn.name == "run_subagent")
+    description = function.parameters["properties"]["dedicated_worker"]["description"]
+    assert "empty Kubernetes scratch" in description
+    assert "Supply inputs explicitly" in description
+    assert "Mounts are unavailable" in description
     opts = {"dedicated_worker": True, "resource_profile": "large"}
     assert parse_delegation_sandbox(opts, runtime_paths=paths) == (True, "large", WorkerSandboxConfig())
     for denied in ({"sandbox": False}, {"mount_dir": "repo"}):

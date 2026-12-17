@@ -86,7 +86,7 @@ def locally_allowed(
     depth: int,
     authority: dict[str, Any],
     runtime_paths: RuntimePaths | None = None,
-    require_worker: bool = False,
+    sandboxed: bool = False,
     desktop_pairing_ref: object = _UNSET,
 ) -> bool:
     """Check current authored ownership and filters without remote availability probes.
@@ -143,8 +143,8 @@ def locally_allowed(
     ):
         entry = EffectiveToolConfig(name="desktop", tool_config_overrides={}, authored_name="desktop")
     if entry is None or (
-        require_worker
-        and (runtime_paths is None or not agent_tools.runs_in_worker(entry.name, tool_placement(runtime_paths, tools)))
+        sandboxed
+        and (runtime_paths is None or not agent_tools.runs_in_sandbox(entry.name, tool_placement(runtime_paths, tools)))
     ):
         return False
     # Graph edits are actions of the knowledge_graph tool that only an agent allowed to edit its graph gets.

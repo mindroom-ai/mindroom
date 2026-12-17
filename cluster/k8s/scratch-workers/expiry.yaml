@@ -1,9 +1,10 @@
-# Example only: set every namespace below to the dedicated scratch namespace before applying as an operator.
+# Example only: set the worker and maintenance namespaces below before applying as an operator.
+# Keep maintenance separate so worker quotas cannot prevent the sweep from starting.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: scratch-expiry
-  namespace: mindroom-scratch
+  namespace: mindroom-scratch-maintenance
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -30,13 +31,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: scratch-expiry
-    namespace: mindroom-scratch
+    namespace: mindroom-scratch-maintenance
 ---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: scratch-expiry
-  namespace: mindroom-scratch
+  namespace: mindroom-scratch-maintenance
 spec:
   schedule: '*/5 * * * *'
   concurrencyPolicy: Forbid
@@ -71,6 +72,7 @@ spec:
                 - |
                   import json
                   import ssl
+                  import sys
                   from datetime import datetime, timezone
                   from pathlib import Path
                   from urllib.error import HTTPError
@@ -122,7 +124,6 @@ spec:
 
                       account = Path("/var/run/secrets/kubernetes.io/serviceaccount")
                       token = (account / "token").read_text().strip()
-                      namespace = (account / "namespace").read_text().strip()
                       tls = ssl.create_default_context(cafile=str(account / "ca.crt"))
                       opener = build_opener(ProxyHandler({}), HTTPSHandler(context=tls), NoRedirect())
 
@@ -136,8 +137,9 @@ spec:
                           with opener.open(req, timeout=10) as response:
                               return json.load(response)
 
-                      if not sweep(request, namespace, datetime.now(timezone.utc)):
+                      if not sweep(request, sys.argv[1], datetime.now(timezone.utc)):
                           raise SystemExit(1)
 
                   if __name__ == "__main__":
                       main()
+                - mindroom-scratch

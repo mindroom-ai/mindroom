@@ -27734,10 +27734,13 @@ Use this option to keep the primary outside the cluster and run only explicitly 
 3. Require restricted pod admission and quotas for pod count, CPU, memory, and ephemeral storage in that namespace.
    Prohibit service-account tokens, privileged containers, host mounts, and injected credentials in worker pods, and restrict egress to explicitly approved destinations with no route back to the primary, Kubernetes API, metadata services, or private workload networks.
    The workers need no callback to MindRoom.
-4. Install independent expiry in that namespace before enabling the primary.
+4. Install independent expiry in a separate maintenance namespace before enabling the primary.
+   Reserve enough scheduling capacity for its pod even when workers use their full quotas.
    The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
-   Create the namespace and review the example's namespace, image pin, admission, and API egress before applying it with your operator identity.
+   Create both namespaces and update the example's namespaces and target argument, leaving the Role and RoleBinding in the worker namespace and the CronJob and its account in the maintenance namespace.
+   Review the image pin, admission, and API egress before applying it with your operator identity.
    The default age is four hours plus the sweep interval, and the expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+   In a disposable cluster, fill the scratch pod quota and stop the primary, then confirm the sweeper still starts and removes expired resources from the worker namespace.
 
 On the trusted primary, opt the agent into local execution explicitly:
 
