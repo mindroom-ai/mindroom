@@ -664,6 +664,70 @@ def test_admin_lifecycle_overview_reports_last_run_pending_and_stuck(platform: P
     ]
 
 
+def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platform) -> None:
+    now = datetime.now(UTC)
+    trial_end = now + timedelta(days=1)
+    issued_at = (trial_end - timedelta(days=3)).isoformat()
+    platform.db.tables["subscriptions"].append(_subscription("trialing", trial_ends_at=trial_end.isoformat()))
+    platform.db.tables["instances"].append(
+        _instance(
+            "deprovisioned",
+            openrouter_key_hash=None,
+            openrouter_key_created_at=issued_at,
+            openrouter_key_limit_usd=None,
+            openrouter_key_limit_reset=None,
+        )
+    )
+    platform.db.tables["payments"].clear()
+    platform.stripe.api_key = "test"
+    trial = _stripe_subscription("trialing") | {"trial_end": int(trial_end.timestamp())}
+    platform.stripe.Subscription.retrieve.return_value = trial
+    helm = AsyncMock(return_value=(0, "deployed", ""))
+    publish_secret = AsyncMock(return_value="hash")
+    app.dependency_overrides[verify_user] = lambda: {"account_id": ACCOUNT_ID, "email": "customer@example.com"}
+    try:
+        with (
+            patch("backend.routes.instances.ensure_supabase", return_value=platform.db),
+            patch(f"{SERVICE}.ensure_supabase", return_value=platform.db),
+            patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
+            patch(f"{SERVICE}._apply_instance_secret", publish_secret),
+            patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),
+            patch(f"{SERVICE}.run_helm", helm),
+            patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
+            patch(
+                f"{SERVICE}.create_openrouter_key",
+                return_value=CreatedOpenRouterKey("key_paid", "hash_paid", "paid", 20, "monthly"),
+            ) as create_key,
+        ):
+            client = TestClient(app)
+            refused = client.post("/my/instances/provision")
+            assert refused.status_code == 409
+            assert "cannot replace" in refused.json()["detail"]
+            create_key.assert_not_called()
+            publish_secret.assert_not_awaited()
+            helm.assert_not_awaited()
+            assert platform.instance()["openrouter_key_hash"] is None
+            assert platform.instance()["openrouter_key_created_at"] == issued_at
+            assert platform.instance()["status"] == "deprovisioned"
+
+            platform.stripe.Subscription.retrieve.return_value = trial | {
+                "status": "active",
+                "trial_end": int(now.timestamp()),
+            }
+            platform.db.tables["payments"].append(
+                {"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}
+            )
+            recovered = client.post("/my/instances/provision")
+            assert recovered.status_code == 200
+            assert recovered.json()["success"]
+            create_key.assert_called_once()
+            helm.assert_awaited_once()
+            assert platform.instance()["openrouter_key_hash"] == "hash_paid"
+            assert platform.instance()["status"] == "running"
+    finally:
+        app.dependency_overrides.clear()
+
+
 @pytest.mark.asyncio
 async def test_disabling_a_missing_key_succeeds_but_reenabling_it_raises() -> None:
     missing = Mock(side_effect=OpenRouterKeyNotFoundError("status 404"))

@@ -280,7 +280,8 @@ When a price cannot be mapped to a tier and billing cycle, the lifecycle logs a 
 A budget-only change updates the existing OpenRouter key in place during reconciliation, without restarting pods.
 Set the non-resetting trial cap with `trial.included_ai_budget_usd` in `saas-platform/pricing-config.yaml`; the cap cannot exceed the plan's included budget.
 A 100%-off coupon leaves the included AI allowance at the trial cap until Stripe records a positive payment on the current subscription, even if it is active and did not start with a trial.
-Before deploying the cap, check that each active Stripe subscription that has paid has a `payments` row with `status = 'succeeded'` and `amount > 0` on their current Stripe subscription ID; preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
+Before deploying the cap, check that each paid Stripe subscription in `active` or `past_due` has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
+Preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
 The lifecycle also checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
 Reprovisioning reuses a usable OpenRouter key, and a paid instance can recover a lost key or missing Secret by reprovisioning.
@@ -288,19 +289,25 @@ An unpaid instance whose issued key or Secret was lost must recover the original
 Starting an instance with an over-budget trial key applies the cap before scaling, and a failed limit update blocks the start.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
 
-### Trial cap rollout: manually capped keys
+### Trial cap rollout
 
-After the cap-aware backend replaces the old backend, invalidate stale limit metadata for any trial keys that were capped directly in OpenRouter before rollout.
-A cached monthly plan limit can otherwise hide a live key still capped at the trial allowance after payment.
-Use the private list of manually changed keys and confirm that the stored limit or reset schedule still differs from OpenRouter, including for instances that have since converted or checked out again.
-Run this once per affected key in the platform backend container:
+After all replicas of the old backend are gone, inventory every live OpenRouter key for an unpaid instance, including keys for customer-stopped instances and instances on lifecycle hold.
+Apply the new key policy in place to every key in that inventory, not just keys previously capped by hand.
+Use lifecycle reconciliation for entitled instances whose deployed tier already matches their plan.
+For a key that reconciliation will not cap in place, update only its limit and reset schedule on the existing key, keeping any lifecycle hold and disabled flag intact.
+Do not start, restart, or reprovision customer instances for this rollout.
+
+Compare the recorded limit and reset schedule with OpenRouter for any keys changed directly, including on instances that have since paid or checked out again.
+A stale cached monthly limit can otherwise hide a live key that is still capped at the trial allowance after payment.
+Run this once per key with stale metadata in the platform backend container:
 
 ```bash
 python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
 ```
 
-The command checks the instance ID and current key hash before clearing the cached limit and reset schedule; it does not change the live key, its usage, or its issuance record.
-Before closing the rollout, verify after lifecycle reconciliation that the live and cached limits for affected entitled instances agree with their subscription policy.
+The command checks the instance ID and current key hash before clearing the cached limit and reset schedule, without changing the live key, its usage, or its issuance record.
+Before closing the rollout, read back every unpaid live key from OpenRouter and verify its policy limit and non-resetting schedule, or a zero limit for BYOK.
+Confirm that stopped instances stayed stopped, held keys stayed disabled, and keys on subscriptions with verified positive payment have the expected paid allowance.
 
 ### Changing a Plan Price
 

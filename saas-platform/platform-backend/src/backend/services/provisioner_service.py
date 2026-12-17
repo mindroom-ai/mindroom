@@ -817,7 +817,7 @@ async def _provision_openrouter_key(
         and existing_instance_row
         and (key_hash or existing_instance_row.get("openrouter_key_created_at"))
     ):
-        raise HTTPException(status_code=409, detail="MindRoom cannot replace a lost included AI key before payment")
+        raise TrialKeyReplacementRefusedError
     if key_hash is not None:
         await revoke_instance_openrouter_key(sb, instance_id)
     if policy.min_limit_usd <= 0:
@@ -895,6 +895,13 @@ class InstanceClaimLostError(HTTPException):
 
     def __init__(self) -> None:
         super().__init__(status_code=409, detail="Instance is already being provisioned")
+
+
+class TrialKeyReplacementRefusedError(HTTPException):
+    """The instance already received its included AI key and cannot replace it before payment."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="MindRoom cannot replace a lost included AI key before payment")
 
 
 async def provision_instance(  # noqa: C901, PLR0912, PLR0915
@@ -1179,8 +1186,11 @@ async def provision_instance(  # noqa: C901, PLR0912, PLR0915
     except InstanceClaimLostError:
         # The provision that recorded its key owns the instance and its status.
         raise
-    except HTTPException:
-        _mark_instance_provision_error(sb, customer_id, "deployment HTTP exception")
+    except HTTPException as exc:
+        if isinstance(exc, TrialKeyReplacementRefusedError) and expected_status == "deprovisioned":
+            update_instance(sb, customer_id, {"status": "deprovisioned"}, expected_status="provisioning")
+        else:
+            _mark_instance_provision_error(sb, customer_id, "deployment HTTP exception")
         raise
     except Exception as e:
         logger.exception("Failed to deploy instance")
