@@ -20,6 +20,7 @@ from mindroom.memory.functions import add_agent_memory, search_agent_memories, s
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
+from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
@@ -274,6 +275,72 @@ async def test_mixed_paused_recall_follows_the_writer_team_read_set(
     with live_config_context(lambda: current):
         fresh = await graph_prompt_parts(_QUERY, "mind", config, paths, identity)
     assert bool(fresh.recall_context) is not remove_member
+
+
+@pytest.mark.parametrize("rotate_root", [False, True], ids=["same-root", "changed-root"])
+@pytest.mark.asyncio
+async def test_mixed_paused_recall_follows_the_private_file_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    *,
+    rotate_root: bool,
+) -> None:
+    """A private workspace change need not change the graph or session state roots."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "file",
+        agents={
+            "mind": {
+                "display_name": "Mind",
+                "knowledge_graph": True,
+                "tools": ["calculator"],
+                "private": {"per": "user", "root": "old_home"},
+            },
+        },
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer("Three.")])
+    install_model_providers(monkeypatch, {"default": model})
+    prompt = f"{_QUERY}: add 1 and 2."
+    paused = await respond("mind", prompt, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), paused
+    [sent] = [message for message in model.requests[0].messages if GRAPH_TEXT in message.get_content_string()]
+    assert _FILE_TEXT in sent.get_content_string()
+
+    data = config.authored_model_dump()
+    if rotate_root:
+        data["agents"]["mind"]["private"]["root"] = "new_home"
+    current = Config.model_validate(data)
+    before, after = (resolve_agent_storage("mind", cfg, paths, identity) for cfg in (config, current))
+    assert (before.state_root, before.session_state_root) == (after.state_root, after.session_state_root)
+    assert graph_scope("mind", current, paths, identity) == graph_scope("mind", config, paths, identity)
+    old_file = before.workspace(config, paths, create=False).file_memory_path
+    new_file = after.workspace(current, paths, create=False).file_memory_path
+    assert old_file is not None
+    assert new_file is not None
+    assert (old_file != new_file) is rotate_root
+    assert new_file.exists() is not rotate_root
+
+    result = await resume(
+        approval_executor(current, paths),
+        paused,
+        approval_calls_for(paused, default_agent="mind", toolkit_names={"calculate": "calculator"}),
+        agent_name="mind",
+        identity=identity,
+        config=current,
+        runtime_paths=paths,
+        decisions={"sum": True},
+        request_body=prompt,
+    )
+    assert isinstance(result, CompletedApprovalRun), result
+    graph_search.assert_awaited_once()
+    replayed = [message for message in model.requests[1].messages if message.id == sent.id]
+    assert replayed == ([] if rotate_root else [sent])
 
 
 @pytest.mark.parametrize("fresh_hits", [False, True], ids=["no-new-recall", "new-recall"])

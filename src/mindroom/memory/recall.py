@@ -101,9 +101,14 @@ def _writer_scope(
     if agent not in config.agents or memory_backend(config, agent) != writer:
         return None
     try:
-        store = resolve_agent_storage(agent, config, paths, identity).state_root
+        storage = resolve_agent_storage(agent, config, paths, identity)
+        store = storage.state_root
+        if writer == "file":
+            store = storage.workspace(config, paths, create=False).file_memory_path
+            if store is None:
+                return None
         return sha256(stable_serialize([store.as_posix(), sorted(team_user_ids(agent, config))]).encode()).hexdigest()
-    except ValueError:
+    except (OSError, ValueError):
         return None
 
 
