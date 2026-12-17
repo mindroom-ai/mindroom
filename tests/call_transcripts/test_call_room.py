@@ -644,7 +644,7 @@ async def test_external_live_read_refuses_departed_viewer_with_warm_native_cache
     )
     try:
         call = await service.join(ROOM, ANN, source_kind="external")
-        await service._settling[call.id]
+        await asyncio.gather(*service._settling.values())
         assert (await service.live(ROOM, BOB)).call is not None  # A viewer need not be able to post.
         assert await room.is_member(ROOM, BOB) is True
         client.state[ROOM][-1] = _member(BOB, "leave")

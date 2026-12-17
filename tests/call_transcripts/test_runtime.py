@@ -765,7 +765,7 @@ async def test_external_capture_can_start_in_a_personal_assistant_dm_without_an_
         events.insert(1, marker)
 
         call = await service.join(ROOM, ANN, source_kind="external", personal_only=True)
-        await service._settling[call.id]
+        await asyncio.gather(*service._settling.values())
         live = (await service.live(ROOM, ANN)).call
         assert live is not None
         assert (live.row_event_id, live.source_kind, live.members) == ("$row", "external", (ANN,))
