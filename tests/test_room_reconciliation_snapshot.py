@@ -342,3 +342,75 @@ async def test_each_policy_pass_repairs_fresh_remote_drift(tmp_path: Path) -> No
         "m.room.power_levels",
         "m.room.power_levels",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_type", ["m.room.create", "m.room.power_levels", "m.room.encryption"])
+async def test_send_state_rejects_duplicate_authorization_events(duplicate_type: str) -> None:
+    """A snapshot must not pick one of two send authorization events with the same state key."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    create = {"type": "m.room.create", "state_key": "", "content": {"room_version": "12"}}
+    duplicate = {"type": duplicate_type, "state_key": "", "content": {}}
+    events = [create, duplicate] if duplicate_type == "m.room.create" else [create, duplicate, duplicate]
+    client.room_get_state.return_value = nio.RoomGetStateResponse(events, room_id)
+    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
+        await room_reconciliation.read_room_send_state(client, room_id)
+
+
+@pytest.mark.asyncio
+async def test_send_state_rejects_non_string_room_version() -> None:
+    """Malformed create state must not be interpreted as room version 1."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [{"type": "m.room.create", "state_key": "", "content": {"room_version": 12}}],
+        room_id,
+    )
+    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
+        await room_reconciliation.read_room_send_state(client, room_id)
+
+
+class _UnattestedStateResponse(nio.RoomGetStateResponse):
+    """A custom decoder may filter state, so it must attest completeness."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stock", [True, False], ids=["stock", "filtering"])
+@pytest.mark.parametrize(
+    ("report", "event_types", "readable"),
+    [
+        ({"has_dropped_untyped_state_event": True}, ("m.room.member",), False),
+        ({"dropped_state_event_types": frozenset({"", 1})}, ("m.room.member",), False),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, None, False),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, ("m.room.member",), True),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, ("m.room.topic",), False),
+    ],
+)
+async def test_room_snapshot_honors_drop_reports_even_on_stock_responses(
+    stock: bool,
+    report: dict[str, object],
+    event_types: tuple[str, ...] | None,
+    readable: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attested drops affect full snapshots and matching requested types, not unrelated types."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    response_cls = nio.RoomGetStateResponse if stock else _UnattestedStateResponse
+    response = response_cls([], room_id)
+    complete: dict[str, object] = {"has_dropped_untyped_state_event": False, "dropped_state_event_types": frozenset()}
+    for key, value in (complete | report).items():
+        monkeypatch.setattr(response, key, value, raising=False)
+    client.room_get_state.return_value = response
+    snapshot = await room_reconciliation.read_room_state(client, room_id, event_types)
+    assert (snapshot is not None) is readable
+
+
+@pytest.mark.asyncio
+async def test_custom_decoder_without_a_drop_report_cannot_supply_a_snapshot() -> None:
+    """Absent metadata is not an attestation from a non-stock decoder."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    client.room_get_state.return_value = _UnattestedStateResponse([], room_id)
+    assert await room_reconciliation.read_room_state(client, room_id, ("m.room.member",)) is None

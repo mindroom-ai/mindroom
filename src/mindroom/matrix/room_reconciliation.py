@@ -10,7 +10,12 @@ import aiohttp
 import nio
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.room_power import create_content_room_version, has_privileged_creators, privileged_creators
+from mindroom.matrix.room_power import (
+    create_content_room_version,
+    has_privileged_creators,
+    privileged_creators,
+    valid_power_levels,
+)
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_filtered_state import read_filtered_room_state
 
@@ -73,17 +78,40 @@ async def read_room_state(
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id:
         logger.warning("room_reconciliation_state_unavailable", room_id=room_id, error=str(response))
         return None
+    if not _state_response_is_complete(response, fetched_types):
+        logger.warning("room_reconciliation_state_incomplete", room_id=room_id)
+        return None
     return room_state_snapshot_from_events(room_id, response.events, fetched_types=fetched_types)
+
+
+def _state_response_is_complete(response: nio.RoomGetStateResponse, fetched_types: frozenset[str] | None) -> bool:
+    """A decoder other than stock nio must report which malformed events it dropped."""
+    stock = type(response) is nio.RoomGetStateResponse
+    untyped = getattr(response, "has_dropped_untyped_state_event", False if stock else None)
+    dropped = getattr(response, "dropped_state_event_types", frozenset() if stock else None)
+    if (
+        untyped
+        or (not stock and untyped is not False)
+        or not isinstance(dropped, frozenset)
+        or any(not isinstance(kind, str) or not kind for kind in dropped)
+    ):
+        return False
+    return not dropped if fetched_types is None else fetched_types.isdisjoint(dropped)
 
 
 async def read_room_send_state(client: nio.AsyncClient, room_id: str) -> RoomStateSnapshot:
     """Read live state needed for event power, refusing an unavailable or incomplete room."""
     event_types = ("m.room.create", "m.room.power_levels", "m.room.encryption")
     snapshot = await read_room_state(client, room_id, event_types)
-    if snapshot is None or ("m.room.create", "") not in snapshot.events:
-        msg = "Unable to read live room send state"
+    msg = "Unable to read live room send state"
+    if snapshot is None or (create := snapshot.events.get(("m.room.create", ""))) is None:
         raise RuntimeError(msg)
     snapshot.require_fetched(*event_types)
+    version = create.get("room_version", "1")
+    levels = snapshot.events.get(("m.room.power_levels", ""))
+    if not isinstance(version, str) or (levels is not None and not valid_power_levels(levels, room_version=version)):
+        logger.warning("room_reconciliation_invalid_send_state", room_id=room_id)
+        raise RuntimeError(msg)
     return snapshot
 
 
@@ -129,8 +157,12 @@ def room_state_snapshot_from_events(
         ):
             logger.warning("room_reconciliation_state_content_invalid", room_id=room_id)
             return None
-        state[event_type, state_key] = dict(content)
-        if event_type == "m.room.create" and not create_event:
+        key = (event_type, state_key)
+        if key in state and (fetched_types is None or event_type in fetched_types):
+            logger.warning("room_reconciliation_duplicate_state", room_id=room_id, event_type=event_type)
+            return None
+        state[key] = dict(content)
+        if key == ("m.room.create", ""):
             create_event = event
     return RoomStateSnapshot(room_id, state, privileged_creators(create_event), fetched_types)
 

@@ -51,56 +51,51 @@ async def answer_interactive_question(
 ) -> InteractiveAnswerResult:
     """Claim the current question and queue its normal answer turn as an authorized user."""
     from mindroom.requester_identity import canonical_human_requester_id  # noqa: PLC0415
-    from mindroom.response_admission import ResponseAdmissionRefusedError  # noqa: PLC0415
 
     assert_not_in_tool_call("answer_interactive_question")
     _validate_answer(question_event_id, option, acting_user_id)
     runtime = _require_runtime()
-    requester = canonical_human_requester_id(acting_user_id, runtime.config, runtime.runtime_paths)
-    if requester is None:
-        msg = "Only a human requester can answer an interactive question"
-        raise InteractiveAnswerRefusedError(msg)
-    owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
-    _require_current_runtime(runtime)
-    bot = _owning_bot(runtime, owner[0]) if owner is not None else None
-    # Until membership is verified, an unavailable bot must look like a missing prompt.
-    if owner is None or bot is None or _live_client(runtime, bot) is None:
-        return InteractiveAnswerResult("not_found")
-    _, room_id = owner
+    gate = runtime.response_admission_gate
+    # Reload waits for its own hooks and plugin lifespans before reopening admission.
+    if not gate.admit():
+        msg = "MindRoom is temporarily closed to new interactive answers during runtime replacement"
+        raise RuntimeError(msg)
     try:
-        async with bot.new_work_admission_fence():
-            client = _live_client(runtime, bot)
-            if client is None or room_id not in client.rooms:
-                return InteractiveAnswerResult("not_found")
-            authorized = await _authorize(
-                runtime,
-                bot,
-                client,
-                room_id,
-                acting_user_id,
-                requester,
-            )
-            current_client = _live_client(runtime, bot)
-            if authorized is None or room_id not in client.rooms:
-                return InteractiveAnswerResult("not_found")
-            if current_client is not client:
-                msg = "The interactive question's owning agent changed sessions"
-                raise RuntimeError(msg)
-            physical_sender, contact_owner, encrypted = authorized
-            claimed = await bot.journal_principal().claim_plugin_answer(
-                room_id=room_id,
-                question_event_id=question_event_id,
-                option=option,
-                physical_sender=physical_sender,
-                run_requester_id=contact_owner or requester,
-                contact_owner_id=contact_owner if contact_owner != requester else None,
-            )
-            if isinstance(claimed, str):
-                return InteractiveAnswerResult(claimed)
-            bot.wake_journal_dispatch()
-    except ResponseAdmissionRefusedError:
+        requester = canonical_human_requester_id(acting_user_id, runtime.config, runtime.runtime_paths)
+        if requester is None:
+            msg = "Only a human requester can answer an interactive question"
+            raise InteractiveAnswerRefusedError(msg)
+        owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
         _require_current_runtime(runtime)
-        return InteractiveAnswerResult("not_found")
+        if owner is None:
+            return InteractiveAnswerResult("not_found")
+        principal, room_id = owner
+        bot = _owning_bot(runtime, principal)
+        client = _live_client(runtime, bot) if bot is not None else None
+        # Until membership is verified, an unavailable bot must look like a missing prompt.
+        if bot is None or client is None or room_id not in client.rooms:
+            return InteractiveAnswerResult("not_found")
+        authorized = await _authorize(runtime, bot, client, room_id, acting_user_id, requester)
+        current_client = _live_client(runtime, bot)
+        if authorized is None or room_id not in client.rooms:
+            return InteractiveAnswerResult("not_found")
+        if current_client is not client:
+            msg = "The interactive question's owning agent changed sessions"
+            raise RuntimeError(msg)
+        physical_sender, contact_owner, encrypted = authorized
+        claimed = await bot.journal_principal().claim_plugin_answer(
+            room_id=room_id,
+            question_event_id=question_event_id,
+            option=option,
+            physical_sender=physical_sender,
+            run_requester_id=contact_owner or requester,
+            contact_owner_id=contact_owner if contact_owner != requester else None,
+        )
+        if isinstance(claimed, str):
+            return InteractiveAnswerResult(claimed)
+        bot.wake_journal_dispatch()
+    finally:
+        gate.release()
     if contact_owner is None:
         await _send_receipt(client, room_id, physical_sender, claimed, encrypted=encrypted)
     return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)

@@ -23956,6 +23956,7 @@ Contact rooms skip the notice and the Thinking placeholder, and the turn runs as
 A joined requester without send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
 Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
+While the primary runtime is reloading and admission is closed, the call raises a retryable `RuntimeError` immediately rather than waiting for the reload to finish.
 An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 

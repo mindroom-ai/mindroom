@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -15,19 +15,21 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.batch import PendingEvent, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.load_attempt import ConfigLoad
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.event_journal.models import DeliveryProjectionPendingError, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.goal_admission import admit_goal
+from mindroom.hooks.decorators import hook
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY, interactive_prompt_from_content
+from mindroom.matrix.client_session import _RoomStateResponse
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.orchestration.plugin_actions import bind_plugin_runtime
 from mindroom.plugin_api import InteractiveAnswerRefusedError, InteractiveAnswerResult, answer_interactive_question
 from mindroom.reply_lifecycle import ReplyState, WriteStage
-from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.invocation import ToolCall
@@ -57,12 +59,16 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.config.main import Config
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.turn_rows import PendingTurn
+    from mindroom.hooks.context import ConfigReloadedContext
+    from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_record import TurnRecord
+    from tests.runtime_fakes import ReadyRuntime
 
 _ROOM = "!room:localhost"
 _REQUESTER = "@user:localhost"
@@ -396,7 +402,7 @@ async def test_uncached_room_is_not_found_for_a_running_bot(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["missing", "stopped", "draining", "no_client", "fence_refused"])
+@pytest.mark.parametrize("unavailable", ["missing", "stopped", "draining", "no_client", "quiesced"])
 async def test_unavailable_owner_does_not_disclose_private_prompts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -415,10 +421,8 @@ async def test_unavailable_owner_does_not_disclose_private_prompts(
             bot._runtime_view.phase = RunPhase.DRAINING
         case "no_client":
             bot.client = None
-        case "fence_refused":
-            fence = MagicMock()
-            fence.__aenter__.side_effect = ResponseAdmissionRefusedError
-            monkeypatch.setattr(bot, "new_work_admission_fence", Mock(return_value=fence))
+        case "quiesced":
+            bot._runtime_view.ingestion_quiesced = True
 
     for requester in (_REQUESTER, "@former_member:localhost"):
         missing = await answer_interactive_question("$missing", 1, acting_user_id=requester)
@@ -1170,3 +1174,115 @@ async def test_redaction_leaves_a_running_plugin_answer_free_to_pause(tmp_path: 
     paused = await principal.replies.load(reply_id)
     assert paused is not None
     assert paused.state == ReplyState.PAUSED
+
+
+@pytest.mark.asyncio
+async def test_config_reload_hook_can_fail_fast_and_retry_an_interactive_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real reload must finish even when one of its own hooks attempts to reserve admission."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    gate = runtime.response_admission_gate
+    assert not gate.closed
+    examined: list[str] = []
+    lookup = EventJournalStore.interactive_question_owner
+
+    async def record_lookup(store: EventJournalStore, event_id: str) -> tuple[str, str] | None:
+        examined.append(event_id)
+        return await lookup(store, event_id)
+
+    monkeypatch.setattr(EventJournalStore, "interactive_question_owner", record_lookup)
+    refused: list[str] = []
+
+    @hook("config:reloaded")
+    async def answer_during_reload(_ctx: ConfigReloadedContext) -> None:
+        assert gate.closed
+        for event_id in (_QUESTION, "$missing"):
+            with pytest.raises(RuntimeError, match="temporarily closed to new interactive answers"):
+                await answer_interactive_question(event_id, 1, acting_user_id=_REQUESTER)
+            refused.append(event_id)
+
+    candidate = runtime.config.model_copy(update={"administrators": ["@admin:localhost"]})
+    runtime.hook_registry_state.registry = runtime.hook_registry.with_callbacks((answer_during_reload,))
+
+    async def apply(_old: Config, plan: ConfigUpdatePlan) -> bool:
+        # Keep the bot and prompt; use the real coordinator and awaited observer dispatch.
+        runtime.config = plan.new_config
+        await runtime._emit_config_reloaded(plan, set())
+        return True
+
+    monkeypatch.setattr(runtime.config_reload, "apply_update_plan", apply)
+    monkeypatch.setattr(
+        runtime.config_reload,
+        "load_config",
+        Mock(return_value=ConfigLoad(candidate, "candidate", None, False)),
+    )
+    async with asyncio.timeout(2):
+        assert await runtime.config_reload._update_config() is True
+    assert refused == [_QUESTION, "$missing"]
+    assert not examined
+    client.joined_members.assert_not_awaited()
+    assert not await bot.journal_principal().pending()
+    assert not gate.closed
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).selected_value == "blue"
+    assert examined == [_QUESTION]
+    assert gate.in_flight_response_count == 0
+
+
+def _wire_send_state(*events: object) -> _RoomStateResponse:
+    create = {
+        "type": "m.room.create",
+        "state_key": "",
+        "sender": "@creator:localhost",
+        "event_id": "$create",
+        "origin_server_ts": 1,
+        "content": {"room_version": "12"},
+    }
+    response = _RoomStateResponse.from_dict([create, *events], _ROOM)
+    assert isinstance(response, _RoomStateResponse)
+    return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["m.room.power_levels", "m.room.encryption", "m.room.create", None])
+async def test_answer_fails_closed_when_send_state_decoder_drops_an_event(
+    tmp_path: Path,
+    event_type: str | None,
+) -> None:
+    """An incomplete fallback state response must not turn missing authorization data into defaults."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    # The fallback decoder accepts the valid create, but drops this entry without wire fields.
+    client.room_get_state.return_value = _wire_send_state({"type": event_type} if event_type is not None else None)
+    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_answer_can_use_fallback_state_when_only_unrelated_state_was_dropped(tmp_path: Path) -> None:
+    """A dropped room topic does not make send authorization incomplete."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    client.room_get_state.return_value = _wire_send_state({"type": "m.room.topic"})
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
+
+
+@pytest.mark.asyncio
+async def test_answer_fails_closed_for_invalid_v12_power_levels(tmp_path: Path) -> None:
+    """An integer string is malformed in v12, even if it would otherwise allow the answer."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER)
+    await _prompt(bot)
+    _set_power(client, _ROOM, levels={"users_default": "50", "events_default": 50})
+    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()

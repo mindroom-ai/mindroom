@@ -6813,7 +6813,6 @@ visibility = [
     "mindroom.slack.turns",
     "mindroom.turns.dispatch",
     "mindroom.coalescing.gate",
-    "mindroom.turns.plugin_answers",
 ]
 
 [[modules]]
@@ -11760,7 +11759,6 @@ depends_on = [
     "mindroom.matrix_identifiers",
     "mindroom.orchestration.plugin_actions",
     "mindroom.requester_identity",
-    "mindroom.response_admission",
 ]
 visibility = [
     "mindroom.plugin_api",
