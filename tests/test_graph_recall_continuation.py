@@ -81,7 +81,10 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     saved = store.get_run(paused.run_id)
     assert saved is not None
     assert any(message.id == sent.id and message.ephemeral for message in saved.messages)
-    assert all(message["id"] != sent.id for message in replace(saved, status=RunStatus.cancelled).to_dict()["messages"])
+    closed = replace(saved, status=RunStatus.cancelled).to_dict()["messages"]
+    assert all(message["id"] != sent.id for message in closed)
+    [assistant] = [Message.from_dict(message) for message in closed if message["role"] == "assistant"]
+    assert assistant.meta.replay_prefix_invalidated
 
     data = config.authored_model_dump()
     if reload == "approval":
@@ -221,6 +224,55 @@ async def test_paused_graph_revocation_drops_only_invalid_signed_tool_replay(
     if again:
         expected = [fresh_thinking]
     assert [block for block in blocks if block["type"] in {"thinking", "redacted_thinking"}] == expected
+
+
+@pytest.mark.asyncio
+async def test_completed_graph_turn_does_not_replay_thinking_bound_to_removed_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """A normal follow-up replays valid thinking, not the signature from the removed graph prefix."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "knowledge_graph",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
+        background_tool_jobs={"enabled": False},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    graph_search.side_effect = [graph_search.return_value, []]
+    stale = {"type": "thinking", "thinking": "Using recalled evidence.", "signature": "sig-recalled"}
+    fresh = {"type": "thinking", "thinking": "Calculate now.", "signature": "sig-fresh"}
+    call = {"type": "tool_use", "name": "calculate", "id": "toolu_sum", "input": {"action": "add", "a": 1, "b": 2}}
+    binding = {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}}
+    wire = Wire(
+        sse_reply([stale, {"type": "text", "text": "First answer."}]),
+        sse_reply([fresh, call], stop_reason="tool_use"),
+        sse_reply([{"type": "text", "text": "Second answer."}]),
+    )
+    with isolated_provider_environment():
+        provider = route_provider("anthropic", tmp_path / "claude", wire, extra_kwargs={"thinking": binding})
+        install_model_providers(monkeypatch, {"default": provider})
+        first = await respond("mind", _QUERY, config=config, runtime_paths=paths, identity=identity)
+        second = await respond("mind", "Add 1 and 2.", config=config, runtime_paths=paths, identity=identity)
+
+    assert first == "First answer."
+    assert isinstance(second, str)
+    assert second.endswith("Second answer.")
+    assert graph_search.await_count == 2
+    assert len(wire.requests) == 3
+    assert GRAPH_TEXT in str(wire.body(0)["messages"])
+    for index, expected in [(1, []), (2, [fresh])]:
+        body = wire.body(index)
+        assert body["thinking"] == binding
+        assert GRAPH_TEXT not in str(body["messages"])
+        assert [
+            {key: value for key, value in block.items() if key != "cache_control"}
+            for message in body["messages"]
+            for block in message["content"]
+            if block["type"] == "thinking"
+        ] == expected
 
 
 def _assert_claude_tool_exchange(blocks: list[dict[str, object]], calls: list[dict[str, object]]) -> None:

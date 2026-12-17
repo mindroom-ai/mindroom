@@ -10,6 +10,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import recalls_knowledge_graph
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.llm.messages import without_graph_recall
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_function import ToolGate
@@ -97,13 +98,4 @@ def reauthorize_paused_recall(
         with suppress(ValueError):
             live = live_runtime_config() or config
             allowed_scope = graph_scope(build.spec.id, live, runtime_paths, identity).graph_name
-    messages = []
-    invalidated = False
-    for message in paused.messages:
-        if message.meta.graph_recall_scope not in (None, allowed_scope):
-            invalidated = True
-        elif invalidated and message.role == "assistant":
-            messages.append(replace(message, meta=replace(message.meta, replay_prefix_invalidated=True)))
-        else:
-            messages.append(message)
-    return replace(paused, messages=messages)
+    return replace(paused, messages=list(without_graph_recall(paused.messages, allowed_scope)))

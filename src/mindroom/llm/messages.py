@@ -113,6 +113,18 @@ def is_standing_turn_context(message: Message) -> bool:
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 
+def without_graph_recall(messages: Sequence[Message], allowed_scope: str | None = None) -> Iterator[Message]:
+    """Omit unretained graph recall and invalidate later signed assistant prefixes."""
+    invalidated = False
+    for message in messages:
+        if message.meta.graph_recall_scope not in (None, allowed_scope):
+            invalidated = True
+        elif invalidated and message.role == "assistant":
+            yield replace(message, meta=replace(message.meta, replay_prefix_invalidated=True))
+        else:
+            yield message
+
+
 def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
     if message.ephemeral:

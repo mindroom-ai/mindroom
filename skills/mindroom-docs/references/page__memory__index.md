@@ -73,7 +73,8 @@ On ordinary agent turns, MindRoom selects a small set of current facts and memor
 It sends the pool to the configured reranker once only in semantic search mode and under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
 Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
 If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
-The whole pool sent with graph facts, including any writer matches, is not replayed in later turns or included in compaction summaries.
+The whole pool sent with graph facts, including any writer matches, is omitted from completed session history and compaction summaries.
+Opt-in [LLM request logging](https://docs.mindroom.chat/deployment/operational-log-events/#debug-logging) (`debug.log_llm_requests`) still records the raw pool sent to the provider; protect those logs as sensitive data.
 Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
 
 **Downgrading:** Do not run an older MindRoom version that lacks automatic graph recall on session data that used it. Paused recall context and turns not yet ingested rely on the new readers. Restore a matching pre-opt-in backup of your config and state together instead.

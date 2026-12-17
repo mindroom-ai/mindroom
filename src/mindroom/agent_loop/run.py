@@ -26,7 +26,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
+from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice, without_graph_recall
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -546,7 +546,7 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
     record.messages = [
         message.for_history()
-        for message in messages
+        for message in (messages if status is RunStatus.paused else without_graph_recall(messages))
         if not message.from_history
         and (not message.ephemeral or (status is RunStatus.paused and message.meta.graph_recall_scope is not None))
         and (

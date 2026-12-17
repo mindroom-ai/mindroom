@@ -18,7 +18,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
-from mindroom.llm.messages import Message, is_own_model_message
+from mindroom.llm.messages import Message, is_own_model_message, without_graph_recall
 from mindroom.llm.usage import Decoded, ProviderCall, RunMetrics
 from mindroom.redaction import redact_sensitive_text
 
@@ -435,13 +435,8 @@ class _RunRecordCommon:
 
     def _history_dict(self) -> dict[str, Any]:
         # Recovery can close a paused run without running the loop that normally drops this evidence.
-        result: dict[str, Any] = {
-            "messages": [
-                message.to_dict()
-                for message in self.messages
-                if self.status is RunStatus.paused or message.meta.graph_recall_scope is None
-            ],
-        }
+        messages = self.messages if self.status is RunStatus.paused else without_graph_recall(self.messages)
+        result: dict[str, Any] = {"messages": [message.to_dict() for message in messages]}
         if self.metadata is not None:
             result["metadata"] = self.metadata
         return result

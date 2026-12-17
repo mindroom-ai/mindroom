@@ -7401,6 +7401,7 @@ depends_on = [
     "mindroom.config.resolution",
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.scope",
+    "mindroom.llm",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
