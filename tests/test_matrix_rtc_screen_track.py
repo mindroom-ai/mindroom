@@ -8,7 +8,7 @@ import threading
 from contextlib import aclosing
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import pytest_asyncio
@@ -16,7 +16,9 @@ from livekit import rtc
 from PIL import Image
 
 from mindroom.matrix_rtc import screen_track
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
 from mindroom.matrix_rtc.screen_track import ScreenTrack
+from mindroom.matrix_rtc.voice_agent import _AuthorizedParticipantAudioInput
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -77,7 +79,7 @@ class _Room(rtc.EventEmitter[str]):
         self.cryptors = [rtc.FrameCryptor(0, _CALLER, _SID, 0, enabled=True)]
         self.e2ee_manager = SimpleNamespace(enabled=True, frame_cryptors=lambda: self.cryptors)
         self.notifications: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
-        self.screen = ScreenTrack(self, lambda share, ts: self.notifications.put_nowait((share, ts)))
+        self.screen = ScreenTrack(self, lambda share, ts: self.notifications.put_nowait((share, ts)), media_e2ee=True)
 
     def publish(self) -> None:
         """Match Room's publication registration before event dispatch."""
@@ -435,3 +437,96 @@ async def test_stall_notifies_without_a_delegation(room: _Room, monkeypatch: pyt
     assert room.notifications.get_nowait() == (_SHARE, room.now)
     assert await asyncio.wait_for(room.notifications.get(), 2) == (_SHARE, 0)
     assert room.screen.latest() is None
+
+
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_actual_screen_and_mixer_must_match_the_call_mode(
+    room: _Room,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """Drive both real input owners, including LiveKit's disabled manager and falsey NONE enum."""
+    media = LiveVoiceBridge(local_identity="@agent:x:A", e2ee_enabled=encrypted)
+    media.set_participant_identities(frozenset({_CALLER}))
+    media._room = room
+    if encrypted:
+        room.e2ee_manager.key_provider = MagicMock()
+        media.set_frame_key(_CALLER, b"a" * 16, 0)
+        media.set_frame_key("@agent:x:A", b"b" * 16, 0)
+    else:
+        room.e2ee_manager = rtc.E2EEManager(0, None)
+        room.publication.encryption_type = rtc.EncryptionType.NONE
+    await room.screen.aclose()
+    room.publish()
+    media.set_screen(_CALLER, _SHARE, _SID, lambda share, ts: room.notifications.put_nowait((share, ts)))
+    room.publication.set_subscribed.assert_called_once_with(True)
+    assert media._screen
+    room.screen = media._screen
+    room.subscribed()
+    await asyncio.wait_for(room.stream.waiting.get(), 2)
+    await room.push(_gradient())
+    assert room.notifications.get_nowait() == (_SHARE, room.now)
+    assert media.speaking_screen() is None
+    track = SimpleNamespace(sid="TR_mic", muted=False, kind=rtc.TrackKind.KIND_AUDIO)
+    mic = SimpleNamespace(
+        sid=track.sid,
+        kind=track.kind,
+        source=rtc.TrackSource.SOURCE_MICROPHONE,
+        muted=False,
+        subscribed=True,
+        track=track,
+        encryption_type=room.publication.encryption_type,
+    )
+    room.remote.track_publications[track.sid] = mic
+    source = MagicMock(aclose=AsyncMock())
+    source.__anext__.return_value = SimpleNamespace(frame=rtc.AudioFrame.create(24_000, 1, 240))
+    monkeypatch.setattr(rtc, "AudioStream", MagicMock(return_value=source))
+    async with aclosing(_AuthorizedParticipantAudioInput(room, rtc, frozenset({_CALLER}))) as audio:
+        media._audio_input = audio
+        assert media.speaking_screen() is None
+        stream = audio._streams[track.sid][1]
+        await anext(stream)
+        if encrypted:
+            assert media.speaking_screen() is None
+            media._decrypted.add(_CALLER)
+            assert media.speaking_screen() is None
+            room.cryptors.append(rtc.FrameCryptor(0, _CALLER, track.sid, 0, enabled=True))
+        assert media.speaking_screen() is not None
+        mic.track = SimpleNamespace(sid=track.sid, kind=track.kind, muted=False)
+        assert media.speaking_screen() is None
+        mic.track = track
+        mic.encryption_type = rtc.EncryptionType.NONE if encrypted else rtc.EncryptionType.GCM
+        assert media.speaking_screen() is None
+        room.loss()
+
+
+@pytest.mark.parametrize("invalid", [None, False, 0.0, rtc.EncryptionType.GCM])
+async def test_plain_screen_requires_the_exact_sdk_none(room: _Room, invalid: object) -> None:
+    """Neither an absent field nor a false lookalike can select the unencrypted path."""
+    await room.screen.aclose()
+    room.e2ee_manager = rtc.E2EEManager(0, None)
+    room.publication.encryption_type = invalid
+    room.screen = ScreenTrack(room, lambda share, ts: room.notifications.put_nowait((share, ts)), media_e2ee=False)
+    room.publish()
+    room.screen.authorize(_CALLER, _SHARE, _SID)
+    room.publication.set_subscribed.assert_not_called()
+    room.loss()
+
+
+@pytest.mark.parametrize("missing", ["sender", "caller", "manager"])
+async def test_missing_call_keys_never_select_plain_media(room: _Room, missing: str) -> None:
+    """Plain media is a separate session, never a recovery option."""
+    media = LiveVoiceBridge(local_identity="@agent:x:A", e2ee_enabled=True)
+    media.set_participant_identities(frozenset({_CALLER}))
+    media._room = room
+    room.e2ee_manager.key_provider = MagicMock()
+    if missing != "caller":
+        media.set_frame_key(_CALLER, b"a" * 16, 0)
+    if missing != "sender":
+        media.set_frame_key("@agent:x:A", b"b" * 16, 0)
+    if missing == "manager":
+        room.e2ee_manager = rtc.E2EEManager(0, None)
+    room.publish()
+    media.set_screen(_CALLER, _SHARE, _SID, lambda share, ts: room.notifications.put_nowait((share, ts)))
+    room.publication.set_subscribed.assert_not_called()
+    room.loss()

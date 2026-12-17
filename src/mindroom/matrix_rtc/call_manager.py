@@ -51,7 +51,7 @@ from mindroom.matrix.olm_to_device import OlmToDeviceError, authenticated_sender
 from mindroom.matrix.personal_room_store import personal_room_ids
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.room_membership import cached_joined_member_ids
-from mindroom.matrix_filtered_state import read_filtered_room_state
+from mindroom.matrix_filtered_state import read_filtered_room_state, room_state_complete
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge, prewarm_call_audio_process
 from mindroom.matrix_rtc.call_backends import fetch_sfu_grant, resolve_livekit_service, resolve_voice_backend
 from mindroom.matrix_rtc.call_origin import (
@@ -157,6 +157,8 @@ def _default_live_bridge_factory(local_identity: str, e2ee_enabled: bool) -> Pro
 
 
 _CALL_EVENT_TYPES = frozenset({CALL_MEMBER_EVENT_TYPE, RTC_NOTIFICATION_EVENT_TYPE})
+_SCREEN_ROOM_POLICIES = ("m.room.create", "m.room.encryption", "m.room.join_rules")
+_CALL_STATE_TYPES = (*_SCREEN_ROOM_POLICIES, "m.room.member", CALL_MEMBER_EVENT_TYPE, AGENT_CALL_STATE_EVENT_TYPE)
 _MAX_PENDING_KEYS_PER_ROOM = 64
 _PENDING_KEY_TTL_MS = 120_000
 # A caller is waiting in the call, so retries never pause longer than a few seconds.
@@ -258,6 +260,7 @@ class _LogicalCallState:
 
     requester_id: str
     agent_session_id: str
+    media_e2ee: bool | None = None  # MatrixRTC only; never renegotiate across media reconnects.
     #: Why joins are blocked for this logical call; only ``"config"`` clears on reload.
     join_block: Literal["config", "terminal"] | None = None
     #: Sessions that failed since the call last had a stable one; keeps rejoins backing off.
@@ -331,6 +334,26 @@ def _rejoined_since_block(logical_call: _LogicalCallState, members: Iterable[Cal
     """Return whether the roster has a membership published after a non-retryable session end."""
     blocked = logical_call.blocked_memberships
     return blocked is not None and not _membership_identities(members) <= blocked
+
+
+def _screen_room_matches(room: nio.MatrixRoom, response: nio.RoomGetStateResponse) -> bool:
+    """Trust absence of encryption only in a complete, unambiguous invite-only room snapshot."""
+    if not room_state_complete(response, room.room_id, _CALL_STATE_TYPES):
+        return False
+    policies = {}
+    for event in response.events:
+        kind = event.get("type")
+        if kind not in _SCREEN_ROOM_POLICIES:
+            continue
+        if event.get("state_key") != "" or kind in policies or not isinstance(content := event.get("content"), dict):
+            return False
+        policies[kind] = content
+    # nio.RoomJoinRulesEvent defaults to invite when the rule is missing.
+    if "m.room.create" not in policies or policies.get("m.room.join_rules", {}).get("join_rule") != "invite":
+        return False
+    if room.encrypted is False:
+        return "m.room.encryption" not in policies
+    return room.encrypted is True and policies.get("m.room.encryption", {}).get("algorithm") == "m.megolm.v1.aes-sha2"
 
 
 @dataclass(frozen=True)
@@ -510,7 +533,7 @@ class _RoomCall:
     def start_logical_call(self, requester_id: str) -> _LogicalCallState:
         """Create the state shared by every media attempt for one caller presence."""
         session_id = f"{create_session_id(self.room.room_id, None)}:call:{uuid4().hex}"
-        self.logical_call = _LogicalCallState(requester_id=requester_id, agent_session_id=session_id)
+        self.logical_call = _LogicalCallState(requester_id, session_id, self.room.encrypted)
         return self.logical_call
 
     def clear_logical_call(self) -> None:
@@ -1059,7 +1082,7 @@ class CallManager:
         if not isinstance(room_id, str) or not authenticated_sender_is_current(self._client, event):
             return
         room = self._rooms.get(room_id)
-        if not room or not room.session or room.requester_id != event.sender or not room.room.encrypted:
+        if not room or not room.session or room.requester_id != event.sender:
             return
         session = room.session
         media = session.deps.bridge
@@ -1071,7 +1094,7 @@ class CallManager:
                 not self._shutting_down
                 and self._rooms.get(room_id) is room
                 and room.session is session
-                and room.room.encrypted
+                and room.room.encrypted is session.e2ee_enabled
                 and room_id not in self._departed_rooms
                 and self.is_authorized_call_member(event.sender, room_id)
                 and len(session.members) == 1
@@ -1097,7 +1120,7 @@ class CallManager:
         parsed = parse_screen_share(event.source.get("content"), event.sender, event.authenticated_sender.device_id)
         if parsed is None:
             return
-        share, active = parsed
+        share, active, media_e2ee = parsed
         call = self._rooms.get(share.room_id)
         if not call or not call.screen_pair or not call.logical_call or not (session := call.current_session):
             return
@@ -1115,8 +1138,8 @@ class CallManager:
                 and call.current_session is session
                 and call.logical_call is logical
                 and logical.join_block is None
-                and session.e2ee_enabled
-                and call.room.encrypted
+                and call.room.encrypted is session.e2ee_enabled is logical.media_e2ee is media_e2ee
+                and (not isinstance(bridge, ProcessLiveVoiceBridge) or bridge.media_e2ee is media_e2ee)
                 and share.room_id not in self._departed_rooms
                 and not local.is_expired(now)
                 and not remote.is_expired(now)
@@ -1171,7 +1194,7 @@ class CallManager:
             active=active,
             allowed=allowed,
             ack=acknowledge,
-            ready=lambda: call.session is session and session.exclusive_sender_key(remote),
+            ready=lambda: call.session is session and (not media_e2ee or session.exclusive_sender_key(remote)),
         )
 
     async def on_to_device_event(self, event: nio.ToDeviceEvent) -> None:
@@ -1419,7 +1442,7 @@ class CallManager:
                         return
                     room_call = self._observe(room)
                     revision = room_call.screen_revision
-                    state = await self._fetch_room_call_state(room_id)
+                    state = await self._fetch_room_call_state(room)
                     if state is None:
                         room_call.revoke_screen()
                         if self._roster_gap_expired(room, room_call):
@@ -1472,7 +1495,7 @@ class CallManager:
         # Restrict both media permissions and key distribution, never the roster used to authorize a share.
         if logical_call and logical_call.requester_id == requester_id and logical_call.screen_device_id is not None:
             members = [member for member in members if member.device_id == logical_call.screen_device_id]
-            if not members or not room.encrypted:
+            if not members or room.encrypted is not logical_call.media_e2ee:
                 room_call.clear_reconcile_retry()
                 room_call.pending_keys.clear()
                 await room_call.stop_session()  # Keep the pin until this logical call actually ends.
@@ -1729,19 +1752,16 @@ class CallManager:
             return False
         return True
 
-    async def _fetch_room_call_state(self, room_id: str) -> _RoomCallState | None:
+    async def _fetch_room_call_state(self, room: nio.MatrixRoom) -> _RoomCallState | None:
         """Current, unexpired call members in the room, excluding ourselves, and its agent-call state.
 
         Returns ``None`` when the room state could not be read, so callers can
         distinguish "the call is empty" from a transient homeserver error.
         """
+        room_id = room.room_id
         try:
             async with asyncio.timeout(_STATE_FETCH_TIMEOUT_S):
-                response = await read_filtered_room_state(
-                    self._client,
-                    room_id,
-                    ("m.room.member", "m.room.join_rules", CALL_MEMBER_EVENT_TYPE, AGENT_CALL_STATE_EVENT_TYPE),
-                )
+                response = await read_filtered_room_state(self._client, room_id, _CALL_STATE_TYPES)
         except _MATRIX_NETWORK_ERRORS as error:  # Includes the timeout's TimeoutError.
             logger.warning("call_state_fetch_failed", room_id=room_id, error=str(error) or type(error).__name__)
             return None
@@ -1779,18 +1799,10 @@ class CallManager:
         agent_call_events = tuple(
             event for event in response.events if event.get("type") == AGENT_CALL_STATE_EVENT_TYPE
         )
-        # Use explicit server state, never nio.RoomJoinRulesEvent's default of "invite" for missing content.
-        policies = [
-            event.get("content")
-            for event in response.events
-            if event.get("type") == "m.room.join_rules" and event.get("state_key") == ""
-        ]
         pair = None
         if (
             unambiguous
-            and len(policies) == 1
-            and isinstance(policies[0], dict)
-            and policies[0].get("join_rule") == "invite"
+            and _screen_room_matches(room, response)
             and len(local) == len(members) == len(agent_call_events) == 1
             and joined_user_ids == {local[0].user_id, members[0].user_id}
             and is_agent_call(agent_call_events[0], requester_id=members[0].user_id, agent_user_id=local[0].user_id)
@@ -2097,6 +2109,7 @@ class CallManager:
             and room_id not in self._departed_rooms
             and room_call is not None
             and room_call.logical_call is logical_call
+            and room_call.room.encrypted is logical_call.media_e2ee
             and logical_call.join_block is None
             and self.is_authorized_call_member(requester_id, room_id)
             and self._is_configured_call_room(self._client.rooms.get(room_id) or room_call.room)

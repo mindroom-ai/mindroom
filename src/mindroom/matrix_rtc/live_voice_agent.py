@@ -592,18 +592,29 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     _screen: ScreenTrack | None = None
 
+    def _media_ready(self) -> bool:
+        """Reassert encrypted data keys, never infer an unencrypted call from missing keys."""
+        if self._e2ee_enabled:
+            return self.data_encryption_ready()
+        try:
+            manager = self._room.e2ee_manager
+            unencrypted = manager.enabled is False and manager.options is None
+        except Exception:
+            return False
+        return self._e2ee_enabled is False and unencrypted
+
     def set_screen(self, identity: str, share_id: str, sid: str, on_frame: Callable[[str, int], None]) -> None:
-        """Admit only an installed Matrix key in the sole, current speaker's encrypted room."""
+        """Admit a single publication in this session's original media mode."""
         if (
             self._roster_vacated
             or self._participant_identities != {identity}
-            or identity not in self._installed
-            or not self.data_encryption_ready()
+            or (self._e2ee_enabled and identity not in self._installed)
+            or not self._media_ready()
         ):
             on_frame(share_id, 0)
             return
         if self._screen is None:
-            self._screen = ScreenTrack(self._room, on_frame)
+            self._screen = ScreenTrack(self._room, on_frame, media_e2ee=self._e2ee_enabled)
         self._screen.authorize(identity, share_id, sid)
 
     def clear_screen(self) -> None:
@@ -616,9 +627,10 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         if self._screen is None or self._audio_input is None or self._roster_vacated:
             return None
         frame = self._screen.latest()
-        if frame and frame.participant_identity in self._decrypted:
+        if frame and (not self._e2ee_enabled or frame.participant_identity in self._decrypted):
             try:
-                if self._audio_input.sole_encrypted_microphone(frame.participant_identity):
+                mic = self._audio_input.sole_microphone(frame.participant_identity)
+                if mic is not None and self._screen.receiver_enabled(frame.participant_identity, mic.sid):
                     return frame
             except Exception:
                 self.clear_screen()
@@ -637,10 +649,9 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         share_id: str,
         receive: Callable[[str | None], None],
     ) -> LiveRelay | None:
-        """Bind only to an encrypted, occupied, single-caller Matrix roster."""
+        """Relay only paired ciphertext to the sole caller, independent of media encryption."""
         if (
-            not self._e2ee_enabled
-            or self._room is None
+            self._room is None
             or self._roster_vacated
             or self._participant_identities != {identity}
             or identity == self._local_identity
@@ -653,7 +664,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
             identity,
             share_id,
             receive,
-            self.data_encryption_ready,
+            self._media_ready,
         )
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:

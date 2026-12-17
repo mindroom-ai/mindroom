@@ -536,6 +536,7 @@ def _main_side() -> MainSide:
 @asynccontextmanager
 async def proxy_bridge(
     *,
+    encrypted: bool = True,
     hang_on_close: bool = False,
 ) -> AsyncIterator[tuple[ProcessLiveVoiceBridge, list[FakeLiveBridge], list[InProcessChild]]]:
     """Build a ``ProcessLiveVoiceBridge`` whose child runs in-process with a fake media bridge."""
@@ -547,7 +548,7 @@ async def proxy_bridge(
         children.append(InProcessChild(child_socket, bridges, hang_on_close=hang_on_close))
         return main_socket, children[-1]
 
-    bridge = ProcessLiveVoiceBridge(local_identity="@bot:x:DEV", e2ee_enabled=True, start_child=start_child)
+    bridge = ProcessLiveVoiceBridge(local_identity="@bot:x:DEV", e2ee_enabled=encrypted, start_child=start_child)
     try:
         yield bridge, bridges, children
     finally:

@@ -189,6 +189,11 @@ class ProcessLiveVoiceBridge:
         self._screen_request: int | None = None
         self._channel = asyncio.get_running_loop().create_task(self._run_channel(main_socket))
 
+    @property
+    def media_e2ee(self) -> bool:
+        """The fixed mode passed to the audio child at startup."""
+        return self._encrypted
+
     def update_screen(
         self,
         share: ScreenShare,
@@ -201,13 +206,7 @@ class ProcessLiveVoiceBridge:
         """Report whether this publication was handled, so a pending Start remains retryable."""
 
         def authorized() -> bool:
-            return (
-                self._encrypted
-                and not self._closing
-                and not self._gone.is_set()
-                and self._roster == {share.identity}
-                and allowed()
-            )
+            return not self._closing and not self._gone.is_set() and self._roster == {share.identity} and allowed()
 
         def available() -> bool | None:
             if not self._agent_started or not self._options or not ready():
@@ -277,8 +276,10 @@ class ProcessLiveVoiceBridge:
         if self._finishing:
             raise RuntimeError(unavailable)
         self.close_desktop()
+        share = self.current_screen_share()
         if (
-            not self._encrypted
+            share is None
+            or (share.identity, share.share_id) != (identity, share_id)
             or not self._agent_started
             or self._closing
             or self._termination_reported

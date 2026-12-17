@@ -140,7 +140,7 @@ class LiveDesktop:
                     self.close()
                     return
                 self._computer = row
-                # The picker may have sent the offer before the first encrypted frame has arrived.
+                # The picker may have sent the offer before the first screen frame has arrived.
                 sample = asyncio.Event()
                 self._media.set_screen_listener(lambda _: sample.set())
                 if self._media.current_screen_share() is None:

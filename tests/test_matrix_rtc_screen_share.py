@@ -64,14 +64,25 @@ def _frame(**overrides: object) -> dict[str, object]:
         {"track_sid": ""},
         {"track_sid": "x" * 130},
         {"unexpected": "value"},
+        {"media_e2ee": True},
+        {"media_e2ee": 0},
+        {"media_e2ee": "false"},
+        {"media_e2ee": None},
+        {"media_e2ee": False, "extra": False},
     ],
 )
 def test_parse_only_the_authenticated_device_wire_shape(overrides: dict[str, Any]) -> None:
     """The caller identity comes from Olm, not from message fields or splitting an MXID."""
     parse = lambda data: parse_screen_share(data, _SHARE.user_id, _SHARE.device_id)  # noqa: E731
-    assert parse(_event()) == (_SHARE, True)
-    assert parse(_event(active=False)) == (_SHARE, False)
     assert parse(_event(**overrides)) is None
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_only_explicit_false_opts_out_of_media_e2ee(active: bool) -> None:
+    """Start and Stop use the same two wire shapes without changing the helper's share identity."""
+    for mode in (True, False):
+        data = _event(active=active, **({} if mode else {"media_e2ee": False}))
+        assert parse_screen_share(data, _SHARE.user_id, _SHARE.device_id) == (_SHARE, active, mode)
 
 
 @pytest.fixture

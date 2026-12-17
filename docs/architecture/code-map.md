@@ -647,7 +647,7 @@ Matrix sync callback
 | `matrix_rtc/audio_process.py` | Main-process side of a GPT-Live call whose media runs in its own process, plus the idle process started ahead of the next call |
 | `matrix_rtc/audio_child.py` | Child process that runs one GPT-Live call's LiveKit room, frame encryption, and agent session away from the MindRoom event loop |
 | `matrix_rtc/screen_share.py` | Authenticated publication consent, replay and freshness checks, and revocable turn-local image access in the primary process |
-| `matrix_rtc/screen_track.py` | The single encrypted screen subscription in the audio process, with a bounded, volatile JPEG slot |
+| `matrix_rtc/screen_track.py` | The single consent-bound screen subscription in the audio process, with a bounded, volatile JPEG slot |
 | `matrix_rtc/audio_protocol.py` | Length-prefixed JSON frames between MindRoom and a call's audio process |
 | `tool_system/agent_tools.py` | The toolkits one agent may use per turn (`AgentTools.candidates`) and where each runs |
 | `tool_system/placement.py` | Sandbox settings and the decision to run a tool in the primary or in a worker |

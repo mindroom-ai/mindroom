@@ -629,7 +629,10 @@ async def _deliver(manager: CallManager, delivery: Awaitable[None]) -> None:
 
 async def _reconcile_roster(manager: CallManager, client: AsyncMock, room: nio.MatrixRoom, *call_events: dict) -> None:
     """Serve one call roster as the room's state and reconcile it."""
-    client.room_get_state.return_value = _state_response(*call_events)
+    events = [{"type": "m.room.create", "state_key": "", "content": {}}, *call_events]
+    if room.encrypted:
+        events.append({"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}})
+    client.room_get_state.return_value = _state_response(*events)
     await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
 
 
@@ -8923,12 +8926,13 @@ async def test_screen_only_requires_positive_invite_rule(tmp_path: Path, rules: 
     manager = _manager(client, FakeBridge(), tmp_path)
     caller = _remote_member_event()
     client.room_get_state.return_value = _state_response(
+        {"type": "m.room.create", "state_key": "", "content": {}},
         caller,
         _remote_member_event(BOT_USER, BOT_DEVICE),
         _agent_call_state_event(),
         *rules,
     )
-    state = await manager._fetch_room_call_state(ROOM_ID)
+    state = await manager._fetch_room_call_state(_room())
     assert state is not None
     assert [member.user_id for member in state.members] == [caller["sender"]]
     assert state.screen_pair is None
@@ -8938,6 +8942,7 @@ def _screen_event(
     share: str,
     *,
     active: bool = True,
+    encrypted: bool = True,
     device: str = "ALICEDEV",
     authenticated: str = "ALICEDEV",
 ) -> AuthenticatedToDeviceEvent:
@@ -8949,6 +8954,7 @@ def _screen_event(
         "active": active,
         "share_id": share,
         "track_sid": "TR_test",
+        **({} if encrypted else {"media_e2ee": False}),
     }
     return AuthenticatedToDeviceEvent(
         source={"type": SCREEN_SHARE_EVENT, "sender": user, "content": content},
@@ -8971,26 +8977,77 @@ async def _screen_tools(**kwargs: object) -> CallAgentTooling:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
+async def test_screen_consent_requires_agreement_with_room_state_and_original_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """A missing snapshot, stale sync or encryption change cannot authorize screen media."""
+    client, room = _client(), _room(encrypted=encrypted)
+    roster = (
+        _remote_member_event(),
+        _remote_member_event(BOT_USER, BOT_DEVICE),
+        _agent_call_state_event(),
+        _join_rule_event(),
+    )
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
+        manager = _manager(client, bridge, tmp_path, _live_config())
+        try:
+            client.room_get_state.return_value = _state_response(*roster)
+            await _deliver(manager, manager.on_room_event(room, _member_unknown_event()))
+            call = _call_state(manager)
+            assert call.session
+            assert call.screen_pair is None
+            malformed = {"type": "m.room.encryption", "state_key": "", "content": {}}
+            await _reconcile_roster(manager, client, room, *roster, malformed)
+            assert call.screen_pair is None
+            await _reconcile_roster(manager, client, room, *roster)
+            assert _call_state(manager).screen_pair
+            room.encrypted = not encrypted
+            for mode in (True, False):
+                await manager.on_to_device_event(_screen_event(str(uuid4()), encrypted=mode))
+            await bridge.connect(GRANT)
+            assert media[0].matched is None
+            room.encrypted = encrypted
+            nonce = str(uuid4())
+            await manager.on_to_device_event(_screen_event(nonce, encrypted=encrypted))
+            await _until(lambda: media[0].matched is not None)
+            assert media[0].matched
+            media[0].matched(nonce, time.monotonic_ns() // 1_000_000)
+            await _until(lambda: bridge.current_screen_share() is not None)
+            room.encrypted = not encrypted
+            assert bridge.current_screen_share() is None
+        finally:
+            await manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("revocation", ["marker", "join_rule"])
 async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa: PLR0915 - one publication lifecycle
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     revocation: str,
+    encrypted: bool,
 ) -> None:
     """Run a real call manager and both sides of the socket, using only fake media and Matrix."""
     client = _client()
-    room = _room(encrypted=True)
+    room = _room(encrypted=encrypted)
     own = _remote_member_event(BOT_USER, BOT_DEVICE)
     remote = _remote_member_event()
 
     nonce = str(uuid4())
 
-    event = partial(_screen_event, share=nonce)
+    event = partial(_screen_event, share=nonce, encrypted=encrypted)
     send = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", send, raising=False)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
     monkeypatch.setattr("mindroom.credentials.sync.get_api_key_for_service", lambda *_: "synthetic")
-    async with proxy_bridge() as (bridge, media, _):
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
         manager = _manager(client, bridge, tmp_path, _live_config())
         try:
             rule = _join_rule_event()
@@ -9022,6 +9079,7 @@ async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa
             await manager.on_to_device_event(event(active=False, **other))
             logical = _call_state(manager).logical_call
             assert logical
+            await manager.on_to_device_event(event(encrypted=not encrypted))
             assert not logical.screen_call.is_set()
             await manager.on_to_device_event(event())
             await _until(lambda: child.matched is not None)
@@ -9038,7 +9096,9 @@ async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa
             assert (target.user_id, target.device_id, target.ed25519) == (remote["sender"], "ALICEDEV", "signing")
             ack = send.await_args.kwargs
             assert ack["event_type"] == "io.mindroom.screen_share_ack.v1"
-            assert ack["content"] == {**event().source["content"], "device_id": BOT_DEVICE}
+            assert ack["content"] == {**_screen_event(nonce).source["content"], "device_id": BOT_DEVICE}
+            assert ack["authorize"]()
+            await manager.on_to_device_event(event(active=False, encrypted=not encrypted))
             assert ack["authorize"]()
             await _admit_private_turn(child, nonce, stamp)
             await manager.on_to_device_event(event(active=False))
@@ -9081,26 +9141,28 @@ async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encrypted", [True, False])
 @pytest.mark.parametrize("delegate", [True, False], ids=["private", "pending"])
 async def test_screen_answers_never_widen_their_voice_or_key_audience(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     sent_frame_keys: list[tuple[str, bytes]],
     delegate: bool,
+    encrypted: bool,
 ) -> None:
     """A second device can join ordinary voice, but not an admitted image's answer or history."""
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
-    client, room = _client(), _room(encrypted=True)
+    client, room = _client(), _room(encrypted=encrypted)
     remote, second = _remote_member_event(), _remote_member_event(device="ALICESECOND")
     own = _remote_member_event(BOT_USER, BOT_DEVICE)
     share = ScreenShare(ROOM_ID, remote["sender"], "ALICEDEV", str(uuid4()), "TR_test")
-    async with proxy_bridge() as (bridge, media, _):
+    async with proxy_bridge(encrypted=encrypted) as (bridge, media, _):
         manager = _manager(client, bridge, tmp_path, _live_config())
         try:
             await _reconcile_roster(manager, client, room, remote, own, _agent_call_state_event(), _join_rule_event())
             child = media[0]
-            await manager.on_to_device_event(_screen_event(share.share_id))
+            await manager.on_to_device_event(_screen_event(share.share_id, encrypted=encrypted))
             await _until(lambda: child.matched is not None)
             assert child.matched
             stamp = time.monotonic_ns() // 1_000_000
@@ -9108,18 +9170,19 @@ async def test_screen_answers_never_widen_their_voice_or_key_audience(
             await _until(lambda: bridge.current_screen_share() == share)
             if delegate:
                 await _admit_private_turn(child, share.share_id, stamp)
-                await manager.on_to_device_event(_screen_event(share.share_id, active=False))
+                await manager.on_to_device_event(_screen_event(share.share_id, active=False, encrypted=encrypted))
             await _reconcile_roster(manager, client, room, second, remote, own)
             await bridge.connect(GRANT)  # Flush the real IPC permission updates.
             rosters = [call[1] for call in child.calls if call[0] == "roster"]
             if not delegate:
                 assert rosters[-1] == {share.identity, f"{share.user_id}:ALICESECOND"}
-                assert {device for device, _ in sent_frame_keys} == {share.device_id, "ALICESECOND"}
+                expected_devices = {share.device_id, "ALICESECOND"} if encrypted else set()
+                assert {device for device, _ in sent_frame_keys} == expected_devices
                 return
             assert not child.closed
             assert all(roster == {share.identity} for roster in rosters)
             await _check_private_reconnect(manager, client, room, child, remote, second)
-            assert {device for device, _ in sent_frame_keys} == {share.device_id}
+            assert {device for device, _ in sent_frame_keys} == ({share.device_id} if encrypted else set())
         finally:
             await manager.shutdown()
 
