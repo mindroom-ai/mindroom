@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.messages import Message
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "reauthorize_paused_recall",
+    "reauthorize_recall",
     "recall_batches",
     "render_pooled_recall",
     "turn_recall_sources",
@@ -126,16 +128,16 @@ def _authorized_writer_scope(
     return scope
 
 
-def reauthorize_paused_recall(
-    paused: RunRecord,
+def reauthorize_recall(
+    messages: list[Message],
     build: AgentBuild,
     config: Config,
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity | None,
-) -> RunRecord:
-    """Keep a saved block only if every contributing reader still authorizes its original scope."""
-    if not any(message.meta.recall_scopes for message in paused.messages):
-        return paused
+) -> list[Message]:
+    """Keep a block only if every contributing reader still authorizes its original scope."""
+    if not any(message.meta.recall_scopes for message in messages):
+        return messages
     ctx = RecallContext(build, config, runtime_paths, identity)
     agent = build.spec.id
     allowed = {
@@ -147,13 +149,24 @@ def reauthorize_paused_recall(
     if (
         writer in _BUILTIN_WRITERS
         and any(
-            isinstance(scopes := message.meta.recall_scopes, tuple) and writer in dict(scopes)
-            for message in paused.messages
+            isinstance(scopes := message.meta.recall_scopes, tuple) and writer in dict(scopes) for message in messages
         )
         and (scope := _authorized_writer_scope(writer, config, agent, runtime_paths, identity)) is not None
     ):
         allowed[writer] = scope
-    return replace(paused, messages=list(without_scoped_recall(paused.messages, allowed)))
+    return list(without_scoped_recall(messages, allowed))
+
+
+def reauthorize_paused_recall(
+    paused: RunRecord,
+    build: AgentBuild,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    identity: ToolExecutionIdentity | None,
+) -> RunRecord:
+    """Project a saved resume before it can dispatch tools or checkpoint ahead of the request hook."""
+    messages = reauthorize_recall(paused.messages, build, config, runtime_paths, identity)
+    return paused if messages is paused.messages else replace(paused, messages=messages)
 
 
 def _fits(candidate: Candidate[str]) -> bool:

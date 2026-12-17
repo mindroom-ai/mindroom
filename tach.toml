@@ -1859,6 +1859,7 @@ depends_on = [
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
     "mindroom.llm",
+    "mindroom.memory.recall",
     "mindroom.participation_hook",
     "mindroom.providers.registry",
     "mindroom.tool_jobs.consumption",
@@ -7472,7 +7473,7 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.workspaces",
 ]
-visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.memory.functions"]
+visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.loop_hooks", "mindroom.memory.functions"]
 
 [[modules]]
 path = "mindroom.graph_recall_policy"

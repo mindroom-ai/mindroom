@@ -53,6 +53,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
+from mindroom.memory.recall import reauthorize_recall
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
@@ -194,10 +195,17 @@ def agent_loop_hooks(
             storage=turn.storage,
         ),
     )
-    # First, so a delegated child's usage shows before a compaction the request may wait for.
+
+    async def recheck_recall(state: LoopState) -> None:
+        # Saved resumes check before tool dispatch; in-place waits must check again before sizing or replay.
+        messages = reauthorize_recall(state.messages, build, turn.config, turn.runtime_paths, turn.execution_identity)
+        if messages is not state.messages:
+            state.messages[:] = messages
+
+    # Show a delegated child's usage before a compaction the request may wait for.
     hooks = replace(
         hooks,
-        before_request=(child_usage_hook(turn.config), *hooks.before_request),
+        before_request=(recheck_recall, child_usage_hook(turn.config), *hooks.before_request),
     )
     if (resolve := build.inline_tool_approval) is not None:
         plugin_plan = hooks.plan_tool_batch

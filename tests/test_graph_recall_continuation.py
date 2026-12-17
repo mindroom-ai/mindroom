@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.ai import ai_response
+from mindroom.approval import manager as approval_manager
 from mindroom.config.main import Config
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.knowledge.retrieval import Candidate
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunStatus
 from mindroom.memory import recall
 from mindroom.memory.contracts import RecallContext, RecallSource
@@ -22,6 +26,8 @@ from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, Response
 from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import live_config_context, tool_runtime_context
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS
 from tests.access_schema_support import with_current_room_member_access
@@ -39,6 +45,7 @@ from tests.support.composable_graph_memory import (
 )
 from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
 from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.tool_job_helpers import JobApprovalCards, tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -206,6 +213,95 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
     assert episode_text(config, turns, "tool_results") == ""
     assert GRAPH_TEXT not in episode_text(config, turns, "conversation")
+
+
+@pytest.mark.parametrize("withdraw", [False, True], ids=["same-scope", "writer-withdrawn"])
+@pytest.mark.asyncio
+async def test_scoped_recall_rechecks_authority_after_managed_calculator_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+    *,
+    withdraw: bool,
+) -> None:
+    """The default job path waits on a card without persisting a paused model turn."""
+    paths = make_runtime_paths(tmp_path)
+    config = composed_graph_config(
+        "file",
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["calculator"]}},
+        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]},
+    )
+    persist_entity_accounts(config, paths)
+    identity = matrix_identity()
+    await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
+    steps = calls(tool_call("calculate", "sum", action="add", a=1, b=2), content="Calculating now.")
+    invocation = steps[-1]
+    assert isinstance(invocation, TurnCompleted)
+    private = "MANAGED_RECALL_REASONING"
+    steps[-1] = replace(invocation, message=replace(invocation.message, reasoning_content=private))
+    model = ScriptedModel([steps, answer("Three.")])
+    install_model_providers(monkeypatch, {"default": model})
+    runtime = await tool_job_runtime(tmp_path)
+    instance = pin_background_tool_jobs(config, paths)
+    register_background_runtime(paths, runtime)
+    cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    current = config
+    ctx = replace(
+        make_turn_context(
+            "mind",
+            session_id=identity.session_id,
+            run_id="managed-recall",
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
+            requester_id=identity.requester_id,
+        ),
+        prompt=f"{_QUERY}: add 1 and 2.",
+        execution_identity=identity,
+        supports_native_tool_approval=True,
+    )
+    binding = replace(turn_tool_context(config, paths, identity), config_provider=lambda: current)
+    try:
+        with tool_runtime_context(binding):
+            task = asyncio.create_task(ai_response(ctx, paths, config))
+        try:
+            await asyncio.wait_for(cards.posted.wait(), timeout=8)
+            assert not task.done()
+            assert [name for _, _, name in cards.requested] == ["calculate"]
+            store = create_session_storage("mind", config, paths, identity)
+            snapshot = store.get_run("managed-recall")
+            assert snapshot is None or snapshot.status is not RunStatus.paused
+            if withdraw:
+                data = config.authored_model_dump()
+                data["memory"].update(backend="none", recall=["knowledge_graph"])
+                current = Config.model_validate(data)
+            assert graph_scope("mind", current, paths, identity) == graph_scope("mind", config, paths, identity)
+            cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            result = await asyncio.wait_for(task, timeout=8)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+
+    assert result.text.endswith("Three.")
+    graph_search.assert_awaited_once()
+    _assert_managed_recall_replay(model, private, withdraw=withdraw)
+
+
+def _assert_managed_recall_replay(model: ScriptedModel, private: str, *, withdraw: bool) -> None:
+    first, continued = model.requests
+    [sent] = [message for message in first.messages if message.meta.recall_scopes]
+    assert GRAPH_TEXT in sent.get_content_string()
+    assert _FILE_TEXT in sent.get_content_string()
+    assert any('"result": 3.0' in message.get_content_string() for message in continued.messages)
+    replayed = [message for message in continued.messages if message.id == sent.id]
+    assert replayed == ([] if withdraw else [sent])
+    [assistant] = [message for message in continued.messages if message.tool_calls]
+    assert assistant.content == "Calculating now."
+    assert assistant.reasoning_content == (None if withdraw else private)
 
 
 @pytest.mark.parametrize("remove_member", [False, True], ids=["same-team", "removed-from-team"])
