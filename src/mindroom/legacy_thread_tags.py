@@ -14,6 +14,14 @@ from aiohttp import ClientError
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_session import single_attempt_transport
+from mindroom.matrix.event_types import (
+    ACTIVE_RUNS_EVENT_TYPE,
+    AUTO_APPROVE_WINDOWS_EVENT_TYPE,
+    BACKGROUND_JOBS_EVENT_TYPE,
+    MINDROOM_ACCOUNTS_EVENT_TYPE,
+    MINDROOM_SERVER_EVENT_TYPE,
+    ROUTER_BINDING_EVENT_TYPE,
+)
 from mindroom.matrix.history_visibility import RoomHistoryState
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.room_power import (
@@ -26,7 +34,11 @@ from mindroom.matrix.room_power import (
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import has_agent_username
-from mindroom.requester_identity import is_historical_managed_entity_id, is_persisted_managed_entity_id
+from mindroom.requester_identity import (
+    is_historical_managed_entity_id,
+    is_persisted_managed_entity_id,
+    mindroom_user_id,
+)
 from mindroom.thread_snooze import SNOOZE_STALE_AFTER
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -55,11 +67,26 @@ if TYPE_CHECKING:
 __all__ = ["prepare_thread_tag_upgrade"]
 
 logger = get_logger(__name__)
-_AUTHORITY_TYPES = ("m.room.create", "m.room.member", "m.room.history_visibility", "m.room.power_levels")
+_SELF_KEYED_HINTS = (
+    ACTIVE_RUNS_EVENT_TYPE,
+    AUTO_APPROVE_WINDOWS_EVENT_TYPE,
+    BACKGROUND_JOBS_EVENT_TYPE,
+    MINDROOM_ACCOUNTS_EVENT_TYPE,
+    MINDROOM_SERVER_EVENT_TYPE,
+)
+_AUTHORITY_TYPES = (
+    "m.room.create",
+    "m.room.member",
+    "m.room.history_visibility",
+    "m.room.power_levels",
+    ROUTER_BINDING_EVENT_TYPE,
+    *_SELF_KEYED_HINTS,
+)
 _TAG_FIELDS = {"set_by", "set_at", "note", "data"}
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?")
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 type _HistoryProof = tuple[Mapping[str, Any] | None, int]
+type _ReadAuthority = Callable[[], Awaitable[tuple[Mapping[str, Any], Mapping[str, Any] | None, int]]]
 type _StateObserver = Callable[[str, Mapping[str, object]], Awaitable[None]]
 
 
@@ -105,7 +132,9 @@ def _plan(
         if type(date) is int:
             date = (_EPOCH + timedelta(milliseconds=date)).isoformat()
         normalized = {**payload, "set_at": date}
-        record = _parse_chat_readable_tag(tag, normalized)
+        # An old plain snoozed label is metadata, not a native snooze with a wake deadline.
+        metadata_tag = RESOLVED_THREAD_TAG if tag == SNOOZED_THREAD_TAG and payload.get("data", {}) == {} else tag
+        record = _parse_chat_readable_tag(metadata_tag, normalized)
         if (
             record is None
             or try_parse_historical_matrix_user_id(record.set_by) is None
@@ -178,18 +207,41 @@ def _same_event(current: Mapping[str, Any] | None, expected: Mapping[str, Any] |
     )
 
 
-def _local_audience(state: nio.RoomGetStateResponse, writer: str) -> bool:
-    # Chat can trust this verified publisher with attribution and the clock for local viewers.
-    return all(
-        _server(event["state_key"]) == _server(writer)
-        for event in state.events
-        if event.get("type") == "m.room.member" and event["content"].get("membership") in ("join", "invite")
+def _local_audience(state: nio.RoomGetStateResponse, writer: str, config: Config, paths: RuntimePaths) -> bool:
+    # These wire conventions only veto a write; none prove an account is managed.
+    hints: list[object] = []
+    for event in state.events:
+        kind, key, content = event.get("type"), event.get("state_key"), event.get("content")
+        if not isinstance(key, str) or not isinstance(content, dict):
+            continue
+        if kind == "m.room.member" and content.get("membership") in ("join", "invite"):
+            if _server(key) != _server(writer):
+                return False
+            if has_agent_username(key):
+                hints.append(key)
+        elif kind == ROUTER_BINDING_EVENT_TYPE and not key:
+            hints.append(content.get("user_id"))
+        elif kind in _SELF_KEYED_HINTS and key == event.get("sender"):
+            hints.append(key)
+            if kind == MINDROOM_ACCOUNTS_EVENT_TYPE:
+                hints.append(content.get("owner_user_id"))
+                if isinstance(accounts := content.get("accounts"), list):
+                    hints.extend(accounts)
+    internal = mindroom_user_id(config, paths)
+    return not any(
+        isinstance(hint, str)
+        and hint != internal
+        and try_parse_historical_matrix_user_id(hint) is not None
+        and not is_historical_managed_entity_id(hint, config, paths)
+        for hint in hints
     )
 
 
 async def _read_history_proof(
     client: nio.AsyncClient,
     room_id: str,
+    config: Callable[[], Config],
+    paths: RuntimePaths,
 ) -> tuple[Mapping[str, Any], Mapping[str, Any] | None, int]:
     response = await read_filtered_room_state(client, room_id, _AUTHORITY_TYPES)
     if not isinstance(response, nio.RoomGetStateResponse) or response.room_id != room_id or not _ok(response):
@@ -200,7 +252,7 @@ async def _read_history_proof(
         create is None
         or history.visibility != "shared"
         or writer not in history.joined_members
-        or not _local_audience(response, writer)
+        or not _local_audience(response, writer, config(), paths)
     ):
         raise _UnreadableStateError
     explicit = history.visibility_event
@@ -228,8 +280,9 @@ async def _prepare_room_upgrade(
     client: nio.AsyncClient,
     room_id: str,
     reconcile: Callable[[], Awaitable[bool]],
+    read_authority: _ReadAuthority,
 ) -> _HistoryProof:
-    create, policy, floor = await _read_history_proof(client, room_id)
+    create, policy, floor = await read_authority()
     # Verify event-envelope support against immutable state before trusting any tag point reads.
     if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
         raise _UnreadableStateError
@@ -321,6 +374,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
     addresses: Mapping[tuple[str, str], list[dict[str, Any]]],
     plan: dict[str, dict[str, Any]],
     history: _HistoryProof,
+    read_authority: _ReadAuthority,
     admitted: Callable[[], Awaitable[bool]],
     observe_import: Callable[[Mapping[str, Any]], Awaitable[None]],
 ) -> str | None:
@@ -337,7 +391,7 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
             return "source_changed_or_unadmitted"
         # A previous PUT can outlast a change to the history policy or the audience.
         try:
-            _, current_policy, _ = await _read_history_proof(client, room_id)
+            _, current_policy, _ = await read_authority()
         except (*_READ_ERRORS, ValueError):
             return "unverified_room"
         if not _same_event(current_policy, policy):
@@ -416,8 +470,9 @@ async def _upgrade(
     live_config = config()
     if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
         return
+    read_authority = partial(_read_history_proof, client, room_id, config, paths)
     try:
-        history = await _prepare_room_upgrade(client, room_id, reconcile)
+        history = await _prepare_room_upgrade(client, room_id, reconcile, read_authority)
     except (*_READ_ERRORS, ValueError):
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
@@ -439,6 +494,7 @@ async def _upgrade(
                     addresses,
                     plan,
                     history,
+                    read_authority,
                     admitted,
                     observe_import,
                 )

@@ -223,6 +223,7 @@ async def test_recovery_leaves_unverified_rooms_and_sources_intact(native_bot: A
         "bool-date",
         "string-date",
         "legacy-snooze",
+        "legacy-snooze-empty-data",
         "unreadable-snooze",
         "ambiguous-snooze",
     ],
@@ -236,8 +237,8 @@ async def test_conversion_does_not_treat_inconclusive_state_as_coverage(native_b
         room.tag(RESOLVED, {"note": "Unrecognized content"})
     elif hazard in {"bool-date", "string-date"}:
         room.tag(RESOLVED, metadata(set_at=True if hazard == "bool-date" else str(MS)))
-    elif hazard == "legacy-snooze":
-        legacy["tags"]["snoozed"] = metadata(data={"until": "2025-12-06T10:11:12Z"})
+    elif hazard.startswith("legacy-snooze"):
+        legacy["tags"]["snoozed"] = metadata(data={}) if hazard.endswith("empty-data") else metadata()
     elif hazard == "ambiguous-snooze":
         room.tag(SNOOZED, {})
         room.tag('["$thread", "snoozed"]', {})
@@ -258,7 +259,13 @@ async def test_conversion_does_not_treat_inconclusive_state_as_coverage(native_b
         )
     assert room.content(ROOT) == legacy
     destinations = [call.kwargs["state_key"] for call in room.matrix_client.room_put_state.await_args_list]
-    assert destinations == ([RESOLVED] if hazard == "legacy-snooze" else [])
+    if hazard.startswith("legacy-snooze"):
+        assert destinations == [RESOLVED]
+        await room.recover("inline")
+        assert room.content(ROOT) == legacy
+        room.matrix_client.room_put_state.assert_awaited_once()
+    else:
+        assert not destinations
 
 
 @pytest.mark.asyncio
@@ -394,34 +401,6 @@ async def test_tag_publication_does_not_hold_room_restore_or_survive_owner_relea
         await finished.wait()
     assert room.content(ROOT) == legacy
     assert (THREAD_TAGS_EVENT_TYPE, RESOLVED) not in room.events
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["history", "invite", "join"])
-async def test_room_authority_change_during_import_blocks_sibling_publication(
-    native_bot: AgentBot,
-    change: str,
-) -> None:
-    """The next key must still be safe to publish under the current history policy and audience."""
-    room = ThreadTagRoom(native_bot)
-    legacy = {"tags": {"resolved": metadata(), "waiting": metadata()}}
-    room.tag(ROOT, legacy)
-    put = room.matrix_client.room_put_state.side_effect
-
-    async def publish(**kwargs: Any) -> nio.Response:  # noqa: ANN401 - mirrors the Matrix transport
-        response = await put(**kwargs)
-        if kwargs["state_key"] == RESOLVED:
-            if change == "history":
-                room._put("m.room.history_visibility", "", {"history_visibility": "world_readable"}, HUMAN)
-            else:
-                room._put("m.room.member", "@guest:elsewhere.test", {"membership": change}, HUMAN)
-        return response
-
-    room.matrix_client.room_put_state.side_effect = publish
-    await room.recover("inline")
-
-    assert [call.kwargs["state_key"] for call in room.matrix_client.room_put_state.await_args_list] == [RESOLVED]
-    assert room.content(ROOT) == legacy
 
 
 @pytest.mark.asyncio

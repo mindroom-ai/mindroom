@@ -9038,6 +9038,7 @@ path = "mindroom.legacy_thread_tags"
 depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.client_session",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.identity",
     "mindroom.matrix.room_power",
