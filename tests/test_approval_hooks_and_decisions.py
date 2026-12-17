@@ -31,6 +31,7 @@ from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
+from mindroom.event_journal.models import EventKind
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.media import prepare_media_upload
 from mindroom.orchestration.plugin_actions import get_plugin_runtime
@@ -62,6 +63,7 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.config_reload import install_bots
+from tests.test_event_journal_store import admit
 from tests.test_orchestrator_runtime import _matrix_free_startup, _startable_bot
 from tests.test_scheduled_tool_approval import _schedule
 from tests.test_tool_approval_grants import _JOB_DECISION_WAIT_SECONDS, _approve, _card, _job_call, _manager, _stop
@@ -140,13 +142,14 @@ def approval_client() -> SimpleNamespace:
 
 
 @pytest.fixture
-def approval_runtime(tmp_path: Path) -> SimpleNamespace:
+def approval_runtime(tmp_path: Path, journal_store: EventJournalStore) -> SimpleNamespace:
     """The live runtime bindings available to approval hooks and decisions."""
     return SimpleNamespace(
         config=_config(tmp_path),
         runtime_paths=test_runtime_paths(tmp_path),
         agent_reply_memberships=AgentReplyMembershipIndex(),
         send_approval_notice=AsyncMock(return_value=True),
+        event_journal_store=lambda: journal_store,
         running=True,
     )
 
@@ -1070,7 +1073,7 @@ async def test_approval_argument_sidecar_failures_do_not_surface_secrets(
     assert error.value.__context__ is None
 
 
-@pytest.mark.parametrize("change", ["decided", "left", "lost access", "unbound", "manager replaced"])
+@pytest.mark.parametrize("change", ["decided", "left", "lost access", "unbound", "manager replaced", "redacted"])
 @pytest.mark.usefixtures("enforce_turn_authorization")
 async def test_approval_arguments_recheck_access_after_sidecar_io(
     approvals: _Approvals,
@@ -1088,6 +1091,8 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
         assert max_bytes == len(body)
         if change == "decided":
             assert (await _approve(manager, "$card-sidecar", seconds=None)).consumed
+        elif change == "redacted":
+            await _redact_approval_card(journal, "$card-sidecar")
         elif change == "left":
             approval_client.joined_members.return_value = joined_members_response("!room:test")
         elif change == "lost access":
@@ -1108,3 +1113,45 @@ async def test_approval_arguments_recheck_access_after_sidecar_io(
             await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
     else:
         assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) is None
+
+
+async def _redact_approval_card(journal: EventJournalStore, card_event_id: str) -> None:
+    """Observe the Matrix redaction under a different journal principal than the card's owner."""
+    room = "!room:test"
+    await admit(
+        journal.principal("observer@shared"),
+        "$redaction",
+        room_id=room,
+        sender="@moderator:test",
+        kind=EventKind.REDACTION,
+        redacts=card_event_id,
+    )
+    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(
+        delivery_id=card_event_id.removeprefix("$"),
+    )
+    assert card is not None
+    assert card.current
+    assert (room, card_event_id) in await journal.redacted_event_ids(((room, card_event_id),))
+
+
+@pytest.mark.parametrize("sidecar", [False, True], ids=["inline", "encrypted-sidecar"])
+async def test_redacted_approval_card_skips_membership_and_evidence_reads(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sidecar: bool,
+) -> None:
+    """A moderator's redaction hides evidence even if the application approval is still pending."""
+    journal, manager, _heard = approvals
+    if sidecar:
+        body = await _publish_sidecar_card(approvals, b'{"exact":true}', encrypted=True)
+        event_id = "$card-sidecar"
+    else:
+        body = b""
+        event_id = await _card(journal, manager, "inline")
+    await _redact_approval_card(journal, event_id)
+    download = AsyncMock(return_value=body)
+    monkeypatch.setattr(approval_events, "download_mxc_bytes", download)
+    assert await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER) is None
+    approval_client.joined_members.assert_not_awaited()
+    download.assert_not_awaited()

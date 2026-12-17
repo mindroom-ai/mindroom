@@ -197,13 +197,14 @@ async def _authorize(
     levels = state.events.get(("m.room.power_levels", ""), {})
     encrypted = ("m.room.encryption", "") in state.events
     # Homeservers see encrypted replies as m.room.encrypted, but reactions remain m.reaction.
+    reply_event_type = "m.room.encrypted" if encrypted else "m.room.message"
     physical_sender = next(
         (
             user
             for user in sorted(eligible)
             if canonical_human_requester_id(user, config, paths) == requester
             and (
-                may_send_event(levels, user, "m.room.message", creators=state.creators, encrypted=encrypted)
+                may_send_event(levels, user, reply_event_type, creators=state.creators, encrypted=False)
                 or may_send_event(levels, user, "m.reaction", creators=state.creators, encrypted=False)
             )
         ),

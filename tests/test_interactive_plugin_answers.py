@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -273,16 +274,16 @@ async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(t
 
 
 @pytest.mark.asyncio
-async def test_encrypted_answer_checks_message_and_wrapper_power(tmp_path: Path) -> None:
-    """A user without reaction power also needs the encrypted wrapper to send a message."""
+async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
+    """A user without reaction power needs power for the encrypted event Matrix actually receives."""
     bot = _bot(tmp_path)
     client = _serve(bot, _ROOM, _REQUESTER)
     await _prompt(bot)
-    levels = {"events_default": 50, "events": {"m.room.message": 0, "m.room.encrypted": 50}}
+    levels = {"events": {"m.room.message": 0, "m.reaction": 50, "m.room.encrypted": 50}}
     _set_power(client, _ROOM, levels=levels, encrypted=True)
     with pytest.raises(InteractiveAnswerRefusedError):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
-    levels["events"]["m.room.encrypted"] = 0
+    levels["events"].update({"m.room.message": 50, "m.room.encrypted": 0})
     _set_power(client, _ROOM, levels=levels, encrypted=True)
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
 
@@ -971,8 +972,6 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
     principal = bot.journal_principal()
     (source,) = await principal.pending()
-    selection = await principal.stored_selection(source.event_id)
-    assert selection is not None
     client.room_send.reset_mock()
     model = AsyncMock(return_value="should not run")
     monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
@@ -987,20 +986,12 @@ async def test_redaction_racing_turn_record_ends_plugin_answer(
         return result
 
     monkeypatch.setattr(selections.deps.turn_store, "record_pending_turn", redact_then_record)
-    assert not await selections._execute_admitted_interactive_selection(
-        client.rooms[_ROOM],
-        selection=selection,
-        facts=IngressFacts(
-            physical_sender=_REQUESTER,
-            physical_sender_is_human=True,
-            source_kind=MESSAGE_SOURCE_KIND,
-            lane_requester_id=_REQUESTER,
-        ),
-        source_event_id=source.event_id,
-        response_target=selections._interactive_selection_target(_ROOM, selection),
-        visible_event_ids=(),
-        interactive_prompt_source_event_id="$turn",
-    )
+    settle = AsyncMock(wraps=selections.deps.settle_dispatch_sources)
+    monkeypatch.setattr(selections, "deps", replace(selections.deps, settle_dispatch_sources=settle))
+    await bot._journal_dispatcher.drain_once()
+    await bot._coalescing_gate.drain_all()
+    await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
+    settle.assert_awaited_once_with((source.event_id,))
     await _assert_scrubbed_answer(bot, source.event_id)
     model.assert_not_awaited()
     client.room_send.assert_not_awaited()

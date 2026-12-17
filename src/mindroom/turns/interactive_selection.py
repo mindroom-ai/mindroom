@@ -376,7 +376,7 @@ class InteractiveSelections:
         """Execute one authorized selection while replacement admission remains reserved."""
         plugin_answer = interactive_prompt_source_event_id is not None
         if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id) or (
-            plugin_answer and await self._settle_missing_plugin_selection(source_event_id)
+            plugin_answer and await self.deps.read_selection(source_event_id) is None
         ):
             return False
         selection_handled_turn = self._selection_turn_record(
@@ -388,7 +388,7 @@ class InteractiveSelections:
         pending_turn = await self.deps.turn_store.record_pending_turn(selection_handled_turn)
         # Redaction can discard an edited revision while leaving the logical question visible.
         # Check before retrying a missing turn, and even if the turn record succeeded.
-        if plugin_answer and await self._settle_missing_plugin_selection(source_event_id):
+        if plugin_answer and await self.deps.read_selection(source_event_id) is None:
             return False
         if pending_turn is None or pending_turn.deleted_sources:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
@@ -483,13 +483,6 @@ class InteractiveSelections:
             # No answer took the acknowledgement's reply, so end it rather than leave it saying it is still processing.
             await self.deps.delivery_gateway.settle_unclaimed_reply(pending_event_ids, source_deleted=False)
             return False
-
-    async def _settle_missing_plugin_selection(self, source_event_id: str) -> bool:
-        """A queued answer with no revision left to run must give up its source."""
-        if await self.deps.read_selection(source_event_id) is not None:
-            return False
-        await self.deps.settle_dispatch_sources((source_event_id,))
-        return True
 
     async def _interactive_selection_is_durably_terminal(self, room_id: str, source_event_id: str) -> bool:
         """Return whether the exact selection source is durably terminal.

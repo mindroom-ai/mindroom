@@ -219,8 +219,16 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     card = await session.request_card(approval_id)
     if card is None or session.requester_id(acting_user_id) != card.approver_user_id:
         return None
+    assert card.card_event_id is not None
+    event_ref = (card.room_id, card.card_event_id)
+
+    async def card_is_redacted() -> bool:
+        redacted = await session.runtime.event_journal_store().redacted_event_ids((event_ref,))
+        session.require_live()
+        return event_ref in redacted
+
     responder = card.responder_entity_name if card.owner_kind == "reply" else card.invoking_agent
-    if responder is None or not _arguments_pending(session, card):
+    if responder is None or not _arguments_pending(session, card) or await card_is_redacted():
         return None
     client, _room = session.sender_room(card)
     members = await _joined_members(client, card.room_id)
@@ -230,7 +238,11 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
 
     async def still_visible(members: set[str]) -> bool:
         # The journal and the sender can change while awaiting membership or argument evidence.
-        if await session.request_card(approval_id) != card or not _arguments_pending(session, card):
+        if (
+            await session.request_card(approval_id) != card
+            or await card_is_redacted()
+            or not _arguments_pending(session, card)
+        ):
             return False
         current_client, _ = session.sender_room(card)
         if current_client is not client:
