@@ -27,6 +27,7 @@ from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.run_metadata_keys import (
     GRAPH_RECALL_RUN_METADATA_KEY,
+    GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     INTERACTIVE_SELECTION_RUN_METADATA_KEY,
 )
@@ -279,17 +280,24 @@ def _episode_items(
     metadata = run.metadata or {}
     recalled = metadata.get(GRAPH_RECALL_RUN_METADATA_KEY) is True
     if episode_kind == "conversation":
-        selection_prompt = None
-        if recalled and metadata.get(INTERACTIVE_SELECTION_RUN_METADATA_KEY) is True:
+        unproven_prompt = None
+        if recalled and (
+            metadata.get(INTERACTIVE_SELECTION_RUN_METADATA_KEY) is True
+            or metadata.get(GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY) is True
+        ):
             index = stored_prompt_index(run.messages)
             if index < len(run.messages):
-                selection_prompt = run.messages[index]
+                unproven_prompt = run.messages[index]
         # Only the original stored reply can be evidence. Matrix copies are context, even if the original is missing
         # or recall has since been disabled. After recall, keep only human speakers, not model prose.
         spoken = [
             (index, speaker(said.sender), said.unredacted)
             for index, said in enumerate(utterances(run))
-            if index >= start and said.message is not selection_prompt and not said.message.meta.own_thread_message
+            if index >= start
+            and said.message is not unproven_prompt
+            and not said.message.meta.own_thread_message
+            and said.message.meta.agent_relay != "own"
+            and not (recalled and said.message.meta.agent_relay is not None)
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [

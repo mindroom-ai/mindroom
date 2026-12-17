@@ -372,13 +372,17 @@ async def _snapshot_first_prose(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exposed", [True, False], ids=["recalled", "not-recalled"])
+@pytest.mark.parametrize(
+    ("exposed", "source"),
+    [(True, "human"), (False, "human"), (True, "managed"), (True, "rerun")],
+)
 async def test_restart_after_first_streamed_prose_carries_exposure_without_recovering_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     graph_search: AsyncMock,
     *,
     exposed: bool,
+    source: str,
 ) -> None:
     """Copy storage mid-first request, before cancellation can save anything or a tool can run."""
     live = _bot(tmp_path / "live")
@@ -393,6 +397,17 @@ async def test_restart_after_first_streamed_prose_carries_exposure_without_recov
     target = _target(reply_to_event_id="$source")
     prompt = "What happened to our new dome?"
     request = replace(_plain_request(target, source_event_id="$source"), prompt=prompt)
+    if source != "human":
+        facts = (
+            make_ingress_facts(
+                "@mindroom_other:localhost",
+                sender_entity_name="other",
+                acting_requester_id=request.user_id,
+            )
+            if source == "managed"
+            else make_ingress_facts(request.user_id, source_kind="rerun")
+        )
+        request = replace(request, response_envelope=replace(request.response_envelope, origin=facts.origin))
     live_runner = unwrap_extracted_collaborator(live._response_runner)
     ctx, tool_context = _agent_context(live_runner, request, target, "first-request")
     text = await _snapshot_first_prose(
@@ -435,7 +450,7 @@ async def test_restart_after_first_streamed_prose_carries_exposure_without_recov
     [finished] = [row for row in storage.logged_runs(target.session_id) if row.run.run_id == "replayed-request"]
     evidence = episode_text(restarted.config, [finished], "conversation", agent_name="general")
     assert (finished.run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is (True if exposed else None), evidence
-    assert prompt in evidence
+    assert (prompt in evidence) is (source == "human")
     assert (GRAPH_TEXT in evidence) is not exposed
     if exposed:
         assert checkpoint is not None

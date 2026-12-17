@@ -24,7 +24,12 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_source import hook_source_from_content
+from mindroom.dispatch_source import (
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    hook_source_from_content,
+    is_visible_router_voice_echo_content,
+    source_kind_from_content,
+)
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -296,10 +301,15 @@ def _context_message_from_visible_message(
         # The agent's own message is a thread message marked as sent by it, never an assistant turn: providers merge
         # that into the answer before it, and the model then ends its answers with what it sent.
         return own_thread_message(content, media_msgtype=media_msgtype)
+    relay = None
+    if source_kind_from_content(message.content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND and not (
+        _relayed_sender(message) and is_visible_router_voice_echo_content(message.content)
+    ):
+        relay = "own" if message.sender == response_sender_id else "peer"
     return Message(
         role="user",
         content=content,
-        meta=MessageMeta(media_msgtype=media_msgtype) if media_msgtype is not None else EMPTY_META,
+        meta=MessageMeta(media_msgtype=media_msgtype, agent_relay=relay) if media_msgtype or relay else EMPTY_META,
     )
 
 

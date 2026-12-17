@@ -9,6 +9,7 @@ __all__ = [
     "DIRECT_CHILD_RUNS_KEY",
     "GOAL_START_INVOCATION_METADATA_KEY",
     "GRAPH_RECALL_RUN_METADATA_KEY",
+    "GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
     "INTERACTIVE_SELECTION_RUN_METADATA_KEY",
     "LEGACY_COST_ID",
@@ -42,6 +43,8 @@ TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
 # The model read graph evidence; its reply is not an independent source for graph ingestion.
 GRAPH_RECALL_RUN_METADATA_KEY = "mindroom_recalled_graph"
+# The stored prompt lacks proof of human authorship, even if a person is its requester.
+GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY = "mindroom_graph_unproven_prompt"
 # The stored turn prompt was assembled from a trusted interactive selection, not a typed message.
 INTERACTIVE_SELECTION_RUN_METADATA_KEY = "mindroom_interactive_selection"
 # Exact delivery and revision on which the goal proposal was offered.

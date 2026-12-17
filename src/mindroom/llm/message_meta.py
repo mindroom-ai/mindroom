@@ -93,6 +93,7 @@ class MessageMeta:
     compaction_summary_follows: bool = False
     thread_context_note: bool = False
     own_thread_message: bool = False
+    agent_relay: Literal["own", "peer"] | None = None
     graph_recall_scope: str | None = None
     replay_prefix_invalidated: bool = False
     request_identity: str | None = None
@@ -125,6 +126,7 @@ class MessageMeta:
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
+        relay = pd.pop("mindroom_agent_relay", None)
         meta = cls(
             model=model,
             aggregate_usage=_pop_true(pd, "mindroom_aggregate_usage"),
@@ -144,6 +146,7 @@ class MessageMeta:
             compaction_summary_follows=_pop_true(pd, "mindroom_compaction_summary_follows"),
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
+            agent_relay="own" if relay == "own" else "peer" if relay == "peer" else None,
             graph_recall_scope=_pop_str(pd, "mindroom_graph_recall_scope"),
             replay_prefix_invalidated=_pop_true(pd, "mindroom_replay_prefix_invalidated"),
             request_identity=_pop_str(pd, "mindroom_request"),
@@ -176,6 +179,7 @@ class MessageMeta:
                 ("mindroom_compaction_summary_follows", True if self.compaction_summary_follows else None),
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
+                ("mindroom_agent_relay", self.agent_relay),
                 ("mindroom_graph_recall_scope", self.graph_recall_scope),
                 ("mindroom_replay_prefix_invalidated", True if self.replay_prefix_invalidated else None),
                 ("mindroom_request", self.request_identity),

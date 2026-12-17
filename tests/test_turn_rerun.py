@@ -442,7 +442,9 @@ async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attemp
     [_, _, request] = turn.models["default"].requests
     assert any(message.role == "user" and GRAPH_TEXT in message.get_content_string() for message in request.messages)
     assert all(message.meta.graph_recall_scope is None for message in request.messages)
-    assert GRAPH_TEXT not in episode_text(config, [resumed], "conversation", agent_name="general")
+    evidence = episode_text(config, [resumed], "conversation", agent_name="general")
+    assert GRAPH_TEXT not in evidence
+    assert "hello" not in evidence  # The reaction proves approval to rerun, not authorship of the copied prompt.
 
     await _emit(turn.bot, original, event_id="$sibling")
     await inbox.wait_for_source_owned_inbox_responses()
