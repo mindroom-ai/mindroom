@@ -1,8 +1,8 @@
 # Included usage only for named Codex connections
 
 A named ChatGPT sign-in can opt out of new Codex sends when its included allowance runs out, without changing any billing settings.
-Every alias for that sign-in must agree, and a protected model cannot use ordinary fallbacks.
-[Paid overflow](2026-12-15-codex-paid-overflow-design.md) is a separate opt-in and never changes the selected subscription.
+Every alias for that sign-in must agree so an explicit fallback to another alias on the same login cannot bypass the guard.
+An authored model fallback can use a different login or API provider, but automatic monthly budget substitution cannot enter a named Codex login or switch from a priced named login to another Codex route.
 Admission requires an ordinary-usage grant from the official usage endpoint for the exact login selected for the send.
 Protected sends stop when verification is required and the usage service is unavailable; the guard cannot reserve allowance or prevent concurrent or in-flight requests from crossing the limit before reporting catches up.
 
@@ -15,7 +15,6 @@ Unknown or usage-based plans, contradictory signals, and a missing allowance win
 Checking the usage endpoint on every send adds traffic even when a login is far from exhaustion.
 Reuse verified grants for at most 15 minutes, only with matching credentials, unreset windows below 90%, and no additional limits.
 During that window, Codex CLI or web use on the same ChatGPT account can consume the remaining allowance before the next check.
-Steps eligible for paid overflow always verify allowance anew before dispatching to Codex.
 Codex response headers arrive after dispatch: they can refine or invalidate an existing grant, but never create one or renew its lifetime.
 Missing window headers alone do not invalidate a grant; inconsistent windows, changed plans, additional or unrecognized active limits, and exhaustion signals do.
 Reset drift is tolerated for matching windows, but headers can only move a verified reset earlier.
@@ -25,6 +24,12 @@ Verified usage responses also populate display readings, but neither display dat
 The Usage/Limits panel prefers fresh, unreset readings for the current managed login, while manual refresh and host CLI logins still use active probes.
 A managed active probe replaces the displayed reading; only an active snapshot starts the manual-refresh cooldown.
 Do not redeem resets, rotate logins, buy credits or change sign-in flows.
+
+Verified primary exhaustion has its own non-retryable, reroutable error code; generic quota exhaustion describes a provider rejection, not an admission decision.
+Unverified results, sign-out at the usage endpoint, spend controls, unknown plans and additional-only exhaustion are terminal, so the fallback and compaction paths cannot turn uncertain admission into a send elsewhere.
+The fallback pipeline alone demotes the exhausted route until its earliest relevant positive reset hint (or for two minutes without one).
+Do not cache denials in the allowance guard: the last available route must still be able to probe, and reconnect must have only one cooldown to invalidate.
+Configured compaction fallbacks follow the same distinction between verified exhaustion and uncertain admission; implicit reuse of the active turn still requires the same connection and guard setting.
 
 Use mock HTTP tests to count actual sends and assert account binding, fail-closed decisions, bounded reuse, fresh permission on retries, and no extra I/O for unprotected routes.
 Check config validation, the normal and pinned provider pipelines, and the existing auth, budget, compaction and reload contracts.

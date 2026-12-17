@@ -274,10 +274,9 @@ def _validate_model_extra_kwargs(config: Config, runtime_paths: RuntimePaths) ->
     # why-lazy: the provider registry pulls tiktoken and httpx2 into the sandbox runner.
     from mindroom.providers.registry import check_extra_kwargs  # noqa: PLC0415
 
-    paid_targets = {ref for name in config.models for ref in config.paid_overflow_references(name)}
     for model_name, model_config in config.models.items():
         try:
-            check_extra_kwargs(model_config, runtime_paths, paid_overflow_target=model_name in paid_targets)
+            check_extra_kwargs(model_config, runtime_paths)
         except ValueError as exc:
             msg = f"models.{model_name}: {exc}"
             raise ConfigRuntimeValidationError(msg) from exc

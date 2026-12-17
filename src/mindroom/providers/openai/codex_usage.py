@@ -61,7 +61,7 @@ type _UsageResult = dict[str, Any] | Literal["not_signed_in", "probe_failed"]
 type _UsageAttempt = _UsageResult | Literal["transient"]
 type _Slot = Literal["primary", "secondary"]
 type _ProbeKey = tuple[str, str | None, str, int]
-type _UsageDecision = tuple[str | None, bool]
+type _UsageDecision = tuple[str | None, bool, float | None]
 _SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
 
 
@@ -178,7 +178,7 @@ def _usage_window(window: object) -> dict[str, Any] | None:
     return window
 
 
-def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
+def _limit_decision(limit: object) -> tuple[bool, list[dict[str, Any]]] | None:
     """Read strict decision flags and require evidence of at least one allowance window."""
     if not isinstance(limit, dict):
         return None
@@ -194,7 +194,22 @@ def _limit_decision(limit: object) -> tuple[bool, str | None] | None:
         windows.append(window)
     if not windows:
         return None
-    return (True, None) if allowed else (False, _reset_at(windows))
+    return allowed, windows
+
+
+def _retry_after_seconds(windows: list[dict[str, Any]]) -> float | None:
+    exhausted = [window for window in windows if window["used_percent"] >= 100] or windows
+    now = time.time()
+    delays = []
+    for window in exhausted:
+        if window["reset_after_seconds"] > 0:
+            delay = finite_float(window["reset_after_seconds"])
+        else:
+            reset = finite_float(window["reset_at"])
+            delay = max(0.0, reset - now) if reset is not None else None
+        if delay is not None and delay > 0:
+            delays.append(delay)
+    return min(delays, default=None)
 
 
 def _included_usage_block(payload: object, account_id: str | None) -> _UsageDecision:
@@ -205,7 +220,7 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         or not isinstance(plan := payload.get("plan_type"), str)
         or plan not in _INCLUDED_PLANS
     ):
-        return _UNVERIFIED, False
+        return _UNVERIFIED, False, None
     spend = payload.get("spend_control")
     denial = payload.get("rate_limit_reached_type")
     if (
@@ -213,12 +228,13 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         or denial not in (None, {"type": "rate_limit_reached"}, {"type": "rate_limit_reached", "details": "default"})
         or payload.get("rate_limit_upsell") is not None
     ):
-        return _UNVERIFIED, False
+        return _UNVERIFIED, False, None
     primary = _limit_decision(payload.get("rate_limit"))
     additional = payload.get("additional_rate_limits")
     if primary is None or (additional is not None and not isinstance(additional, list)):
-        return _UNVERIFIED, False
-    denied = [] if primary[0] else [primary[1]]
+        return _UNVERIFIED, False, None
+    primary_allowed, primary_windows = primary
+    denied = [] if primary_allowed else [_reset_at(primary_windows)]
     for item in additional or ():
         if (
             not isinstance(item, dict)
@@ -226,14 +242,19 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
             or not isinstance(item.get("metered_feature"), str)
             or (decision := _limit_decision(item.get("rate_limit"))) is None
         ):
-            return _UNVERIFIED, False
+            return _UNVERIFIED, False, None
         if not decision[0]:
-            denied.append(decision[1])
+            denied.append(_reset_at(decision[1]))
     if denied:
         reset = denied[0]
         note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
-        return f"Codex included usage is exhausted. This attempt was not sent.{note}", not primary[0]
-    return (_UNVERIFIED if denial is not None else None), False
+        retry_after_seconds = None if primary_allowed else _retry_after_seconds(primary_windows)
+        return (
+            f"Codex included usage is exhausted. This attempt was not sent.{note}",
+            not primary_allowed,
+            retry_after_seconds,
+        )
+    return (_UNVERIFIED if denial is not None else None), False, None
 
 
 def codex_allowance_scope_key(codex_home: str | Path | None, owner: str | None) -> str | None:
@@ -331,7 +352,7 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
-    decision = (_SIGNED_OUT, False) if payload == "not_signed_in" else _included_usage_block(payload, account_id)
+    decision = (_SIGNED_OUT, False, None) if payload == "not_signed_in" else _included_usage_block(payload, account_id)
     if key is not None:
         _publish_probe(payload, key, allowed=decision[0] is None)
     return decision
@@ -381,7 +402,7 @@ async def require_included_usage(
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
-        message, verified_exhaustion = await (
+        message, verified_exhaustion, retry_after_seconds = await (
             _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
         )
     except asyncio.CancelledError:
@@ -392,7 +413,7 @@ async def require_included_usage(
             deadline_error.error = None
     if message is not None:
         if verified_exhaustion:
-            raise CodexIncludedUsageExhausted(message, provider=provider)
+            raise CodexIncludedUsageExhausted(message, provider=provider, retry_after_seconds=retry_after_seconds)
         raise ProviderError(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     return key[3] if key is not None else 0
 
