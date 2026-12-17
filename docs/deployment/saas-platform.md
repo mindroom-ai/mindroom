@@ -286,6 +286,20 @@ Operator reprovisioning (`/system/provision`, admin provision) redeploys a held 
 If an instance's OpenRouter key was deleted in OpenRouter or is missing from its instance Secret, re-provisioning replaces it.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
 
+### Trial cap rollout: manually capped keys
+
+After the cap-aware backend replaces the old backend, invalidate stale limit metadata for any trial keys that were capped directly in OpenRouter before rollout.
+A cached monthly plan limit can otherwise hide a live key still capped at the trial allowance after payment.
+Use the private list of manually changed keys and confirm that the stored limit or reset schedule still differs from OpenRouter, including for instances that have since converted or checked out again.
+Run this once per affected key in the platform backend container:
+
+```bash
+python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
+```
+
+The command checks the instance ID and current key hash before clearing the cached limit and reset schedule; it does not change the live key or its usage.
+Before closing the rollout, verify after lifecycle reconciliation that the live and cached limits for affected entitled instances agree with their subscription policy.
+
 ### Changing a Plan Price
 
 Plan prices are the `price_monthly` and `price_yearly` amounts, in US cents, in `saas-platform/pricing-config.yaml`.

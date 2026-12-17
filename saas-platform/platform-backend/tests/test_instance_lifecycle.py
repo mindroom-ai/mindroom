@@ -17,6 +17,7 @@ import stripe
 from backend.deps import verify_admin, verify_user, verify_user_allow_deleted
 from backend.openrouter import CreatedOpenRouterKey, OpenRouterError, OpenRouterKeyNotFoundError
 from backend.pricing import get_plan_details
+from backend.scripts import invalidate_openrouter_key_limit
 from backend.services.instance_lifecycle import (
     DELETION_BILLING_MARKER,
     LifecycleSummary,
@@ -2657,6 +2658,62 @@ async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_mo
     assert platform.instance()["openrouter_key_limit_usd"] == budget
     assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
     platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trial_end", "stripe_id", "instance_status"),
+    [
+        pytest.param("2026-11-30T23:59:00Z", "sub_stripe_1", "running", id="payment-after-month-boundary"),
+        pytest.param(None, "sub_stripe_recheckout", "stopped", id="paid-recheckout"),
+    ],
+)
+async def test_paid_subscription_restores_manually_capped_key_once(
+    platform: Platform, key_requests: Mock, trial_end: str | None, stripe_id: str, instance_status: str
+) -> None:
+    platform.db.tables["subscriptions"].append(
+        _subscription("active", trial_ends_at=trial_end, stripe_subscription_id=stripe_id)
+    )
+    platform.db.tables["payments"] = [{"subscription_id": stripe_id, "amount": 15, "status": "succeeded"}]
+    # The live key is capped at $5 out of band, but the row still says $15/monthly.
+    platform.db.tables["instances"].append(_instance(instance_status))
+    with patch.object(invalidate_openrouter_key_limit, "ensure_supabase", return_value=platform.db):
+        invalidate_openrouter_key_limit.main(["7", "key_hash_7"])
+    key_requests.assert_not_called()
+    assert platform.instance()["openrouter_key_limit_usd"] is None
+    assert platform.instance()["openrouter_key_limit_reset"] is None
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 15, "limit_reset": "monthly"},
+    )
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    assert platform.instance()["openrouter_key_limit_usd"] == 15
+    assert platform.instance()["openrouter_key_limit_reset"] == "monthly"
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    key_requests.assert_called_once()
+    assert platform.instance()["status"] == instance_status
+    platform.provision.assert_not_awaited()
+    platform.start.assert_not_awaited()
+
+
+def test_cache_invalidation_cannot_touch_a_replacement_key(platform: Platform) -> None:
+    row = _instance("running", openrouter_key_hash="replacement_hash")
+    platform.db.tables["instances"].append(row.copy())
+
+    with (
+        patch.object(invalidate_openrouter_key_limit, "ensure_supabase", return_value=platform.db),
+        pytest.raises(SystemExit, match="nothing was changed"),
+    ):
+        invalidate_openrouter_key_limit.main(["7", "key_hash_7"])
+
+    assert platform.instance() == row
 
 
 @pytest.mark.asyncio
