@@ -7,6 +7,7 @@ A room used to hold all tags on one thread in a single `com.mindroom.thread.tags
 Use the backend's existing admitted-room recovery, including retained rooms outside the initial sync window and joins after startup. A person running Chat is not a proxy for everyone who has tagged a room. An automatic browser rewrite would attribute other people's tags to the viewer. No new client write path, manual command, local completion stamp or second tag store is needed. The migration must not hold up normal room readiness while rewriting historical rooms.
 
 Only republish native records when the Matrix sender can vouch for the setter: a self-attributed author or a verified managed writer. A name prefix alone does not grant that authority. Require a persisted, joined publisher with permission to write state and a same-homeserver agent name that Chat trusts for the entire joined or invited audience.
+An aggregate writer can carry another person’s tag without authority to republish it. An existing valid canonical record or tombstone can cover it; a missing pair stays unpublished and keeps the aggregate in place while eligible siblings import.
 Custom-name-only and federated audiences are not assumed to share the same attribution or clock trust.
 Conversion supports only rooms observed by one MindRoom deployment, including deployments with pending watches.
 In the existing room authority reads, refuse to write if joined or invited generated accounts, a router binding, a roster, or self-keyed service state suggest another deployment.

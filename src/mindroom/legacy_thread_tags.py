@@ -106,12 +106,7 @@ _READ_ERRORS = (_UnreadableStateError, ClientError, OSError, nio.LocalProtocolEr
 # Last legacy release: schema-based recovery; Chat replaced the aggregate writer before its tagged releases.
 # Handling: Preserve authenticated, history-visible metadata; never replace current per-tag keys or wake old snoozes.
 # Coverage: tests/test_legacy_thread_tags.py, tests/test_thread_snooze_upgrade.py.
-def _plan(
-    source: Mapping[str, Any],
-    writer: str,
-    config: Config,
-    paths: RuntimePaths,
-) -> dict[str, dict[str, Any]]:
+def _plan(source: Mapping[str, Any], writer: str) -> dict[str, dict[str, Any]]:
     content, sender, ts = source.get("content"), source.get("sender"), source.get("origin_server_ts")
     if (
         type(ts) is not int
@@ -126,7 +121,6 @@ def _plan(
         or _server(sender) != _server(writer)
     ):
         return {}
-    can_attribute = has_agent_username(sender) and is_persisted_managed_entity_id(sender, config, paths)
     plan: dict[str, dict[str, Any]] = {}
     for name, payload in tags.items():
         tag = normalize_tag_name(name)
@@ -139,11 +133,7 @@ def _plan(
         # An old plain snoozed label is metadata, not a native snooze with a wake deadline.
         metadata_tag = RESOLVED_THREAD_TAG if tag == SNOOZED_THREAD_TAG and payload.get("data", {}) == {} else tag
         record = _parse_chat_readable_tag(metadata_tag, normalized)
-        if (
-            record is None
-            or try_parse_historical_matrix_user_id(record.set_by) is None
-            or (record.set_by != sender and not can_attribute)
-        ):
+        if record is None or try_parse_historical_matrix_user_id(record.set_by) is None:
             return {}
         plan[tag] = normalized | {"set_by": record.set_by, THREAD_TAG_ORIGINAL_TS: ts}
     return plan
@@ -369,6 +359,8 @@ async def _upgrade_thread(  # noqa: C901, PLR0911, PLR0912 - fail closed before 
     read_authority: _ReadAuthority,
     admitted: Callable[[], Awaitable[bool]],
     watched: set[tuple[str, str]],
+    *,
+    can_attribute: bool,
 ) -> str | None:
     root = source["state_key"]
     policy, floor = history
@@ -404,6 +396,9 @@ async def _upgrade_thread(  # noqa: C901, PLR0911, PLR0912 - fail closed before 
                 event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
                 # Even if a point read lags, a key known to the snapshot is not free.
                 if event is None and known is None:
+                    if payload["set_by"] != source["sender"] and not can_attribute:
+                        failure = failure or "unverified_source"
+                        continue
                     if tag == SNOOZED_THREAD_TAG or (root, tag) in watched:
                         failure = failure or (
                             "legacy_snooze_no_destination" if tag == SNOOZED_THREAD_TAG else "watched_thread_tag"
@@ -497,7 +492,7 @@ async def _upgrade(  # noqa: C901, PLR0911, PLR0912 - keep room and source failu
             try:
                 if not await admitted():
                     return
-                if plan := _plan(source, client.user_id, live_config, paths):
+                if plan := _plan(source, client.user_id):
                     reason = await _upgrade_thread(
                         client,
                         room_id,
@@ -508,6 +503,8 @@ async def _upgrade(  # noqa: C901, PLR0911, PLR0912 - keep room and source failu
                         read_authority,
                         admitted,
                         watched,
+                        can_attribute=has_agent_username(source["sender"])
+                        and is_persisted_managed_entity_id(source["sender"], live_config, paths),
                     )
             except _RateLimitedError as exc:
                 retries += 1

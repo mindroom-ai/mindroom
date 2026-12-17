@@ -148,10 +148,8 @@ async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
         return room.filtered(room_id, types)
 
     monkeypatch.setattr(type(room.matrix_client), "room_get_filtered_state", filtered, raising=False)
-    room.tag(
-        ROOT,
-        {"tags": {"Resolved": metadata(), "priority": metadata(), "gone": metadata(), "reopened": metadata()}},
-    )
+    carried = metadata(set_by="@previous_tagger:localhost")
+    room.tag(ROOT, {"tags": {"Resolved": metadata(), "priority": carried, "gone": carried, "reopened": carried}})
     priority_key = '["$thread", "priority"]'
     override = metadata(set_at=MS, data={"level": "high"})
     room.tag(priority_key, override)
@@ -189,6 +187,22 @@ async def test_recovery_upgrades_mixed_tags_and_keeps_canonical_edits(
     await room.recover(mode)
     assert room.matrix_client.room_put_state.await_count == writes == 4
     assert (room.matrix_client.room_get_state_event.await_count, room.matrix_client._send.await_count) == reads
+
+
+@pytest.mark.asyncio
+async def test_mixed_setters_import_only_attributable_missing_tags(native_bot: AgentBot) -> None:
+    """The last writer may carry another person's tag but cannot create it as their proxy."""
+    room = ThreadTagRoom(native_bot)
+    legacy = {"tags": {"waiting": metadata(set_by="@previous_tagger:localhost"), "resolved": metadata()}}
+    room.tag(ROOT, legacy)
+
+    await room.recover("retained")
+    await room.recover("retained")
+
+    assert room.content(ROOT) == legacy
+    assert room.content(RESOLVED)["set_by"] == HUMAN
+    assert (THREAD_TAGS_EVENT_TYPE, WAITING) not in room.events
+    room.matrix_client.room_put_state.assert_awaited_once()
 
 
 @pytest.mark.asyncio
