@@ -623,12 +623,16 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         ]
         target = MessageTarget.resolve(_ROOM_ID, None, None, room_mode=True)
         with patch.object(
-            type(gateway), "_capture_response_intent", autospec=True, side_effect=type(gateway)._capture_response_intent
+            type(gateway),
+            "_capture_response_intent",
+            autospec=True,
+            side_effect=type(gateway)._capture_response_intent,
         ) as capture:
             async with reply_span(alice, room_id=_ROOM_ID, source_event_id="$cause") as handle:
                 first = await gateway.send_reply_placeholder(handle, target, "Thinking…", notice=True, quiet=True)
                 retry = await gateway.send_reply_placeholder(handle, target, "Retry draft", notice=True, quiet=True)
-            assert first is None and retry == "$quiet"
+            assert first is None
+            assert retry == "$quiet"
             capture.assert_awaited_once()
         first, retry = [call.kwargs for call in client.room_send.await_args_list]
         assert first["tx_id"] == retry["tx_id"]
