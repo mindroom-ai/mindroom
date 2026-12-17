@@ -10,7 +10,7 @@ from functools import partial
 from hashlib import sha256
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import nio
 import pytest
@@ -30,8 +30,10 @@ from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
+from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventKind
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.media import prepare_media_upload
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
@@ -58,6 +60,7 @@ from mindroom.tool_system.plugin_actions import bind_plugin_runtime, get_plugin_
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import joined_members_response
 from tests.bot_helpers import _hook_plugin
+from tests.journal_helpers import record_room_history_recovery
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -169,6 +172,7 @@ async def approvals(
     registry = heard.registry()
     approval_runtime.service_hook_bindings = lambda: HookBindings(registry=registry)
     approval_runtime.event_journal_store = lambda: journal_store
+    approval_runtime.audit_redactions = journal_store.redacted_event_ids
     runtime = cast("OrchestratorRuntime", approval_runtime)
     events = ApprovalHookEvents(runtime)
     events.follow(journal_store.approval_signals)
@@ -1247,3 +1251,117 @@ async def test_redacted_approval_card_skips_membership_and_evidence_reads(
     assert await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER) is None
     approval_client.joined_members.assert_not_awaited()
     sidecar_download.assert_not_awaited()
+
+
+def _approval_gap_bot(runtime: _MultiAgentOrchestrator, name: str, client: SimpleNamespace) -> MagicMock:
+    user_id = f"@{name}:localhost"
+    principal = runtime.event_journal_store().principal(journal_principal_id(name, user_id))
+    client.user_id = user_id
+    client.room_messages = AsyncMock()
+    hydrator = ConversationHydrator(store=principal, runtime=MagicMock(client=client), self_sender=user_id)
+    bot = MagicMock(
+        agent_name=name,
+        matrix_id=SimpleNamespace(full_id=user_id),
+        client=client,
+        running=True,
+        first_sync_complete=True,
+        conversation_reader=SimpleNamespace(hydrator=hydrator),
+        quiesce_matrix_ingestion=AsyncMock(),
+        stop=AsyncMock(),
+        deferred_stop_required=False,
+        pending_response_owner_count=0,
+    )
+    bot.journal_principal.return_value = principal
+    install_bots(runtime, {name: bot})
+    return bot
+
+
+@pytest.mark.parametrize(
+    ("gap", "sidecar"),
+    [
+        ("redacted", False),
+        ("redacted", True),
+        ("unavailable", False),
+        ("unavailable", True),
+        ("clean", False),
+        ("observer-gap", True),
+        ("observer-first-sync", True),
+    ],
+)
+async def test_approval_arguments_hide_evidence_until_room_history_is_repaired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approval_client: SimpleNamespace,
+    sidecar_download: AsyncMock,
+    gap: str,
+    sidecar: bool,
+) -> None:
+    """Use the dashboard's real redaction audit before serving either form of stored approval evidence."""
+    room_id = "!room:test"
+    runtime = _MultiAgentOrchestrator(
+        runtime_paths=test_runtime_paths(tmp_path),
+        config=_config(tmp_path),
+        api_enabled=False,
+    )
+    await runtime._bind_event_journal()
+    journal = runtime.event_journal_store()
+    manager = _manager(journal, tmp_path)
+    runtime.running = True
+    bind_plugin_runtime(runtime)
+    monkeypatch.setattr(approval_manager, "_MANAGER", manager)
+    try:
+        poster = _approval_gap_bot(runtime, "code", approval_client)
+        manager.transport.sender_bot = lambda _sender, _room: poster
+        if sidecar:
+            sidecar_download.return_value = await _publish_sidecar_card(
+                (journal, manager, _Heard()),
+                b'{"exact":true}',
+                mode="encrypted",
+            )
+            event_id = "$card-sidecar"
+        else:
+            event_id = await _card(journal, manager, "inline", command="exact")
+
+        affected = poster
+        if gap.startswith("observer-"):
+            observer_client = SimpleNamespace(rooms={room_id: nio.MatrixRoom(room_id, "@observer:localhost")})
+            affected = _approval_gap_bot(runtime, "observer", observer_client)
+        if gap == "observer-first-sync":
+            affected.first_sync_complete = False
+        else:
+            assert await record_room_history_recovery(affected.journal_principal(), room_id) is not None
+        events: list[nio.Event] = []
+        if gap == "redacted":
+            redaction = nio.Event.parse_event(
+                {
+                    "event_id": "$redaction",
+                    "sender": _REQUESTER,
+                    "origin_server_ts": 4000,
+                    "type": "m.room.redaction",
+                    "redacts": event_id,
+                    "content": {},
+                },
+            )
+            assert isinstance(redaction, nio.Event)
+            events.append(redaction)
+        if gap in {"unavailable", "observer-gap"}:
+            affected.client.room_messages.side_effect = TimeoutError
+        else:
+            affected.client.room_messages.return_value = nio.RoomMessagesResponse(room_id, events, "start", None)
+
+        result = await tool_approval_arguments(event_id.removeprefix("$"), acting_user_id=_REQUESTER)
+        assert result == ({"command": "exact"} if gap == "clean" else None)
+        if gap in {"clean", "redacted"}:
+            assert await affected.journal_principal().room_history_recovery(room_id) is None
+        assert await journal.redacted_event_ids(((room_id, event_id),)) == (
+            {(room_id, event_id)} if gap == "redacted" else set()
+        )
+        if gap == "observer-first-sync":
+            affected.client.room_messages.assert_not_awaited()
+        else:
+            affected.client.room_messages.assert_awaited_once()
+        sidecar_download.assert_not_awaited()
+    finally:
+        bind_plugin_runtime(None)
+        await approval_manager.shutdown_approval_manager()
+        await runtime.stop()

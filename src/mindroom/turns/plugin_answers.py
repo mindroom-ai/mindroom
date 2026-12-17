@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal.interactive_questions import QuestionOwner
+    from mindroom.config.main import Config
+    from mindroom.event_journal.interactive_questions import PluginAnswerClaimResult, QuestionOwner
     from mindroom.interactive_models import InteractiveSelection
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -31,6 +32,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 _HISTORY_ERROR = "Unable to verify interactive question room history visibility"
+_ADMISSION_CLOSED = "MindRoom is temporarily closed to new interactive answers during runtime replacement"
 
 
 type InteractiveAnswerStatus = Literal["answered", "already_answered", "not_found"]
@@ -74,32 +76,69 @@ async def answer_interactive_question(
     if runtime is None or not runtime.running:
         msg = "No live primary runtime for interactive answers"
         raise RuntimeError(msg)
-    gate = runtime.response_admission_gate
     # Reload waits for its own hooks and plugin lifespans before reopening admission.
+    if runtime.response_admission_gate.closed:
+        raise RuntimeError(_ADMISSION_CLOSED)
+    config = runtime.config
+    requester = canonical_human_requester_id(acting_user_id, config, runtime.runtime_paths)
+    if requester is None:
+        msg = "Only a human requester can answer an interactive question"
+        raise InteractiveAnswerRefusedError(msg)
+    owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
+    _require_current_runtime(runtime)
+    if owner is None:
+        return InteractiveAnswerResult("not_found")
+    room_id = owner.room_id
+    bot = _owning_bot(runtime, owner.principal_id)
+    # Until membership is verified, an unavailable bot must look like a missing prompt.
+    if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
+        return InteractiveAnswerResult("not_found")
+    authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    _require_current_runtime(runtime)
+    if authorized is None or room_id not in client.rooms:
+        return InteractiveAnswerResult("not_found")
+    _require_synced_client(runtime, bot, client)
+    await _repair_answer_history(bot, room_id)
+    claimed = await _claim_answer(
+        runtime,
+        bot,
+        client,
+        config,
+        room_id,
+        question_event_id,
+        option,
+        requester,
+        authorized,
+    )
+    if isinstance(claimed, str):
+        return InteractiveAnswerResult(claimed)
+    if authorized.contact_owner is None:
+        await _send_receipt(client, room_id, authorized.physical_sender, claimed, encrypted=authorized.encrypted)
+    return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
+
+
+async def _claim_answer(
+    runtime: OrchestratorRuntime,
+    bot: AgentBot,
+    client: nio.AsyncClient,
+    config: Config,
+    room_id: str,
+    question_event_id: str,
+    option: int | str,
+    requester: str,
+    authorized: _AuthorizedAnswer,
+) -> PluginAnswerClaimResult:
+    # Pagination does not hold admission open; a replacement can proceed while it runs.
+    gate = runtime.response_admission_gate
     if not gate.admit():
-        msg = "MindRoom is temporarily closed to new interactive answers during runtime replacement"
-        raise RuntimeError(msg)
+        raise RuntimeError(_ADMISSION_CLOSED)
     try:
-        requester = canonical_human_requester_id(acting_user_id, runtime.config, runtime.runtime_paths)
-        if requester is None:
-            msg = "Only a human requester can answer an interactive question"
-            raise InteractiveAnswerRefusedError(msg)
-        owner = await runtime.event_journal_store().interactive_question_owner(question_event_id)
-        _require_current_runtime(runtime)
-        if owner is None:
-            return InteractiveAnswerResult("not_found")
-        room_id = owner.room_id
-        bot = _owning_bot(runtime, owner.principal_id)
-        # Until membership is verified, an unavailable bot must look like a missing prompt.
-        if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
-            return InteractiveAnswerResult("not_found")
-        authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
-        current_client = _live_client(runtime, bot)
-        if authorized is None or room_id not in client.rooms:
-            return InteractiveAnswerResult("not_found")
-        if current_client is not client:
-            msg = "The interactive question's owning agent changed sessions"
+        _require_synced_client(runtime, bot, client)
+        if runtime.config is not config:
+            msg = "MindRoom configuration changed while authorizing the interactive answer"
             raise RuntimeError(msg)
+        if room_id not in client.rooms:
+            return "not_found"
         contact_owner = authorized.contact_owner
         claimed = await bot.journal_principal().claim_plugin_answer(
             room_id=room_id,
@@ -110,14 +149,11 @@ async def answer_interactive_question(
             contact_owner_id=contact_owner if contact_owner != requester else None,
             allows_timestamp=authorized.allows_timestamp,
         )
-        if isinstance(claimed, str):
-            return InteractiveAnswerResult(claimed)
-        bot.wake_journal_dispatch()
+        if not isinstance(claimed, str):
+            bot.wake_journal_dispatch()
+        return claimed
     finally:
         gate.release()
-    if contact_owner is None:
-        await _send_receipt(client, room_id, authorized.physical_sender, claimed, encrypted=authorized.encrypted)
-    return InteractiveAnswerResult("answered", claimed.selection_key, claimed.selected_label, claimed.selected_value)
 
 
 def _validate_answer(question_event_id: str, option: int | str, acting_user_id: str) -> None:
@@ -153,6 +189,27 @@ def _live_client(runtime: OrchestratorRuntime, bot: AgentBot) -> nio.AsyncClient
     if runtime.agent_bots.get(bot.agent_name) is not bot or not bot.running or not bot.accepting_work:
         return None
     return bot.client
+
+
+def _require_synced_client(runtime: OrchestratorRuntime, bot: AgentBot, client: nio.AsyncClient) -> None:
+    if _live_client(runtime, bot) is not client:
+        msg = "The interactive question's owning agent changed sessions"
+        raise RuntimeError(msg)
+    if not bot.first_sync_complete:
+        msg = "The interactive question's owning agent has not completed its first sync"
+        raise RuntimeError(msg)
+
+
+async def _repair_answer_history(bot: AgentBot, room_id: str) -> None:
+    try:
+        await bot.conversation_reader.hydrator.repair_room_history(room_id)
+    except Exception:
+        # Keep cancellation intact and do not expose Matrix transport details through the plugin API.
+        logger.warning("interactive_answer_history_recovery_failed", room_id=room_id)
+    else:
+        return
+    msg = "Unable to complete interactive question room history recovery"
+    raise RuntimeError(msg)
 
 
 def _room_access_lost(response: nio.JoinedMembersError | nio.RoomGetStateError, room_id: str) -> bool:

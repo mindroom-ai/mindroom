@@ -2629,6 +2629,7 @@ A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
 It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
 It never returns the truncated preview. It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
+It also returns `None` if MindRoom cannot rule out a card redaction because room history is incomplete.
 If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
 The plugin must authenticate the requester and show these arguments only to them. Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
 
@@ -2654,6 +2655,7 @@ Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 While the primary runtime is reloading and admission is closed, the call raises a retryable `RuntimeError` immediately rather than waiting for the reload to finish.
 An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
+If MindRoom cannot verify the room's recent history, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators

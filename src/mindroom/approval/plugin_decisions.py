@@ -217,7 +217,7 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
     event_ref = (card.room_id, card.card_event_id)
 
     async def card_is_redacted() -> bool:
-        redacted = await session.runtime.event_journal_store().redacted_event_ids((event_ref,))
+        redacted = await session.runtime.audit_redactions((event_ref,))
         session.require_live()
         return event_ref in redacted
 

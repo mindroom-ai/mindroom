@@ -729,6 +729,34 @@ def _plugin_prompt_source(
     return source
 
 
+def _require_current_answer_projection(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    question_event_id: str,
+    epoch: int,
+    has_visible_message: bool,
+) -> None:
+    from .journal import room_history_recovery  # noqa: PLC0415 - journal imports the prompt projector
+
+    recovery = room_history_recovery(transaction, principal_id, room_id)
+    pending_delivery = outbox.has_attempted_unacknowledged_prompt_delivery(
+        transaction,
+        principal_id,
+        room_id=room_id,
+        membership_epoch=epoch,
+        target_event_id=question_event_id,
+        allow_unbound_create=False,
+    )
+    if recovery is not None and (has_visible_message or pending_delivery):
+        msg = "Interactive question room history recovery is pending"
+        raise RuntimeError(msg)
+    if pending_delivery:
+        msg = "Matrix prompt delivery projection is pending"
+        raise DeliveryProjectionPendingError(msg, room_id=room_id)
+
+
 def claim_plugin_answer(
     transaction: Transaction,
     principal_id: str,
@@ -761,16 +789,14 @@ def claim_plugin_answer(
         and not (allows_timestamp(int(visible["created_ts"])) and allows_timestamp(int(visible["revision_ts"])))
     ):
         return "not_found"
-    if outbox.has_attempted_unacknowledged_prompt_delivery(
+    _require_current_answer_projection(
         transaction,
         principal_id,
         room_id=room_id,
-        membership_epoch=epoch,
-        target_event_id=question_event_id,
-        allow_unbound_create=False,
-    ):
-        msg = "Matrix prompt delivery projection is pending"
-        raise DeliveryProjectionPendingError(msg, room_id=room_id)
+        question_event_id=question_event_id,
+        epoch=epoch,
+        has_visible_message=visible is not None,
+    )
     if visible is None:
         return "not_found"
     revision = str(visible["revision_event_id"])

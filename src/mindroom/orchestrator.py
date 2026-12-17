@@ -1930,7 +1930,7 @@ class _MultiAgentOrchestrator:
         journal = self._open_journal
         return journal is None or not self._journal_held or await journal.store.still_usable()
 
-    async def _audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+    async def audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Return the refs to mask, including any whose sync gaps could not be repaired."""
         journal = self._open_journal
         if journal is None:
@@ -2000,7 +2000,7 @@ class _MultiAgentOrchestrator:
             reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
-            redacted_event_ids=self._audit_redactions,
+            redacted_event_ids=self.audit_redactions,
         )
 
     async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:

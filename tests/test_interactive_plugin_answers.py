@@ -40,6 +40,7 @@ from tests.approval_continuation_helpers import approval_continuation
 from tests.bot_helpers import unique_room_send_responses
 from tests.contacts.test_admission import CAROL, CONTACT_ROOM, _contact, _setup
 from tests.contacts.test_turns import _bot as _contact_bot
+from tests.journal_helpers import record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import pause_shown_reply, paused_for_approval
 from tests.response_runner_helpers import _bot, streamed_answer
@@ -94,6 +95,7 @@ def _unbind_plugin_runtime() -> Iterator[None]:
 
 def _serve(bot: AgentBot, room_id: str, *joined: str) -> AsyncMock:
     bot.running = True
+    bot._first_sync_done = True
     bind_plugin_runtime(bot.orchestrator)
     client = cast("AsyncMock", bot.client)
     client.joined_members.return_value = joined_members_response(room_id, bot.matrix_id.full_id, *joined)
@@ -1205,6 +1207,117 @@ async def test_option_matching_keeps_exact_values_before_trimming(
     await _project_sdk_prompt(bot, options={"1": "blue", "2": " 1 ", "3": "1", "4": "teal"})
     answer = await answer_interactive_question(_QUESTION, option, acting_user_id=_REQUESTER)
     assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
+
+
+@pytest.mark.parametrize(
+    ("redacted", "repair_available"),
+    [(_QUESTION, True), ("$revision", True), (_QUESTION, False), ("$revision", False), (None, True)],
+)
+async def test_plugin_answer_repairs_sync_gap_before_claiming(
+    tmp_path: Path,
+    redacted: str | None,
+    repair_available: bool,
+) -> None:
+    """Only a repaired room whose prompt survives the gap may produce a selection or receipt."""
+    bot, client = _served_bot(tmp_path)
+    await _project_sdk_prompt(bot, edited=redacted == "$revision")
+    principal = bot.journal_principal()
+    assert await record_room_history_recovery(principal, _ROOM) is not None
+    events: list[nio.Event] = []
+    if redacted is not None:
+        redaction = nio.Event.parse_event(
+            {
+                "event_id": "$redaction",
+                "sender": _REQUESTER,
+                "origin_server_ts": 4000,
+                "type": "m.room.redaction",
+                "redacts": redacted,
+                "content": {},
+            },
+        )
+        assert isinstance(redaction, nio.Event)
+        events.append(redaction)
+
+    async def page(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+        assert bot.orchestrator.response_admission_gate.in_flight_response_count == 0
+        if not repair_available:
+            msg = "Raw Matrix transport detail"
+            raise OSError(msg)
+        return nio.RoomMessagesResponse(_ROOM, events, "start", None)
+
+    client.room_messages.side_effect = page
+    if not repair_available:
+        with pytest.raises(RuntimeError, match="history recovery") as raised:
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        assert "Raw Matrix transport detail" not in str(raised.value)
+    else:
+        answer = await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+        assert await principal.room_history_recovery(_ROOM) is None
+        if redacted is None:
+            assert answer.selected_value == "circle"
+            client.room_send.assert_awaited_once()
+        else:
+            assert answer == InteractiveAnswerResult("not_found")
+    if redacted is not None:
+        assert not await principal.pending()
+        client.room_send.assert_not_awaited()
+    client.room_messages.assert_awaited_once()
+
+
+@pytest.mark.parametrize("block", ["first-sync", "truncated", "unreadable"])
+async def test_plugin_answer_does_not_consume_without_complete_room_history(tmp_path: Path, block: str) -> None:
+    """Unfinished history fails closed; a hidden question cannot reveal or trigger a repair."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
+    _set_newcomer_state(bot, client, events_default=0, encrypted=False, history="joined")
+    await _prompt(bot)
+    principal = bot.journal_principal()
+    recovery = await record_room_history_recovery(principal, _ROOM)
+    assert recovery is not None
+    if block == "unreadable":
+        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+            "not_found",
+        )
+    elif block == "first-sync":
+        bot._first_sync_done = False
+        with pytest.raises(RuntimeError, match="first sync"):
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    else:
+        await principal.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=False,
+            attempted_policy_rank=1,
+            expected_membership_epoch=await principal.membership_epoch(_ROOM),
+        )
+        with pytest.raises(RuntimeError, match="Interactive question room history recovery is pending"):
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert not await principal.pending()
+    client.room_send.assert_not_awaited()
+    client.room_messages.assert_not_awaited()
+
+
+@pytest.mark.parametrize("changed", ["first sync", "configuration"])
+async def test_plugin_answer_rechecks_authorization_after_repair(tmp_path: Path, changed: str) -> None:
+    """Repair releases admission, so a runtime change during pagination must force a retry."""
+    bot, client = await _served_prompt(tmp_path)
+    runtime = cast("ReadyRuntime", bot.orchestrator)
+    principal = bot.journal_principal()
+    assert await record_room_history_recovery(principal, _ROOM) is not None
+
+    async def page(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+        if changed == "first sync":
+            bot._first_sync_done = False
+        else:
+            runtime.config = runtime.config.model_copy(deep=True)
+        return nio.RoomMessagesResponse(_ROOM, [], "start", None)
+
+    client.room_messages.side_effect = page
+    with pytest.raises(RuntimeError, match=changed):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    assert await principal.room_history_recovery(_ROOM) is None
+    assert not await principal.pending()
+    client.room_send.assert_not_awaited()
 
 
 async def _answered_edit(bot: AgentBot) -> JournalEvent:
