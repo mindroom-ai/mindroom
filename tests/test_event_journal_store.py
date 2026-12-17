@@ -4220,6 +4220,7 @@ class TestInteractiveQuestionClaims:
             ROOM,
             created_ts=1_000,
             revision_ts=1_000,
+            revision_event_id="$target",
         )
         assert await answer(allows_timestamp=lambda _: False) == "not_found"
         with pytest.raises(DeliveryProjectionPendingError, match="projection is pending"):
@@ -4237,6 +4238,7 @@ class TestInteractiveQuestionClaims:
             ROOM,
             created_ts=1_000,
             revision_ts=2_000,
+            revision_event_id="$first-edit",
         )
         assert await answer(allows_timestamp=lambda ts: ts == 1_000) == "not_found"
         assert await answer(allows_timestamp=lambda ts: ts == 2_000) == "not_found"

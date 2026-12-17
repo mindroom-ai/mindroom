@@ -921,7 +921,7 @@ def pending_prompt_owners(transaction: Transaction, *, target_event_id: str) -> 
     """Find up to two candidate owners and any projected timestamps for this pending prompt target."""
     return transaction.fetchall(
         f"""
-        SELECT DISTINCT delivery.principal_id, delivery.room_id, vm.created_ts, vm.revision_ts
+        SELECT DISTINCT delivery.principal_id, delivery.room_id, vm.created_ts, vm.revision_ts, vm.revision_event_id
         FROM matrix_delivery_outbox AS delivery
         JOIN room_membership AS membership
           ON membership.principal_id = delivery.principal_id AND membership.room_id = delivery.room_id

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
+    from mindroom.event_journal.history_recovery import RoomHistoryRecovery
     from mindroom.event_journal.interactive_questions import PluginAnswerClaimResult, QuestionOwner
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.runtime_protocols import OrchestratorRuntime
@@ -60,6 +61,7 @@ class _AuthorizedAnswer:
     contact_owner: str | None
     encrypted: bool
     allows_timestamp: Callable[[int], bool]
+    proven_recovery: RoomHistoryRecovery | None = None
 
 
 async def answer_interactive_question(
@@ -93,7 +95,16 @@ async def answer_interactive_question(
     # Until membership is verified, an unavailable bot must look like a missing prompt.
     if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
         return InteractiveAnswerResult("not_found")
-    authorized = await _authorize_answer(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    authorized = await _authorize_answer(
+        runtime,
+        bot,
+        client,
+        owner,
+        question_event_id,
+        revision_event_id,
+        acting_user_id,
+        requester,
+    )
     _require_current_runtime(runtime)
     if authorized is None:
         return InteractiveAnswerResult("not_found")
@@ -128,7 +139,7 @@ async def _claim_answer(
     requester: str,
     authorized: _AuthorizedAnswer,
 ) -> PluginAnswerClaimResult:
-    # Pagination does not hold admission open; a replacement can proceed while it runs.
+    # Matrix reads do not hold admission open; a replacement can proceed while they run.
     gate = runtime.response_admission_gate
     if not gate.admit():
         raise RuntimeError(_ADMISSION_CLOSED)
@@ -151,6 +162,7 @@ async def _claim_answer(
                 run_requester_id=authorized.run_requester,
                 contact_owner_id=contact_owner if contact_owner != requester else None,
                 allows_timestamp=authorized.allows_timestamp,
+                proven_recovery=authorized.proven_recovery,
             )
         except asyncio.CancelledError:
             # The journal write may have committed before reporting cancellation.
@@ -296,6 +308,7 @@ async def _authorize_answer(
     client: nio.AsyncClient,
     owner: QuestionOwner,
     question_event_id: str,
+    revision_event_id: str,
     acting_user_id: str,
     requester: str,
 ) -> _AuthorizedAnswer | None:
@@ -306,17 +319,27 @@ async def _authorize_answer(
     if authorized is None or room_id not in client.rooms:
         return None
     _require_synced_client(runtime, bot, client)
-    if not await _repair_answer_history(bot, room_id):
-        return authorized
-    # Pagination can take long enough for Matrix authorization to change.
-    _require_synced_client(runtime, bot, client)
-    if runtime.config is not config:
-        msg = "MindRoom configuration changed while authorizing the interactive answer"
-        raise RuntimeError(msg)
-    repaired = await runtime.event_journal_store().interactive_question_owner(question_event_id)
-    if repaired is None or (repaired.room_id, repaired.principal_id) != (room_id, owner.principal_id):
-        return None
-    return await _authorize(runtime, bot, client, repaired, question_event_id, acting_user_id, requester)
+    repaired = await _repair_answer_history(bot, room_id)
+    if repaired:
+        refreshed = await runtime.event_journal_store().interactive_question_owner(question_event_id)
+        if refreshed is None or (refreshed.room_id, refreshed.principal_id) != (room_id, owner.principal_id):
+            return None
+        owner = refreshed
+    intact, recovery = True, None
+    if owner.revision_event_id == revision_event_id:
+        intact, recovery = await bot.conversation_reader.hydrator.prove_interactive_prompt(
+            room_id,
+            question_event_id,
+            revision_event_id,
+        )
+    if repaired or recovery is not None:
+        # Both pagination and exact point reads can outlast the requester's access.
+        _require_synced_client(runtime, bot, client)
+        if runtime.config is not config:
+            msg = "MindRoom configuration changed while authorizing the interactive answer"
+            raise RuntimeError(msg)
+        authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
+    return None if authorized is None or not intact else replace(authorized, proven_recovery=recovery)
 
 
 async def _authorize(

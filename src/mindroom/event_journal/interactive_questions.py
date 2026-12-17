@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from .backend import Row, Transaction
+    from .history_recovery import RoomHistoryRecovery
     from .models import InboundEvent
 
 __all__ = [
@@ -46,6 +47,7 @@ __all__ = [
     "snapshot_source_candidate",
     "source_candidate",
     "stored_selection",
+    "stored_selection_revision",
 ]
 
 
@@ -308,6 +310,12 @@ def stored_selection(transaction: Transaction, principal_id: str, source_event_i
     """Read the source's selection only while the projection still retains its revision."""
     stored = _stored_selection(transaction, principal_id, source_event_id)
     return None if stored is None else stored.selection
+
+
+def stored_selection_revision(transaction: Transaction, principal_id: str, source_event_id: str) -> str | None:
+    """Return the physical prompt event a replay source selected."""
+    stored = _stored_selection(transaction, principal_id, source_event_id)
+    return None if stored is None else stored.revision_event_id
 
 
 def _snapshot_selection(
@@ -655,13 +663,14 @@ class QuestionOwner:
     room_id: str
     created_ts: int | None = None
     revision_ts: int | None = None
+    revision_event_id: str | None = None
 
 
 def question_owner(transaction: Transaction, *, question_event_id: str) -> QuestionOwner | None:
     """Find the owner candidate without checking options, consumption, or claimability."""
     owners = transaction.fetchall(
         f"""
-        SELECT iq.principal_id, iq.room_id, vm.created_ts, vm.revision_ts
+        SELECT iq.principal_id, iq.room_id, vm.created_ts, vm.revision_ts, vm.revision_event_id
         {_VISIBLE_QUESTIONS}
         WHERE iq.question_event_id = ?
         LIMIT 2
@@ -681,6 +690,7 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> Quest
         str(owner["room_id"]),
         int(owner["created_ts"]) if owner["created_ts"] is not None else None,
         int(owner["revision_ts"]) if owner["revision_ts"] is not None else None,
+        storable_matrix_id(owner["revision_event_id"]),
     )
 
 
@@ -735,7 +745,9 @@ def _require_current_answer_projection(
     room_id: str,
     question_event_id: str,
     epoch: int,
-    has_visible_message: bool,
+    visible_revision: object,
+    expected_revision: str,
+    proven_recovery: RoomHistoryRecovery | None,
 ) -> None:
     from .journal import room_history_recovery  # noqa: PLC0415 - journal imports the prompt projector
 
@@ -748,10 +760,10 @@ def _require_current_answer_projection(
         target_event_id=question_event_id,
         allow_unbound_create=False,
     )
-    if (
-        recovery is not None
-        and recovery.state is HistoryRecoveryState.REPAIRABLE
-        and (has_visible_message or pending_delivery)
+    unproven = recovery is not None and recovery != proven_recovery
+    needs_repair = recovery is not None and recovery.state is HistoryRecoveryState.REPAIRABLE
+    if unproven and (
+        visible_revision == expected_revision or (needs_repair and (visible_revision or pending_delivery))
     ):
         msg = "Interactive question room history recovery is pending"
         raise RuntimeError(msg)
@@ -773,6 +785,7 @@ def claim_plugin_answer(
     run_requester_id: str,
     contact_owner_id: str | None,
     allows_timestamp: Callable[[int], bool] | None = None,
+    proven_recovery: RoomHistoryRecovery | None = None,
 ) -> PluginAnswerClaimResult:
     """Consume the current question and persist a replayable selection in the same transaction."""
     # Acknowledgement, projection and departure lock membership first. Keep that order on Postgres.
@@ -800,7 +813,9 @@ def claim_plugin_answer(
         room_id=room_id,
         question_event_id=question_event_id,
         epoch=epoch,
-        has_visible_message=visible is not None,
+        visible_revision=visible["revision_event_id"] if visible is not None else None,
+        expected_revision=revision_event_id,
+        proven_recovery=proven_recovery,
     )
     if visible is None or visible["revision_event_id"] != revision_event_id:
         return "not_found"

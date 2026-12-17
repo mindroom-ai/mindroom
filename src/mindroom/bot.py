@@ -797,7 +797,7 @@ class AgentBot:
                 dispatch_source_is_terminal=self._journal_dispatcher.source_is_terminal,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
-                repair_room_history=self._conversation_reader.hydrator.repair_room_history,
+                prepare_plugin_answer=self._prepare_plugin_answer_replay,
             ),
         )
         self._voice_ingress = VoiceIngress(
@@ -1190,6 +1190,16 @@ class AgentBot:
     def wake_journal_dispatch(self) -> None:
         """Wake this bot after an SDK caller commits a runtime source."""
         self._journal_dispatcher.wake()
+
+    async def _prepare_plugin_answer_replay(self, room_id: str, question_id: str, source_id: str) -> bool:
+        hydrator = self._conversation_reader.hydrator
+        principal = self.journal_principal()
+        await hydrator.repair_room_history(room_id)
+        revision_id = await principal.stored_selection_revision(source_id)
+        if revision_id is None:
+            return False
+        intact, recovery = await hydrator.prove_interactive_prompt(room_id, question_id, revision_id)
+        return intact and (recovery is None or await principal.stored_selection_revision(source_id) == revision_id)
 
     async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
         """Try to deliver the outbox receipt for an accepted plugin answer."""

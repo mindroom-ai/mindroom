@@ -1668,9 +1668,28 @@ async def test_plugin_answer_retries_when_a_sync_gap_arrives_before_claim(
     _assert_receipt(client, _REQUESTER, revision=_QUESTION, key="1")
 
 
-async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery(tmp_path: Path) -> None:
-    """Spending the room repair budget does not permanently fence interactive answers."""
-    bot, client = await _served_prompt(tmp_path)
+def _prompt_point_read(
+    bot: AgentBot,
+    event_id: str,
+    *,
+    content: dict[str, object],
+    redacted: bool = False,
+) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+    """The room event API returns a stripped event with a redaction marker, not a timeline redaction."""
+    return nio.RoomGetEventResponse.from_dict(
+        {
+            "event_id": event_id,
+            "room_id": _ROOM,
+            "type": "m.room.message",
+            "sender": bot.matrix_id.full_id,
+            "origin_server_ts": 3000,
+            "content": {} if redacted else {"msgtype": "m.text", "body": "Pick a shape", **content},
+            "unsigned": {"redacted_because": _prompt_redaction(event_id).source} if redacted else {},
+        },
+    )
+
+
+async def _exhaust_answer_gap(bot: AgentBot, client: AsyncMock) -> None:
     principal = bot.journal_principal()
     assert await record_room_history_recovery(principal, _ROOM) is not None
     hydrator = bot.conversation_reader.hydrator
@@ -1680,14 +1699,90 @@ async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery
     recovery = await principal.room_history_recovery(_ROOM)
     assert recovery is not None
     assert recovery.state is HistoryRecoveryState.TRUNCATED
-    client.room_messages.assert_awaited_once()
+
+
+@_redaction_targets
+async def test_truncated_gap_requires_an_intact_question_and_revision(tmp_path: Path, target: str) -> None:
+    """A redaction off the paginated page wins over the still-readable local projection."""
+    bot, client = _served_bot(tmp_path)
+    edit = await _project_sdk_prompt(bot, edited=True)
+    await _exhaust_answer_gap(bot, client)
+    client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
+        bot,
+        eid,
+        content=edit if eid == "$revision" else {},
+        redacted=eid == target,
+    )
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$revision",
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("not_found")
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
+async def test_truncated_prompt_rechecks_access_and_does_not_fetch_unknown_revisions(tmp_path: Path) -> None:
+    """A point-read roundtrip does not authorize a requester who left during it."""
+    bot, client = await _served_prompt(tmp_path)
+    await _exhaust_answer_gap(bot, client)
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id="$wrong",
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("not_found")
+    client.room_get_event.assert_not_awaited()
+
+    async def read_event(_room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+        client.joined_members.return_value = joined_members_response(_ROOM, bot.matrix_id.full_id)
+        return _prompt_point_read(bot, event_id, content={})
+
+    client.room_get_event.side_effect = read_event
+    assert await answer_interactive_question(
+        _QUESTION,
+        1,
+        revision_event_id=_QUESTION,
+        acting_user_id=_REQUESTER,
+    ) == InteractiveAnswerResult("not_found")
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("new_gap", [False, True], ids=["transport", "superseded-proof"])
+async def test_truncated_prompt_proof_failure_is_retryable(tmp_path: Path, new_gap: bool) -> None:
+    """Transport failure and a superseded gap cannot authorize the pending claim."""
+    bot, client = await _served_prompt(tmp_path)
+    await _exhaust_answer_gap(bot, client)
+    principal = bot.journal_principal()
+
+    async def read_event(_room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+        if new_gap:
+            await _exhaust_answer_gap(bot, client)
+            return _prompt_point_read(bot, event_id, content={})
+        msg = "Raw Matrix transport failure"
+        raise OSError(msg)
+
+    client.room_get_event.side_effect = read_event
+    error = "history recovery is pending" if new_gap else "Unable to verify interactive question events"
+    with pytest.raises(RuntimeError, match=error):
+        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    assert not await principal.pending()
+    client.room_send.assert_not_awaited()
+
+
+async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery(tmp_path: Path) -> None:
+    """Spending the room repair budget does not permanently fence interactive answers."""
+    bot, client = await _served_prompt(tmp_path)
+    principal = bot.journal_principal()
+    await _exhaust_answer_gap(bot, client)
+    recovery = await principal.room_history_recovery(_ROOM)
 
     new_source = "$new-turn"
-    new_question = "$new-question"
+    new_question, new_revision = "$new-question", "$new-revision"
     await admit(principal, new_source, room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER, ts=60_000)
     await principal.settle(new_source)
-    content = interactive_prompt("Pick a shape", "circle", source_event_id=new_source)
-    cast("dict[str, object]", content[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
     await admit(
         principal,
         new_question,
@@ -1696,11 +1791,29 @@ async def test_plugin_answer_allows_old_and_new_prompts_after_truncated_recovery
         sender=bot.matrix_id.full_id,
         ts=61_000,
         event_class=EventClass.CONTEXT_ONLY,
+        content={"msgtype": "m.text", "body": "Thinking..."},
+    )
+    content = interactive_edit(new_question, "Pick a shape", "circle", source_event_id=new_source)
+    cast("dict[str, object]", content[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+    await admit(
+        principal,
+        new_revision,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        sender=bot.matrix_id.full_id,
+        ts=62_000,
+        event_class=EventClass.CONTEXT_ONLY,
         content=content,
+    )
+    original = interactive_prompt("Pick a shape", "blue", source_event_id="$turn")
+    client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
+        bot,
+        eid,
+        content={_QUESTION: original, new_question: {}, new_revision: content}[eid],
     )
     surviving = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
     assert (surviving.status, surviving.selected_value) == ("answered", "blue")
-    new = await answer_interactive_question(new_question, 1, revision_event_id=new_question, acting_user_id=_REQUESTER)
+    new = await answer_interactive_question(new_question, 1, revision_event_id=new_revision, acting_user_id=_REQUESTER)
     assert (new.status, new.selected_value) == ("answered", "circle")
     assert client.room_send.await_count == 2
     assert await principal.room_history_recovery(_ROOM) == recovery
@@ -1996,6 +2109,35 @@ async def test_first_sync_gap_discards_plugin_answer_before_sending_placeholder(
             client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
     finally:
         await reopened.close()
+
+
+@_redaction_targets
+async def test_truncated_gap_stops_pending_plugin_answer_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """A committed selection cannot run when replay learns that the drawn prompt was deleted."""
+    bot, client = _served_bot(tmp_path)
+    source = await _answered_edit(bot, thread_id=None)
+    await _exhaust_answer_gap(bot, client)
+    edit = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
+    client.room_get_event.side_effect = lambda _, eid: _prompt_point_read(
+        bot,
+        eid,
+        content=edit if eid == "$revision" else {},
+        redacted=eid == target,
+    )
+    model = AsyncMock(return_value="deleted prompt should not run")
+    monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+    client.room_send.reset_mock()
+
+    await bot._journal_dispatcher.drain_once()
+    await _drain_selections(bot)
+    assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
+    await _assert_scrubbed_answer(bot, source.event_id)
+    client.room_send.assert_not_awaited()
+    model.assert_not_awaited()
 
 
 async def test_plugin_answer_rechecks_selection_after_history_refresh(

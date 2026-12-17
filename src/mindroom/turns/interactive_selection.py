@@ -79,8 +79,8 @@ def _allow_active_run(_room_id: str) -> bool:
     return True
 
 
-async def _noop_repair_room_history(_room_id: str) -> None:
-    pass
+async def _allow_plugin_answer(_room_id: str, _question_id: str, _source_id: str) -> bool:
+    return True
 
 
 @dataclass(frozen=True)
@@ -102,7 +102,7 @@ class InteractiveSelectionsDeps:
     dispatch_source_is_terminal: Callable[[str], Coroutine[Any, Any, bool]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
-    repair_room_history: Callable[[str], Awaitable[object]] = _noop_repair_room_history
+    prepare_plugin_answer: Callable[[str, str, str], Awaitable[bool]] = _allow_plugin_answer
 
 
 @dataclass
@@ -383,10 +383,14 @@ class InteractiveSelections:
         """Execute one authorized selection while replacement admission remains reserved."""
         plugin_answer = interactive_prompt_source_event_id is not None
         terminal = await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id)
-        if plugin_answer and not terminal:
-            # First sync can leave a gap that hides a redaction of the selected revision.
-            await self.deps.repair_room_history(room.room_id)
-        if terminal or (plugin_answer and await self.deps.read_selection(source_event_id) is None):
+        if terminal or (
+            plugin_answer
+            and not await self.deps.prepare_plugin_answer(
+                room.room_id,
+                selection.question_event_id,
+                source_event_id,
+            )
+        ):
             return False
         selection_handled_turn = self._selection_turn_record(
             selection,

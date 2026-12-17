@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
+    from .history_recovery import RoomHistoryRecovery
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -182,6 +183,10 @@ class PrincipalStore(
         """Read a selection that still has a projected revision to replay."""
         return await self._read(interactive_questions.stored_selection, source_event_id)
 
+    async def stored_selection_revision(self, source_event_id: str) -> str | None:
+        """Read the exact Matrix revision a source selected."""
+        return await self._read(interactive_questions.stored_selection_revision, source_event_id)
+
     async def claim_plugin_answer(
         self,
         *,
@@ -194,6 +199,7 @@ class PrincipalStore(
         run_requester_id: str,
         contact_owner_id: str | None,
         allows_timestamp: Callable[[int], bool] | None = None,
+        proven_recovery: RoomHistoryRecovery | None = None,
     ) -> interactive_questions.PluginAnswerClaimResult:
         """Atomically admit the plugin answer if the current revision is still available."""
         try:
@@ -208,6 +214,7 @@ class PrincipalStore(
                 run_requester_id=run_requester_id,
                 contact_owner_id=contact_owner_id,
                 allows_timestamp=allows_timestamp,
+                proven_recovery=proven_recovery,
             )
         except interactive_questions.PluginAnswerLostError:
             return "already_answered"

@@ -649,6 +649,55 @@ class ConversationHydrator:
             return True
         return False
 
+    async def prove_interactive_prompt(
+        self,
+        room_id: str,
+        question_event_id: str,
+        revision_event_id: str,
+    ) -> tuple[bool, RoomHistoryRecovery | None]:
+        """Prove one projected prompt still exists when an exhausted walk cannot vouch for it."""
+        recovery = await self.store.room_history_recovery(room_id)
+        if recovery is None:
+            return True, None
+        # A surviving projection keeps old and new prompts usable after an unrelated gap, but a
+        # truncated walk could have missed deletion of either the original or its physical edit.
+        # Only fetch those events; the local delivery CAS already owns which edit is current.
+        if recovery.state is HistoryRecoveryState.TRUNCATED:
+            intact = None
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(5):
+                    intact = await self._interactive_prompt_intact(room_id, question_event_id, revision_event_id)
+            if intact is None:
+                msg = "Unable to verify interactive question events"
+                raise ConversationReadError(msg)
+            if await self.store.room_history_recovery(room_id) == recovery:
+                return intact, recovery
+        msg = "Interactive question room history recovery is pending"
+        raise ConversationReadError(msg)
+
+    async def _interactive_prompt_intact(self, room_id: str, question_id: str, revision_id: str) -> bool:
+        client = self._client()
+        for event_id in dict.fromkeys((question_id, revision_id)):
+            response = await client.room_get_event(room_id, event_id)
+            if isinstance(response, nio.RoomGetEventError) and response.status_code == "M_NOT_FOUND":
+                return False
+            if not isinstance(response, nio.RoomGetEventResponse):
+                raise TypeError
+            source = response.event.source
+            identity = (source.get("event_id"), source.get("room_id", room_id), source.get("sender"))
+            if identity != (event_id, room_id, self.self_sender):
+                raise ValueError
+            if _is_redacted(source) or "redacted_because" in source:
+                return False
+            event = readable_event(client, response.event)
+            if event is None or event.source.get("type") != "m.room.message":
+                raise ValueError
+            content = event.source.get("content")
+            replaces = None if event_id == question_id else question_id
+            if not isinstance(content, dict) or not content or replacement_target(content) != replaces:
+                raise ValueError
+        return True
+
     async def ensure_hydrated(self, *, room_id: str, thread_id: str | None) -> None:
         """Hydrate a conversation once, sharing one task among concurrent readers.
 
