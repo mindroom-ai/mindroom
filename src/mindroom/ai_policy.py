@@ -208,6 +208,8 @@ with_agent_ai_policy_scope = with_ai_policy_scope(
 class AIPolicyError(RuntimeError):
     """A denied destination, not a transient provider failure."""
 
+    is_prerequisite = False  # A chain-wide denial cannot be skipped as an ineligible destination.
+
     def __init__(
         self,
         purpose: AIPurpose,

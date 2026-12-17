@@ -8,6 +8,8 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -72,7 +74,7 @@ from mindroom.tool_system.context_scope import current_budget_monitor, current_r
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
     from mindroom.ai_policy import AIPolicyError, AIPolicyScope
     from mindroom.budgets.monitor import BudgetMonitor
@@ -92,12 +94,15 @@ __all__ = [
     "check_extra_kwargs",
     "configured_model",
     "fallback_eligibility",
+    "model_policy_prerequisite",
     "model_token_counter",
     "require_model_allowed",
     "supports_tool_free_requests",
 ]
 
 logger = get_logger(__name__)
+
+_REQUIRED_MODEL: ContextVar[str | None] = ContextVar("required_model", default=None)
 
 _CLAUDE_PROVIDERS = frozenset(get_args(ClaudeRouteKind.__value__))
 _COUNTER_FAMILIES = dict.fromkeys(_CLAUDE_PROVIDERS | {"claude_code"}, "claude") | {"google": "gemini"}
@@ -238,10 +243,29 @@ def _model_denial(
     )
 
 
+@contextmanager
+def model_policy_prerequisite(model_name: str) -> Iterator[None]:
+    """Keep the substituted primary's policy in force through every provider attempt."""
+    token = _REQUIRED_MODEL.set(model_name)
+    try:
+        yield
+    finally:
+        _REQUIRED_MODEL.reset(token)
+
+
+def _require_prerequisite(config: Config, live: Config, purpose: AIPurpose) -> None:
+    if (required := _REQUIRED_MODEL.get()) is not None and (
+        denial := _model_denial(config, required, purpose, site="model_provider", live=live)
+    ):
+        denial.is_prerequisite = True
+        raise denial
+
+
 def require_model_allowed(config: Config, model_name: str, *, purpose: AIPurpose) -> None:
     """Apply live policy to a configured model without building its provider."""
     live = live_runtime_config() or config
     with refresh_active_ai_policy_scope(live):
+        _require_prerequisite(config, live, purpose)
         if denial := _model_denial(config, model_name, purpose, site="model_provider", live=live):
             raise denial
 
@@ -448,6 +472,7 @@ def fallback_eligibility(
     def allowed(candidate: str) -> bool:
         live = live_runtime_config() or config
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(live):
+            _require_prerequisite(config, live, purpose)
             if _model_denial(
                 config,
                 candidate,

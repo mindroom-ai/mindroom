@@ -76,29 +76,28 @@ async def suggest_responder(
             )
             prompt = f"{config.get_prompt('ROUTER_THREAD_CONTEXT_HEADER')}\n{recent}\n{prompt}"
 
-        router_model_name = resolve_router_model(
+        with resolve_router_model(
             config,
             runtime_paths,
             room_id=room_id,
             thread_id=thread_id,
             purpose="routing",
-        )
+        ) as router_model_name:
+            provider = await provider_registry.abuild_model_provider(
+                config,
+                runtime_paths,
+                router_model_name,
+                purpose="routing",
+            )
+            logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
 
-        provider = await provider_registry.abuild_model_provider(
-            config,
-            runtime_paths,
-            router_model_name,
-            purpose="routing",
-        )
-        logger.info("using_router_model", model_name=router_model_name, model_id=provider.identity.id)
-
-        result = await complete_prompt(
-            provider,
-            prompt,
-            instructions=["Route messages to appropriate agents or teams"],
-            schema=_RoutingSuggestion,
-            overrides=RequestOverrides(prompt_cache=False),
-        )
+            result = await complete_prompt(
+                provider,
+                prompt,
+                instructions=["Route messages to appropriate agents or teams"],
+                schema=_RoutingSuggestion,
+                overrides=RequestOverrides(prompt_cache=False),
+            )
         await record_system_usage(result.usage, runtime_paths=runtime_paths, kind="routing")
         suggestion = result.content
         if not isinstance(suggestion, _RoutingSuggestion):

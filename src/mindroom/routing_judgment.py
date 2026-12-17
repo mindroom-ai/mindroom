@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from typing import TYPE_CHECKING, Literal
@@ -15,13 +16,13 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.judgment.evaluator import create_choice_evaluator
 from mindroom.judgment.state import ChoiceQuestion, JudgmentMessage, fit_judgment_request
-from mindroom.providers.registry import require_model_allowed
+from mindroom.providers.registry import model_policy_prerequisite, require_model_allowed
 from mindroom.thread_utils import thread_participation_messages
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -38,6 +39,7 @@ class ResponderSelection:
     team_members: tuple[str, ...] = ()
 
 
+@contextmanager
 def resolve_router_model(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -45,18 +47,22 @@ def resolve_router_model(
     room_id: str | None,
     thread_id: str | None,
     purpose: Literal["routing", "judgment"],
-) -> str:
-    """Resolve the requesterless model for ordinary routing or implicit thread judgment."""
+) -> Iterator[str]:
+    """Bind the requesterless model for ordinary routing or implicit thread judgment."""
     scope = ModelScope(entity=ROUTER_AGENT_NAME, room_id=room_id, thread_id=thread_id)
     turn = resolve_turn_model(config, runtime_paths, scope, None)
     if turn.source != "agent" and (replacement := router_override_replacement(config, turn.model_name)) is not None:
         try:
             require_model_allowed(config, turn.model_name, purpose=purpose)
         except AIPolicyError:
-            # Keep the denied primary so the normal provider guard refuses it and judgment can observe the failure.
-            return turn.model_name
-        return replacement
-    return turn.model_name
+            # Retain the refused alias for judgment observers. The provider owns enforcement.
+            pass
+        else:
+            # Substitution changes the route, never the primary's authorization, even across retries or reloads.
+            with model_policy_prerequisite(turn.model_name):
+                yield replacement
+            return
+    yield turn.model_name
 
 
 async def judge_responder(
@@ -211,22 +217,25 @@ async def judge_thread_responder(
     )
     if request is None:
         return fallback
-    settings = router_judgment(config) or LLMJudgmentConfig(
-        provider="llm",
-        model=resolve_router_model(config, runtime_paths, room_id=room_id, thread_id=thread_id, purpose="judgment"),
-        timeout_seconds=5.0,
-    )
-    evaluate = create_choice_evaluator(
-        settings,
-        config,
-        runtime_paths,
-        owner=f"{runtime_paths.storage_root}:router",
-        question_id=question.id,
-        threshold=config.router.threshold,
-    )
-    if evaluate is None:
-        return fallback
-    result = await evaluate(request)
+    with ExitStack() as stack:
+        settings = router_judgment(config) or LLMJudgmentConfig(
+            provider="llm",
+            model=stack.enter_context(
+                resolve_router_model(config, runtime_paths, room_id=room_id, thread_id=thread_id, purpose="judgment"),
+            ),
+            timeout_seconds=5.0,
+        )
+        evaluate = create_choice_evaluator(
+            settings,
+            config,
+            runtime_paths,
+            owner=f"{runtime_paths.storage_root}:router",
+            question_id=question.id,
+            threshold=config.router.threshold,
+        )
+        if evaluate is None:
+            return fallback
+        result = await evaluate(request)
     if result.failure is not None or result.decision is None:
         return fallback
     option = result.decision.option
