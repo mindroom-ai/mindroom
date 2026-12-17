@@ -857,7 +857,8 @@ def _advance_membership_epoch(
     transaction.execute(
         f"""
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL, lost_interactive_text = 0
+        SET state = ?, source_json = '', lost_interactive_text = 0,
+            semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
             kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS}, ?)
@@ -866,6 +867,7 @@ def _advance_membership_epoch(
         """,  # noqa: S608 - placeholders are generated, values are still bound
         (
             SETTLED_STATE,
+            SemanticConsumer.INTERACTIVE_TEXT_LOST.value,
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
