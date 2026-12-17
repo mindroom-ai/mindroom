@@ -671,6 +671,8 @@ Tokens must therefore be non-secret references, never memory text, credentials, 
 In `message:after_response`, `ctx.result.response_event_id` is the original visible message and `revision_event_id` is the actual Matrix event that delivered this revision, even when the final streamed reply was sent as an edit.
 When the delivered revision carries a question, `ctx.result.interactive_prompt` has its `question_text`, read-only `options` and `option_labels` mappings, and an optional `recommended_key`.
 Both mappings contain one-based numeric string keys such as `"1"` and emoji aliases for the same choices.
+When present, `option_order` is an immutable tuple of reaction keys, with its first entry paired to `"1"`, its second to `"2"`, and so on, even when choices have identical labels and values.
+If `option_order` is `None` (for example, on an older prompt), use the numeric keys to order the buttons rather than inferring the order from the mappings.
 Render one button per numeric string key, and pass its corresponding integer (for example, `1`, not `"1"`) and both event IDs when [answering from a plugin](plugins.md#answering-interactive-questions).
 
 ```python

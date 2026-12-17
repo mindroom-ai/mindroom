@@ -2638,6 +2638,7 @@ The plugin must authenticate the requester and show these arguments only to them
 A trusted plugin can call `await answer_interactive_question(question_event_id, option, revision_event_id=revision_event_id, acting_user_id=user_id)` from `mindroom.plugin_api`.
 Read the question and both IDs from the [`message:after_response` result](hooks.md#message-objects) and keep them with the buttons you render.
 Pass the button's one-based `int` number, not an emoji, a string, or `bool`.
+To show reaction icons beside those numbered buttons, use the prompt's optional `option_order` rather than matching labels or values.
 For a Matrix original, the question and revision IDs match; for a replacement, use the original question ID and the edit's own ID.
 Do not fetch the latest revision when the person clicks: an old button must not answer a replacement question.
 The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.

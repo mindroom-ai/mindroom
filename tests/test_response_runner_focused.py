@@ -2383,8 +2383,9 @@ async def test_a_recovered_approval_answer_reports_what_its_final_showed(tmp_pat
                 "io.mindroom.interactive": {
                     "creator_agent": "general",
                     "question_text": "Rendered prompt",
-                    "options": {"1": "yes"},
-                    "option_labels": {"1": "Yes"},
+                    "options": {"1": "yes", "✅": "yes"},
+                    "option_labels": {"1": "Yes", "✅": "Yes"},
+                    "option_order": ["✅"],
                     "source_event_id": "$source",
                 },
             },
@@ -2416,6 +2417,7 @@ async def test_a_recovered_approval_answer_reports_what_its_final_showed(tmp_pat
     assert restored.revision_event_id == "$final"
     assert restored.interactive_prompt is not None
     assert restored.interactive_prompt.question_text == "Rendered prompt"
+    assert restored.interactive_prompt.option_order == ("✅",)
 
 
 @pytest.mark.asyncio
@@ -6094,8 +6096,11 @@ async def test_after_response_hook_sees_the_acknowledged_interactive_revision(
     assert metadata is not None
     assert metadata.question_text == "Choose?"
     assert metadata.options["1"] == "yes"
+    assert metadata.option_order == ("❓",)
     wire["io.mindroom.interactive"]["options"]["1"] = "changed"
+    wire["io.mindroom.interactive"]["option_order"][0] = "🔴"
     assert metadata.options["1"] == "yes"
+    assert metadata.option_order == ("❓",)
 
 
 @pytest.mark.asyncio

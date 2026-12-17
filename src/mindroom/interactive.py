@@ -14,6 +14,7 @@ from mindroom.interactive_models import (
     InteractiveSelection,
     interactive_prompt_content,
     reaction_key_appearance,
+    valid_option_order,
     valid_recommended_key,
 )
 from mindroom.logging_config import get_logger
@@ -36,6 +37,22 @@ __all__ = [
 logger = get_logger(__name__)
 
 _MAX_PROMPT_METADATA_BYTES = 8_000
+
+
+def _prompt_metadata_size(question_text: str, option_map: dict[str, str], option_labels: dict[str, str]) -> int:
+    """Count the existing ASCII-escaped prompt fields against the delivery budget."""
+    return len(
+        json.dumps(
+            {"option_labels": option_labels, "options": option_map, "question_text": question_text},
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ),
+    )
+
+
+def _hint_size(key: str, value: object) -> int:
+    """Count the bytes added by one optional field, including its separator."""
+    return len(f',"{key}":{json.dumps(value, ensure_ascii=True, separators=(",", ":"))}')
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,31 +78,24 @@ class InteractiveMetadata:
         """Return copied metadata when both interactive registration parts exist."""
         if not option_map or not options_list:
             return None
-        encoded = json.dumps(
-            {
-                "option_labels": option_labels or {},
-                "options": option_map,
-                "question_text": question_text,
-            },
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode()
-        if len(encoded) > _MAX_PROMPT_METADATA_BYTES:
+        labels = option_labels or {}
+        size = _prompt_metadata_size(question_text, option_map, labels)
+        if size > _MAX_PROMPT_METADATA_BYTES:
             logger.warning(
                 "Interactive prompt metadata exceeds the Matrix event budget",
-                metadata_size_bytes=len(encoded),
+                metadata_size_bytes=size,
                 max_size_bytes=_MAX_PROMPT_METADATA_BYTES,
             )
             return None
-        if recommended_key is not None:
-            hint = f',"recommended_key":{json.dumps(recommended_key, ensure_ascii=True)}'
-            if len(encoded) + len(hint) > _MAX_PROMPT_METADATA_BYTES:
-                recommended_key = None
+        if (
+            recommended_key is not None
+            and _hint_size("recommended_key", recommended_key) > _MAX_PROMPT_METADATA_BYTES - size
+        ):
+            recommended_key = None
         return cls(
             question_text=question_text,
             option_map=dict(option_map),
-            option_labels=dict(option_labels or {}),
+            option_labels=dict(labels),
             options_list=tuple(dict(item) for item in options_list),
             recommended_key=recommended_key,
         )
@@ -161,8 +171,22 @@ def build_prompt_content(
     source_event_id: str,
 ) -> dict[str, object]:
     """Encode parsed interactive metadata into one Matrix prompt revision."""
+    # Freeze the order on the wire only. Recovery reads the acknowledged payload,
+    # not a new hint derived from the reaction-registration snapshot.
+    order = valid_option_order(
+        [option.get("emoji", "") for option in metadata.options_list],
+        metadata.option_map,
+        metadata.option_labels,
+    )
+    if order is not None:
+        size = _prompt_metadata_size(metadata.question_text, metadata.option_map, metadata.option_labels)
+        if metadata.recommended_key is not None:
+            size += _hint_size("recommended_key", metadata.recommended_key)
+        if size + _hint_size("option_order", order) > _MAX_PROMPT_METADATA_BYTES:
+            order = None
     return interactive_prompt_content(
         metadata.to_prompt(creator_agent=creator_agent, source_event_id=source_event_id),
+        option_order=order,
     )
 
 
@@ -530,25 +554,21 @@ def parse_and_format_interactive(
         return _InteractiveResponse(response_text)
     first_index, question, options, recommended_key = first_payload
 
-    option_map: dict[str, str] | None = {} if extract_mapping else None
-    option_labels: dict[str, str] | None = {} if extract_mapping else None
-    if option_map is not None and option_labels is not None:
+    interactive_metadata = None
+    if extract_mapping:
+        option_map: dict[str, str] = {}
+        option_labels: dict[str, str] = {}
         for i, opt in enumerate(options, 1):
-            emoji_char = opt["emoji"]
-            label = opt["label"]
-            value = opt["value"]
-            option_map[emoji_char] = value
-            option_map[str(i)] = value
-            option_labels[emoji_char] = label
-            option_labels[str(i)] = label
-
-    interactive_metadata = InteractiveMetadata._from_parts(
-        option_map,
-        options if extract_mapping else None,
-        question_text=question,
-        option_labels=option_labels,
-        recommended_key=recommended_key,
-    )
+            emoji_char, alias = opt["emoji"], str(i)
+            option_map[emoji_char] = option_map[alias] = opt["value"]
+            option_labels[emoji_char] = option_labels[alias] = opt["label"]
+        interactive_metadata = InteractiveMetadata._from_parts(
+            option_map,
+            options,
+            question_text=question,
+            option_labels=option_labels,
+            recommended_key=recommended_key,
+        )
     rendered = [(match, "") for match in matches[:first_index]]
     rendered.append(
         (
