@@ -167,10 +167,23 @@ async def test_search_graph_reads_only_the_callers_graph(tmp_path: Path, store: 
     assert store.queries == [(graph_scope("mind", config, paths, identity).graph_name, "who leads Atlas", 10)]
     # Each fact shows when it held and what evidence supports it.
     assert "Alice leads Project Atlas" in text
-    assert "valid 2026-01-05 until 2026-03-09 (superseded)" in text
+    assert "  valid 2026-01-05 until 2026-03-09" in text.splitlines()
     assert "tool_results: room !r thread $t; calls: get_repo 1a2b (2026-01-05)" in text
     # Ids are only for agents that may edit the graph.
     assert "id: " not in text
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "validity"),
+    [
+        (JAN, None, "valid since 2026-01-05"),
+        (None, MAR, "valid until 2026-03-09"),
+        (None, None, "validity dates unknown"),
+    ],
+)
+def test_render_fact_shows_open_validity_bounds(start: datetime | None, end: datetime | None, validity: str) -> None:
+    """Validity text shows the known dates without claiming why a fact will end."""
+    assert render_fact(replace(FACT, valid_at=start, invalid_at=end)).splitlines()[1].strip() == validity
 
 
 @pytest.mark.asyncio

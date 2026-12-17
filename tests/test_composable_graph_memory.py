@@ -76,8 +76,8 @@ def _turn(paths: RuntimePaths, who: str = "alice") -> ResponseTurnContext:
 
 @pytest.fixture
 def graph_search(monkeypatch: pytest.MonkeyPatch) -> Iterator[AsyncMock]:
-    """Include a superseded hit even on automatic reads to exercise recall's defensive check."""
-    search = AsyncMock(return_value=[FACT, replace(FACT, fact=_GRAPH_TEXT, invalid_at=None)])
+    """Return a current fact from the graph service boundary."""
+    search = AsyncMock(return_value=[replace(FACT, fact=_GRAPH_TEXT, invalid_at=None)])
     monkeypatch.setattr(_Store, "search_facts", search)
     set_knowledge_graph_store(_Store())
     yield search
@@ -227,7 +227,6 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert _GRAPH_TEXT in content
     assert "valid since" in content
     assert "tool_results: room" in content
-    assert FACT.fact not in content
     assert FACT_ID not in content
     assert {tool.name for tool in first.tools} >= {"knowledge_graph", "search_knowledge_base", "memory"}
 
@@ -407,6 +406,7 @@ async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
         execution_identity=identity,
     )
     call = tool_call("knowledge_graph", "read", action="search", query=_QUERY)
+    graph_search.return_value = [FACT]
     model = ScriptedModel([calls(call), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
     tool_context = turn_tool_context(config, paths, identity).with_turn_restrictions(UNATTENDED_TURN_RESTRICTIONS)
@@ -420,7 +420,7 @@ async def test_unattended_turn_keeps_history_and_explicit_graph_reads(
     assert "The telescope arrived today." in first
     assert _GRAPH_TEXT not in first
     assert FACT.fact in second
-    assert "(superseded)" in second
+    assert "valid 2026-01-05 until 2026-03-09" in second
     graph_search.assert_awaited_once()
 
 

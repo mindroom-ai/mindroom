@@ -157,11 +157,11 @@ class KnowledgeGraphTools(Toolkit):
     ) -> str:
         """Access facts and entities in your knowledge graph.
 
-        - `search`: Find facts matching `query` (optional `limit`, 1..50, default 10) with validity and sources ("conversation" = said, "tool_results" = tool output, superseded = replaced by later evidence).
+        - `search`: Find facts matching `query` (optional `limit`, 1..50, default 10) with validity and sources ("conversation" = said, "tool_results" = tool output).
         - `entity`: Show summary and facts for `query` (exact case-insensitive name, alias, agent key, Matrix ID, or entity ID when edits are enabled; otherwise closest match plus other close matches).
         - `update_summary`: Replace `entity_id`'s summary with `summary`, keeping everything still right.
         - `merge`: Merge `duplicate_id` into `into_id`, moving its facts onto `into_id`, dropping facts between them, and deleting the duplicate.
-        - `delete_fact`: Delete a wrong `fact_id` that never held or recorded your own lookup; keep historical superseded facts.
+        - `delete_fact`: Delete a wrong `fact_id` that never held or recorded your own lookup; keep historical facts that did hold.
         - `delete_entity`: Delete a non-entity `entity_id` (e.g. path, URL, setting) and every fact touching it; use `merge` for duplicates.
         """
         if action in KNOWLEDGE_GRAPH_EDIT_ACTIONS and not self._edits:

@@ -37,9 +37,12 @@ def _date(value: datetime | None) -> str:
 def render_fact(fact: GraphFact, *, with_id: bool = False) -> str:
     """Render validity and sources; only an explicit graph tool read may request the ID."""
     if fact.invalid_at is not None:
-        validity = f"valid {_date(fact.valid_at)} until {_date(fact.invalid_at)} (superseded)"
-    else:
+        start = f" {_date(fact.valid_at)}" if fact.valid_at is not None else ""
+        validity = f"valid{start} until {_date(fact.invalid_at)}"
+    elif fact.valid_at is not None:
         validity = f"valid since {_date(fact.valid_at)}"
+    else:
+        validity = "validity dates unknown"
     sources = "; ".join(f"{source.description} ({_date(source.observed_at)})" for source in fact.sources) or "unknown"
     if (earlier := fact.source_count - len(fact.sources)) > 0:
         sources = f"{sources}; and {earlier} earlier"

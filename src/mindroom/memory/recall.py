@@ -50,9 +50,7 @@ async def graph_recall_candidates(
         logger.warning("Knowledge graph recall unavailable", agent=agent_name, error_type=type(exc).__name__)
         return [], "Knowledge graph recall is unavailable this turn.", None
     candidates = [
-        Candidate(fact.fact, f"[knowledge graph] {render_fact(fact).removeprefix('- ')}", 0.0)
-        for fact in facts
-        if fact.invalid_at is None
+        Candidate(fact.fact, f"[knowledge graph] {render_fact(fact).removeprefix('- ')}", 0.0) for fact in facts
     ]
     return [candidate for candidate in candidates if _fits(candidate)], "", scope.graph_name
 

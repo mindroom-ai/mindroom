@@ -13,6 +13,7 @@ import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -37,7 +38,6 @@ from mindroom.tool_system.dependencies import ensure_tool_deps, optional_depende
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
-    from datetime import datetime
 
     from graphiti_core import Graphiti
     from graphiti_core.driver.driver import GraphDriver
@@ -125,7 +125,7 @@ class _FactSource:
 
 @dataclass(frozen=True)
 class GraphFact:
-    """A fact with the window it held in; ``invalid_at`` is set once later evidence superseded it."""
+    """A fact with an optional inclusive start and exclusive end to its validity."""
 
     uuid: str
     fact: str
@@ -185,7 +185,7 @@ class GraphStore(Protocol):
         *,
         current_only: bool = False,
     ) -> list[GraphFact]:
-        """Return the scope's facts most relevant to ``query``, optionally excluding superseded facts before ranking."""
+        """Return the scope's facts most relevant to ``query``, optionally limited to those valid now."""
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -641,13 +641,24 @@ class GraphitiStore:
         from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
         from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters  # noqa: PLC0415
 
-        invalid_at = [[DateFilter(comparison_operator=ComparisonOperator.is_null)]] if current_only else None
+        filters = SearchFilters()
+        if current_only:
+            # Both search methods use the same instant and open bounds before filling their result limits.
+            as_of = datetime.now(UTC)
+            unbounded = DateFilter(comparison_operator=ComparisonOperator.is_null)
+            filters = SearchFilters(
+                valid_at=[
+                    [unbounded],
+                    [DateFilter(date=as_of, comparison_operator=ComparisonOperator.less_than_equal)],
+                ],
+                invalid_at=[[unbounded], [DateFilter(date=as_of, comparison_operator=ComparisonOperator.greater_than)]],
+            )
         # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
         results = await graphiti.search_(
             query,
             config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
             group_ids=None,
-            search_filter=SearchFilters(invalid_at=invalid_at),
+            search_filter=filters,
         )
         return await _facts(graphiti.driver, results.edges)
 
