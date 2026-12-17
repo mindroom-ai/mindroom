@@ -134,6 +134,7 @@ class Backend:
         self.calls.append((action, ctx, *data))
         if self.failure:
             raise self.failure
+        # A queued None lets this call succeed.
         if (failures := self.failures.get(action)) and (failure := failures.pop(0)):
             raise failure
         if action in ('recall', 'entrypoint', 'search', 'list', 'get'):

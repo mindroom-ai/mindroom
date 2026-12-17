@@ -1075,19 +1075,17 @@ async def _prepare_agent_and_prompt(
 
     memory_backend, overlap = prompt_memory_overlap(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    parallel_branches = False
+    parallel_branches = overlap.is_parallel
     serial_reason: str | None = None
-    if not _skips_turn_memory(ctx):
-        parallel_branches = overlap.is_parallel
-        if overlap.needs_workspace_check:
-            parallel_branches = reusable_build is not None or await asyncio.to_thread(
-                agent_build_can_overlap_file_memory,
-                agent_name,
-                config,
-                runtime_paths.storage_root,
-            )
-            if not parallel_branches:
-                serial_reason = "default_workspace_scaffold_pending"
+    if overlap.needs_workspace_check and not _skips_turn_memory(ctx):
+        parallel_branches = reusable_build is not None or await asyncio.to_thread(
+            agent_build_can_overlap_file_memory,
+            agent_name,
+            config,
+            runtime_paths.storage_root,
+        )
+        if not parallel_branches:
+            serial_reason = "default_workspace_scaffold_pending"
     if pipeline_timing is not None:
         pipeline_timing.note(
             prompt_branches_parallel=parallel_branches,

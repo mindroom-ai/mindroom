@@ -448,9 +448,12 @@ async def test_completed_turn_routes_builtin_writes_by_scope_and_live_policy(tmp
             live = turn.config.model_copy(deep=True)
             live.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
             locked.deps.runtime.config = live
-            with patch("mindroom.memory._backend.create_memory_instance") as create:
+            with (
+                patch("mindroom.memory._backend.create_memory_instance") as create,
+                patch("mindroom.reply_turn.locked_turn.create_background_task") as schedule,
+            ):
                 solo()
-                assert await wait_for_background_tasks(timeout=5, owner=locked.deps.runtime)
+                await schedule.call_args.args[0]
             create.assert_not_called()
 
 
