@@ -125,6 +125,7 @@ _UNMANAGED_RUN_NOTE = (
     "at 120s; set `kill_after` above 120s for longer calls in this case. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
+_WORKER_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
 
 # How a call uses the named workers its agent may run, which `workers.named` owns and removes.
@@ -501,6 +502,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                     ),
                 )
                 managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
+                if self._scratch_workers:
+                    managed += " Use `service=True` only for local calls, without worker placement arguments."
             if not read_only:
                 managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
                 unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
@@ -517,7 +520,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
-                offer_service=not self._scratch_workers,
+                literal_arguments=_WORKER_PLACEMENT_ARGUMENTS if self._scratch_workers else function.literal_arguments,
+                offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),
             )
@@ -526,10 +530,7 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             """Only the hybrid primary shell can keep a call, and only without a placement request."""
             return self._primary_local_execution and (
                 function_name == "run_unsandboxed_shell_command"
-                or all(
-                    arguments.get(name) is None
-                    for name in ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
-                )
+                or all(arguments.get(name) is None for name in _WORKER_PLACEMENT_ARGUMENTS)
             )
 
         @property

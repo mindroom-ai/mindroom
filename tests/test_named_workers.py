@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from contextvars import copy_context
@@ -25,6 +26,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager, save_s
 from mindroom.llm.messages import system_text
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import AttemptResolved, CompletedAttempt
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_execution_resources, execution_resources
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -55,6 +57,7 @@ from mindroom.workers.named import (
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -66,12 +69,14 @@ from tests.test_sandbox_proxy import (
     _runner_routes_responder,
     _static_worker_manager_lease,
 )
+from tests.tool_job_helpers import job_actor, run_job_turn, tool_job_runtime, toolkit_job_tools
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Iterator
 
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
@@ -2222,23 +2227,22 @@ def test_named_worker_formatting_preserves_failed_tool_outcome_and_rewrites_sand
     )
 
 
-@pytest.mark.asyncio
-async def test_off_cluster_scratch_shell_is_local_unless_named(
-    tmp_path: Path,
-    runtime_paths: RuntimePaths,
-    backend: _FakeBackend,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One trusted toolkit runs pwd here and sends only explicit named calls to sandbox scratch."""
-    paths = replace(
+@pytest.fixture
+def scratch_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
+    """Opt the fake Kubernetes backend into off-cluster scratch mode."""
+    return replace(
         runtime_paths,
         process_env={
             **runtime_paths.process_env,
             "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
         },
     )
+
+
+def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Toolkit, Config]:
     config = _CONFIG.model_copy(deep=True)
     config.agents["code"].worker_tools = []
+    config.agents["code"].named_workers = named_workers
     config.defaults.allow_shell_without_worker = True
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
     shell = get_tool_by_name(
@@ -2250,10 +2254,23 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
         tool_config_overrides={"shell_path_prepend": "/local-only/bin"},
         worker_target=target,
     )
+    return shell, config
+
+
+@pytest.mark.asyncio
+async def test_off_cluster_scratch_shell_is_local_unless_named(
+    tmp_path: Path,
+    scratch_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One trusted toolkit runs pwd here and sends only explicit named calls to sandbox scratch."""
+    shell, config = _scratch_shell(scratch_paths)
+    target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
     run = _offered_entrypoint(shell, "run_shell_command")
-    runner = replace(runtime_paths, storage_root=tmp_path / "remote-storage", process_env={})
+    runner = replace(scratch_paths, storage_root=tmp_path / "remote-storage", process_env={})
     posts = _route_through(monkeypatch, backend, _runner_routes_responder(runner))
-    with tool_runtime_context(_tool_context(paths, config=config)):
+    with tool_runtime_context(_tool_context(scratch_paths, config=config)):
         async with execution_resources(response=True):
             local = await run(args="pwd")
             assert str(local).startswith("/")
@@ -2263,7 +2280,7 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             assert again == "[worker: build]\nabc"
             child = get_tool_by_name(
                 "shell",
-                paths,
+                scratch_paths,
                 tools=builtin_tool_registry(),
                 runs_in_worker=True,
                 runtime_config=config,
@@ -2300,3 +2317,76 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     assert pinned_worker_kind(child_spec.worker_key) == "subagent"
     assert all((spec.resource_profile, spec.sandbox) == ("large", WorkerSandboxConfig()) for spec in backend.specs)
     assert await _retired(backend) == [first_spec.worker_key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["null", "none"])
+async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
+    scratch_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: str,
+) -> None:
+    """Provider strings that resemble JSON null must still reach the worker, not the primary shell."""
+    shell, config = _scratch_shell(scratch_paths)
+    actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+    posts = _route_through(monkeypatch, backend)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "named", args="printf local", worker=worker)),
+            calls(tool_call("run_shell_command", "invalid", args="printf local", worker=" Null ")),
+            calls(tool_call("run_shell_command", "local", args="printf local", worker=None)),
+            answer("done"),
+        ],
+    )
+    with tool_runtime_context(_tool_context(scratch_paths, config=config)):
+        async with execution_resources(response=True):
+            record = await run_job_turn(actor, model)
+
+    named, invalid, local = record.tools
+    assert named.result == f"[worker: {worker}, started]\nsandbox-result"
+    assert invalid.is_error
+    assert "worker must be" in str(invalid.result)
+    assert not local.is_error
+    assert local.result == "local"
+    [(_, request)] = posts
+    assert request["kwargs"]["worker"] == worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named_workers", [0, 2])
+async def test_off_cluster_scratch_model_services_are_local_only(
+    scratch_paths: RuntimePaths,
+    backend: _FakeBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    named_workers: int,
+) -> None:
+    """A trusted local shell can still start a service, but a named scratch call cannot create one."""
+    shell, config = _scratch_shell(scratch_paths, named_workers=named_workers)
+    actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+    posts = _route_through(monkeypatch, backend)
+    steps = [calls(tool_call("run_shell_command", "local", args=["sleep", "30"], kill_after=30, service=True))]
+    if named_workers:
+        steps.append(calls(tool_call("run_shell_command", "named", args="true", worker="null", service=True)))
+    model = ScriptedModel([*steps, answer("done")])
+    runtime = await tool_job_runtime(scratch_paths.storage_root)
+    context = _tool_context(scratch_paths, config=config)
+    try:
+        with tool_runtime_context(context), background_runtime_scope(scratch_paths, runtime):
+            async with execution_resources(response=True):
+                record = await run_job_turn(actor, model)
+        [definition] = model.requests[0].tools
+        assert "service" in definition.parameters["properties"]
+        local, *remote = record.tools
+        assert not local.is_error, local.result
+        handle = json.loads(str(local.result))
+        assert (handle["service"], handle["status"]) == (True, "running")
+        if named_workers:
+            [refused] = remote
+            assert refused.is_error
+            assert "only supported for local shell calls" in str(refused.result)
+        [job] = await runtime.list_jobs(owner=context.execution_identity, depth=0)
+        assert (job.job_id, job.is_service) == (handle["job_id"], True)
+        assert (backend.specs, posts) == ([], [])
+    finally:
+        await runtime.shutdown()

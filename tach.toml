@@ -16421,6 +16421,8 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_jobs.detached",
     "mindroom.tool_system.output_files",
+    "mindroom.tool_system.declarations",
+    "mindroom.workers.backend_kinds",
 ]
 visibility = [
     # Agent assembly admits the calls of agents and team leaders as jobs, and the loop hooks offer their wait budget.
