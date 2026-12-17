@@ -23,12 +23,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SNOOZE_RETRY_DELAY = timedelta(seconds=30)
-_SNOOZE_STALE_AFTER = timedelta(hours=24)
+SNOOZE_STALE_AFTER = timedelta(hours=24)
 _SNOOZE_NOTE_MAX_CHARS = 200
 THREAD_SNOOZE_CONTENT_KEY = "io.mindroom.thread_snooze"
 
 __all__ = [
     "SNOOZE_RETRY_DELAY",
+    "SNOOZE_STALE_AFTER",
     "THREAD_SNOOZE_CONTENT_KEY",
     "Snooze",
     "SnoozeClear",
@@ -187,7 +188,7 @@ class ThreadSnoozeRuntime:
                 except SnoozeUnavailableError as exc:
                     if self._snoozes.get(key) is not entry:
                         continue
-                    if self._clock() - entry.snooze.until > _SNOOZE_STALE_AFTER:
+                    if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
                         logger.warning(
                             "thread_snooze_stale_dropped",
                             room_id=key[0],
@@ -221,7 +222,7 @@ class ThreadSnoozeRuntime:
             self.track(replace(snooze, until=current_until))
             return
 
-        if self._clock() - snooze.until > _SNOOZE_STALE_AFTER:
+        if self._clock() - snooze.until > SNOOZE_STALE_AFTER:
             if await self._clear(key, entry):
                 logger.info("thread_snooze_stale_cleared", room_id=key[0], thread_root_id=key[1])
             return
@@ -262,7 +263,7 @@ class ThreadSnoozeRuntime:
         self._pending_sends[key] = _Entry(snooze, self._clock() + SNOOZE_RETRY_DELAY)
 
     async def _retry_send(self, key: _ThreadKey, entry: _Entry) -> None:
-        if self._clock() - entry.snooze.until > _SNOOZE_STALE_AFTER:
+        if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
             logger.info("thread_snooze_stale_send_dropped", room_id=key[0], thread_root_id=key[1])
             self._pending_sends.pop(key, None)
             return

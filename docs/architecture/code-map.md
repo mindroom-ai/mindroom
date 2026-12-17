@@ -432,6 +432,7 @@ Matrix sync callback
 | `scheduling/tasks.py` | Cron and natural-language task scheduling |
 | `scheduling/slots.py` | Generation-qualified schedule IDs and their physical Matrix room-state addresses |
 | `scheduling/legacy_schedules.py` | One-way pending schedule publication and guarded legacy-key retirement at the upgrade bridge |
+| `legacy_thread_tags.py` | Admitted-room upgrade of authenticated aggregate thread tags, preserving per-tag edits, removals, and the original clock |
 | `scheduling/history.py` | Retained Matrix schedule settlements for the opt-in dashboard history list |
 | `scheduling/runtime.py` | The one owner of scheduled-task runners and of when each runner may use its task's owner bot |
 | `scheduling/recurring_schedule.py` | Durable checkpoints for recurring task timers and their pending Matrix trigger |

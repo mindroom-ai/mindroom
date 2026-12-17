@@ -7990,6 +7990,7 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 path = "mindroom.matrix_filtered_state"
 depends_on = []
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.api.verified_room_state",
     "mindroom.bot_room_lifecycle",
     "mindroom.call_transcripts.call_room",
@@ -8021,6 +8022,7 @@ visibility = [
 path = "mindroom.matrix.history_visibility"
 depends_on = ["mindroom.matrix.identity", "mindroom.matrix_filtered_state"]
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.matrix.client_session",
     "mindroom.thread_tags",
     "mindroom.thread_tag_vocabulary",
@@ -8063,6 +8065,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.api.verified_room_state",
     "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
@@ -8168,6 +8171,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
 ]
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
@@ -9063,6 +9067,24 @@ depends_on = [
     "mindroom.private_storage.private_instance_identity_store",
 ]
 visibility = ["mindroom.orchestrator"]
+
+[[modules]]
+path = "mindroom.legacy_thread_tags"
+depends_on = [
+    "mindroom.logging_config",
+    "mindroom.matrix.client_session",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.history_visibility",
+    "mindroom.matrix.identity",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix.state_failures",
+    "mindroom.matrix_filtered_state",
+    "mindroom.matrix_identifiers",
+    "mindroom.requester_identity",
+    "mindroom.thread_snooze",
+    "mindroom.thread_tags",
+]
+visibility = ["mindroom.scheduling.runtime"]
 
 [[modules]]
 path = "mindroom.thread_tags"
@@ -10323,6 +10345,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.legacy_thread_tags",
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",
@@ -12907,7 +12930,7 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+visibility = ["mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]
