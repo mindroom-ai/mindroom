@@ -1637,6 +1637,7 @@ async def test_source_redacted_before_response_registration_is_left_unclaimed_wi
     envelope = _envelope(target, source_event_id="$event")
     delivery_gateway = MagicMock(spec=DeliveryGateway)
     delivery_gateway.send_text = AsyncMock(return_value="$placeholder")
+    delivery_gateway.send_reply_placeholder = AsyncMock(return_value="$placeholder")
     # No earlier attempt left a reply, so no reply's records settle the sources.
     delivery_gateway.settle_unclaimed_reply = AsyncMock(return_value=False)
     request_preparer = MagicMock(spec=ResponsePayloadPreparer)
@@ -1673,6 +1674,7 @@ async def test_source_redacted_before_response_registration_is_left_unclaimed_wi
     assert await runner.generate_response(request) == Unclaimed(UnclaimedReason.TERMINAL_SOURCES, redacted)
     assert preparations == 1
     delivery_gateway.send_text.assert_not_awaited()
+    delivery_gateway.send_reply_placeholder.assert_not_awaited()
     request_preparer.prepare.assert_not_awaited()
 
 
@@ -9762,6 +9764,7 @@ async def test_a_batch_whose_source_ended_answers_the_rest_only_while_no_reply_e
     envelope = _envelope(target, source_event_id="$f")
     delivery_gateway = MagicMock(spec=DeliveryGateway)
     delivery_gateway.send_text = AsyncMock(return_value="$placeholder")
+    delivery_gateway.send_reply_placeholder = AsyncMock(return_value="$placeholder")
     # Whether an earlier attempt left a reply whose records now settle the batch.
     delivery_gateway.settle_unclaimed_reply = AsyncMock(return_value=reply_exists)
     request_preparer = MagicMock(spec=ResponsePayloadPreparer)
@@ -9787,6 +9790,7 @@ async def test_a_batch_whose_source_ended_answers_the_rest_only_while_no_reply_e
     fate = await runner.generate_response(request)
 
     delivery_gateway.send_text.assert_not_awaited()
+    delivery_gateway.send_reply_placeholder.assert_not_awaited()
     request_preparer.prepare.assert_not_awaited()
     # Without a reply, the caller settles only the ended source and the rest answer as their own turn.
     assert fate == Unclaimed(UnclaimedReason.TERMINAL_SOURCES, None if reply_exists else preparation)

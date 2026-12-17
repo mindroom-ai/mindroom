@@ -1722,7 +1722,7 @@ async def test_silent_team_audit_keeps_a_completed_delegation_without_visible_pr
     assert turn.homeserver.live_writes
     for content in turn.homeserver.live_writes.values():
         assert not _trace_events(content)
-        assert "NO_REPLY" not in _body(content)
+        assert all(fragment not in _body(content) for fragment in ("NO", "_R", "EP", "LY"))
     [audit] = turn.homeserver.audits.values()
     assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
     [delegation] = _trace_events(audit)
