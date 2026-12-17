@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -140,15 +141,20 @@ async def _claim_answer(
         if room_id not in client.rooms:
             return "not_found"
         contact_owner = authorized.contact_owner
-        claimed = await bot.journal_principal().claim_plugin_answer(
-            room_id=room_id,
-            question_event_id=question_event_id,
-            option=option,
-            physical_sender=authorized.physical_sender,
-            run_requester_id=authorized.run_requester,
-            contact_owner_id=contact_owner if contact_owner != requester else None,
-            allows_timestamp=authorized.allows_timestamp,
-        )
+        try:
+            claimed = await bot.journal_principal().claim_plugin_answer(
+                room_id=room_id,
+                question_event_id=question_event_id,
+                option=option,
+                physical_sender=authorized.physical_sender,
+                run_requester_id=authorized.run_requester,
+                contact_owner_id=contact_owner if contact_owner != requester else None,
+                allows_timestamp=authorized.allows_timestamp,
+            )
+        except asyncio.CancelledError:
+            # The journal write may have committed before reporting cancellation.
+            bot.wake_journal_dispatch()
+            raise
         if not isinstance(claimed, str):
             bot.wake_journal_dispatch()
         return claimed

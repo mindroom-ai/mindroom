@@ -926,6 +926,26 @@ async def test_reading_arguments_returns_full_frozen_evidence_for_a_joined_alias
     assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) is None
 
 
+async def test_approval_arguments_hide_a_card_decided_during_redaction_audit(
+    approvals: _Approvals,
+    approval_runtime: SimpleNamespace,
+) -> None:
+    """A decision that finishes during the last history check must hide inline arguments."""
+    journal, manager, _heard = approvals
+    event_id = await _card(journal, manager, "first")
+    checks = 0
+
+    async def audit(refs: tuple[tuple[str, str], ...]) -> set[tuple[str, str]]:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            assert (await _approve(manager, event_id, seconds=None)).consumed
+        return await journal.redacted_event_ids(refs)
+
+    approval_runtime.audit_redactions = audit
+    assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) is None
+
+
 @pytest.mark.parametrize("decide", [False, True], ids=["read", "decide"])
 async def test_approval_access_survives_live_store_reload(
     approvals: _Approvals,

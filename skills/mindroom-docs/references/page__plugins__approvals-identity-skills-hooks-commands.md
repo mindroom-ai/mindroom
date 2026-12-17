@@ -78,7 +78,8 @@ Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 While the primary runtime is reloading and admission is closed, the call raises a retryable `RuntimeError` immediately rather than waiting for the reload to finish.
 An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting.
-If MindRoom cannot verify the room's recent history, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
+If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
+A gap that has already exhausted the repair budget does not block the answer.
 A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators

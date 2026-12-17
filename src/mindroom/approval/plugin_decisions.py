@@ -260,7 +260,7 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
 
     async def still_visible(members: set[str]) -> bool:
         # The journal and the sender can change while awaiting membership or argument evidence.
-        if await session.request_card(approval_id) != card or await card_is_redacted() or not pending():
+        if await card_is_redacted() or await session.request_card(approval_id) != card or not pending():
             return False
         current_client, _ = session.sender_room(card)
         if current_client is not client:

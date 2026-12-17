@@ -338,6 +338,53 @@ async def test_single_agent_concurrent_answer_receipt_and_restart(
         await restarted_store.close()
 
 
+async def test_cancelled_plugin_answer_dispatches_the_committed_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the caller after commit must not strand its turn in an idle room."""
+    bot, _client = await _served_prompt(tmp_path)
+    principal = bot.journal_principal()
+    claim = AsyncMock(wraps=principal.claim_plugin_answer)
+    dispatcher = bot._journal_dispatcher
+    wake = dispatcher._worker._wake
+    wait_for_wake = wake.wait
+    idle, dispatched = asyncio.Event(), asyncio.Event()
+
+    async def observe_idle() -> bool:
+        if not wake.is_set():
+            idle.set()
+        return await wait_for_wake()
+
+    async def cancel_after_commit(**kwargs: object) -> None:
+        assert not isinstance(await claim(**kwargs), str)
+        caller = asyncio.current_task()
+        assert caller is not None
+        caller.cancel()
+        await asyncio.sleep(0)
+
+    async def generate(request: ResponseRequest) -> Unclaimed:
+        assert "blue" in request.prompt
+        dispatched.set()
+        return Unclaimed(UnclaimedReason.DECLINED)
+
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    monkeypatch.setattr(wake, "wait", observe_idle)
+    monkeypatch.setattr(type(principal), "claim_plugin_answer", AsyncMock(side_effect=cancel_after_commit))
+    monkeypatch.setattr(runner, "generate_response", generate)
+    dispatcher.release_turn_replay()
+    dispatcher.start()
+    try:
+        await asyncio.wait_for(idle.wait(), timeout=3)
+        caller = asyncio.create_task(answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER))
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(dispatched.wait(), timeout=3)
+    finally:
+        await _drain_selections(bot)
+        await dispatcher.stop()
+
+
 @pytest.mark.parametrize("encrypted", [False, True])
 async def test_one_joined_alias_must_have_send_power_even_in_an_encrypted_room(tmp_path: Path, encrypted: bool) -> None:
     """An unjoined admin grants no power; the joined level-0 alias needs permission to send a cleartext reaction."""
