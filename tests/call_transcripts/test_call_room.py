@@ -13,17 +13,20 @@ import aiohttp
 import nio
 import pytest
 from aiohttp import web
+from structlog.testing import capture_logs
 
 from mindroom.call_transcripts import call_room
 from mindroom.call_transcripts.access import CallRefusedError
 from mindroom.call_transcripts.call_room import CallRoom
 from mindroom.call_transcripts.service import CallTranscript, CallTranscriptService, EndedRow, TranscriptMessage, _Turn
 from mindroom.call_transcripts.store import CallTranscriptStore
+from mindroom.config.calls import CallTranscriptsConfig
 from mindroom.constants import SKIP_MENTIONS_KEY
 from mindroom.matrix import message_content
+from mindroom.matrix.personal_room_store import PERSONAL_ROOM_OWNERSHIP_EVENT
 from mindroom.matrix.server_features import STRICT_FILTERED_STATE_FEATURE
 from mindroom.matrix_content_keys import CALL_TRANSCRIPT_CONTENT_KEY
-from tests.call_transcripts.test_service import FakeClock, FakeNotes, FakeTranscriber
+from tests.call_transcripts.test_service import FakeClock, FakeNotes, FakeTranscriber, _wav
 from tests.test_journal_ingress import TestAdmittedWorkReachesItsCallback as _AdmittedWork
 from tests.test_matrix_room_state_read import authorization_state_client
 
@@ -324,8 +327,142 @@ async def test_call_room_reuses_only_in_flight_strict_reads(*, strict: bool) -> 
         assert await room.is_member(ROOM, ANN) is not strict
 
     assert queries == (
-        ['["m.room.create","m.room.encryption","m.room.member","m.room.power_levels"]'] * 2 if strict else [None]
+        ['["m.room.create","m.room.encryption","m.room.member","m.room.power_levels","org.mindroom.personal_room"]'] * 2
+        if strict
+        else [None]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_strict_filtered_state_discovery")
+async def test_clip_hints_only_include_verified_active_participants(tmp_path: Path) -> None:
+    """The strict state read used for authorization also supplies the filtered name lookup, without a second read."""
+    clock = FakeClock()
+    stale = "@stale:example.org"
+    unrelated = "@unrelated:example.org"
+    events = [
+        _create("11"),
+        _member(ANN, displayname="\uff32e\u200bcórder"),
+        _member(BOB, displayname="Bob"),
+        _member(CAROL, displayname="Carol"),
+        _member(stale, displayname="Expired Person"),
+        _member(unrelated, displayname="Nonparticipant"),
+    ]
+    reads = 0
+
+    async def versions(_request: web.Request) -> web.Response:
+        return web.json_response({"unstable_features": {STRICT_FILTERED_STATE_FEATURE: True}})
+
+    async def state(_request: web.Request) -> web.Response:
+        nonlocal reads
+        reads += 1
+        return web.json_response(events)
+
+    async with authorization_state_client(versions, state) as client:
+        room = CallRoom(lambda _: True, lambda _: client, lambda _: None, lambda *_: None)
+        stt = FakeTranscriber()
+        settings = CallTranscriptsConfig(participant_name_hints=True)
+        service = CallTranscriptService(
+            CallTranscriptStore(tmp_path),
+            room,
+            stt,
+            FakeNotes(),
+            clock=clock,
+            settings=lambda: settings,
+        )
+        try:
+            await service.join(ROOM, stale)
+            clock.advance(30)
+            for user in (BOB, CAROL, ANN):
+                call = await service.join(ROOM, user)
+            clock.advance(32)
+            events[3] = _member(CAROL, "leave", "Former Member")
+            before = reads
+            with capture_logs() as logs:
+                line = await service.speech(call.id, ANN, audio=_wav(), started_at=clock() - 3)
+            assert line is not None
+            assert reads == before + 1
+            assert stt.prompts == ["Recórder, Bob"]
+            assert "Recórder" not in str(logs)
+        finally:
+            await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context", "expected"),
+    [
+        ("off", None),
+        ("encrypted", None),
+        ("encrypted-sync", None),
+        ("ambiguous", None),
+        ("missing", None),
+        ("unreadable-private", None),
+        ("ended", None),
+        ("external", None),
+        ("external-private", None),
+        ("personal-record", "Ann"),
+        ("personal-marker", "Ann"),
+    ],
+)
+async def test_hint_privacy_boundaries(tmp_path: Path, context: str, expected: str | None) -> None:
+    """Transcription can proceed when hints must be suppressed; private native rooms only offer the recorder."""
+    clock = FakeClock()
+    events = [
+        _create("11"),
+        _power_levels(),
+        _member(ROUTER),
+        _member(ANN, displayname="Ann"),
+        _member(BOB, displayname="Bob"),
+    ]
+    router = FakeRouterClient(state={ROOM: events})
+
+    async def has_record(_room_id: str) -> bool:
+        if context == "unreadable-private":
+            raise CallRefusedError(code="unavailable", message="Personal-room record unavailable.")
+        return context == "personal-record"
+
+    async def private_assistant(_room_id: str, _owner: str, _expected: str | None) -> str:
+        return ROUTER
+
+    room = replace(_room(router, monotonic=clock), has_personal_record=has_record, private_assistant=private_assistant)
+    stt = FakeTranscriber()
+    settings = CallTranscriptsConfig(participant_name_hints=context != "off")
+    service = CallTranscriptService(
+        CallTranscriptStore(tmp_path),
+        room,
+        stt,
+        FakeNotes(),
+        clock=clock,
+        settings=lambda: settings,
+    )
+    try:
+        if context.startswith("external"):
+            call = await service.join(ROOM, ANN, source_kind="external", personal_only=context == "external-private")
+        else:
+            call = await service.join(ROOM, ANN)
+            await service.join(ROOM, BOB)
+        clock.advance(6)
+        if context == "ended":
+            await service.leave(call.id, BOB)
+            await service.leave(call.id, ANN)
+        elif context == "encrypted-sync":
+            router.rooms[ROOM].encrypted = True
+        elif context == "missing":
+            events[-2:] = [_member(ANN), _member(BOB, "invite", "Unverified")]
+        extra_event = {
+            "encrypted": _encryption(),
+            "ambiguous": _member(BOB, displayname="Conflicting"),
+            "personal-marker": {"type": PERSONAL_ROOM_OWNERSHIP_EVENT, "state_key": "", "content": {}},
+        }.get(context)
+        if extra_event is not None:
+            events.append(extra_event)
+
+        line = await service.speech(call.id, ANN, audio=_wav(), started_at=clock() - 3)
+        assert line is not None
+        assert stt.prompts == [expected]
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio

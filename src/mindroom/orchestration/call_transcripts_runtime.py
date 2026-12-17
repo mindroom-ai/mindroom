@@ -145,6 +145,7 @@ class CallTranscriptsRuntimeCoordinator:
                 ),
                 SpeechTranscriber(self.config_provider, self.runtime_paths),
                 ModelNotesWriter(self.config_provider, self.runtime_paths),
+                settings=lambda: self.config_provider().calls.transcripts,
                 clock=self.clock,
             )
         return self._service

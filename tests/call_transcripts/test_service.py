@@ -27,6 +27,7 @@ from mindroom.call_transcripts.service import (
     _Turn,
 )
 from mindroom.call_transcripts.store import CallTranscriptStore
+from mindroom.config.calls import CallTranscriptsConfig
 from mindroom.config.main import Config
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -125,6 +126,10 @@ class FakeRoom:
         """Answer from ``members``, or not at all while the room is unreadable."""
         del room_id
         return user_id in self.members if self.readable else None
+
+    async def membership_with_hints(self, room_id: str, user_id: str) -> tuple[bool | None, None]:
+        """The fake can authorize uploads but has no verified name evidence."""
+        return await self.is_member(room_id, user_id), None
 
     async def may_post(self, room_id: str, user_id: str) -> bool | None:
         """Answer from ``posters``, or not at all while the room is unreadable."""
@@ -287,11 +292,24 @@ class FakeTranscriber:
     gate: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
     requests: list[tuple[str, str, float]] = field(default_factory=list)
+    audio_types: list[str] = field(default_factory=list)
+    prompts: list[str | None] = field(default_factory=list)
 
-    async def transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
+    async def transcribe(
+        self,
+        audio: bytes,
+        *,
+        call_id: str,
+        user_id: str,
+        seconds: float,
+        mime_type: str = "audio/wav",
+        prompt: str | None = None,
+    ) -> str | None:
         """Record the request and answer ``text``."""
-        assert audio.startswith(b"RIFF")
+        assert audio.startswith({"audio/wav": b"RIFF", "audio/ogg": b"OggS"}[mime_type])
         self.requests.append((call_id, user_id, seconds))
+        self.audio_types.append(mime_type)
+        self.prompts.append(prompt)
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
@@ -336,6 +354,7 @@ class World:
     room: FakeRoom = field(default_factory=FakeRoom)
     transcriber: FakeTranscriber = field(default_factory=FakeTranscriber)
     notes: FakeNotes = field(default_factory=FakeNotes)
+    settings: CallTranscriptsConfig = field(default_factory=CallTranscriptsConfig)
     service: CallTranscriptService = field(init=False)
 
     def __post_init__(self) -> None:
@@ -354,6 +373,7 @@ class World:
             self.room,
             self.transcriber,
             self.notes,
+            settings=lambda: self.settings,
             clock=self.clock,
         )
         return self.service

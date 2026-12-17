@@ -23,12 +23,21 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class SpeechTranscriber:
-    """Transcribes WAV stretches with the settings read for each one, hinting the first of ``calls.transcripts.languages``."""
+    """Transcribe stretches with the voice STT settings and first of ``calls.transcripts.languages``."""
 
     config: Callable[[], Config]
     runtime_paths: RuntimePaths
 
-    async def transcribe(self, audio: bytes, *, call_id: str, user_id: str, seconds: float) -> str | None:
+    async def transcribe(
+        self,
+        audio: bytes,
+        *,
+        call_id: str,
+        user_id: str,
+        seconds: float,
+        mime_type: str = "audio/wav",
+        prompt: str | None = None,
+    ) -> str | None:
         """Return what was said, recording the speech service's usage; None when it could not be transcribed."""
         config = self.config()
         languages = config.calls.transcripts.languages
@@ -37,8 +46,9 @@ class SpeechTranscriber:
                 audio,
                 config,
                 self.runtime_paths,
-                mime_type="audio/wav",
+                mime_type=mime_type,
                 language=languages[0] if languages else None,
+                prompt=prompt,
             )
         except AIPolicyError:
             return None
