@@ -32,7 +32,8 @@ from mindroom.llm.errors import (
     ModelSafeguardRefusal,
     ProviderUnavailable,
 )
-from mindroom.llm.media import File
+from mindroom.llm.live_vision import LiveVision
+from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
@@ -92,6 +93,13 @@ _borrow_personal = partial(borrow_managed_codex_login, credentials_manager=None,
 
 def _payload(*, exp: int = 4102444800) -> dict[str, object]:
     return {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": exp})}}
+
+
+def _login_request(*, live: bool) -> ModelRequest:
+    def current() -> Image:
+        return Image(content=b"\xff\xd8\xffsynthetic\xff\xd9", mime_type="image/jpeg")
+
+    return replace(_REQUEST, live_vision=LiveVision("turn", current)) if live else _REQUEST
 
 
 def _encrypted_paths(root: Path, key: bytes = b"a" * 32) -> RuntimePaths:
@@ -375,12 +383,14 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
     ],
 )
 @pytest.mark.parametrize("raw_request", [False, True], ids=["extra-headers", "request-params"])
+@pytest.mark.parametrize("live", [False, True], ids=["text", "live-vision"])
 async def test_managed_codex_login_owns_authentication_and_account_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scope: str,
     account_id: str | None,
     raw_request: bool,
+    live: bool,
 ) -> None:
     monkeypatch.setenv(
         "OPENAI_CUSTOM_HEADERS",
@@ -427,6 +437,7 @@ async def test_managed_codex_login_owns_authentication_and_account_routing(
     sent: list[httpx2.Headers] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
+        assert (b"input_image" in request.content) is live
         sent.append(request.headers)
         return encoded_response(_responses_reply(*_text_events("Codex answered"), _completed()))
 
@@ -452,7 +463,7 @@ async def test_managed_codex_login_owns_authentication_and_account_routing(
         assert defaults["authorization"] == (f"Bearer {token}" if managed else "Bearer wrong")
         assert defaults.get("chatgpt-account-id") == (account_id if managed else "acct-wrong")
         with bind_request_headers(lambda: bound):
-            turn = await complete(adapter, _REQUEST)
+            turn = await complete(adapter, _login_request(live=live))
         if managed:
             assert adapter._routing_headers().get("chatgpt-account-id") == account_id
             assert turn.message.meta.cache_routing == adapter.cache_route_key
@@ -1180,11 +1191,14 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refreshed_reply", ["accepted", "rejected", "reconnected"])
 @pytest.mark.parametrize("scope", ["user", "shared"])
+@pytest.mark.parametrize("live", [False, True], ids=["text", "live-vision"])
 async def test_official_401_tries_refresh_once_before_forgetting_login(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     refreshed_reply: str,
     scope: str,
+    *,
+    live: bool,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
@@ -1200,6 +1214,7 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
     sent: list[str] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
+        assert (b"input_image" in request.content) is (live and not sent)
         sent.append(request.headers["authorization"])
         if sent[-1] == f"Bearer {fresh}":
             if refreshed_reply == "accepted":
@@ -1227,11 +1242,12 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
                 http_client=http_client,
             ),
         )
+        request = _login_request(live=live)
         if refreshed_reply == "accepted":
-            assert (await complete(adapter, _REQUEST)).message.content == "Refreshed answer"
+            assert (await complete(adapter, request)).message.content == "Refreshed answer"
         else:
             with pytest.raises(AuthenticationFailed) as error:
-                await complete(adapter, _REQUEST)
+                await complete(adapter, request)
             assert error.value.code == (
                 PROVIDER_LOGIN_REQUIRED if scope == "user" and refreshed_reply == "rejected" else None
             )

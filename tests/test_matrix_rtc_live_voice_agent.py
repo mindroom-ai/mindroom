@@ -365,3 +365,28 @@ def test_live_speaking_rate_instruction_bands_are_concise_and_clear(
     for fragment in expected_fragments:
         assert fragment in lowered
     assert ("resetting" in lowered) is is_reset
+
+
+@pytest.mark.asyncio
+async def test_new_speech_strips_the_image_from_a_queued_delegation() -> None:
+    """Only the latest utterance can still select a frame when the previous delegate releases the lock."""
+    ordinary = AsyncMock(return_value=CallAgentResponse("Voice only."))
+    old = AsyncMock(return_value=CallAgentResponse("Old."))
+    new = AsyncMock(return_value=CallAgentResponse("New."))
+    responders = iter((old, new))
+    sink = CommentarySink()
+    runner = _LiveDelegationRunner(
+        _options(ordinary, speech_responder=lambda: next(responders)),
+        cast("GPTLiveSession", sink),
+    )
+    async with runner._lock:
+        runner.user_spoke()
+        runner.submit(GPTLiveDelegation("queued", "First request"), ChatContext.empty())
+        runner.user_spoke()
+        runner.submit(GPTLiveDelegation("current", "Next request"), ChatContext.empty())
+    await asyncio.gather(*runner._tasks)
+    old.assert_not_called()
+    assert "First request" in ordinary.await_args.args[0]
+    assert "Next request" in new.await_args.args[0]
+    assert sink.results == [("Voice only.", "queued"), ("New.", "current")]
+    await runner.aclose()

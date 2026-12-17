@@ -73,6 +73,16 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
+[Live call vision](../voice-calls.md#showing-the-agent-a-screen) additionally requires an encrypted call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID and exact encrypted screen publication; the agent acknowledges the first fresh sample over Olm, not via room state.
+The receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
+A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
+A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Stopping revokes pending reads, not bytes already sent to a provider.
+The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
+The active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
+After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.

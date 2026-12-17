@@ -751,6 +751,7 @@ _CONTRACT_VALID_CASES: tuple[tuple[str, dict[str, object], dict[str, object]], .
     ("scroll", {"element_index": 2}, {"element_index": 2}),
     ("scroll", {"element_index": 2, "direction": "up"}, {"element_index": 2, "direction": "up", "pages": 1}),
     ("scroll", {"direction": "down"}, {"direction": "down", "pages": 1}),
+    ("scroll", {"direction": "left", "pixels": 2000}, {"direction": "left", "pixels": 2000}),
     ("scroll", {"direction": "up", "pages": 2, "x": 5, "y": 6}, {"direction": "up", "pages": 2, "x": 5, "y": 6}),
     ("keypress", {"keys": ["Return"]}, {"keys": ["return"]}),
     (
@@ -777,6 +778,11 @@ _CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
     ("scroll", {"pages": 2}),
     ("scroll", {"direction": "diagonal"}),
     ("scroll", {"direction": "down", "pages": 11}),
+    ("scroll", {"direction": "down", "pixels": 1, "pages": 1}),
+    ("scroll", {"direction": "down", "pixels": True}),
+    ("scroll", {"direction": "down", "pixels": 0}),
+    ("scroll", {"direction": "down", "pixels": 2001}),
+    ("scroll", {"element_index": 2, "pixels": 1}),
     ("scroll", {"direction": "down", "x": 1001, "y": 0}),
     ("click_element", {"element_index": 0, "click_count": 4}),
     ("click_element", {"element_index": 0, "click_count": True}),
@@ -793,7 +799,42 @@ _CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
     ("paste", {"text": "bad\x00char"}),
     ("paste", {"text": "ok", "format": "rtf"}),
     ("keypress", {"keys": ["command", "tab"]}),
+    ("keypress", {"keys": ["symbolic:spotlight"]}),
+    ("keypress", {"symbolic_hotkey": "lock_screen"}),
+    ("keypress", {"symbolic_hotkey": "spotlight", "keys": ["tab"]}),
+    ("keypress", {"symbolic_hotkey": "spotlight", "element_index": 1}),
 )
+
+
+def test_motion_parameters_are_bounded_and_round_trip_in_batches() -> None:
+    """Wire values are normalized once, then validated again on the helper."""
+    properties = cast("dict[str, dict[str, object]]", _DESKTOP_CONTROL_PARAMETERS["properties"])
+    assert properties["waypoints"]["maxItems"] == 16
+    assert properties["pixels"]["maximum"] == 2000
+    assert properties["symbolic_hotkey"]["enum"] == [
+        "input_source_next",
+        "input_source_prev",
+        "next_window",
+        "spotlight",
+    ]
+    drag = {"start_x": 0, "start_y": 0, "end_x": 1000, "end_y": 1000, "duration_ms": 100}
+    points = [{"x": i, "y": 1000} for i in range(16)]
+    for invalid in (
+        points * 2,
+        [0],
+        [{"x": 0}],
+        [{"x": True, "y": 0}],
+        [{"x": -1, "y": 0}],
+        [{"x": 1, "y": 2, "z": 3}],
+    ):
+        with pytest.raises(DesktopProtocolError):
+            normalize_gui_control_action("drag", {**drag, "waypoints": invalid})
+    steps = [
+        {"action": "drag", **drag, "waypoints": points},
+        {"action": "scroll", "pixels": 1, "direction": "right"},
+        {"action": "keypress", "symbolic_hotkey": "spotlight"},
+    ]
+    assert validate_batch_steps(validate_batch_steps(steps)) == steps
 
 
 def _standalone_args(raw: dict[str, object]) -> _AppArguments:
@@ -804,8 +845,11 @@ def _standalone_args(raw: dict[str, object]) -> _AppArguments:
 
 
 @pytest.mark.asyncio
-async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
+async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
+    monkeypatch.setattr("mindroom.desktop.macos_keycodes._current_layout_letters", lambda **_: None)
     assert set(_BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
     assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
 

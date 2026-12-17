@@ -1923,7 +1923,7 @@ class AgentBot:
     async def _on_rtc_event(
         self,
         room: nio.MatrixRoom,
-        event: nio.UnknownEvent,
+        event: nio.UnknownEvent | nio.RoomJoinRulesEvent,
     ) -> None:
         """Apply an admitted RTC event through the current call runtime."""
         call_manager = self._call_manager

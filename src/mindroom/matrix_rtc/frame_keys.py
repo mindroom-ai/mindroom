@@ -84,6 +84,10 @@ class FrameKeyManager:
     _exposed_to: set[_SharedWith] = field(default_factory=set, init=False)
     _newest_inbound_ts: dict[tuple[str, str, int], int] = field(default_factory=dict, init=False)
 
+    def exclusive_to(self, member: CallMember, applied_generation: int) -> bool:
+        """Require the installed key, not a pending rotation or a reused wire index, to target only this member."""
+        return self._key_generation == applied_generation and self._exposed_to == {_share(member)}
+
     def update_memberships(self, members: list[CallMember], now_ms: int) -> _KeyDistribution | None:
         """Reconcile the outbound key with the current remote memberships.
 

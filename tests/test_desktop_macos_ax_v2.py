@@ -58,7 +58,8 @@ from mindroom.desktop.provider import (
     _capture_macos_window,
 )
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.desktop_helpers import APP_ID, FakeProvider, _command, virtual_ax_clock
+from tests.desktop_helpers import APP_ID, FakeProvider, SyntheticDesktopBridge, _command, virtual_ax_clock
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 from tests.test_desktop_accessibility import (
     FakeMacServices,
     FakeRunningApplication,
@@ -779,10 +780,14 @@ def ax_receipt_bridge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices]]:
     """Run bridge actions against fake AX and inert OS guards."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", Mock(return_value=False))
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     backend, services, _ = _batched_backend()
     provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    display = DisplayGeometry("primary", DesktopRect(0, 0, 1280, 800), 1280, 800)
+    provider._display_geometry = lambda: (display,)
     controller = PinnedMatrixDevice("@controller:example.org", "CTRL", "ed25519key")
     command = _command()
     policy = DesktopBridgePolicy(
@@ -791,6 +796,7 @@ def ax_receipt_bridge(
         frozenset({command.agent_name}),
         frozenset({APP_ID}),
         allow_control=True,
+        control_lease_expires_at_ms=70_000,
     )
     bridge = DesktopBridge(
         client=Mock(),
@@ -843,7 +849,6 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
         monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
         monkeypatch.setattr(macos_input, "_quartz", Mock())
         monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
-        monkeypatch.setattr(macos_skylight, "activate_without_raise", Mock())
 
         def sleep(delay: float) -> None:
             if delay == (0.05 if interrupt_at == "activation" else 0.015):
@@ -894,8 +899,6 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     bridge.grant_local_control(60)
     if off_display:
         services.attributes["window-1"]["position"] = SimpleNamespace(x=600, y=20)
-        display = DisplayGeometry("primary", DesktopRect(0, 0, 1280, 800), 1280, 800)
-        monkeypatch.setattr(bridge.provider, "_display_geometry", lambda: (display,))
     row = services.attributes["button"]
     x = 1190 if off_display else 100
     y = 100 if action == "click_element" and not off_display else 900
@@ -935,11 +938,314 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     assert "AX scrolling succeeded" in warning
     if off_display:
         assert "inside one display" in warning
-    assert receipt.result["state"]["state_id"] != state.state_id
+        assert receipt.result["follow_up_state"] == "failed"
+        assert "state" not in receipt.result
+    else:
+        assert receipt.result["state"]["state_id"] != state.state_id
     if action == "batch":
         assert receipt.result["completed_steps"] == 0
     pointer.assert_not_called()
     assert services.performed_actions == [("button", "AXScrollToVisible")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "scroll_error", "outcome"),
+    [
+        ("click_element", -25206, "not_sent"),
+        ("batch", -25208, "not_sent"),
+        ("scroll", -25206, "not_sent"),
+        ("scroll", 0, "completed"),
+        ("click_element", -25204, "unknown"),
+    ],
+)
+async def test_ax_delivery_receipt_distinguishes_unsupported_from_uncertain_scroll(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    scroll_error: int,
+    outcome: str,
+) -> None:
+    """Only definite non-delivery permits fallback; an uncertain scroll can have moved the target."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    services.actions["button"] = UserList(["AXPress", "AXScrollToVisible"])
+    services.action_errors["button", "AXPress"] = -25206
+    services.action_errors["button", "AXScrollToVisible"] = scroll_error
+    if outcome == "unknown":
+        services.attributes["button"].update(
+            position=SimpleNamespace(x=90, y=90),
+            size=SimpleNamespace(width=20, height=20),
+        )
+    pointer = Mock()
+    monkeypatch.setattr(LocalDesktopProvider, "_click_point", pointer)
+    state = backend.get_app_state(APP_ID)
+    args = {"steps": [{"action": "click_element", "element_index": 1}]} if action == "batch" else {"element_index": 1}
+    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, **args})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    execution = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    receipt = await bridge._execution_response(command, execution, "none", key)
+    pointer.assert_not_called()
+    attempted = [] if action == "scroll" else [("button", "AXPress")]
+    assert services.performed_actions == [*attempted, ("button", "AXScrollToVisible")]
+    assert receipt.ok is (outcome != "not_sent"), receipt
+    if outcome == "completed":
+        assert receipt.result["action_completed"] is True
+    else:
+        assert receipt.result["action_outcome"] == outcome
+    if action == "batch":
+        assert receipt.result["completed_steps"] == 0
+        assert receipt.result["failed_step"] == {"index": 0, "action": "click_element"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["unsupported", "disabled-after-focus"])
+async def test_menu_refusal_counts_only_successful_ax_effects(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    """A menu denial is unsent unless an earlier operation already changed responder focus."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
+    services.attributes["menu"] = {"children": ["undo"]}
+    services.attributes["undo"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "Z", "enabled": True}
+    services.action_errors["undo", "AXPress"] = -25206
+    services.windows = ["window-1", "window-2"]
+    state = backend.get_app_state(APP_ID)
+    monkeypatch.setattr(desktop_provider, "_macos_window_id", lambda *_a, **_kw: 7)
+    monkeypatch.setattr("mindroom.desktop.macos_keycodes._current_layout_letters", lambda **_: None)
+    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("Unexpected fallback"))
+    if stop == "disabled-after-focus":
+        services.window = "window-2"
+
+        def focus(window: object, attribute: str, value: object) -> int:
+            assert (window, attribute, value) == ("window-1", "AXMain", True)
+            services.window = "window-1"
+            services.attributes["undo"]["enabled"] = False
+            return 0
+
+        monkeypatch.setattr(services, "AXUIElementSetAttributeValue", focus)
+    command = _command("keypress", parameters={"app": APP_ID, "state_id": state.state_id, "keys": ["cmd", "z"]})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert services.performed_actions == ([("undo", "AXPress")] if stop == "unsupported" else [])
+    assert receipt.result["action_outcome"] == ("not_sent" if stop == "unsupported" else "unknown")
+
+
+@pytest.mark.asyncio
+async def test_blocking_sheet_after_ax_focus_preserves_partial_receipt(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful focus write counts even when a sheet prevents the first chunk."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    services.settable_attributes["button"] = {"value", "focused"}
+    state = backend.get_app_state(APP_ID)
+    write = services.AXUIElementSetAttributeValue
+
+    def focus(reference: object, attribute: str, value: object) -> int:
+        assert (reference, attribute, value) == ("button", "focused", True)
+        result = write(reference, attribute, value)
+        services.attributes["window-1"]["sheets"] = ["sheet"]
+        services.attributes["sheet"] = {"role": "AXSheet"}
+        return result
+
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", focus)
+    monkeypatch.setattr(macos_input, "type_text_background", lambda *_a, **_kw: pytest.fail("Unexpected typing"))
+    params = {"app": APP_ID, "state_id": state.state_id, "element_index": 1, "text": "update"}
+    command = _command("type_text", parameters=params)
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert services.focused_element == "button"
+    assert receipt.result["refusal_reason"] == "blocking_sheet"
+    assert receipt.result["action_outcome"] == "partial"
+    assert receipt.ok
+    assert receipt.result["action_completed"] is False
+    assert "may be partial" in receipt.result["warning"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_paste_in_focused_window_reports_unsent_first_step(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paste's format-specific recovery advice must not erase a definite menu refusal."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    services.attributes[("app", 42)] = {"AXMenuBar": "menu"}
+    services.attributes["menu"] = {"children": ["paste"]}
+    services.attributes["paste"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "V", "enabled": False}
+    services.focused_element = "button"
+    state = backend.get_app_state(APP_ID)
+    _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
+    monkeypatch.setattr(desktop_provider, "_macos_window_id", lambda *_a, **_kw: 7)
+    monkeypatch.setattr(macos_input, "keypress_background", lambda *_a, **_kw: pytest.fail("Unexpected fallback"))
+    steps = [{"action": "paste", "text": "draft", "format": "md"}]
+    command = _command("batch", parameters={"app": APP_ID, "state_id": state.state_id, "steps": steps})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert "no Markdown paste was sent" in str(receipt.error)
+    assert services.performed_actions == []
+    assert receipt.result["action_outcome"] == "not_sent"
+    assert receipt.result["completed_steps"] == 0
+    assert receipt.result["total_steps"] == 1
+    assert receipt.result["failed_step"] == {"index": 0, "action": "paste"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("focus", [False, True])
+async def test_unsupported_ax_value_write_preserves_prior_focus(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    focus: bool,
+) -> None:
+    """An unsupported attribute write neither manufactures nor erases a preceding AXPress effect."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    services.actions["button"] = UserList(["AXPress"] if focus else [])
+    state = backend.get_app_state(APP_ID)
+    write = Mock(return_value=-25205)
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", write)
+    parameters = {"app": APP_ID, "state_id": state.state_id, "element_index": 1, "value": "updated"}
+    command = _command("set_value", parameters=parameters)
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert services.performed_actions == ([("button", "AXPress")] if focus else [])
+    write.assert_called_once_with("button", "value", "updated")
+    assert receipt.ok is focus
+    assert receipt.result["action_outcome"] == ("unknown" if focus else "not_sent")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click", "drag"])
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("stage", ["before", "activated", "not-activated"])
+async def test_pid_pointer_topology_fence_preserves_activation_progress(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    stage: str,
+    *,
+    batch: bool,
+) -> None:
+    """A focus change, but not an attempted activation, prevents a clean unsent refusal."""
+    bridge, _, _ = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    provider = bridge.provider
+    assert isinstance(provider, LocalDesktopProvider)
+    state = provider.get_app_state(APP_ID)
+    activation = Mock(return_value=stage == "activated")
+    post = Mock(side_effect=pytest.fail.Exception("Pointer dispatch after a topology change"))
+    monkeypatch.setattr(macos_input, "_quartz", Mock())
+    monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", activation)
+    original = provider._display_geometry()[0]
+    scaled = replace(original, pixel_width=2560, pixel_height=1600)
+
+    def resolve(*_args: object, **_kwargs: object) -> tuple[int, int, DesktopRect]:
+        if stage == "before":
+            provider._display_geometry = lambda: (scaled,)
+        return 42, 88, state.window
+
+    def settle(delay: float) -> None:
+        assert delay == 0.05
+        provider._display_geometry = lambda: (scaled,)
+
+    monkeypatch.setattr(desktop_provider, "_macos_input_target", resolve)
+    monkeypatch.setattr(macos_input, "time", SimpleNamespace(sleep=settle))
+    point = {"x": 200, "y": 500} if action == "click" else {"start_x": 5, "start_y": 5, "end_x": 50, "end_y": 50}
+    params = {"steps": [{"action": action, **point}]} if batch else point
+    command = _command("batch" if batch else action, parameters={"app": APP_ID, "state_id": state.state_id, **params})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key, screenshot_captured=True)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert activation.call_count == int(stage != "before")
+    post.assert_not_called()
+    if stage == "activated":
+        assert receipt.ok
+        assert receipt.result["action_outcome"] == "unknown"
+        assert "topology" in receipt.result["warning"]
+        assert "do not repeat" in receipt.result["warning"]
+        if batch:
+            assert receipt.result["completed_steps"] == 0
+            assert receipt.result["failed_step"]["action"] == action
+    else:
+        assert not receipt.ok
+        assert "topology" in str(receipt.error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["set_value", "paste", "scroll_element"])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_topology_change_after_ax_effect_preserves_receipt(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    *,
+    batch: bool,
+) -> None:
+    """A new display scale during an AX effect must not turn it into a retryable refusal."""
+    bridge, _, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    provider = bridge.provider
+    assert isinstance(provider, LocalDesktopProvider)
+    original = provider._display_geometry()[0]
+    scaled = replace(original, pixel_width=2560, pixel_height=1600)
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    services.settable_attributes["button"] = {"value", "AXSelectedText"}
+    services.focused_element = "button"
+    args: dict[str, object] = {"element_index": 1, "value": "updated"}
+    if action == "scroll_element":
+        args = {"element_index": 1, "direction": "down", "pages": 1}
+        services.attributes["button"].update(role="AXRow", position=SimpleNamespace(x=100, y=900))
+        services.actions["button"] = UserList(["AXScrollToVisible"])
+        monkeypatch.setattr(provider, "_scroll_input", lambda *_a, **_kw: pytest.fail("Stale wheel post"))
+    elif action == "paste":
+        args = {"text": "updated"}
+        monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kw: pytest.fail("Unexpected paste"))
+    state = provider.get_app_state(APP_ID)
+    services.set_attribute_calls.clear()
+    provider._display_geometry = lambda: (
+        scaled if services.set_attribute_calls or services.performed_actions else original,
+    )
+    params = {"steps": [{"action": action, **args}]} if batch else args
+    command = _command("batch" if batch else action, parameters={"app": APP_ID, "state_id": state.state_id, **params})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    prepared = replace(bridge._prepare_command(command, key), mode="tree")
+    execution = await bridge._execute_safely(prepared, key)
+    receipt = await bridge._execution_response(command, execution, prepared.mode, key)
+    assert receipt.ok, receipt
+    assert "topology" in receipt.result["warning"]
+    if action == "scroll_element":
+        assert services.performed_actions == [("button", "AXScrollToVisible")]
+        assert receipt.result["action_outcome"] == "partial"
+        assert "AX scrolling succeeded" in receipt.result["warning"]
+    else:
+        attr = "value" if action == "set_value" else "AXSelectedText"
+        assert services.set_attribute_calls == [("button", attr, "updated")]
+        assert receipt.result["action_outcome"] == "unknown"
+        assert "do not repeat" in receipt.result["warning"]
+    if batch:
+        assert receipt.result["completed_steps"] == 0
+        assert receipt.result["failed_step"]["action"] == action
 
 
 @pytest.mark.asyncio
@@ -1172,6 +1478,49 @@ def test_scroll_element_clips_nested_viewports(
     element = next(el for el in state.elements if el.name == name)
     target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
     assert target.element.bounds == wheel_bounds
+    assert not services.performed_actions
+
+
+@pytest.mark.parametrize(("name", "inner_y"), [("Inner", 400), ("Document", 400), ("Inner", 450), ("Document", 450)])
+def test_pixel_scroll_uses_visible_intersection_without_ax_reveal(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    inner_y: int,
+) -> None:
+    """Target the exposed strip of a nested area or tall document; never scroll a hidden area into view."""
+    backend, services = nested_scroll_backend
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    services.attributes["inner"]["position"] = SimpleNamespace(x=40, y=inner_y)
+    services.attributes["document"].update(
+        position=SimpleNamespace(x=40, y=inner_y),
+        size=SimpleNamespace(width=200, height=1600),
+    )
+    services.actions[name.lower()] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == name)
+    provider = LocalDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    provider._display_geometry = lambda: (DisplayGeometry("main", DesktopRect(0, 0, 1920, 1080), 1920, 1080),)
+    wheel = Mock()
+    monkeypatch.setattr(provider, "_scroll_input", wheel)
+
+    def scroll() -> None:
+        provider.scroll(
+            destination=InputDestination(APP_ID, state.state_id),
+            element_index=element.index,
+            direction="down",
+            pixels=7,
+        )
+
+    if inner_y == 450:
+        with pytest.raises(DesktopProviderError, match="no scrollable"):
+            scroll()
+        wheel.assert_not_called()
+    else:
+        scroll()
+        assert wheel.call_args.args == ("down", -7, 140, 425)
+        assert wheel.call_args.kwargs["unit"] == "pixel"
     assert not services.performed_actions
 
 
@@ -1457,6 +1806,47 @@ async def test_ax_text_action_honors_escape_before_writing(
     assert services.performed_actions == ([("button", "AXPress")] if after_focus and action == "set_value" else [])
     expected_writes = [("button", "focused", True)] if after_focus and action == "select_text" else []
     assert services.set_attribute_calls == expected_writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["activated", "not-activated", "main-error"])
+async def test_ax_window_activation_progress_before_element_focus(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    """Count only successful PID activation and never continue after an uncertain AXMain write."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    monkeypatch.setattr(macos_skylight, "ax_window_id", lambda ref: {"window-1": 88, "window-2": 99}.get(ref))
+    services.attributes["button"]["role"] = "AXTextArea"
+    services.settable_attributes["button"] = {"focused", "AXSelectedTextRange"}
+    services.windows = ["window-1", "window-2"]
+    state = backend.get_app_state(APP_ID)
+    services.window = "window-2"
+
+    def activate(pid: int, window_id: int) -> bool:
+        assert (pid, window_id) == (42, 88)
+        if stop != "main-error":
+            bridge.revoke_local_control()
+        return stop == "activated"
+
+    activation = Mock(side_effect=activate)
+    write = Mock(return_value=-25204)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", activation)
+    monkeypatch.setattr(services, "AXUIElementSetAttributeValue", write)
+    parameters = {"app": APP_ID, "state_id": state.state_id, "element_index": 1, "text": "draft"}
+    command = _command("select_text", parameters=parameters)
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    activation.assert_called_once()
+    if stop == "main-error":
+        write.assert_called_once_with("window-1", "AXMain", True)
+    else:
+        write.assert_not_called()
+    assert receipt.result["action_outcome"] == ("not_sent" if stop == "not-activated" else "unknown")
 
 
 @pytest.mark.asyncio
@@ -2052,8 +2442,10 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
         *,
         before_chunk: Callable[[], None],
         before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
     ) -> None:
         before_focus()
+        on_focus()
         if sent_chunks:
             before_chunk()
             services.attributes["button"]["value"] = "first chunk"
@@ -2724,7 +3116,17 @@ def test_xpc_clipboard_paste_preflights_resolved_secure_input_owner(
     secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=owner_pid)
     monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
 
-    def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+    def paste_key(
+        pid: int,
+        wid: int,
+        keys: tuple[str, ...],
+        *,
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+        before_deliver: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
         assert (pid, wid, keys) == (778, 81441, ("command", "v"))
         before_deliver()
         services.attributes["filename"]["value"] = "new name"
@@ -2757,7 +3159,17 @@ def test_xpc_paste_verifies_only_the_recipient_editor(
         secure = macos_secure_input.SecureInputState(enabled=True, owner_pid=778)
         monkeypatch.setattr(macos_secure_input, "secure_input_state", lambda: secure)
 
-    def paste_key(pid: int, wid: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+    def paste_key(
+        pid: int,
+        wid: int,
+        keys: tuple[str, ...],
+        *,
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+        before_deliver: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
         assert (pid, wid, keys) == (778, 81441, ("command", "v"))
         before_deliver()
         services.attributes["button"]["value"] = "changed host text"
@@ -2812,7 +3224,17 @@ def test_xpc_paste_does_not_retarget_to_another_field(
     if drift in {"wrong-window", "native-field", "native-read-error"}:
         monkeypatch.setattr(macos_paste, "paste_with_clipboard", lambda **_kw: pytest.fail("No clipboard fallback"))
 
-    def paste_key(_pid: int, _wid: int, _keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+    def paste_key(
+        _pid: int,
+        _wid: int,
+        _keys: tuple[str, ...],
+        *,
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+        before_deliver: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
         if drift == "clipboard-field":
             focus[services.kAXFocusedUIElementAttribute] = "other-field"
         before_deliver()
@@ -2892,6 +3314,7 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
 ) -> None:
     """DesktopBridge runs click_element + wait_for + select_text + paste in one batch and reports partial wait_for timeouts."""
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     poll_calls = 0
     elapsed = [0.0]
 
@@ -2941,7 +3364,7 @@ async def test_bridge_executes_batch_with_wait_for_paste_and_select_text_and_rep
     async def fake_sleep(seconds: float) -> None:
         elapsed[0] += seconds
 
-    bridge = DesktopBridge(
+    bridge = SyntheticDesktopBridge(
         client=SimpleNamespace(),  # type: ignore[arg-type]
         policy=policy,
         provider=provider,

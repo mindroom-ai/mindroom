@@ -160,6 +160,35 @@ calls:
     assistant: openai-live
 ```
 
+### Showing the agent a screen
+
+In a private, encrypted MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+Wait for the agent to confirm that it is receiving the share, then ask a question aloud.
+This confirmation means the agent received a frame, not that any particular reply used it.
+Stop sharing to keep talking without sending more frames.
+Sharing does not grant desktop control, and the agent does not receive screen audio.
+The `realtime` and `cascaded` profiles decline the share without interrupting voice.
+On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
+
+Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint.
+For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
+A custom endpoint, a text-only model or a client that sends only a generic screen track is not sufficient.
+Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a live image.
+Only the caller and agent may be joined to the call room, with one device each in the call.
+A change of participants, failed encryption, a muted or stalled screen, or a disconnect ends the share; start a new share to resume.
+
+Once MindRoom admits a screen image for an answer, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
+Joining from a second device ends sharing, but the original device can keep talking.
+If only the second device remains, the agent leaves rather than continuing there. End the call and start a new one to switch devices.
+
+The speech model does not watch a live video feed. Silence alone never sends an image to the agent model.
+For a delegated request, MindRoom can send one recent still to the selected agent model when it can attribute speech to the sharing device.
+It skips missing or stale frames, model fallbacks, retries, and turns that need a saved provider compaction checkpoint.
+MindRoom does not save the images in chat, call transcripts, agent history, or request logs.
+The request uses `store: false`, but the provider's own data controls and prompt caching still apply.
+The agent's normal text and tool records can contain information it read on screen, and the speech service receives the delegated answer.
+Do not share information you would not send to these services.
+
 ### Cascaded
 
 Each finalized transcript goes through the agent's normal response path, with the same model resolution, system prompt, instructions, knowledge, skills, tools, requester identity, and history.
@@ -326,7 +355,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 
 ## Transcripts and memory
 
-Every call writes a markdown transcript as it goes.
+Calls write a markdown transcript as they go.
+After the first delegated request with an admitted screen image, MindRoom stops adding speech to the live, saved and posted transcripts for the rest of that call, even after sharing stops or the agent reconnects.
+This keeps later spoken references to the screen out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -514,7 +545,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- Audio only: the agent neither sends nor receives video or screen shares.
+- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.
