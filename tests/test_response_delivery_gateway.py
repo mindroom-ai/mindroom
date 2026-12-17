@@ -1082,6 +1082,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         ("text", "source_kind"),
         [
             ("Finding", SILENT_SCHEDULE_SOURCE_KIND),
+            ("```text\nNO_REPLY\n```\nThis value is invalid.", SILENT_SCHEDULE_SOURCE_KIND),
             (f"Finding mentions {SILENT_SCHEDULE_NO_REPLY_TOKEN}", SILENT_SCHEDULE_SOURCE_KIND),
             (f"{SILENT_SCHEDULE_NO_REPLY_TOKEN}\nFinding after the token", SILENT_SCHEDULE_SOURCE_KIND),
             (f"[{SILENT_SCHEDULE_NO_REPLY_TOKEN}]", SILENT_SCHEDULE_SOURCE_KIND),
@@ -1105,6 +1106,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert outcome.ending == Completed()
         assert outcome.event_id == "$sent"
         send.assert_awaited_once()
+        assert send.await_args.args[2]["body"] == text
 
     async def test_an_empty_answer_ends_the_placeholder_it_showed_with_a_note(
         self,

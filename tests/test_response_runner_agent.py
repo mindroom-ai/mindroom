@@ -2176,6 +2176,7 @@ class TestAgentBot(AgentBotTestBase):
         ("response_text", "reported"),
         [
             ("Finding", True),
+            ("```text\nNO_REPLY\n```\nThis value is invalid.", True),
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, False),
         ],
     )
@@ -2251,7 +2252,7 @@ class TestAgentBot(AgentBotTestBase):
                 for write in updates
                 if write["content"].get("io.mindroom.stream_status") == "completed"
             ]
-            assert finding["body"] == "Finding"
+            assert finding["body"] == response_text
             assert finding["m.relates_to"]["rel_type"] == "m.thread"
             assert finding["m.relates_to"]["event_id"] == "$root"
             assert "io.mindroom.suppress_push" not in finding

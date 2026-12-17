@@ -2482,7 +2482,8 @@ class DeliveryGateway:
                 snapshot=snapshot,
             )
 
-        if silent or keep_reply:
+        # Only an already-public reply can carry a withheld marker from its earlier presentation.
+        if keep_reply or (silent and handle.reply.public_event_id is not None):
             shown = content_keys.without_no_report_lines(draft.response_text)
             if silent:
                 shown = shown.lstrip("\n")
