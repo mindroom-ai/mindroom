@@ -797,6 +797,7 @@ class AgentBot:
                 dispatch_source_is_terminal=self._journal_dispatcher.source_is_terminal,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
+                repair_room_history=self._conversation_reader.hydrator.repair_room_history,
             ),
         )
         self._voice_ingress = VoiceIngress(

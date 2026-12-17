@@ -185,14 +185,14 @@ def _set_newcomer_state(
     )
 
 
-async def _prompt(bot: AgentBot, room_id: str = _ROOM) -> None:
+async def _prompt(bot: AgentBot, room_id: str = _ROOM, *, thread_id: str | None = _THREAD) -> None:
     store = bot.journal_principal()
-    await admit(store, "$turn", room_id=room_id, thread_id=_THREAD, sender=_REQUESTER)
+    await admit(store, "$turn", room_id=room_id, thread_id=thread_id, sender=_REQUESTER)
     await admit(
         store,
         _QUESTION,
         room_id=room_id,
-        thread_id=_THREAD,
+        thread_id=thread_id,
         ts=2000,
         sender=bot.matrix_id.full_id,
         event_class=EventClass.CONTEXT_ONLY,
@@ -1097,15 +1097,16 @@ async def _project_sdk_prompt(
     edited: bool = False,
     unresolved: bool = False,
     options: dict[str, str] | None = None,
+    thread_id: str | None = _THREAD,
 ) -> dict[str, object]:
     principal = bot.journal_principal()
     if edited:
-        await _prompt(bot)
+        await _prompt(bot, thread_id=thread_id)
         content = interactive_edit(_QUESTION, "Pick a shape", "circle", source_event_id="$turn")
         if unresolved:
             content = sidecar(content)
     else:
-        await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+        await admit(principal, "$turn", room_id=_ROOM, thread_id=thread_id, sender=_REQUESTER)
         await principal.settle("$turn")
         content = interactive_prompt("Pick a shape", "circle", source_event_id="$turn")
         if unresolved:
@@ -1120,7 +1121,7 @@ async def _project_sdk_prompt(
         principal,
         "$revision" if edited else _QUESTION,
         room_id=_ROOM,
-        thread_id=_THREAD,
+        thread_id=thread_id,
         sender=bot.matrix_id.full_id,
         ts=3000,
         event_class=EventClass.CONTEXT_ONLY,
@@ -1210,6 +1211,21 @@ async def test_option_matching_keeps_exact_values_before_trimming(
     assert (answer.status, answer.selected_key, answer.selected_value) == ("answered", key, value)
 
 
+def _prompt_redaction(target: str) -> nio.Event:
+    event = nio.Event.parse_event(
+        {
+            "event_id": "$redaction",
+            "sender": _REQUESTER,
+            "origin_server_ts": 4000,
+            "type": "m.room.redaction",
+            "redacts": target,
+            "content": {},
+        },
+    )
+    assert isinstance(event, nio.Event)
+    return event
+
+
 @pytest.mark.parametrize(
     ("redacted", "repair_available"),
     [(_QUESTION, True), ("$revision", True), (_QUESTION, False), ("$revision", False), (None, True)],
@@ -1224,20 +1240,7 @@ async def test_plugin_answer_repairs_sync_gap_before_claiming(
     await _project_sdk_prompt(bot, edited=redacted == "$revision")
     principal = bot.journal_principal()
     assert await record_room_history_recovery(principal, _ROOM) is not None
-    events: list[nio.Event] = []
-    if redacted is not None:
-        redaction = nio.Event.parse_event(
-            {
-                "event_id": "$redaction",
-                "sender": _REQUESTER,
-                "origin_server_ts": 4000,
-                "type": "m.room.redaction",
-                "redacts": redacted,
-                "content": {},
-            },
-        )
-        assert isinstance(redaction, nio.Event)
-        events.append(redaction)
+    events = [] if redacted is None else [_prompt_redaction(redacted)]
 
     async def page(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
         assert bot.orchestrator.response_admission_gate.in_flight_response_count == 0
@@ -1380,9 +1383,9 @@ async def test_plugin_answer_rechecks_authorization_after_repair(tmp_path: Path,
     client.room_send.assert_not_awaited()
 
 
-async def _answered_edit(bot: AgentBot) -> JournalEvent:
+async def _answered_edit(bot: AgentBot, *, thread_id: str | None = _THREAD) -> JournalEvent:
     """Claim the edited prompt without draining its pending answer."""
-    await _project_sdk_prompt(bot, edited=True)
+    await _project_sdk_prompt(bot, edited=True, thread_id=thread_id)
     assert (await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)).status == "answered"
     (source,) = await bot.journal_principal().pending()
     return source
@@ -1488,9 +1491,14 @@ def _answer_sources(source_event_id: str) -> ResponseSources:
     return ResponseSources((source_event_id,), (source_event_id,), (_QUESTION,))
 
 
-async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[str, str, str]:
+async def _start_plugin_answer_reply(
+    bot: AgentBot,
+    client: AsyncMock,
+    *,
+    thread_id: str | None = _THREAD,
+) -> tuple[str, str, str]:
     """Start a plugin answer's reply with a pending source, confirmed placeholder, and open span."""
-    source = await _answered_edit(bot)
+    source = await _answered_edit(bot, thread_id=thread_id)
     principal = bot.journal_principal()
     selection = await principal.stored_selection(source.event_id)
     assert selection is not None
@@ -1522,7 +1530,7 @@ async def _start_plugin_answer_reply(bot: AgentBot, client: AsyncMock) -> tuple[
             discovery_event_ids=record.discovery_event_ids,
         ),
         room_id=_ROOM,
-        thread_id=_THREAD,
+        thread_id=thread_id,
         existing_event_id=placeholder,
         interactive_span_id=span_id,
     )
@@ -1579,6 +1587,100 @@ async def test_first_sync_redaction_ends_a_plugin_reply_waiting_for_restart_repl
         assert await principal.pending() == ()
     finally:
         await reopened.close()
+
+
+@pytest.mark.parametrize("thread_id", [_THREAD, None], ids=["thread", "room"])
+@pytest.mark.parametrize("has_placeholder", [False, True], ids=["unstarted", "started"])
+async def test_first_sync_gap_discards_plugin_answer_before_sending_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+    has_placeholder: bool,
+) -> None:
+    """Replay must repair the room before trusting the selected revision, even without a thread."""
+    path = tmp_path / "answers.sqlite3"
+    store = EventJournalStore.open_sqlite(path)
+    try:
+        bot = _bot(tmp_path, journal_store=store)
+        client = _serve(bot, _ROOM, _REQUESTER)
+        if has_placeholder:
+            source_id, placeholder, _ = await _start_plugin_answer_reply(bot, client, thread_id=thread_id)
+        else:
+            source_id = (await _answered_edit(bot, thread_id=thread_id)).event_id
+            placeholder = None
+    finally:
+        await store.close()
+
+    reopened = EventJournalStore.open_sqlite(path)
+    try:
+        restarted = _bot(tmp_path, journal_store=reopened)
+        client = _serve(restarted, _ROOM, _REQUESTER)
+        await restarted._take_over_replies()
+        principal = restarted.journal_principal()
+        # First sync records a gap, not the redaction itself. Only /messages returns it.
+        assert await record_room_history_recovery(principal, _ROOM) is not None
+        selection = await principal.stored_selection(source_id)
+        assert selection is not None
+        assert (selection.thread_id, selection.selected_value) == (thread_id, "circle")
+        client.room_messages.return_value = nio.RoomMessagesResponse(
+            _ROOM,
+            [_prompt_redaction("$revision")],
+            "start",
+            None,
+        )
+        client.room_redact.return_value = nio.RoomRedactResponse(event_id="$remove-placeholder", room_id=_ROOM)
+        model = AsyncMock(return_value="deleted prompt should not run")
+        monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+
+        await restarted._journal_dispatcher.drain_once()
+        await _drain_selections(restarted)
+        assert await wait_for_background_tasks(timeout=5, owner=restarted._runtime_view)
+        client.room_send.assert_not_awaited()
+        model.assert_not_awaited()
+        client.room_messages.assert_awaited_once()
+        assert await principal.room_history_recovery(_ROOM) is None
+        assert await principal.deleted_event_ids(_ROOM, (_QUESTION, "$revision")) == frozenset({"$revision"})
+        await _assert_scrubbed_answer(restarted, source_id)
+        if placeholder is None:
+            client.room_redact.assert_not_awaited()
+        else:
+            client.room_redact.assert_awaited_once_with(_ROOM, placeholder, reason="Reply removed")
+    finally:
+        await reopened.close()
+
+
+async def test_plugin_answer_rechecks_selection_after_history_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A revision redacted during history refresh must invalidate the source despite the surviving question."""
+    bot, client = _served_bot(tmp_path)
+    source = await _answered_edit(bot)
+    principal = bot.journal_principal()
+    client.room_send.reset_mock()
+    send = client.room_send.side_effect
+
+    async def send_then_gap(*, content: dict[str, object], **kwargs: object) -> nio.RoomSendResponse:
+        response = send(content=content, **kwargs)
+        if content["body"] == "Thinking...":
+            assert await record_room_history_recovery(principal, _ROOM) is not None
+        return response
+
+    client.room_send.side_effect = send_then_gap
+    client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM, [_prompt_redaction("$revision")], "start", None)
+    client.room_redact.return_value = nio.RoomRedactResponse(event_id="$remove-placeholder", room_id=_ROOM)
+    model = AsyncMock(return_value="deleted prompt should not run")
+    monkeypatch.setattr(response_runner, "stream_agent_response", streamed_answer(model))
+
+    await bot._journal_dispatcher.drain_once()
+    await _drain_selections(bot)
+    assert await wait_for_background_tasks(timeout=5, owner=bot._runtime_view)
+    model.assert_not_awaited()
+    client.room_send.assert_awaited_once()
+    assert client.room_send.await_args.kwargs["content"]["body"] == "Thinking..."
+    client.room_redact.assert_awaited_once_with(_ROOM, "$sent2", reason="Reply removed")
+    assert await principal.deleted_event_ids(_ROOM, (_QUESTION, "$revision")) == frozenset({"$revision"})
+    await _assert_scrubbed_answer(bot, source.event_id)
 
 
 async def test_redacted_plugin_answer_leaves_approval_held_source_owned(tmp_path: Path) -> None:

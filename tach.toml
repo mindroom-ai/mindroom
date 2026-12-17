@@ -11853,6 +11853,7 @@ depends_on = [
     "mindroom.reply_presentation",
     "mindroom.hooks.context",
     "mindroom.turns.facts",
+    "mindroom.turn_store",
 ]
 visibility = ["mindroom.bot"]
 

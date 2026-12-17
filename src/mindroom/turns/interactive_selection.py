@@ -27,10 +27,11 @@ from mindroom.response_lifecycle import response_lifecycle_reservation_context
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_store import SourcePreparation
 from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     import nio
     import structlog
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import JournalEvent
     from mindroom.ingress_validation import IngressValidator
     from mindroom.interactive_models import InteractiveSelection
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
@@ -77,6 +79,10 @@ def _allow_active_run(_room_id: str) -> bool:
     return True
 
 
+async def _noop_repair_room_history(_room_id: str) -> None:
+    pass
+
+
 @dataclass(frozen=True)
 class InteractiveSelectionsDeps:
     """Collaborators needed to admit and run interactive selections."""
@@ -96,6 +102,7 @@ class InteractiveSelectionsDeps:
     dispatch_source_is_terminal: Callable[[str], Coroutine[Any, Any, bool]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
+    repair_room_history: Callable[[str], Awaitable[None]] = _noop_repair_room_history
 
 
 @dataclass
@@ -363,7 +370,7 @@ class InteractiveSelections:
                 return False
             raise
 
-    async def _execute_admitted_interactive_selection(
+    async def _execute_admitted_interactive_selection(  # noqa: C901 - keep the ordered source checks with reply ownership.
         self,
         room: nio.MatrixRoom,
         *,
@@ -376,6 +383,9 @@ class InteractiveSelections:
         """Execute one authorized selection while replacement admission remains reserved."""
         plugin_answer = interactive_prompt_source_event_id is not None
         terminal = await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id)
+        if plugin_answer and not terminal:
+            # First sync can leave a gap that hides a redaction of the selected revision.
+            await self.deps.repair_room_history(room.room_id)
         if terminal or (plugin_answer and await self.deps.read_selection(source_event_id) is None):
             return False
         selection_handled_turn = self._selection_turn_record(
@@ -393,6 +403,18 @@ class InteractiveSelections:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
             return False
         selection_handled_turn = pending_turn.record
+
+        async def prepare_source_turn(history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
+            preparation = await self.deps.turn_store.prepare_pending_response_source(
+                target=response_target,
+                source_event_ids=selection_handled_turn.source_event_ids,
+                thread_history=history,
+            )
+            # A refreshed history can lose the revision while the logical question still exists.
+            if plugin_answer and not preparation.invalid and await self.deps.read_selection(source_event_id) is None:
+                return SourcePreparation(invalid=(source_event_id,), surviving=())
+            return preparation
+
         publisher = self._active_runs_for(room.room_id)
         lease_cm = (
             nullcontext() if publisher is None else publisher.track(room.room_id, response_target.resolved_thread_id)
@@ -446,11 +468,7 @@ class InteractiveSelections:
                         selected_value=selection.selected_value,
                     ),
                     matrix_run_metadata=self.deps.turn_store.build_run_metadata(selection_handled_turn),
-                    prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
-                        target=response_target,
-                        source_event_ids=selection_handled_turn.source_event_ids,
-                        thread_history=history,
-                    ),
+                    prepare_source_turn=prepare_source_turn,
                 )
             except Exception as error:
                 if ack_event_id is None:
