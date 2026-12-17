@@ -175,14 +175,15 @@ def _set_power(
     )
 
 
-def _set_newcomer_state(
-    bot: AgentBot,
-    client: AsyncMock,
+def _newcomer_room(
+    tmp_path: Path,
     *,
     events_default: int,
     encrypted: bool,
-    history: str | None,
-) -> None:
+    history: str | None = None,
+) -> tuple[AgentBot, AsyncMock]:
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
     replaces = "$invite" if history == "invited" else None
     if replaces is not None:
         invite = _member(_NEWCOMER, 1500, membership="invite") | {"event_id": replaces, "sender": _REQUESTER}
@@ -203,6 +204,7 @@ def _set_newcomer_state(
         encrypted=encrypted,
         history=(history, 1) if history is not None else None,
     )
+    return bot, client
 
 
 async def _prompt(bot: AgentBot, room_id: str = _ROOM, *, thread_id: str | None = _THREAD) -> None:
@@ -255,6 +257,11 @@ async def _served_prompt(tmp_path: Path) -> tuple[AgentBot, AsyncMock]:
     bot, client = _served_bot(tmp_path)
     await _prompt(bot)
     return bot, client
+
+
+async def _click(option: int = 1, *, revision: str = _QUESTION, user: str = _REQUESTER) -> InteractiveAnswerResult:
+    """Click a button on this journey's logical question, defaulting to the original revision."""
+    return await answer_interactive_question(_QUESTION, option, revision_event_id=revision, acting_user_id=user)
 
 
 async def _drain_selections(bot: AgentBot) -> None:
@@ -490,9 +497,7 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
     history: str | None,
 ) -> None:
     """Neither an invite nor a visible edit lets a newcomer answer a hidden or pre-join encrypted prompt."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
-    _set_newcomer_state(bot, client, events_default=events_default, encrypted=encrypted, history=history)
+    bot, client = _newcomer_room(tmp_path, events_default=events_default, encrypted=encrypted, history=history)
     await _project_sdk_prompt(bot, edited=True)
     for option in (1, 999):
         missing = await answer_interactive_question(
@@ -502,45 +507,13 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
             acting_user_id=_NEWCOMER,
         )
         assert missing == InteractiveAnswerResult("not_found")
-        assert (
-            await answer_interactive_question(
-                _QUESTION,
-                option,
-                revision_event_id="$revision",
-                acting_user_id=_NEWCOMER,
-            )
-            == missing
-        )
+        assert await _click(option, revision="$revision", user=_NEWCOMER) == missing
     client.room_send.assert_not_awaited()
     assert not await bot.journal_principal().pending()
 
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id="$revision",
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult(
-        "answered",
-        "1",
-        "Circle",
-        "circle",
-    )
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id="$revision",
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult(
-        "already_answered",
-    )
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id="$revision",
-        acting_user_id=_NEWCOMER,
-    ) == InteractiveAnswerResult(
-        "not_found",
-    )
+    assert await _click(revision="$revision") == InteractiveAnswerResult("answered", "1", "Circle", "circle")
+    assert await _click(revision="$revision") == InteractiveAnswerResult("already_answered")
+    assert await _click(revision="$revision", user=_NEWCOMER) == InteractiveAnswerResult("not_found")
     if encrypted:
         client.room_send.assert_not_awaited()  # No plaintext receipt from the stale room cache.
     else:
@@ -554,16 +527,12 @@ async def test_encryption_seen_during_send_state_refuses_before_checking_power(
     pending_create: bool,
 ) -> None:
     """A later encrypted snapshot cannot reuse an earlier plaintext history proof."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
+    bot, client = _newcomer_room(tmp_path, events_default=50, encrypted=True)
     if pending_create:
         await _pending_prompt_create(bot)
     else:
         await _prompt(bot)
-    _set_newcomer_state(bot, client, events_default=50, encrypted=False, history=None)
-    plaintext = client.room_get_state.return_value.events
-    _set_newcomer_state(bot, client, events_default=50, encrypted=True, history=None)
-    encrypted = client.room_get_state.return_value.events
+    events = client.room_get_state.return_value.events
     reads: list[str | set[str]] = []
 
     async def versions(_request: web.Request) -> web.Response:
@@ -575,8 +544,10 @@ async def test_encryption_seen_during_send_state_refuses_before_checking_power(
 
     async def state(request: web.Request) -> web.Response:
         types = set(json.loads(request.query["io.mindroom.types"]))
-        events = plaintext if "m.room.member" in types else encrypted
         reads.append(types)
+        # The history read sees plaintext; the later send-state read sees encryption enabled.
+        if "m.room.member" in types:
+            types = types - {"m.room.encryption"}
         return web.json_response([event for event in events if event["type"] in types])
 
     async def unexpected(request: web.Request) -> web.Response:
@@ -593,12 +564,7 @@ async def test_encryption_seen_during_send_state_refuses_before_checking_power(
     ) as live:
         live.rooms[_ROOM] = client.rooms[_ROOM]
         bot.client = live
-        assert await answer_interactive_question(
-            _QUESTION,
-            1,
-            revision_event_id=_QUESTION,
-            acting_user_id=_NEWCOMER,
-        ) == InteractiveAnswerResult("not_found")
+        assert await _click(user=_NEWCOMER) == InteractiveAnswerResult("not_found")
     assert not await bot.journal_principal().pending()
     assert reads == [
         "joined",
@@ -618,7 +584,7 @@ async def test_answer_requires_history_of_both_prompt_and_edit(tmp_path: Path, j
         history=("joined", 1),
     )
     await _project_sdk_prompt(bot, edited=True)
-    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
+    answer = await _click(revision="$revision")
     if joined_at < 2000:
         assert answer.status == "answered"
         assert answer.selected_value == "circle"
@@ -643,7 +609,7 @@ async def test_answer_uses_the_invite_that_started_current_membership(tmp_path: 
         member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 3000, replaces="$invite")),
         history=("invited", 1),
     )
-    answer = await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+    answer = await _click()
     if invited_at < 2000:
         assert answer.status == "answered"
         assert answer.selected_value == "blue"
@@ -662,14 +628,7 @@ async def test_shared_history_does_not_reveal_a_prompt_from_before_the_policy_ch
         member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 2500)),
         history=("shared", 2200),
     )
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id=_QUESTION,
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult(
-        "not_found",
-    )
+    assert await _click() == InteractiveAnswerResult("not_found")
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -689,7 +648,7 @@ async def test_answer_selects_one_alias_with_both_history_and_send_power(tmp_pat
         history=("joined", 1),
     )
     with pytest.raises(InteractiveAnswerRefusedError, match="cannot answer interactive prompts"):
-        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+        await _click()
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -718,11 +677,8 @@ async def test_pending_first_prompt_edit_is_hidden_from_newcomers(
     events_default: int,
 ) -> None:
     """The first prompt can be an unacknowledged edit, but only an authorized user sees that it is pending."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
-    _set_newcomer_state(
-        bot,
-        client,
+    bot, client = _newcomer_room(
+        tmp_path,
         events_default=events_default,
         encrypted=encrypted,
         history=None if encrypted else "joined",
@@ -741,25 +697,11 @@ async def test_pending_first_prompt_edit_is_hidden_from_newcomers(
     )
     await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
-    assert (
-        await answer_interactive_question(
-            _QUESTION,
-            1,
-            revision_event_id="$revision",
-            acting_user_id="@outsider:localhost",
-        )
-    ).status == "not_found"
+    assert (await _click(revision="$revision", user="@outsider:localhost")).status == "not_found"
     client.room_get_state.assert_not_awaited()
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id="$revision",
-        acting_user_id=_NEWCOMER,
-    ) == InteractiveAnswerResult(
-        "not_found",
-    )
+    assert await _click(revision="$revision", user=_NEWCOMER) == InteractiveAnswerResult("not_found")
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
+        await _click(revision="$revision")
     client.room_get_event.assert_not_awaited()
     client.room_send.assert_not_awaited()
 
@@ -796,11 +738,8 @@ async def test_pending_create_checks_event_history_before_power(
     events_default: int,
 ) -> None:
     """Pending creates without a projected row use the Matrix event timestamp to avoid disclosing existence."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
-    _set_newcomer_state(
-        bot,
-        client,
+    bot, client = _newcomer_room(
+        tmp_path,
         events_default=events_default,
         encrypted=encrypted,
         history=None if encrypted else "joined",
@@ -808,16 +747,9 @@ async def test_pending_create_checks_event_history_before_power(
     await _pending_prompt_create(bot)
     client.room_get_event.side_effect = lambda *_: _prompt_event(2000)
 
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id=_QUESTION,
-        acting_user_id=_NEWCOMER,
-    ) == InteractiveAnswerResult(
-        "not_found",
-    )
+    assert await _click(user=_NEWCOMER) == InteractiveAnswerResult("not_found")
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+        await _click()
     client.room_get_event.assert_awaited_with(_ROOM, _QUESTION)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
@@ -835,16 +767,9 @@ async def test_pending_create_fails_closed_without_matrix_timestamp(tmp_path: Pa
     client.room_get_event.side_effect = [nio.RoomGetEventError("Cannot read event", errcode, http_status=status)]
     if status == 503:
         with pytest.raises(RuntimeError, match=_HISTORY_ERROR):
-            await answer_interactive_question(_QUESTION, 1, revision_event_id=_QUESTION, acting_user_id=_REQUESTER)
+            await _click()
     else:
-        assert await answer_interactive_question(
-            _QUESTION,
-            1,
-            revision_event_id=_QUESTION,
-            acting_user_id=_REQUESTER,
-        ) == InteractiveAnswerResult(
-            "not_found",
-        )
+        assert await _click() == InteractiveAnswerResult("not_found")
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
 
@@ -1230,40 +1155,27 @@ async def test_old_click_cannot_answer_a_replacement_that_reuses_yes(tmp_path: P
             event_class=EventClass.CONTEXT_ONLY,
             content=content,
         )
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id=_QUESTION,
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult("not_found")
+    assert await _click(revision=_QUESTION) == InteractiveAnswerResult("not_found")
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
-    assert await answer_interactive_question(
-        _QUESTION,
-        1,
-        revision_event_id="$revision",
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult("answered", "1", "Yes", "yes")
-    assert await answer_interactive_question(
-        _QUESTION,
-        99,
-        revision_event_id=_QUESTION,
-        acting_user_id=_REQUESTER,
-    ) == InteractiveAnswerResult("not_found")
+    assert await _click(revision="$revision") == InteractiveAnswerResult("answered", "1", "Yes", "yes")
+    assert await _click(99, revision=_QUESTION) == InteractiveAnswerResult("not_found")
+    _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
     (source,) = await principal.pending()
     selection = await principal.stored_selection(source.event_id)
     assert selection is not None
     assert selection.question_text == "Change the file?"
 
 
-async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tmp_path: Path) -> None:
+@pytest.mark.parametrize("native_kind", [EventKind.REACTION, EventKind.MESSAGE], ids=["reaction", "typed-number"])
+async def test_answer_waits_for_edit_and_contends_with_native_answer(tmp_path: Path, native_kind: EventKind) -> None:
     """Only the installed revision can be answered, and both entry points consume it once."""
     bot, client = await _served_prompt(tmp_path)
     principal = bot.journal_principal()
     edited = await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
     with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER)
+        await _click(revision="$revision")
     client.room_send.assert_not_awaited()
     await principal.acknowledge_matrix_delivery(
         delivery_id="$edit",
@@ -1281,20 +1193,23 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
         ),
     )
     with pytest.raises(ValueError, match="current interactive question"):
-        await answer_interactive_question(_QUESTION, 2, revision_event_id="$revision", acting_user_id=_REQUESTER)
+        await _click(2, revision="$revision")
+    reaction = native_kind is EventKind.REACTION
     await admit(
         principal,
-        "$reaction",
+        "$native-answer",
         room_id=_ROOM,
         thread_id=_THREAD,
         sender=_REQUESTER,
-        kind=EventKind.REACTION,
+        kind=native_kind,
         ts=4000,
-        content=reaction_content(_QUESTION, "1"),
+        content=reaction_content(_QUESTION, "1") if reaction else {"msgtype": "m.text", "body": "1"},
     )
+    assert await principal.stored_selection_revision("$native-answer") == "$revision"
+    claim_native = principal.claim_interactive_reaction if reaction else principal.claim_interactive_text
     native, plugin = await asyncio.gather(
-        principal.claim_interactive_reaction(source_event_id="$reaction"),
-        answer_interactive_question(_QUESTION, 1, revision_event_id="$revision", acting_user_id=_REQUESTER),
+        claim_native(source_event_id="$native-answer"),
+        _click(revision="$revision"),
     )
     if native is not None:
         assert native.selected_value == "circle"
@@ -1303,7 +1218,7 @@ async def test_answer_waits_for_prompt_edit_and_contends_with_native_reaction(tm
     else:
         assert plugin.status == "answered"
         assert plugin.selected_value == "circle"
-        client.room_send.assert_awaited_once()
+        _assert_receipt(client, _REQUESTER, revision="$revision", key="1")
 
 
 async def test_departure_settles_an_answer_committed_before_dispatch(tmp_path: Path) -> None:
@@ -1745,9 +1660,7 @@ async def test_receipt_reconciles_when_encryption_changes_the_transaction_endpoi
 @pytest.mark.parametrize("block", ["first-sync", "unreadable"])
 async def test_plugin_answer_does_not_consume_without_complete_room_history(tmp_path: Path, block: str) -> None:
     """Unfinished history fails closed; a hidden question cannot reveal or trigger a repair."""
-    bot = _bot(tmp_path)
-    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
-    _set_newcomer_state(bot, client, events_default=0, encrypted=False, history="joined")
+    bot, client = _newcomer_room(tmp_path, events_default=0, encrypted=False, history="joined")
     await _prompt(bot)
     principal = bot.journal_principal()
     recovery = await record_room_history_recovery(principal, _ROOM)
