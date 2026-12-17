@@ -76,3 +76,16 @@ Optional runtime configuration:
 
 The runtime configuration is serialized into the browser by the root layout.
 Authentication helpers require the Supabase URL and anon key.
+
+### Optional Turnstile for hosted email authentication
+
+`TURNSTILE_SITE_KEY` is the public Cloudflare Turnstile site key (Helm: `supabase.turnstileSiteKey`); blank or unset does not require a challenge.
+Use a managed widget configured for the hosted frontend hostname, and keep its secret only in Supabase Auth settings, never in the chart, app, or repository.
+
+1. Deploy the compatible frontend first, with Supabase CAPTCHA enforcement still off.
+2. In staging, configure the public key and check the widget on desktop and narrow screens, including sign-up, password sign-in, password recovery, error/retry, and both OAuth providers.
+3. Enable Turnstile verification in **Supabase Auth → Attack Protection** in staging and confirm that requests without a valid token are rejected by Supabase, then verify the email confirmation and recovery journeys end to end.
+4. Roll out the verified client and matching public key before enabling verification in the production Supabase project.
+
+The widget alone does not block direct requests to Supabase; verification must be enforced by Supabase Auth.
+To roll back, disable Supabase CAPTCHA enforcement **first**, then clear the public key or roll back the frontend.

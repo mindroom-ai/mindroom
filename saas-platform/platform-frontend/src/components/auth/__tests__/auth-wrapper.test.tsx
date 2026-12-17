@@ -1,433 +1,263 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
-import { Auth as AuthUI } from '@supabase/auth-ui-react'
-import { AuthWrapper } from '../auth-wrapper'
-import { createClient } from '@/lib/supabase/client'
-import { useRouter } from 'next/navigation'
-import { useDarkMode } from '@/hooks/useDarkMode'
-import { act } from 'react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { hydrateRoot } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
+import { useRouter } from 'next/navigation'
+import type { AuthChangeEvent, Session } from '@supabase/supabase-js'
+import { AuthWrapper } from '../auth-wrapper'
+import { createClient } from '@/lib/supabase/client'
 
-// Mock dependencies
-jest.mock('@/lib/supabase/client', () => ({
-  createClient: jest.fn()
-}))
+jest.mock('@/lib/supabase/client', () => ({ createClient: jest.fn() }))
 
-jest.mock('@/hooks/useDarkMode', () => ({
-  useDarkMode: jest.fn()
-}))
+const callbackUrl = 'http://localhost:3000/auth/callback'
+const continuation = 'https://app.example.test/auth/callback?next=%2Finvite'
+const email = 'alex@example.test'
+const password = 'fixture-only-password'
+const siteKey = 'fixture-public-site-key'
+const session: Session = {
+  access_token: 'fixture-access', token_type: 'bearer', expires_in: 3600, refresh_token: 'fixture-refresh',
+  user: { id: 'fixture-user', aud: 'authenticated', created_at: '', app_metadata: {}, user_metadata: {} },
+}
+const verifiedUser = { data: { user: session.user }, error: null }
+const revokedUser = { data: { user: null }, error: new Error('Session revoked') }
+const router = { replace: jest.fn() }
+const unsubscribe = jest.fn()
+const auth = {
+  getSession: jest.fn(), getUser: jest.fn(), onAuthStateChange: jest.fn(),
+  signInWithPassword: jest.fn(), signUp: jest.fn(), resetPasswordForEmail: jest.fn(),
+  signInWithOAuth: jest.fn(), updateUser: jest.fn(),
+}
 
-// Mock Supabase Auth UI components
-jest.mock('@supabase/auth-ui-react', () => ({
-  Auth: jest.fn(({ view, redirectTo, providers, appearance }) => (
-    <div data-testid="auth-ui">
-      <div>View: {view}</div>
-      <div>RedirectTo: {redirectTo}</div>
-      <div>Providers: {providers?.join(', ')}</div>
-      <div>Theme: {appearance?.theme ? 'ThemeSupa' : 'none'}</div>
-    </div>
-  ))
-}))
+type Widget = NonNullable<Window['turnstile']>
+const renderWidget = jest.fn<ReturnType<Widget['render']>, Parameters<Widget['render']>>()
+const removeWidget = jest.fn()
+let notify: (event: AuthChangeEvent, session: Session | null) => void
+let runtimeConfig: Window['__MINDROOM_CONFIG__']
 
-jest.mock('@supabase/auth-ui-shared', () => ({
-  ThemeSupa: 'ThemeSupa'
-}))
-
-describe('AuthWrapper', () => {
-  let mockSupabaseClient: any
-  let mockRouter: any
-  let mockAuthSubscription: any
-  let originalRuntimeConfig: any
-
-  beforeEach(() => {
-    jest.clearAllMocks()
-    originalRuntimeConfig = window.__MINDROOM_CONFIG__
-
-    // Setup mock router
-    mockRouter = {
-      replace: jest.fn(),
-      push: jest.fn()
-    }
-    ;(useRouter as jest.Mock).mockReturnValue(mockRouter)
-
-    // Setup mock dark mode
-    ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-
-    // Setup mock Supabase client
-    mockAuthSubscription = {
-      unsubscribe: jest.fn()
-    }
-
-    mockSupabaseClient = {
-      auth: {
-        getSession: jest.fn().mockResolvedValue({ data: { session: null }, error: null }),
-        getUser: jest.fn().mockResolvedValue({ data: { user: null }, error: null }),
-        onAuthStateChange: jest.fn((callback) => {
-          // Store the callback for testing
-          mockSupabaseClient.auth._authCallback = callback
-          return { data: { subscription: mockAuthSubscription } }
-        }),
-        _authCallback: null
-      }
-    }
-    ;(createClient as jest.Mock).mockReturnValue(mockSupabaseClient)
+beforeEach(() => {
+  jest.clearAllMocks()
+  runtimeConfig = window.__MINDROOM_CONFIG__
+  jest.mocked(useRouter).mockReturnValue({ ...router, bfcacheId: 'fixture', push: jest.fn(), back: jest.fn(), forward: jest.fn(), refresh: jest.fn(), prefetch: jest.fn() })
+  jest.mocked(createClient).mockImplementation(jest.fn().mockReturnValue({ auth }))
+  auth.getSession.mockResolvedValue({ data: { session: null }, error: null })
+  auth.getUser.mockResolvedValue(revokedUser)
+  auth.onAuthStateChange.mockImplementation((callback: typeof notify) => {
+    notify = callback
+    return { data: { subscription: { unsubscribe } } }
   })
-
-  afterEach(() => {
-    window.__MINDROOM_CONFIG__ = originalRuntimeConfig
-  })
-
-  describe('Basic Rendering', () => {
-    it('should render Auth component with default props', async () => {
-      render(<AuthWrapper />)
-
-      const authUi = await screen.findByTestId('auth-ui')
-      expect(authUi).toBeInTheDocument()
-      expect(screen.getByText('View: sign_in')).toBeInTheDocument()
-      expect(screen.getByText('Providers: google, github')).toBeInTheDocument()
-      expect(screen.getByText('Theme: ThemeSupa')).toBeInTheDocument()
-    })
-
-    it('should render with sign_up view', async () => {
-      render(<AuthWrapper view="sign_up" />)
-
-      expect(await screen.findByText('View: sign_up')).toBeInTheDocument()
-    })
-
-    it('should render an unavailable state when Supabase is not configured', () => {
-      window.__MINDROOM_CONFIG__ = {
-        apiUrl: 'https://api.mindroom.chat',
-        supabaseUrl: '',
-        supabaseAnonKey: '',
-        platformDomain: 'mindroom.chat',
-      }
-
-      render(<AuthWrapper view="sign_up" />)
-
-      expect(screen.getByText('Account signup is not available yet.')).toBeInTheDocument()
-      expect(screen.queryByTestId('auth-ui')).not.toBeInTheDocument()
-      expect(createClient).not.toHaveBeenCalled()
-    })
-
-    it('should render an unavailable state when runtime config is missing', async () => {
-      window.__MINDROOM_CONFIG__ = undefined
-
-      render(<AuthWrapper />)
-
-      await waitFor(() => {
-        expect(screen.getByText('Sign in is not available yet.')).toBeInTheDocument()
-      })
-      expect(screen.queryByTestId('auth-ui')).not.toBeInTheDocument()
-      expect(createClient).not.toHaveBeenCalled()
-    })
-
-    it('should hydrate without changing the initial auth markup', async () => {
-      const container = document.createElement('div')
-      document.body.appendChild(container)
-      const recoverableErrors: unknown[] = []
-
-      window.__MINDROOM_CONFIG__ = undefined
-      container.innerHTML = renderToString(<AuthWrapper view="sign_up" />)
-      window.__MINDROOM_CONFIG__ = {
-        apiUrl: 'https://api.mindroom.chat',
-        supabaseUrl: '',
-        supabaseAnonKey: '',
-        platformDomain: 'mindroom.chat',
-      }
-
-      let root: ReturnType<typeof hydrateRoot> | undefined
-      await act(async () => {
-        root = hydrateRoot(container, <AuthWrapper view="sign_up" />, {
-          onRecoverableError: (error) => recoverableErrors.push(error),
-        })
-      })
-
-      await waitFor(() => {
-        expect(within(container).getByText('Account signup is not available yet.')).toBeInTheDocument()
-      })
-      expect(recoverableErrors).toHaveLength(0)
-
-      await act(async () => {
-        root?.unmount()
-      })
-      container.remove()
-    })
-
-    it('should set correct redirect URL with origin', async () => {
-      render(<AuthWrapper />)
-
-      await waitFor(() => {
-        const redirectText = screen.getByText(/RedirectTo:/)
-        expect(redirectText.textContent).toContain('http://localhost:3000/auth/callback')
-      })
-    })
-
-    it('should handle custom redirectTo parameter', async () => {
-      render(<AuthWrapper redirectTo="/dashboard" />)
-
-      await waitFor(() => {
-        const redirectText = screen.getByText(/RedirectTo:/)
-        expect(redirectText.textContent).toContain('http://localhost:3000/dashboard')
-      })
-    })
-
-    it('should handle absolute redirectTo URLs', async () => {
-      render(<AuthWrapper redirectTo="https://example.com/callback" />)
-
-      await waitFor(() => {
-        expect(screen.getByText('RedirectTo: https://example.com/callback')).toBeInTheDocument()
-      })
-    })
-  })
-
-  describe('Glass Auth Styling', () => {
-    it('should use glass-friendly input colors when dark mode is enabled', async () => {
-      ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: true })
-
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.appearance.variables.default.colors.inputBackground).toBe('rgba(8, 10, 22, 0.46)')
-      expect(authCall.appearance.variables.default.colors.inputBorder).toBe('rgba(255, 255, 255, 0.18)')
-      expect(authCall.appearance.variables.default.colors.inputText).toBe('#f8f5ff')
-    })
-
-    it('should keep the same glass input colors when dark mode is disabled', async () => {
-      ;(useDarkMode as jest.Mock).mockReturnValue({ isDarkMode: false })
-
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.appearance.variables.default.colors.inputBackground).toBe('rgba(8, 10, 22, 0.46)')
-      expect(authCall.appearance.variables.default.colors.inputBorder).toBe('rgba(255, 255, 255, 0.18)')
-      expect(authCall.appearance.variables.default.colors.inputText).toBe('#f8f5ff')
-    })
-  })
-
-  describe('Authentication State Handling', () => {
-    const session = { user: { id: 'user-123' } }
-    const revokedUser = { data: { user: null }, error: new Error('Session revoked') }
-
-    it.each(['sign_in', 'sign_up'] as const)(
-      'should redirect a verified existing session for %s without showing the form',
-      async (view) => {
-        mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-        mockSupabaseClient.auth.getUser.mockResolvedValue({ data: { user: session.user }, error: null })
-
-        render(<AuthWrapper view={view} redirectTo="/dashboard" />)
-
-        await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
-        expect(screen.getByText('Loading authentication...')).toBeInTheDocument()
-        expect(AuthUI).not.toHaveBeenCalled()
-      }
-    )
-
-    it('should show the form without redirecting when the local session is revoked', async () => {
-      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
-
-      render(<AuthWrapper />)
-      mockSupabaseClient.auth._authCallback('INITIAL_SESSION', session)
-
-      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
-      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-    })
-
-    it('should not redirect when SIGNED_IN fires during restoration of a revoked session', async () => {
-      const restored = Promise.withResolvers()
-      mockSupabaseClient.auth.getSession.mockReturnValue(restored.promise)
-      mockSupabaseClient.auth.getUser.mockResolvedValue(revokedUser)
-      render(<AuthWrapper />)
-
-      // Supabase can restore the session under its auth lock; the listener must not return a Promise.
-      expect(mockSupabaseClient.auth._authCallback('SIGNED_IN', session)).toBeUndefined()
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-      restored.resolve({ data: { session }, error: null })
-
-      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-    })
-
-    it('should show the form without verifying a user when there is no local session', async () => {
-      render(<AuthWrapper />)
-
-      expect(await screen.findByTestId('auth-ui')).toBeInTheDocument()
-      expect(mockSupabaseClient.auth.getSession).toHaveBeenCalledTimes(1)
-      expect(mockSupabaseClient.auth.getUser).not.toHaveBeenCalled()
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-    })
-
-    it('should verify and redirect only once when SIGNED_IN overlaps the mount check', async () => {
-      const verification = Promise.withResolvers()
-      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-      mockSupabaseClient.auth.getUser.mockReturnValue(verification.promise)
-      render(<AuthWrapper />)
-
-      await waitFor(() => expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1))
-      mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-      verification.resolve({ data: { user: session.user }, error: null })
-
-      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/auth/callback'))
-      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(1)
-      expect(mockRouter.replace).toHaveBeenCalledTimes(1)
-    })
-
-    it('should subscribe to auth state changes on mount', async () => {
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      expect(mockSupabaseClient.auth.onAuthStateChange).toHaveBeenCalledWith(
-        expect.any(Function)
-      )
-    })
-
-    it('should verify a new SIGNED_IN after a failed mount verification', async () => {
-      mockSupabaseClient.auth.getSession.mockResolvedValue({ data: { session }, error: null })
-      mockSupabaseClient.auth.getUser
-        .mockResolvedValueOnce(revokedUser)
-        .mockResolvedValueOnce({ data: { user: session.user }, error: null })
-      render(<AuthWrapper redirectTo="/dashboard" />)
-      await screen.findByTestId('auth-ui')
-
-      mockSupabaseClient.auth._authCallback('SIGNED_IN', session)
-
-      await waitFor(() => expect(mockRouter.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
-      expect(mockSupabaseClient.auth.getUser).toHaveBeenCalledTimes(2)
-      expect(mockRouter.replace).toHaveBeenCalledTimes(1)
-    })
-
-    it('should not redirect on other auth events', async () => {
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      // Simulate other events
-      mockSupabaseClient.auth._authCallback('SIGNED_OUT', null)
-      mockSupabaseClient.auth._authCallback('TOKEN_REFRESHED', { user: { id: 'user-123' } })
-      mockSupabaseClient.auth._authCallback('USER_UPDATED', { user: { id: 'user-123' } })
-
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-    })
-
-    it('should not redirect if no session on SIGNED_IN', async () => {
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      // Simulate sign in without session
-      mockSupabaseClient.auth._authCallback('SIGNED_IN', null)
-
-      expect(mockRouter.replace).not.toHaveBeenCalled()
-    })
-
-    it('should unsubscribe from auth changes on unmount', () => {
-      const { unmount } = render(<AuthWrapper />)
-
-      unmount()
-
-      expect(mockAuthSubscription.unsubscribe).toHaveBeenCalled()
-    })
-  })
-
-  describe('Auth UI Configuration', () => {
-    it('should pass correct providers', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.providers).toEqual(['google', 'github'])
-    })
-
-    it('should show links only for sign_in view', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-
-      // Test sign_in view
-      render(<AuthWrapper view="sign_in" />)
-      await screen.findByText('View: sign_in')
-      let authCall = Auth.mock.calls[0][0]
-      expect(authCall.showLinks).toBe(true)
-
-      // Clear mocks and test sign_up view
-      Auth.mockClear()
-      render(<AuthWrapper view="sign_up" />)
-      await screen.findByText('View: sign_up')
-      authCall = Auth.mock.calls[0][0]
-      expect(authCall.showLinks).toBe(false)
-    })
-
-    it('should disable magic link', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.magicLink).toBe(false)
-    })
-
-    it('should allow email/password authentication', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.onlyThirdPartyProviders).toBe(false)
-    })
-
-    it('should apply correct styling classes', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.appearance.className.button).toContain('font-semibold')
-      expect(authCall.appearance.className.button).toContain('bg-white/12')
-      expect(authCall.appearance.className.button).not.toContain('scale')
-      expect(authCall.appearance.className.input).toContain('bg-black/25')
-      expect(authCall.appearance.className.anchor).toContain('text-[#f4b47e]')
-    })
-
-    it('should set brand colors', async () => {
-      const { Auth } = require('@supabase/auth-ui-react')
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      const authCall = Auth.mock.calls[0][0]
-      expect(authCall.appearance.variables.default.colors.brand).toBe('#f4b47e')
-      expect(authCall.appearance.variables.default.colors.brandAccent).toBe('#ffd6b0')
-    })
-  })
-
-  describe('Edge Cases', () => {
-    // Removed test for edge case that will never happen in production
-    // Testing missing origin adds no value and makes tests brittle
-
-    it('should handle redirect updates correctly', async () => {
-      const { rerender } = render(<AuthWrapper redirectTo="/dashboard" />)
-
-      await waitFor(() => {
-        expect(screen.getByText('RedirectTo: http://localhost:3000/dashboard')).toBeInTheDocument()
-      })
-
-      // Update redirectTo prop
-      rerender(<AuthWrapper redirectTo="/profile" />)
-
-      await waitFor(() => {
-        expect(screen.getByText('RedirectTo: http://localhost:3000/profile')).toBeInTheDocument()
-      })
-    })
-
-    // Removed test for edge case that will never happen in production
-
-    it('should create new Supabase client instance', async () => {
-      render(<AuthWrapper />)
-      await screen.findByTestId('auth-ui')
-
-      expect(createClient).toHaveBeenCalled()
-    })
-  })
+  auth.signInWithPassword.mockResolvedValue({ error: null })
+  auth.signUp.mockResolvedValue({ error: null, data: { session: null } })
+  auth.resetPasswordForEmail.mockResolvedValue({ error: null })
+  auth.signInWithOAuth.mockResolvedValue({ error: null })
+  auth.updateUser.mockResolvedValue({ error: null })
+  renderWidget.mockImplementation(() => `widget-${renderWidget.mock.calls.length}`)
+})
+
+afterEach(() => {
+  window.__MINDROOM_CONFIG__ = runtimeConfig
+  delete window.turnstile
+  document.querySelectorAll('script[src^="https://challenges.cloudflare.com/"]').forEach((script) => script.remove())
+})
+
+function configureTurnstile(scriptLoaded = true) {
+  window.__MINDROOM_CONFIG__ = { ...runtimeConfig!, turnstileSiteKey: siteKey }
+  if (scriptLoaded) window.turnstile = { render: renderWidget, remove: removeWidget }
+}
+
+function widget() {
+  return renderWidget.mock.lastCall![1]
+}
+
+async function fillCredentials() {
+  fireEvent.change(await screen.findByLabelText('Email address'), { target: { value: email } })
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: password } })
+}
+
+it('signs in with email and password by default, without loading Turnstile', async () => {
+  render(<AuthWrapper />)
+  await fillCredentials()
+  expect(document.querySelector('script[src*="turnstile"]')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  await waitFor(() => expect(auth.signInWithPassword).toHaveBeenCalledWith({ email, password }))
+  expect(auth.getUser).not.toHaveBeenCalled()
+})
+
+it('gates signup and sends the public widget token with the confirmation redirect', async () => {
+  configureTurnstile()
+  render(<AuthWrapper view="sign_up" redirectTo={continuation} />)
+  await fillCredentials()
+  const button = screen.getByRole('button', { name: 'Sign up' })
+  expect(button).toBeDisabled()
+  fireEvent.submit(screen.getByRole('form', { name: 'Sign up' }))
+  expect(auth.signUp).not.toHaveBeenCalled()
+  expect(widget().sitekey).toBe(siteKey)
+  act(() => widget().callback('fixture-challenge'))
+  await act(async () => fireEvent.click(button))
+  expect(await screen.findByText('Check your email for a confirmation link.')).toBeVisible()
+  expect(auth.signUp).toHaveBeenCalledWith({ email, password, options: { emailRedirectTo: continuation, captchaToken: 'fixture-challenge' } })
+  expect(removeWidget).toHaveBeenCalledWith('widget-1')
+  expect(button).toBeDisabled()
+})
+
+it('rejects expired and consumed tokens and retries a failed sign-in with a new challenge', async () => {
+  configureTurnstile()
+  const login = Promise.withResolvers<{ error: Error }>()
+  auth.signInWithPassword.mockReturnValueOnce(login.promise)
+  render(<AuthWrapper />)
+  await fillCredentials()
+  const first = widget()
+  const form = screen.getByRole('form', { name: 'Sign in' })
+  const button = within(form).getByRole('button', { name: 'Sign in' })
+  act(() => first.callback('expired'))
+  act(() => first['expired-callback']())
+  expect(button).toBeDisabled()
+  fireEvent.submit(form)
+  expect(auth.signInWithPassword).not.toHaveBeenCalled()
+  act(() => first.callback('first-attempt'))
+  fireEvent.click(button)
+  fireEvent.submit(form)
+  expect(auth.signInWithPassword).toHaveBeenCalledTimes(1)
+  await act(async () => login.resolve({ error: new Error('Invalid login credentials') }))
+  expect(screen.getByRole('alert')).toHaveTextContent('Invalid login credentials')
+  act(() => first.callback('stale-widget-token'))
+  expect(button).toBeDisabled()
+  await waitFor(() => expect(renderWidget).toHaveBeenCalledTimes(2))
+  act(() => widget().callback('fresh-token'))
+  await act(async () => fireEvent.click(button))
+  await waitFor(() => expect(auth.signInWithPassword.mock.calls).toEqual([
+    [{ email, password, options: { captchaToken: 'first-attempt' } }],
+    [{ email, password, options: { captchaToken: 'fresh-token' } }],
+  ]))
+})
+
+it('uses a separate challenge for password recovery and retains the email and continuation', async () => {
+  configureTurnstile()
+  render(<AuthWrapper redirectTo={continuation} />)
+  await fillCredentials()
+  act(() => widget().callback('sign-in-token'))
+  fireEvent.click(screen.getByRole('button', { name: 'Forgot your password?' }))
+  expect(screen.getByLabelText('Email address')).toHaveValue(email)
+  expect(screen.queryByLabelText('Password')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Send reset link' })).toBeDisabled()
+  await waitFor(() => expect(renderWidget).toHaveBeenCalledTimes(2))
+  act(() => widget().callback('recovery-token'))
+  fireEvent.click(screen.getByRole('button', { name: 'Send reset link' }))
+  expect(await screen.findByText(/you’ll receive a password reset link/)).toBeVisible()
+  expect(auth.resetPasswordForEmail).toHaveBeenCalledWith(email, { redirectTo: continuation, captchaToken: 'recovery-token' })
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' })))
+  expect(screen.getByLabelText('Password')).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled()
+})
+
+it('keeps OAuth usable when the script is blocked and can recover from script and widget errors', async () => {
+  configureTurnstile(false)
+  render(<AuthWrapper redirectTo={continuation} />)
+  await screen.findByText('Loading verification…')
+  const script = () => document.querySelector('script[src*="turnstile"]')!
+  fireEvent.error(script())
+  expect(await screen.findByRole('alert')).toHaveTextContent('Verification could not complete')
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled()
+  for (const [label, provider] of [['Google', 'google'], ['GitHub', 'github']]) {
+    const button = screen.getByRole('button', { name: `Continue with ${label}` })
+    expect(button).toBeEnabled()
+    await act(async () => fireEvent.click(button))
+    expect(auth.signInWithOAuth).toHaveBeenLastCalledWith({ provider, options: { redirectTo: continuation } })
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Retry verification' }))
+  window.turnstile = { render: renderWidget, remove: removeWidget }
+  fireEvent.load(script())
+  await waitFor(() => expect(renderWidget).toHaveBeenCalledTimes(1))
+  act(() => widget().callback('token-before-error'))
+  act(() => { widget()['error-callback']() })
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry verification' }))
+  await waitFor(() => expect(renderWidget).toHaveBeenCalledTimes(2))
+  act(() => widget().callback('new-token'))
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled()
+})
+
+it('updates a password only after verifying the recovery session, without another challenge', async () => {
+  configureTurnstile()
+  auth.getSession.mockResolvedValue({ data: { session }, error: null })
+  auth.getUser.mockResolvedValue(verifiedUser)
+  const target = '/auth/complete?next=%2Finvite'
+  render(<AuthWrapper view="update_password" redirectTo={target} />)
+  fireEvent.change(await screen.findByLabelText('New password'), { target: { value: password } })
+  expect(renderWidget).not.toHaveBeenCalled()
+  expect(router.replace).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Update password' }))
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith(`http://localhost:3000${target}`))
+  expect(auth.updateUser).toHaveBeenCalledWith({ password })
+})
+
+it('does not show the update form when the session is revoked', async () => {
+  auth.getSession.mockResolvedValue({ data: { session }, error: null })
+  render(<AuthWrapper view="update_password" />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Open a password reset link')
+  expect(screen.queryByLabelText('New password')).not.toBeInTheDocument()
+})
+
+it.each(['sign_in', 'sign_up'] as const)('redirects a verified existing session before rendering %s', async (view) => {
+  configureTurnstile()
+  auth.getSession.mockResolvedValue({ data: { session }, error: null })
+  auth.getUser.mockResolvedValue(verifiedUser)
+  render(<AuthWrapper view={view} redirectTo="/dashboard" />)
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith('http://localhost:3000/dashboard'))
+  expect(screen.queryByLabelText('Email address')).not.toBeInTheDocument()
+  expect(renderWidget).not.toHaveBeenCalled()
+})
+
+it('does not block the auth lock or route a restored but revoked session; a new sign-in still works', async () => {
+  const restored = Promise.withResolvers<{ data: { session: Session }; error: null }>()
+  auth.getSession.mockReturnValue(restored.promise)
+  auth.getUser.mockResolvedValueOnce(revokedUser).mockResolvedValueOnce(verifiedUser)
+  render(<AuthWrapper redirectTo={continuation} />)
+  // Supabase awaits its listeners while holding the auth lock.
+  expect(notify('SIGNED_IN', session)).toBeUndefined()
+  restored.resolve({ data: { session }, error: null })
+  expect(await screen.findByLabelText('Email address')).toBeVisible()
+  expect(auth.getUser).toHaveBeenCalledTimes(1)
+  expect(router.replace).not.toHaveBeenCalled()
+  notify('TOKEN_REFRESHED', session)
+  notify('SIGNED_IN', null)
+  expect(auth.getUser).toHaveBeenCalledTimes(1)
+  notify('SIGNED_IN', session)
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith(continuation))
+})
+
+it('coalesces verification when a SIGNED_IN event overlaps the initial check', async () => {
+  const verification = Promise.withResolvers<typeof verifiedUser>()
+  auth.getSession.mockResolvedValue({ data: { session }, error: null })
+  auth.getUser.mockReturnValue(verification.promise)
+  const { unmount } = render(<AuthWrapper />)
+  await waitFor(() => expect(auth.getUser).toHaveBeenCalledTimes(1))
+  notify('SIGNED_IN', session)
+  verification.resolve(verifiedUser)
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith(callbackUrl))
+  expect(auth.getUser).toHaveBeenCalledTimes(1)
+  expect(router.replace).toHaveBeenCalledTimes(1)
+  unmount()
+  expect(unsubscribe).toHaveBeenCalledTimes(1)
+})
+
+it('renders an unavailable state without runtime config', () => {
+  delete window.__MINDROOM_CONFIG__
+  render(<AuthWrapper />)
+  expect(screen.getByText('Sign in is not available yet.')).toBeVisible()
+  expect(createClient).not.toHaveBeenCalled()
+})
+
+it('hydrates before checking browser-only runtime config, without a markup mismatch', async () => {
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  delete window.__MINDROOM_CONFIG__
+  container.innerHTML = renderToString(<AuthWrapper view="sign_up" />)
+  window.__MINDROOM_CONFIG__ = { ...runtimeConfig!, supabaseUrl: '', supabaseAnonKey: '' }
+  const onRecoverableError = jest.fn()
+  let root: ReturnType<typeof hydrateRoot> | undefined
+  await act(async () => { root = hydrateRoot(container, <AuthWrapper view="sign_up" />, { onRecoverableError }) })
+  expect(within(container).getByText('Account signup is not available yet.')).toBeVisible()
+  expect(onRecoverableError).not.toHaveBeenCalled()
+  expect(createClient).not.toHaveBeenCalled()
+  await act(async () => root?.unmount())
+  container.remove()
 })
