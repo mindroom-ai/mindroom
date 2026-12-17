@@ -3323,10 +3323,15 @@ depends_on = [
     "mindroom.egress_broker.env",
     "mindroom.matrix.users",
     "mindroom.api.auth",
+    "mindroom.api.auth_user",
     "mindroom.api.config_lifecycle",
     "mindroom.api.oauth",
     "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
+    "mindroom.api.connections_session",
+    "mindroom.api.credentials_oauth_flows",
     "mindroom.api.egress_credentials",
+    "mindroom.background_tasks",
     "mindroom.contacts.parties",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.plugins",
@@ -3343,9 +3348,9 @@ depends_on = [
 path = "mindroom.api.connections_contacts"
 depends_on = [
     "mindroom.config.judgment_resolution",
-    "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
     "mindroom.contacts.flow",
     "mindroom.contacts.parties",
     "mindroom.contacts.store",
@@ -3363,9 +3368,9 @@ depends_on = [
 path = "mindroom.api.connections_model_accounts"
 depends_on = [
     "mindroom.api.app_state",
-    "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
     "mindroom.providers.openai",
     "mindroom.config.models",
     "mindroom.usage.codex_connections",
@@ -3396,6 +3401,29 @@ depends_on = [
     "mindroom.oauth.providers",
     "mindroom.oauth.state",
     "mindroom.origins",
+]
+
+[[modules]]
+path = "mindroom.api.connections_api_session"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.auth",
+    "mindroom.api.auth_user",
+    "mindroom.api.client_sessions",
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
+    "mindroom.api.connections_session",
+    "mindroom.matrix_openid",
+    "mindroom.origins",
+]
+visibility = [
+    "mindroom.api.connections",
+    "mindroom.api.connections_contacts",
+    "mindroom.api.connections_model_accounts",
+    "mindroom.api.egress_credentials",
+    "mindroom.api.main",
+    "mindroom.api.mcp_clients",
+    "mindroom.api.mcp_selection",
 ]
 
 [[modules]]
@@ -3433,8 +3461,8 @@ depends_on = [
 path = "mindroom.api.egress_credentials"
 depends_on = [
     "mindroom.api.config_lifecycle",
-    "mindroom.api.auth",
     "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
     "mindroom.api.egress_status",
     "mindroom.api.oauth",
     "mindroom.config.egress_broker",
@@ -3456,6 +3484,7 @@ depends_on = [
     "mindroom.api.auth_user",
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.api.credentials_target",
     "mindroom.api.dashboard_credential_scope",
@@ -3626,6 +3655,7 @@ depends_on = [
     "mindroom.api.computers",
     "mindroom.api.mcp_gateway",
     "mindroom.api.connections",
+    "mindroom.api.connections_api_session",
     "mindroom.api.connections_contacts",
     "mindroom.api.connections_model_accounts",
     "mindroom.api.connections_native",
@@ -3859,6 +3889,7 @@ path = "mindroom.api.credentials_oauth_flows"
 depends_on = [
     "mindroom.api.auth_user",
     "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
     "mindroom.api.dashboard_credential_scope",
     "mindroom.oauth.providers",
     "mindroom.oauth.state",
@@ -13473,8 +13504,8 @@ depends_on = ["mindroom.mcp_gateway.legacy_schema",
 [[modules]]
 path = "mindroom.api.mcp_clients"
 depends_on = [
-    "mindroom.api.auth",
     "mindroom.api.connection_agents",
+    "mindroom.api.connections_api_session",
     "mindroom.mcp_gateway.server",
     "mindroom.api.mcp_identity",
 ]
@@ -14082,7 +14113,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.api.mcp_selection"
-depends_on = ["mindroom.api.auth", "mindroom.api.config_lifecycle", "mindroom.api.connection_agents", "mindroom.api.mcp_identity", "mindroom.config.tool_aliases", "mindroom.mcp_gateway.selection", "mindroom.mcp_gateway.server", "mindroom.mcp_gateway.store", "mindroom.tool_system.agent_tools", "mindroom.tool_system.plugins", "mindroom.api.app_state"]
+depends_on = ["mindroom.api.config_lifecycle", "mindroom.api.connection_agents", "mindroom.api.connections_api_session", "mindroom.api.mcp_identity", "mindroom.config.tool_aliases", "mindroom.mcp_gateway.selection", "mindroom.mcp_gateway.server", "mindroom.mcp_gateway.store", "mindroom.tool_system.agent_tools", "mindroom.tool_system.plugins", "mindroom.api.app_state"]
 
 [[modules]]
 path = "mindroom.mcp_gateway.selection"

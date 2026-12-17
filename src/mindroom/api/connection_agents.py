@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -19,7 +19,7 @@ from mindroom.origins import deployment_origin, is_local_origin
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.plugins import ConfigPlugins, config_plugins
-from mindroom.tool_system.worker_routing import build_tool_execution_identity
+from mindroom.tool_system.worker_routing import WorkerScope, build_tool_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -34,13 +34,16 @@ if TYPE_CHECKING:
 __all__ = [
     "CONNECTIONS_HEADERS",
     "SHARED_CREDENTIALS_GATEWAY_MESSAGE",
+    "AccountScope",
     "AgentToolContext",
     "ConnectionUserContext",
     "EmptyMutation",
     "build_connection_agent_target",
     "masked_oauth_call",
+    "oauth_account_scope",
     "require_connections_public_origin",
     "require_connections_same_origin",
+    "require_current_account",
     "resolve_connection_agent",
     "resolve_connection_user",
 ]
@@ -52,6 +55,24 @@ class EmptyMutation(BaseModel):
     """The body of a portal change that takes no fields, so a misspelled field is refused rather than ignored."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+type AccountScope = WorkerScope | Literal["unscoped"]
+
+
+def oauth_account_scope(worker_scope: WorkerScope | None, *, requester_scoped: bool) -> AccountScope:
+    """Report the credential audience: requester-owned OAuth always uses a per-user target."""
+    return "user" if requester_scoped else worker_scope or "unscoped"
+
+
+def require_current_account(matches: bool) -> None:
+    """Refuse a stale review of the authorized account target without exposing the new target."""
+    if not matches:
+        raise HTTPException(
+            412,
+            "Account access changed. Reopen Connections and review who can use this account.",
+            headers=CONNECTIONS_HEADERS,
+        )
 
 
 SHARED_CREDENTIALS_GATEWAY_MESSAGE = (

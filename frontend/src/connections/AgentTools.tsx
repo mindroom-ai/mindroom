@@ -1,148 +1,162 @@
-import { useCallback, useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { useState } from "react";
+import { ChevronRight } from "lucide-react";
+import {
+  matchingOtherTools,
+  serviceSearchMatches,
+} from "./ConnectionDirectory";
 import { ConnectionServiceRows } from "./ConnectionServiceRows";
 import { ConsentGroupConnect } from "./ConsentGroupConnect";
-import { STACKED, STACKED_CELL, STACKED_LABEL } from "./stackedTable";
+import {
+  DirectoryCell,
+  DirectoryInset,
+  DirectoryTable,
+  gatewayHeading,
+  toolHeadings,
+} from "./DirectoryTable";
 import { ToolExposure, ToolName } from "./ToolRow";
 import type { AgentConnections, ConnectionStatus } from "./types";
 import type { McpSelectionState } from "./useMcpSelection";
 
+export interface AgentToolsProps {
+  agent: AgentConnections;
+  agentLabel: string;
+  query: string;
+  mcp: McpSelectionState;
+  refreshVersion: number;
+  onConnectionChange: () => void;
+  onAccountStatus?: (
+    agentName: string,
+    provider: string,
+    status: ConnectionStatus | null,
+  ) => void;
+}
+
+function OtherTools({
+  agent,
+  agentLabel,
+  mcp,
+  tools,
+  columns,
+  defaultOpen,
+}: Pick<AgentToolsProps, "agent" | "agentLabel" | "mcp"> & {
+  tools: AgentConnections["tools"];
+  columns: number;
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const gateway = mcp.selection?.enabled === true;
+  return (
+    <>
+      <DirectoryInset columns={columns}>
+        <button
+          type="button"
+          className="flex min-h-11 w-full flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-2 text-start text-sm hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          aria-expanded={open}
+          aria-label={`Other tools for ${agentLabel}`}
+          onClick={() => setOpen((shown) => !shown)}
+        >
+          <ChevronRight
+            className={`size-4 shrink-0 ${open ? "rotate-90 text-primary" : "text-muted-foreground rtl:rotate-180"}`}
+            aria-hidden="true"
+          />
+          <span className="font-medium">Other tools</span>
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {tools.length}
+          </span>
+          <span className="text-xs text-muted-foreground">
+            No browser sign-in
+          </span>
+        </button>
+      </DirectoryInset>
+      {open &&
+        tools.map((tool) => {
+          const exposure = (
+            <ToolExposure
+              agent={agent}
+              agentLabel={agentLabel}
+              tool={tool}
+              mcp={mcp}
+            />
+          );
+          return (
+            <tr key={tool.name} role="row">
+              <th
+                role="rowheader"
+                scope="row"
+                className="directory-tool text-sm font-normal"
+              >
+                <ToolName tool={tool} />
+                {!gateway && exposure}
+              </th>
+              <DirectoryCell>{null}</DirectoryCell>
+              {gateway && (
+                <DirectoryCell label={gatewayHeading}>{exposure}</DirectoryCell>
+              )}
+              <DirectoryCell>{null}</DirectoryCell>
+            </tr>
+          );
+        })}
+    </>
+  );
+}
+
 export function AgentTools({
   agent,
+  agentLabel,
+  query,
   mcp,
   refreshVersion,
   onConnectionChange,
   onAccountStatus,
-}: {
-  agent: AgentConnections;
-  mcp: McpSelectionState;
-  refreshVersion: number;
-  onConnectionChange: () => void;
-  /** Told each time one of the agent's account statuses loads. */
-  onAccountStatus?: (
-    agentName: string,
-    provider: string,
-    status: ConnectionStatus,
-  ) => void;
-}) {
-  const [otherOpen, setOtherOpen] = useState(false);
-  const [statuses, setStatuses] = useState<Record<string, ConnectionStatus>>(
-    {},
+}: AgentToolsProps) {
+  const headings = toolHeadings("Tool", mcp.selection?.enabled === true);
+  const { tools: other, filtered } = matchingOtherTools(agent, query);
+  const services = agent.services.filter(
+    (service) => !query || serviceSearchMatches(agent, service, query),
   );
-  // Stable, because each service row reloads its status whenever this changes.
-  const onStatus = useCallback(
-    (agentName: string, provider: string, status: ConnectionStatus) => {
-      setStatuses((known) => ({ ...known, [provider]: status }));
-      onAccountStatus?.(agentName, provider, status);
-    },
-    [onAccountStatus],
-  );
-  const otherTools = agent.tools.filter((tool) => tool.provider === null);
-  if (!agent.tools.length)
-    return (
-      <p className="px-6 py-5 text-sm text-muted-foreground">
-        No tools are available for this agent yet.
-      </p>
-    );
   return (
-    <div className="overflow-x-auto">
+    <>
+      {!services.length && !agent.tools.length && (
+        <p className="px-4 py-5 text-sm text-muted-foreground">
+          No tools are available for this agent yet.
+        </p>
+      )}
       <ConsentGroupConnect
         agent={agent}
-        statuses={statuses}
+        agentLabel={agentLabel}
+        relevantProviders={
+          query ? new Set(services.map(({ provider }) => provider)) : undefined
+        }
         onConnectionChange={onConnectionChange}
       />
-      <table
-        aria-label={`${agent.agent_display_name} tools`}
-        className={`w-full text-sm sm:min-w-[640px] ${STACKED.table}`}
-      >
-        <thead
-          className={`text-left text-xs text-muted-foreground ${STACKED.head}`}
-        >
-          <tr>
-            <th scope="col" className="w-[44%] px-5 py-3 font-medium">
-              Tool
-            </th>
-            {/* Inset like the agent table's cells, so Connection lines up with Tools & connections above it. */}
-            <th scope="col" className="w-[25%] px-5 py-3 font-medium">
-              Connection
-            </th>
-            <th scope="col" className="w-[15%] px-4 py-3 font-medium">
-              MCP gateway
-            </th>
-            <th scope="col" className="px-5 py-3 text-right font-medium">
-              Actions
-            </th>
-          </tr>
-        </thead>
-        <tbody className={STACKED.body}>
-          {agent.services.map((service) => (
+      {(services.length > 0 || other.length > 0) && (
+        <DirectoryTable label={`${agentLabel} tools`} headings={headings}>
+          {services.map((service) => (
             <ConnectionServiceRows
               key={service.provider}
               agent={agent}
+              agentLabel={agentLabel}
               service={service}
+              byService={false}
               mcp={mcp}
               refreshVersion={refreshVersion}
               onConnectionChange={onConnectionChange}
-              onStatus={onStatus}
+              onStatus={onAccountStatus}
             />
           ))}
-          {otherTools.length > 0 && (
-            <>
-              <tr className={`border-t border-border/60 ${STACKED.row}`}>
-                <td colSpan={4} className={STACKED_CELL}>
-                  <button
-                    type="button"
-                    className="flex w-full items-center gap-2 px-5 py-3 text-left text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    aria-expanded={otherOpen}
-                    aria-label={`Other tools for ${agent.agent_display_name}`}
-                    onClick={() => setOtherOpen((open) => !open)}
-                  >
-                    {otherOpen ? (
-                      <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                    ) : (
-                      <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    <span className="font-medium">Other tools</span>
-                    <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                      {otherTools.length}
-                    </span>
-                    <span className="ml-2 text-xs text-muted-foreground">
-                      No additional setup
-                    </span>
-                  </button>
-                </td>
-              </tr>
-              {otherOpen &&
-                otherTools.map((tool) => (
-                  <tr
-                    key={tool.name}
-                    className={`border-t border-border/60 ${STACKED.row} max-sm:py-2`}
-                  >
-                    <th
-                      scope="row"
-                      className={`px-5 py-3 text-left font-normal ${STACKED_CELL} max-sm:px-4 max-sm:py-1`}
-                    >
-                      <ToolName tool={tool} />
-                    </th>
-                    <td
-                      data-label="Connection"
-                      className={`px-5 py-3 text-xs text-muted-foreground ${STACKED_CELL} ${STACKED_LABEL} max-sm:px-4 max-sm:py-1`}
-                    >
-                      No setup needed
-                    </td>
-                    <td
-                      data-label="MCP gateway"
-                      className={`px-4 py-3 ${STACKED_CELL} ${STACKED_LABEL} max-sm:py-1`}
-                    >
-                      <ToolExposure agent={agent} tool={tool} mcp={mcp} />
-                    </td>
-                    <td className="max-sm:hidden" />
-                  </tr>
-                ))}
-            </>
+          {other.length > 0 && (
+            <OtherTools
+              key={filtered ? query : ""}
+              agent={agent}
+              agentLabel={agentLabel}
+              mcp={mcp}
+              tools={other}
+              columns={headings.length}
+              defaultOpen={filtered}
+            />
           )}
-        </tbody>
-      </table>
-    </div>
+        </DirectoryTable>
+      )}
+    </>
   );
 }
