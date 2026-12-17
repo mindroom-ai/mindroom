@@ -34,6 +34,7 @@ from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,
 )
+from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.support.config_reload import swap_fleet_bot
 from tests.thread_export_helpers import write_thread_export_matrix_state
@@ -100,9 +101,11 @@ def _config(tmp_path: Path, agents: dict[str, AgentConfig]) -> Config:
 
 
 def _runner(config: Config, bots: dict[str, _ThreadExportBot]) -> WorkspaceThreadExportRunner:
+    runtime_paths = runtime_paths_for(config)
+    persist_entity_accounts(config, runtime_paths)
     return WorkspaceThreadExportRunner(
         WorkspaceThreadExportDeps(
-            runtime_paths=runtime_paths_for(config),
+            runtime_paths=runtime_paths,
             config_provider=lambda: config,
             bot_provider=bots.get,
             steward_provider=lambda room_id: next((bot for bot in bots.values() if room_id in bot.rooms), None),
@@ -941,6 +944,7 @@ async def test_replacement_drains_automatic_exports_and_resumes_current_owners( 
     )
     orchestrator = _MultiAgentOrchestrator(runtime_paths=test_runtime_paths(tmp_path), config=config)
     write_thread_export_matrix_state(tmp_path)
+    persist_entity_accounts(config, runtime_paths_for(config))
     original = _FakeBot("@mindroom_code:localhost")
     current = _FakeBot("@mindroom_code:localhost")
     orchestrator.fleet.add("code", cast("AgentBot", original))
