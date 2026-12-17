@@ -2374,6 +2374,61 @@ async def test_a_stop_during_a_tool_call_no_longer_shows_it_as_running(tmp_path:
     assert event["is_error"] is True
 
 
+@pytest.mark.parametrize("ending", ["replay", "stop", "owed_stop"])
+@pytest.mark.parametrize("completed", [True, False], ids=["completed-with-no-output", "unconfirmed"])
+async def test_stale_pending_card_resolves_to_its_durable_tool_outcome(
+    tmp_path: Path,
+    ending: str,
+    completed: bool,
+) -> None:
+    """A tool can complete durably before its completion edit ever reaches Matrix."""
+    old = await _streaming_bot(tmp_path)
+    response = await _stopped_in_a_tool(old, runs=False)
+    try:
+        reply = await _reply(old)
+        assert reply.event_id is not None
+        assert _last_trace_events(old)[0]["type"] == "tool_call_started"
+        await old._reply_runtime.store.replies.record_tool_call(
+            span_id=reply.last_span_id,
+            call_id="call-1",
+            entry_json=reply_scope._entry_json(
+                ToolTraceEntry(
+                    type="tool_call_completed" if completed else "tool_call_started",
+                    tool_name="counter",
+                    tool_call_id="call-1",
+                ),
+            ),
+            now_ns=1,
+        )
+        owner = old
+        if ending != "stop":
+            owner = _bot(tmp_path)
+            unique_room_send_responses(owner.client)
+            await owner._take_over_replies()
+        if ending == "replay":
+            await _replayed_body(owner, response)
+        else:
+            await _pending_turn(owner)
+            assert await owner._user_stop_reconciler.finalize(reply.event_id, 7, room_id=_target().room_id)
+            if ending == "stop":
+                await asyncio.wait_for(response, timeout=5)
+            assert await owner._delivery_gateway.settle_reply_debt(reply.reply_id)
+
+        [event] = _last_trace_events(owner)
+        assert event["type"] == "tool_call_completed"
+        assert "⏳" not in _sent_bodies(owner)[-1]
+        if completed:
+            assert "is_error" not in event
+            assert "result_preview" not in event
+        else:
+            assert event["is_error"] is True
+            assert event["result_preview"] == "Interrupted before returning a result; outcome unknown."
+    finally:
+        response.cancel()
+        with suppress(asyncio.CancelledError):
+            await response
+
+
 async def test_a_replay_of_an_attempt_that_showed_only_its_placeholder_is_warned_its_work_is_unknown(
     tmp_path: Path,
 ) -> None:

@@ -386,7 +386,7 @@ def test_a_restart_account_of_a_stopped_attempt_is_bounded_and_reports_omitted_t
     ("completed_count", "running_count", "omission"),
     [
         (2, 1, "1 additional tool call(s) omitted from retained context"),
-        (2, 2, "3 additional tool call(s) omitted from retained context (1 still running)"),
+        (2, 2, "2 additional tool call(s) omitted from retained context (1 still running)"),
         (0, 2, "1 additional still-running tool call(s) omitted from retained context"),
     ],
 )
@@ -421,7 +421,63 @@ def test_a_bounded_restart_account_keeps_running_calls_before_completed_calls(
     assert notice == f"- {omission} because the replay size limit was reached."
     assert calls[-1].startswith("- The `save` tool was still running;")
     assert calls[-1].endswith("do not report it as succeeded unless verified.")
-    assert calls[:-1] == (["- The `noop` tool finished."] if running_count == 1 else [])
+    assert calls[:-1] == (["- The `noop` tool finished."] if completed_count else [])
+
+
+@pytest.mark.parametrize("full_call", [False, True], ids=["stored-preview", "full-call"])
+def test_oversized_running_arguments_keep_a_clipped_preview_without_crowding_out_a_short_result(
+    monkeypatch: pytest.MonkeyPatch,
+    full_call: bool,
+) -> None:
+    """Allocate room for both calls; escaped argument characters still count toward the cap."""
+    limit = 435
+    monkeypatch.setattr("mindroom.history.interrupted_replay._MAX_RETAINED_TOOL_CONTEXT_CHARS", limit)
+    preview = 'path="abc"\n' * 3500
+    completed = ToolTraceEntry(type="tool_call_completed", tool_name="noop")
+    running = ToolTraceEntry(type="tool_call_started", tool_name="save_file", args_preview=preview)
+    if full_call:
+        completed.call = ReportedCall("noop-1", "noop", {})
+        running.call = ReportedCall("save-1", "save_file", {"path": preview})
+    account = render_stopped_attempt(
+        partial_text="",
+        completed_tools=(completed,),
+        interrupted_tools=(running,),
+    )
+
+    _, context = account.split("\n\n", 1)
+    header, completed_line, running_line = context.splitlines()
+    assert len(context) <= limit
+    assert ("redacted previews where marked" in header) is full_call
+    assert completed_line == "- The `noop` tool finished."
+    prefix = "- The `save_file` tool was still running with input preview "
+    assert running_line.startswith(prefix)
+    clipped, _ = json.JSONDecoder().raw_decode(running_line.removeprefix(prefix))
+    assert clipped
+    assert preview.startswith(clipped)
+    assert clipped != preview
+    assert running_line.endswith("do not report it as succeeded unless verified. The stored preview was truncated.")
+
+
+def test_a_running_call_that_cannot_fit_does_not_hide_the_following_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip an oversized name and count only the calls that could not be retained."""
+    limit = 490
+    monkeypatch.setattr("mindroom.history.interrupted_replay._MAX_RETAINED_TOOL_CONTEXT_CHARS", limit)
+    account = render_stopped_attempt(
+        partial_text="",
+        completed_tools=(ToolTraceEntry(type="tool_call_completed", tool_name="noop"),),
+        interrupted_tools=(
+            ToolTraceEntry(type="tool_call_started", tool_name="x" * limit),
+            ToolTraceEntry(type="tool_call_started", tool_name="save"),
+        ),
+    )
+
+    _, context = account.split("\n\n", 1)
+    assert len(context) <= limit
+    assert "- The `noop` tool finished." in context
+    assert "- The `save` tool was still running;" in context
+    assert context.endswith(
+        "- 1 additional still-running tool call(s) omitted from retained context because the replay size limit was reached.",
+    )
 
 
 def test_a_stopped_turns_row_replays_every_call_it_carries_whole_with_no_size_limit() -> None:

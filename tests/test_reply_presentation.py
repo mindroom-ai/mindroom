@@ -344,6 +344,49 @@ def test_a_cut_short_reply_marks_only_unconfirmed_calls_as_errors(kind: NoteKind
     assert serialize_tool_trace(repeated_trace, include_internal=True) == internal_wire
 
 
+def test_a_stopped_segment_recovers_tool_results_from_its_own_span() -> None:
+    """A stale display marker is not evidence that a matching recorded completion was interrupted."""
+    pending = tuple(
+        ToolTraceEntry(
+            type="tool_call_started",
+            tool_name=name,
+            tool_call_id=call_id,
+            args_preview="shown",
+            started_at=1,
+        )
+        for name, call_id in (("write", "1"), ("fetch", "2"), ("counter", "3"))
+    )
+    shown = Presentation(segments=(_answer("Partial", *pending),))
+    recorded = {
+        "span-1": (
+            ToolTraceEntry(type="tool_call_completed", tool_name="write", tool_call_id="1", args_preview="recorded"),
+            ToolTraceEntry(
+                type="tool_call_completed",
+                tool_name="fetch",
+                tool_call_id="2",
+                result_preview="Offline",
+                truncated=True,
+                is_error=True,
+            ),
+            ToolTraceEntry(type="tool_call_completed", tool_name="other", tool_call_id="3"),
+        ),
+        "another-span": (ToolTraceEntry(type="tool_call_completed", tool_name="counter", tool_call_id="3"),),
+    }
+
+    _, (succeeded, failed, interrupted) = render_body(after_restart(shown, recorded_by_span=recorded))
+
+    assert [entry.type for entry in (succeeded, failed, interrupted)] == ["tool_call_completed"] * 3
+    assert all(entry.started_at is None for entry in (succeeded, failed, interrupted))
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert succeeded.args_preview == "shown"
+    assert failed.is_error is True
+    assert failed.result_preview == "Offline"
+    assert failed.truncated
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+
+
 @pytest.mark.parametrize("kind", [NoteKind.DELIVERY_FAILED, NoteKind.CANCELLED])
 def test_a_delivery_failed_note_shows_alone_where_a_cancellation_keeps_the_answer(kind: NoteKind) -> None:
     """Matrix refused the answer, so its delivery-failed note replaces it; a cancellation keeps the answer above it.

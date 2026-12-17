@@ -2043,7 +2043,12 @@ def test_replay_instructions_distinguish_recorded_tool_outcomes(outcomes: str) -
         "a read-only call whose shortened result is not enough may run again",
     ):
         assert (clause in instruction) is ("succeeded" in outcomes)
-    assert ("Failed calls did not complete successfully; inspect their errors" in instruction) is ("failed" in outcomes)
+    assert ("Failed calls did not complete successfully and may have had partial side effects" in instruction) is (
+        "failed" in outcomes
+    )
+    if outcomes == "failed":
+        assert "inspect the error and verify state before retrying a side-effecting action" in instruction
+        assert "unless the retry is known to be safe" in instruction
     for clause in (
         "its outcome is unknown",
         "check whether it already took effect before repeating it",

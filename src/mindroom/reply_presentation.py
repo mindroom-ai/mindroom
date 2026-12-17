@@ -55,6 +55,7 @@ __all__ = [
     "format_error_note",
     "is_interrupted_partial_reply",
     "note_segment",
+    "pending_span_ids",
     "project_active_answer",
     "project_answer",
     "render",
@@ -312,38 +313,81 @@ def render(presentation: Presentation, *, state: str) -> RenderedReply:
     )
 
 
-def with_trailing_note(presentation: Presentation, note: Segment) -> Presentation:
+def pending_span_ids(presentation: Presentation) -> tuple[str, ...]:
+    """Return the spans whose presentation still shows a pending tool card."""
+    return tuple(
+        dict.fromkeys(
+            segment.span_id
+            for segment in presentation.segments
+            if segment.span_id is not None and any(entry.type == "tool_call_started" for entry in segment.tool_trace)
+        ),
+    )
+
+
+def with_trailing_note(
+    presentation: Presentation,
+    note: Segment,
+    *,
+    recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]] | None = None,
+) -> Presentation:
     """Return the presentation with its trailing note replaced.
 
     A note other than the approval wait ends the reply's work, so its running calls stop showing as running.
     """
     if note.note is not NoteKind.APPROVAL_WAIT:
-        presentation = replace(presentation, segments=tuple(_cut_short(segment) for segment in presentation.segments))
+        records = recorded_by_span or {}
+        presentation = replace(
+            presentation,
+            segments=tuple(
+                _cut_short(segment, recorded=records.get(segment.span_id, ()) if segment.span_id is not None else ())
+                for segment in presentation.segments
+            ),
+        )
     return replace(presentation, trailing_note=note)
 
 
-def _cut_short(work: Segment) -> Segment:
-    """Return a segment whose running calls show as interrupted with an unknown outcome.
+def _cut_short(work: Segment, *, recorded: Sequence[ToolTraceEntry] = ()) -> Segment:
+    """Resolve a stopped segment's pending cards using recorded results, or mark their outcomes unknown.
 
     A later attempt is told about them only from the reply's tool-call records, which keep a recorded call as started.
     """
+    completed_calls = {
+        (entry.tool_name, entry.tool_call_id): entry
+        for entry in recorded
+        if entry.type == "tool_call_completed" and entry.tool_call_id is not None
+    }
     text = work.text
     trace = list(work.tool_trace)
     for index, entry in enumerate(work.tool_trace):
         if entry.type == "tool_call_started":
             text = complete_pending_tool_block(text, entry.tool_name, index + 1)
+            completed = (
+                completed_calls.get((entry.tool_name, entry.tool_call_id)) if entry.tool_call_id is not None else None
+            )
             trace[index] = replace(
                 entry,
                 type="tool_call_completed",
-                is_error=True,
-                result_preview=entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW,
+                is_error=True if completed is None else completed.is_error,
+                result_preview=(
+                    entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW
+                    if completed is None
+                    else completed.result_preview
+                ),
+                truncated=entry.truncated or (completed is not None and completed.truncated),
+                started_at=None,
             )
     return replace(work, text=text, tool_trace=tuple(trace))
 
 
-def after_restart(possibly_shown: Presentation, *, config_change: bool = False) -> Presentation:
+def after_restart(
+    possibly_shown: Presentation,
+    *,
+    config_change: bool = False,
+    recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]] | None = None,
+) -> Presentation:
     """Continue below the shown work, keeping earlier notes between answers, not in them."""
     work: list[Segment] = []
+    records = recorded_by_span or {}
     for segment in possibly_shown.segments:
         if segment.kind == "note":
             work.append(segment)
@@ -352,7 +396,8 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
         if text == possibly_shown.placeholder:
             text = ""
         if text or segment.tool_trace:
-            work.append(_cut_short(replace(segment, text=text)))
+            recorded = records.get(segment.span_id, ()) if segment.span_id is not None else ()
+            work.append(_cut_short(replace(segment, text=text), recorded=recorded))
     # If the last replay showed nothing, replace its note rather than stacking another beneath it.
     while work and work[-1].kind == "note":
         work.pop()

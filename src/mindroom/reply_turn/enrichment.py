@@ -84,7 +84,8 @@ def _attempt_tool_calls_instruction(
         parts.append(f"The effects of finished tool calls that succeeded stand: {finished_guidance}")
     if has_failed:
         parts.append(
-            "Failed calls did not complete successfully; inspect their errors before retrying or taking another approach.",
+            "Failed calls did not complete successfully and may have had partial side effects; inspect the error "
+            "and verify state before retrying a side-effecting action unless the retry is known to be safe.",
         )
     if has_interrupted:
         parts.append(
