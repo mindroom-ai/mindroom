@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.llm.errors import ProviderError
+    from mindroom.llm.live_vision import LiveVision
     from mindroom.llm.messages import Message
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 
@@ -69,6 +70,7 @@ class Capabilities:
     structured_output: StructuredOutput = "json_mode"
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
+    live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False
     native_compaction_on_demand: bool = False
@@ -80,8 +82,6 @@ class Capabilities:
     sticky_replay_recovery: Callable[[ModelRequest, ProviderError], ModelRequest | None] | None = None
     replay_reset_scope: str | None = None
     prompt_cache: PromptCachePolicy | None = FIXED_5M_PROMPT_CACHE
-    # Whether the adapter's final body requests the usage accounting required under a paid cap.
-    paid_usage_requested: Callable[[Mapping[str, Any]], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -225,18 +225,6 @@ class AttemptDeadlineError:
     error: ProviderError | None = None
 
 
-@dataclass(slots=True)
-class PaidOverflowHistory:
-    """Send history for a single logical model step, including reconnects and corrective reissues."""
-
-    primary_dispatched: bool = False
-    # These facts survive retries and reissues, even when no output was emitted.
-    paid_alias: str | None = None
-    uncertain: bool = False
-    # Only the provider can attest to the exact SDK rejection of the latest send.
-    rejection: Exception | None = None
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRequest:
     """One provider request.
@@ -277,7 +265,7 @@ class ModelRequest:
     fallback_model: str | None = None
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
-    paid_overflow_history: PaidOverflowHistory | None = field(default=None, compare=False, repr=False)
+    live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)
@@ -298,6 +286,13 @@ class ModelRequest:
 
     def __post_init__(self) -> None:
         """Guard against ephemeral input added after history planning by resumes or mid-turn notices."""
+        if self.live_vision is not None and (
+            self.fallback_model is not None
+            or self.overrides.warm_cache_only
+            or self.native_compaction is not None
+            or self.compact_on_demand
+        ):
+            object.__setattr__(self, "live_vision", None)
         if (self.native_compaction is not None or self.compact_on_demand) and self.has_ephemeral_messages:
             object.__setattr__(self, "native_compaction", None)
             object.__setattr__(self, "compact_on_demand", False)
@@ -435,6 +430,7 @@ class TurnCompleted:
     stop_reason: StopReason | None = None
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
+    live_image_received: bool = False
 
     @property
     def context_window_exceeded(self) -> bool:
@@ -710,7 +706,6 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
-    "PaidOverflowHistory",
     "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",

@@ -52,6 +52,7 @@ class _Observation:
     pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
+    input_valid: bool = True
     delivered: bool = False
     include_bounds: bool = False
     raw_fingerprint: str | None = None
@@ -69,6 +70,10 @@ class _Observation:
             state.state_id,
             window_id=state.window_id,
             pinned_window_id=self.pinned_window_id,
+            display_id=state.display_id,
+            topology_id=state.topology_id,
+            active_image_rect=state.active_image_rect,
+            requires_computer=state.requires_computer,
             validation="same_window" if window_fallback else "fresh_state",
         )
 
@@ -219,6 +224,12 @@ class DesktopObservations:
         msg = "Desktop root_ref is unknown or expired; request get_app_state again."
         raise DesktopProtocolError(msg)
 
+    def invalidate_inputs(self, controller_key: str) -> None:
+        """Require a fresh observation after takeover, even if the original lease survives."""
+        for state_id, observation in list(self._states.items()):
+            if observation.scope[0] == controller_key:
+                self._states[state_id] = replace(observation, input_valid=False, diff_base_eligible=False)
+
     def mark_delivered(self, state_id: str, *, controller_key: str = "") -> None:
         """Allow a retained full tree to become a diff base only once sent to its controller."""
         observation = self._states.get(state_id)
@@ -320,6 +331,13 @@ class DesktopObservations:
         if observed.scope != _scope(command, controller_key) or observed.state.app_id != command.parameters.get("app"):
             msg = "Desktop observation scope does not match this caller, session, or application."
             raise DesktopProtocolError(msg)
+        if command.action in DESKTOP_CONTROL_ACTIONS:
+            if not observed.input_valid:
+                msg = "User interrupted control; request get_app_state before acting again."
+                raise DesktopProtocolError(msg)
+            if observed.state.requires_computer and not observed.screenshot_captured:
+                msg = "Display control requires a fresh screenshot of the selected display."
+                raise DesktopProtocolError(msg)
         return observed
 
     def _prune(self) -> None:

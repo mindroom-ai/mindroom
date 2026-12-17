@@ -38,6 +38,7 @@ When that requester is an agent and the trigger is visible, the responder the ro
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The legacy thread tag upgrade republishes old tag content only when the room’s shared history covers the original state event and the verified publisher can preserve attribution for the room’s current audience.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
@@ -69,6 +70,16 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
+[Live call vision](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) additionally requires an encrypted call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID and exact encrypted screen publication; the agent acknowledges the first fresh sample over Olm, not via room state.
+The receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
+A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
+A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Stopping revokes pending reads, not bytes already sent to a provider.
+The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
+The active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
+After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
@@ -114,7 +125,7 @@ A service can also take its secret from an OAuth account that a user connected (
 The broker uses such an account for a service only after someone allowed Agent Keys to use it, an opt-in kept primary-only beside the connection, so connecting an account for its tools, whose writes may ask for approval, never by itself lets an agent's commands act as it.
 A user's own service on a personal agent can instead have an account of its own (`oauth_separate_account`), stored and allowed the same way beside the tools' connection, which the provider's tools never use.
 An opt-in allowed read only, for a service that declares `read_only`, gets the token only for `GET`, `HEAD`, and `POST` to the service's listed read paths, and never for a WebSocket upgrade or a request with a method-override header; that limit holds only as far as the upstream API keeps its writes off those methods and paths.
-A group sign-in on the Connections portal (**Connect all**) stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
+A group sign-in on the Connections portal stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
 The primary fetches and refreshes those access tokens through the OAuth credential lifecycle and the broker injects them as the matched rule's auth type; workers never receive an OAuth access token or a refresh token, only the proxy token and placeholder values, and the broker's logs and audit records never contain them.
 Account scope follows each provider's own policy: GitHub and Atlassian are requester-scoped, so a worker's requests use the requester named in its verified proxy token, while the Google providers, and Atlassian connections registered with `requester_scoped=False`, follow the agent's worker scope.
 The broker uses a requester-scoped account only on `user` and `user_agent` workers that run on a dedicated (Docker or Kubernetes) worker backend by default.
@@ -298,10 +309,14 @@ The model sees the effective file access and the unconfined tools in its tool ex
 
 This section holds the mechanics behind [opening Connections from MindRoom Chat](https://docs.mindroom.chat/connections-portal/#open-it-from-mindroom-chat).
 The portal asks the window that opened it for a Matrix OpenID token over `postMessage`, waiting up to five seconds; without an answer it signs in through Chat's page below rather than trusting the browser's existing session, which may belong to another account, and while it shows its message instead, an answer that arrives later still signs in.
-That page, also where a signed-out direct visit goes, is the `sign_in_url` that `GET /api/connections/session` names, `/connections` on the first web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which comes only from configuration; the portal never sends the same tab there twice in a row, and links to it the second time instead.
-It then posts the token and the origin of Chat's message to `POST /api/connections/session`.
-Chat's `/connections` page instead submits the token as a form to `POST /api/connections/session/handoff`, a top-level cross-origin post whose `Origin` header the browser sets, and MindRoom checks that header the same way before redirecting to `/connections/`; the token travels in the form body, never in a URL.
+The `sign_in_url` from `GET /api/connections/session` names the first eligible configured web Chat origin: `/manage-connections/?intent=signin` on a shared origin (where the backend owns `/connections`), or `/connections?intent=signin` on split origins.
+For a known non-loopback deployment, the default skips Android's `https://localhost` WebView origin even when that origin is allowed for in-app Connections.
+Its `server` hint names only the backend origin; Chat may automatically select it only if it exactly matches an operator-trusted or personally saved origin.
+An unhinted legacy `/connections` that reaches web Chat still supports one unambiguous server, including a discovered origin only with token binding; the portal links to Chat instead of redirecting there twice in a row.
+The opener reply is posted with Chat's origin to `POST /api/connections/session`.
+Chat's browser sign-in page instead submits the token in a top-level form to `POST /api/connections/session/handoff`; MindRoom checks the browser-set `Origin` before redirecting to `/connections/`, and the token never travels in a URL.
 When a [published report that requires sign-in](https://docs.mindroom.chat/connections-portal/#published-reports) sent the browser to Chat, the hand-off redirects to the page of that report the browser asked for, `/reports/public/<slug>` plus the requested path and query, instead, read from the ten-minute `__Host-mindroom_report_return` cookie (`mindroom_report_return` over plain HTTP), which holds only that slug, path, and query, percent-encoded; it is `SameSite=None` over HTTPS because the hand-off is a cross-site post, and a value whose slug is malformed or whose path has a `.` or `..` segment or a backslash, before or after one more percent-decoding, lands on the portal.
+The Chat sign-in URL carries no report slug, path, or query.
 Published report URLs reject `loginToken` and `access_token` query parameters regardless of ASCII case, and a return cookie carrying either parameter sends the hand-off to the portal instead.
 MindRoom checks that origin against `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which defaults to MindRoom's hosted Chat plus, for a portal on a local address, any Chat on a local address; under that default, MindRoom also reads `/_matrix/client/versions` and refuses sign-in unless the homeserver binds tokens.
 It verifies the token at the configured homeserver through `/_matrix/federation/v1/openid/userinfo` and accepts only users of that homeserver.
@@ -310,7 +325,7 @@ MindRoom then sets the `__Host-mindroom_connections_session` cookie.
 The cookie is `Secure`, `HttpOnly`, `SameSite=Lax`, and `Path=/`.
 Browsers refuse `Secure` cookies over plain HTTP, so a portal on a local address served over HTTP names it `mindroom_connections_session` without `Secure`; an HTTPS portal ignores that name, so a sibling host cannot plant a session for it.
 The cookie is browser-wide, so a second sign-in in another tab replaces it.
-To keep a stale tab from acting as the new account, the Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
+To keep a stale tab from acting as the new account, the standalone Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
 MindRoom answers 401 when that header names a different account than the request authenticates as, whether by a session or by trusted upstream.
 Requests without the header, such as OAuth popup navigations, still work.
 At sign-in, MindRoom also records in the signed cookie whether the session may open the dashboard.
@@ -331,6 +346,15 @@ Otherwise a malicious backend the app talks to, such as one an agent published i
 The `redeem` step answers a page that opens the app's URL, rather than a redirect to it, because iOS may drop a cookie set on a redirect to a custom scheme.
 Every step's state is single use and expires after 120 seconds, and a session started this way never opens the dashboard.
 Only `capacitor://localhost`, the app's own origin, may call these routes from a page, without credentials, whatever the dashboard's CORS settings say; the handlers do not check `Origin`, since the app's own bound token is the proof.
+
+### In-app Connections authority
+
+`POST /api/connections/session/token` requires audience-bound Matrix OpenID even with an explicit origin allowlist, then issues a bearer scoped to the exact client origin, deployment origin, and Matrix user.
+The bearer uses `Authorization: MindRoom-Connections <token>` and, with the mandatory `X-MindRoom-Connections-User` header, authenticates only opted-in Connections data routes, which still check eligibility and action permissions; they cannot authenticate the standalone portal, dashboard, reports, or generic client routes.
+Chat omits cookies and refuses redirects; a failed `MindRoom-Connections` attempt never falls back to a cookie or upstream login.
+An unrelated `Authorization` scheme can accompany browser identity, and standalone cookie and upstream mutations keep their same-origin checks.
+Provider consent started in Chat returns a short-lived, one-use code in the browser, not credentials; only the originating flow can redeem it with a bearer for the same user and origins, and MindRoom checks permissions again before storing credentials.
+When the client, deployment and callback share an origin and browser context, the return page can deliver only that code and the flow ID over a channel specific to the flow; it confers no authority by itself.
 
 ## Client sessions for plugin routes
 

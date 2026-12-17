@@ -376,10 +376,8 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         *,
         execution_identity: ToolExecutionIdentity | None,
         codex_requester_id: str | None,
-        paid_overflow_target: bool,
     ) -> ModelProvider:
         assert codex_requester_id is None
-        assert not paid_overflow_target
         assert execution_identity is None
         built.append(model_config.id)
         return primary if model_config.id.endswith("primary") else backup

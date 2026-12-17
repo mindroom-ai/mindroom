@@ -399,7 +399,6 @@ _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workf
 _._validate_codex_connection  # Pydantic model validator (src/mindroom/config/models.py)
 _._validate_included_usage_guard  # Pydantic model validator (src/mindroom/config/models.py)
 _.reported_tokens_7d  # FastAPI response field (src/mindroom/usage/codex_connections.py)
-_.remaining_percent  # PassiveWindow dataclass field serialized via fields(self) (src/mindroom/usage/limit_store.py)
 _._get_firing  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
 _.validate_tool_spellings_across_layers  # Pydantic model validator (src/mindroom/config/main.py)

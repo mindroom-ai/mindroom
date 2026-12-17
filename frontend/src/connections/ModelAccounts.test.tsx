@@ -8,11 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ModelAccounts } from "./ModelAccounts";
+import { ModelAccountsPanel, useModelAccounts } from "./ModelAccountsPanel";
 import { setSignedInUser } from "./request";
 import type {
   ModelAccount,
   ModelAccountChallenge,
   ModelAccountsResponse,
+  ModelAccountUsage,
   SharedModelAccount,
 } from "./types";
 
@@ -51,10 +53,13 @@ const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => act(async () => fireEvent.click(button(name)));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const show = (shared = false) =>
-  act(async () => render(<ModelAccounts shared={shared} />));
+  act(async () =>
+    render(shared ? <ModelAccounts /> : <PersonalSection active />),
+  );
 
 let account: ModelAccount | null;
 let read: () => Response | Promise<Response>;
+let usage: ModelAccountUsage[];
 const writeText = vi.fn<(text: string) => Promise<void>>();
 
 beforeEach(() => {
@@ -65,10 +70,12 @@ beforeEach(() => {
   );
   writeText.mockReset().mockResolvedValue(undefined);
   account = disconnected;
+  usage = [];
   read = () => json({ accounts: account ? [account] : [] });
   vi.mocked(fetch).mockImplementation(async (url, options) => {
     if (options?.method === "GET" && url === path) return read();
-    if (url === `${path}/codex/usage`) return new Response("[]");
+    if (url === `${path}/codex/usage`)
+      return new Response(JSON.stringify(usage));
     expect(options).toMatchObject({ method: "POST", body: "{}" });
     switch (url) {
       case `${path}/codex/connect`: {
@@ -101,20 +108,95 @@ afterEach(() => {
   setSignedInUser(null);
 });
 
-it("renders nothing when there are no user-scoped model accounts", async () => {
+it("shows an empty state when there are no user-scoped model accounts", async () => {
   account = null;
-  const { container } = await act(async () => render(<ModelAccounts />));
+  await show();
   expect(requests()).toHaveLength(1);
-  expect(container).toBeEmptyDOMElement();
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "No personal model accounts",
+  );
 });
 
-it("scrolls to the Model accounts deep link once the section has loaded", async () => {
-  window.location.hash = "#model-accounts";
-  await show();
+// The workspace keeps the list owner mounted while the rows unmount.
+function PersonalSection({ active }: { active: boolean }) {
+  const state = useModelAccounts();
+  return active && <ModelAccountsPanel state={state} />;
+}
+
+const personalModels = (active = true) => (
+  <>
+    <h1>Model accounts</h1>
+    <PersonalSection active={active} />
+  </>
+);
+
+it("leaves the section heading to the workspace and keeps usage on demand", async () => {
+  await act(async () => render(personalModels()));
+  expect(screen.getByRole("heading", { name: "Model accounts" })).toBeVisible();
   expect(
-    screen.getByRole("region", { name: "Model accounts" }),
-  ).toHaveAttribute("id", "model-accounts");
-  expect(Element.prototype.scrollIntoView).toHaveBeenCalledOnce();
+    screen.getByRole("group", { name: disconnected.display_name }),
+  ).toBeVisible();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("restores a device code on re-entry after leaving during the connect response", async () => {
+  const { rerender } = await act(async () => render(personalModels()));
+  const server = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async (...args) => {
+    await server(...args); // The server starts sign-in, but the reply hasn't arrived.
+    return new Promise(() => {});
+  });
+  await click("Connect Codex");
+  const [, request] = vi.mocked(fetch).mock.lastCall!;
+  await act(async () => rerender(personalModels(false)));
+  expect(request?.signal?.aborted).toBe(true);
+  await act(async () => rerender(personalModels()));
+  expect(screen.getByText(code)).toBeVisible();
+});
+
+it("clears a failed list read when reopening the embedded section succeeds", async () => {
+  const { rerender } = await act(async () => render(personalModels()));
+  await act(async () => rerender(personalModels(false)));
+  const originalRead = read;
+  read = () => new Response(null, { status: 503 });
+  await act(async () => rerender(personalModels()));
+  expect(button("Retry status")).toBeEnabled();
+  read = originalRead;
+  await act(async () => rerender(personalModels(false)));
+  await act(async () => rerender(personalModels()));
+  expect(screen.getByText("Not connected")).toBeVisible();
+});
+
+it("drops old allowance after refreshing a slot that remains connected", async () => {
+  account = connected;
+  await act(async () => render(personalModels()));
+  const reading: ModelAccountUsage = {
+    connection: null,
+    reported_tokens_7d: null,
+    incomplete: false,
+    limits_observed_at: new Date().toISOString(),
+    windows: [
+      {
+        label: "5-hour window",
+        remaining_percent: 75,
+        resets_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ],
+  };
+  usage = [reading];
+  await click("Show usage");
+  expect(screen.getByRole("progressbar")).toBeVisible();
+  // A different login can look identical in the status snapshot.
+  usage = [{ ...reading, limits_observed_at: null, windows: [] }];
+  await click("Refresh status");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(button("Show usage")).toBeEnabled();
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await click("Show usage");
+  expect(screen.getByText("No attributed token reports")).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
 });
 
 it("shows the models, starts sign-in, and polls until Codex is connected", async () => {
@@ -159,6 +241,18 @@ it("shows the models, starts sign-in, and polls until Codex is connected", async
   expect(screen.queryByText(code)).not.toBeInTheDocument();
   await advance(5000);
   expect(requests()).toHaveLength(3);
+});
+
+it("keeps the device code usable without exposing an unsafe browser URL", async () => {
+  account = {
+    ...disconnected,
+    challenge: { ...pending(), verification_url: "http://device.invalid" },
+  };
+  await show();
+  expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.getByText(/browser link unavailable/i)).toBeVisible();
+  expect(button("Copy code")).toBeEnabled();
+  expect(button("Cancel")).toBeEnabled();
 });
 
 it("offers manual copying when clipboard access fails", async () => {
@@ -500,6 +594,23 @@ it("keeps named rows, sign-ins and usage independent", async () => {
       },
     ]),
   );
+  const reading = {
+    label: "5-hour window",
+    remaining_percent: 74.5,
+    resets_at: resetsAt,
+  };
+  const missing = { windows: [], limits_observed_at: null, stale: false };
+  rows.personal = {
+    ...rows.personal,
+    connected: true,
+    has_credentials: true,
+    allowance: {
+      windows: [reading],
+      limits_observed_at: reportedAt,
+      stale: true,
+    },
+  };
+  let personalWindows: ModelAccountUsage["windows"] = [];
   const delayedRead: { pause: boolean; release?: () => void } = {
     pause: false,
   };
@@ -526,15 +637,8 @@ it("keeps named rows, sign-ins and usage independent", async () => {
             connection: "personal",
             reported_tokens_7d: null,
             incomplete: true,
-            windows: [
-              {
-                id: "primary",
-                label: "5-hour window",
-                used_percent: 25.5,
-                resets_at: resetsAt,
-              },
-            ],
-            limits_observed_at: reportedAt,
+            windows: personalWindows,
+            limits_observed_at: personalWindows.length ? reportedAt : null,
           },
         ]),
       );
@@ -553,13 +657,20 @@ it("keeps named rows, sign-ins and usage independent", async () => {
     vi
       .mocked(fetch)
       .mock.calls.filter(([url]) => url === `${path}/codex/usage`);
-  expect(usageReads()).toHaveLength(0);
-  await act(async () =>
-    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
-  );
-  expect(usageReads()).toHaveLength(1);
   const row = (slot: string) =>
     within(screen.getByRole("group", { name: `Codex (ChatGPT) · ${slot}` }));
+  expect(usageReads()).toHaveLength(0);
+  expect(row("work").queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(
+    row("personal").getByRole("progressbar", { name: "5-hour window" }),
+  ).toHaveValue(74.5);
+  expect(row("personal").getByText(/Stale/)).toBeVisible();
+  expect(row("personal").queryByText(/Resets/)).not.toBeInTheDocument();
+  await click("Show usage");
+  expect(usageReads()).toHaveLength(1);
+  expect(
+    row("personal").getByText("No active allowance reading."),
+  ).toBeVisible();
   expect(row("work").getByText("Models: Sol (work)")).toBeVisible();
   expect(
     row("work").getByText("From configured agents and other visible sessions."),
@@ -585,9 +696,7 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   await advance(2500);
   expect(delayedRead.release).toBeTypeOf("function");
   await act(async () =>
-    fireEvent.click(
-      row("personal").getByRole("button", { name: "Connect Codex" }),
-    ),
+    fireEvent.click(row("personal").getByRole("button", { name: "Reconnect" })),
   );
   // The work poll's snapshot predates the personal sign-in. It must not overwrite the personal row.
   await act(async () => delayedRead.release?.());
@@ -599,92 +708,156 @@ it("keeps named rows, sign-ins and usage independent", async () => {
   expect(row("work").queryByText("work-code")).not.toBeInTheDocument();
   expect(row("personal").getByText("personal-code")).toBeVisible();
   expect(row("work").queryByText(/Some usage reports/)).not.toBeInTheDocument();
+  expect(row("personal").queryByRole("progressbar")).not.toBeInTheDocument();
   expect(usageReads()).toHaveLength(1);
+  personalWindows = [reading];
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
   );
+  const personalMeter = row("personal").getByRole("progressbar", {
+    name: "5-hour window",
+  });
+  expect(personalMeter).toHaveValue(74.5);
+  expect(personalMeter).toBeVisible();
+  rows.personal.allowance = {
+    windows: [{ ...reading, remaining_percent: 61.5 }],
+    limits_observed_at: new Date().toISOString(),
+    stale: false,
+  };
+  await advance(2500);
+  expect(row("personal").getByText("personal-code")).toBeVisible();
+  expect(
+    row("personal").getByRole("progressbar", { name: "5-hour window" }),
+  ).toHaveValue(61.5);
+  expect(
+    row("personal").getByText("Some usage reports could not be read."),
+  ).toBeVisible();
   rows.personal = {
     ...rows.personal,
     connected: true,
     has_credentials: true,
     challenge: null,
+    allowance: missing,
   };
   await advance(2500);
   expect(row("personal").getByText("Connected")).toBeVisible();
-  expect(row("personal").queryByText(/5-hour window/)).not.toBeInTheDocument();
+  expect(
+    row("personal").queryByRole("progressbar", { name: "5-hour window" }),
+  ).not.toBeInTheDocument();
   expect(usageReads()).toHaveLength(2);
-  await act(async () =>
-    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
-  );
+  // Refresh usage reads the new report without needing a status request.
+  await click("Show usage");
   const percent = new Intl.NumberFormat(undefined, {
     style: "percent",
     maximumFractionDigits: 1,
   });
   expect(
-    row("personal").getByText(`${percent.format(0.255)} used`).tagName,
+    row("personal").getByText(`${percent.format(0.745)} left`).tagName,
   ).toBe("STRONG");
   for (const stamp of [reportedAt, resetsAt]) {
     expect(
       row("personal").getByText(time.format(new Date(stamp))),
     ).toHaveAttribute("datetime", stamp);
   }
-  expect(row("work").queryByText("5-hour window:")).not.toBeInTheDocument();
+  expect(row("work").queryByRole("progressbar")).not.toBeInTheDocument();
   expect(row("work").getByText("Not connected")).toBeVisible();
+  personalWindows = [];
+  await click("Refresh usage");
+  expect(row("personal").queryByRole("progressbar")).not.toBeInTheDocument();
+  rows.personal.allowance = {
+    windows: [reading],
+    limits_observed_at: reportedAt,
+    stale: false,
+  };
+  await act(async () =>
+    fireEvent.click(
+      row("personal").getByRole("button", { name: "Refresh status" }),
+    ),
+  );
+  expect(row("personal").getByRole("progressbar")).toHaveValue(74.5);
+  expect(row("personal").queryByText(/Resets|tokens/)).not.toBeInTheDocument();
 });
 
-it("expires each reported allowance locally without refreshing accounts or usage", async () => {
-  const observedAt = new Date("2026-12-14T16:00:00Z");
-  vi.setSystemTime(observedAt);
-  vi.mocked(fetch).mockImplementation(async (url) => {
-    if (url === path) return json({ accounts: [connected] });
-    if (url !== `${path}/codex/usage`)
-      throw new Error(`Unexpected request: ${url}`);
-    return new Response(
-      JSON.stringify([
+it.each([true, false])(
+  "expires each allowance without fetching again (passive: %s)",
+  async (passive) => {
+    const observedAt = new Date("2026-12-14T16:00:00Z");
+    vi.setSystemTime(observedAt);
+    const limits = {
+      limits_observed_at: observedAt.toISOString(),
+      windows: [
         {
-          connection: null,
-          reported_tokens_7d: 1234,
-          incomplete: false,
-          limits_observed_at: observedAt.toISOString(),
-          windows: [
-            {
-              id: "five-hour",
-              label: "5-hour window",
-              used_percent: 25,
-              resets_at: new Date(+observedAt + 1_000).toISOString(),
-            },
-            {
-              id: "weekly",
-              label: "Weekly window",
-              used_percent: 60,
-              resets_at: new Date(+observedAt + 3_000).toISOString(),
-            },
-          ],
+          label: "5-hour window",
+          remaining_percent: 0,
+          resets_at: new Date(+observedAt + 1_000).toISOString(),
         },
-      ]),
+        {
+          label: "7-day window",
+          remaining_percent: 74,
+          resets_at: new Date(+observedAt + 3_000).toISOString(),
+        },
+      ],
+    };
+    account = passive ? { ...connected, allowance: limits } : connected;
+    usage = [
+      {
+        ...limits,
+        connection: null,
+        reported_tokens_7d: 1234,
+        incomplete: false,
+      },
+    ];
+    await show();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    if (!passive) {
+      expect(screen.queryByText(/No active allowance/)).not.toBeInTheDocument();
+      await click("Show usage");
+    }
+    const short = screen.getByRole("progressbar", { name: "5-hour window" });
+    expect(short).toHaveProperty("max", 100);
+    expect(short).toHaveProperty("value", 0);
+    const zero = new Intl.NumberFormat(undefined, { style: "percent" }).format(
+      0,
     );
-  });
-  await show();
-  expect(fetch).toHaveBeenCalledTimes(1);
-  await act(async () =>
-    fireEvent.click(screen.getByRole("button", { name: "Show usage" })),
-  );
-  expect(screen.getByText(/5-hour window:/)).toBeVisible();
-  expect(screen.getByText(/Weekly window:/)).toBeVisible();
-  await advance(999);
-  expect(screen.getByText(/5-hour window:/)).toBeVisible();
-  await advance(1);
-  expect(screen.queryByText(/5-hour window:/)).not.toBeInTheDocument();
-  expect(screen.getByText(/Weekly window:/)).toBeVisible();
-  await advance(2_000);
-  expect(screen.queryByText(/ChatGPT allowance/)).not.toBeInTheDocument();
-  expect(screen.getByText(`${(1234).toLocaleString()} tokens`)).toBeVisible();
-  expect(fetch).toHaveBeenCalledTimes(2);
-});
+    expect(short).toHaveAttribute("aria-valuetext", `${zero} left`);
+    expect(screen.getByText(`${zero} left`)).toBeVisible();
+    expect(
+      screen.getByRole("progressbar", { name: "7-day window" }),
+    ).toHaveProperty("value", 74);
+    await advance(999);
+    expect(short).toBeVisible();
+    await advance(1);
+    expect(short).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("progressbar", { name: "7-day window" }),
+    ).toBeVisible();
+    await advance(2_000);
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    if (passive)
+      expect(screen.getByText("No active allowance reading.")).toBeVisible();
+    else
+      expect(
+        screen.getByText(`${(1234).toLocaleString()} tokens`),
+      ).toBeVisible();
+    expect(fetch).toHaveBeenCalledTimes(passive ? 1 : 2);
+  },
+);
 
 it("allows retry and aborts a manual usage read on disconnect", async () => {
   const accountFetch = vi.mocked(fetch).getMockImplementation()!;
-  account = connected;
+  account = {
+    ...connected,
+    allowance: {
+      limits_observed_at: new Date().toISOString(),
+      windows: [
+        {
+          label: "5-hour window",
+          remaining_percent: 74,
+          resets_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+    },
+  };
   let attempts = 0;
   let signal: AbortSignal | null | undefined;
   let finish: ((response: Response) => void) | undefined;
@@ -698,10 +871,12 @@ it("allows retry and aborts a manual usage read on disconnect", async () => {
   });
   await show();
   expect(attempts).toBe(0);
+  expect(screen.getByRole("progressbar")).toBeVisible();
   await click("Show usage");
   expect(screen.getByRole("alert")).toHaveTextContent("Could not load usage.");
   await click("Show usage");
   expect(screen.getByRole("button", { name: "Loading usage…" })).toBeDisabled();
+  read = () => new Promise(() => {});
   await click("Disconnect");
   const confirmation = within(
     screen.getByRole("dialog", { name: /Disconnect Codex/ }),
@@ -710,6 +885,7 @@ it("allows retry and aborts a manual usage read on disconnect", async () => {
     fireEvent.click(confirmation.getByRole("button", { name: "Disconnect" })),
   );
   expect(signal?.aborted).toBe(true);
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
   await act(async () => finish?.(new Response("[]")));
   expect(screen.getByRole("button", { name: "Show usage" })).toBeEnabled();
   expect(attempts).toBe(2);

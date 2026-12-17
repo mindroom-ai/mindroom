@@ -6,6 +6,7 @@ export interface ConnectionConsentGroup {
 
 export interface ConnectionService {
   provider: string;
+  account_scope?: EgressScope;
   is_shared: boolean;
   can_manage: boolean;
   /**
@@ -18,7 +19,7 @@ export interface ConnectionService {
   description: string;
   icon: string | null;
   tools: string[];
-  /** The group whose unconnected services one sign-in connects together, `null` for a service in none. */
+  /** The service family to check for a possible group sign-in. */
   consent_group: ConnectionConsentGroup | null;
 }
 
@@ -90,6 +91,7 @@ export type ConnectionIssue = (typeof CONNECTION_ISSUES)[number];
 
 export interface ConnectionStatus {
   provider: string;
+  account_scope?: EgressScope;
   connected: boolean;
   can_connect: boolean;
   reset_required: boolean;
@@ -121,19 +123,23 @@ export interface ModelAccount {
   has_credentials: boolean;
   plan_type: string | null;
   challenge: ModelAccountChallenge | null;
+  allowance?: ModelAccountAllowance;
 }
 
-export interface ModelAccountUsage {
+export interface ModelAccountAllowance {
+  windows: {
+    label: string;
+    remaining_percent: number;
+    resets_at: string | null;
+  }[];
+  limits_observed_at: string | null;
+  stale?: boolean;
+}
+
+export interface ModelAccountUsage extends ModelAccountAllowance {
   connection: string | null;
   reported_tokens_7d: number | null;
   incomplete: boolean;
-  windows: {
-    id: string;
-    label: string;
-    used_percent: number;
-    resets_at: string;
-  }[];
-  limits_observed_at: string | null;
 }
 
 export interface ModelAccountsResponse<A extends ModelAccount = ModelAccount> {
@@ -214,6 +220,8 @@ export interface EgressCredentialService {
   read_only_supported: boolean;
   /** The account is the service's own, not the one the agent's tools use. Sent in the personal listing only. */
   separate_account?: boolean;
+  /** The resolved OAuth account audience, advertised by the personal listing. */
+  account_scope?: EgressScope | null;
   /**
    * One key for every agent the service serves, which only an administrator
    * sets, on the dashboard; the personal listing sends such a row with

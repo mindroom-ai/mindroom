@@ -104,7 +104,7 @@ class ResponsesWire:
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
     """Return the request's storage setting; native compaction replays self-contained history, never stored."""
-    return False if request.native_compaction is not None else wire.store
+    return False if request.native_compaction is not None or request.live_vision is not None else wire.store
 
 
 # --- Input ----------------------------------------------------------------------------------------------------

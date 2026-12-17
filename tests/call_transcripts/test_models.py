@@ -273,9 +273,15 @@ async def test_a_stretch_is_transcribed_with_the_voice_settings_and_the_first_la
     """The stretch goes to ``voice.stt`` as WAV with the first configured language, and its text comes back."""
     paths = test_runtime_paths(tmp_path)
     requests = _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
-    transcriber = SpeechTranscriber(lambda: _config(paths, languages=["nl", "en"]), paths)
+    transcriber = SpeechTranscriber(paths)
 
-    text = await transcriber.transcribe(b"RIFF-audio", call_id="call1", user_id=ANN, seconds=2.5)
+    text = await transcriber.transcribe(
+        b"RIFF-audio",
+        config=_config(paths, languages=["nl", "en"]),
+        call_id="call1",
+        user_id=ANN,
+        seconds=2.5,
+    )
 
     assert text == "we ship on Friday"
     [request] = requests
@@ -291,7 +297,7 @@ async def test_without_languages_no_language_is_hinted(monkeypatch: pytest.Monke
     paths = test_runtime_paths(tmp_path)
     requests = _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
 
-    await SpeechTranscriber(lambda: _config(paths), paths).transcribe(b"RIFF", call_id="c", user_id=ANN, seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"RIFF", config=_config(paths), call_id="c", user_id=ANN, seconds=1.0)
 
     assert "language" not in _form_fields(requests[0])
 
@@ -305,7 +311,7 @@ async def test_transcription_usage_is_recorded_as_call_transcript_work(
     paths = test_runtime_paths(tmp_path)
     _patch_stt(monkeypatch, httpx.Response(200, json=_STT_REPLY))
 
-    await SpeechTranscriber(lambda: _config(paths), paths).transcribe(b"RIFF", call_id="c", user_id=ANN, seconds=1.0)
+    await SpeechTranscriber(paths).transcribe(b"RIFF", config=_config(paths), call_id="c", user_id=ANN, seconds=1.0)
 
     [stored] = _stored_usage(paths)
     assert stored["kind"] == "call_transcript"
@@ -321,8 +327,9 @@ async def test_a_failed_transcription_is_none_and_records_nothing(
     paths = test_runtime_paths(tmp_path)
     _patch_stt(monkeypatch, httpx.Response(500, json={"error": "down"}))
 
-    text = await SpeechTranscriber(lambda: _config(paths), paths).transcribe(
+    text = await SpeechTranscriber(paths).transcribe(
         b"RIFF",
+        config=_config(paths),
         call_id="c",
         user_id=ANN,
         seconds=1.0,

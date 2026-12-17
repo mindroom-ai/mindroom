@@ -14,26 +14,37 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import ctypes
 import gc
 import signal
 import socket
 import sys
+import time
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger, setup_subprocess_logging
-from mindroom.matrix_rtc.audio_protocol import AudioProtocolError, decode_key, encode_frame, read_frame
+from mindroom.matrix_rtc.audio_protocol import (
+    AudioProtocolError,
+    decode_key,
+    desktop_writable,
+    encode_frame,
+    read_frame,
+)
 from mindroom.matrix_rtc.focus import SfuGrant
+from mindroom.matrix_rtc.live_relay import desktop_turn
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from mindroom.matrix_rtc.live_relay import LiveRelay
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage
 
 __all__ = []
@@ -61,10 +72,13 @@ class _AudioChild:
         self._writer = writer
         self._bridge_factory = bridge_factory
         self._bridge: Any = None
+        self._desktop: LiveRelay | None = None
         self._requests: set[asyncio.Task[None]] = set()
         self._responses: dict[int, asyncio.Future[CallAgentResponse]] = {}
         self._next_request = 0
         self._closed = False
+        self._speech: tuple[str, float] | None = None
+        self._screen_request: int | None = None
 
     async def serve(self) -> None:
         """Handle messages until ``Close`` or end of stream; always close the bridge."""
@@ -75,7 +89,7 @@ class _AudioChild:
         finally:
             await self._close_bridge()
 
-    async def _handle(self, message: dict[str, Any]) -> bool:
+    async def _handle(self, message: dict[str, Any]) -> bool:  # noqa: C901 - exhaustive wire dispatch
         """Apply one message; return whether the child should stop serving."""
         kind = message["type"]
         if kind == "Start":
@@ -84,6 +98,11 @@ class _AudioChild:
             self._bridge.set_participant_identities(frozenset(message["identities"]))
         elif kind == "VacateRoster":
             self._bridge.vacate_roster()
+        elif kind == "SetScreen":
+            self._bridge.set_screen(message["identity"], message["share_id"], message["track_sid"], self._sample)
+        elif kind == "ClearScreen":
+            self._close_desktop()
+            self._bridge.clear_screen()
         elif kind == "SetFrameKey":
             self._bridge.set_frame_key(message["identity"], decode_key(message["key"]), message["index"])
         elif kind == "Connect":
@@ -100,9 +119,42 @@ class _AudioChild:
             await self._writer.drain()
             return True
         else:
-            msg = f"unknown message type {kind!r}"
-            raise AudioProtocolError(msg)
+            self._handle_desktop(message)
         return False
+
+    def _close_desktop(self) -> None:
+        # Revoke immediately. The closed relay rejects ordinary traffic but must still
+        # carry the parent's authenticated final packet back to this exact peer.
+        if self._desktop is not None:
+            self._desktop.close()
+
+    def _handle_desktop(self, message: dict[str, Any]) -> None:
+        if message["type"] == "DesktopPacket":
+            relay = self._desktop
+            if relay is not None and relay.binding == message["binding"]:
+                if message["packet"] is None or message["final"]:
+                    self._desktop = None
+                if message["packet"] is None:
+                    relay.close()
+                else:
+                    relay.send(message["packet"], final=message["final"])
+            return
+        if message["type"] != "DesktopBind":
+            msg = f"unknown message type {message['type']!r}"
+            raise AudioProtocolError(msg)
+        self._close_desktop()
+        binding = message["binding"]
+
+        def receive(packet: str | None) -> None:
+            if packet is not None and not desktop_writable(self._writer):
+                if self._desktop is not None and self._desktop.binding == binding:
+                    self._desktop.close()
+                return
+            self._send({"type": "DesktopPacket", "binding": binding, "packet": packet})
+
+        self._desktop = self._bridge.bind_desktop(binding, message["identity"], message["share_id"], receive)
+        if self._desktop is not None and not self._desktop.closed:
+            receive(":bound")  # Local IPC only: the exact peer's data listener is now installed.
 
     def _request(self, request_id: int, operation: Awaitable[None]) -> None:
         """Run one request without blocking the reader, then reply Ok or Error."""
@@ -132,6 +184,8 @@ class _AudioChild:
             voice=message["voice"],
             speed=message.get("speed"),
             respond=self._respond,
+            speech_responder=self._speech_responder,
+            desktop_relay=lambda: self._desktop,
             record_usage=self._record_usage,
             greeting_instructions=message.get("greeting_instructions"),
             on_conversation_turn=lambda speaker, text, spoken_at: self._send(
@@ -141,14 +195,71 @@ class _AudioChild:
             on_session_error=lambda error: self._send({"type": "SessionError", "message": error}),
         )
 
-    async def _respond(self, prompt: str, _on_tools_executed: object) -> CallAgentResponse:
+    def _sample(self, share_id: str, captured: int) -> None:
+        if not captured:
+            self._close_desktop()
+        # Never build up a queue of heartbeats if the main loop stalls. Loss is unconditional.
+        if not captured or not self._writer.transport.get_write_buffer_size():
+            self._send({"type": "ScreenFrame", "share_id": share_id, "capture_ts_ms": captured})
+
+    def _speech_responder(self) -> Callable[[str, object], Awaitable[CallAgentResponse]] | None:
+        # The previous utterance may already have crossed IPC and be waiting on the provider connection.
+        if self._screen_request is not None:
+            self._send({"type": "DiscardScreenFrame", "req": self._screen_request})
+            self._screen_request = None
+        # Snapshot only a generation and timestamp, never an image in a queued delegation.
+        self._speech = None
+        if (frame := self._bridge.speaking_screen()) is None:
+            return None
+        self._speech = frame.share_id, time.monotonic()
+        return partial(self._respond, speech=self._speech)
+
+    def _send_request(self, message: dict[str, Any], speech: tuple[str, float] | None) -> None:
+        if (
+            speech is not None
+            and speech is self._speech
+            and 0 <= time.monotonic() - speech[1] <= 5
+            and not self._writer.transport.get_write_buffer_size()
+            and (frame := self._bridge.speaking_screen()) is not None
+            and frame.share_id == speech[0]
+        ):
+            self._speech = None
+            message["screen_frame"] = {
+                "share_id": frame.share_id,
+                "track_sid": frame.track_sid,
+                "capture_ts_ms": frame.capture_ts_ms,
+                "mime_type": "image/jpeg",
+                "width": frame.width,
+                "height": frame.height,
+                "data_base64": base64.b64encode(frame.jpeg_bytes).decode(),
+            }
+            try:
+                self._send(message)
+            except AudioProtocolError:
+                # A large transcript can leave too little room for the optional frame.
+                del message["screen_frame"]
+            else:
+                self._screen_request = message["req"]
+                return
+        self._send(message)
+
+    async def _respond(
+        self,
+        prompt: str,
+        _on_tools_executed: object,
+        *,
+        speech: tuple[str, float] | None = None,
+    ) -> CallAgentResponse:
         """Ask the main process to run one agent turn; cancelling asks it to cancel that turn."""
         request = self._next_request
         self._next_request += 1
         response = asyncio.get_running_loop().create_future()
         self._responses[request] = response
-        self._send({"type": "RespondRequest", "req": request, "prompt": prompt})
+        message: dict[str, Any] = {"type": "RespondRequest", "req": request, "prompt": prompt}
+        if (binding := desktop_turn.get()) is not None:
+            message["desktop"] = binding
         try:
+            self._send_request(message, speech)
             return await response
         except asyncio.CancelledError:
             # Cancelling this task also cancels the future it awaits; only an arrived answer needs no cancel.
@@ -157,6 +268,8 @@ class _AudioChild:
             raise
         finally:
             self._responses.pop(request, None)
+            if self._screen_request == request:
+                self._screen_request = None
 
     def _resolve_response(self, message: dict[str, Any]) -> None:
         response = self._responses.get(message["req"])
@@ -186,6 +299,8 @@ class _AudioChild:
         if self._closed:
             return
         self._closed = True
+        self._close_desktop()
+        self._desktop = None
         # An agent start still running holds the session lock that closing the bridge needs.
         for request in list(self._requests):
             request.cancel()

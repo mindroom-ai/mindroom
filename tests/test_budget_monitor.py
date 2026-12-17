@@ -7,6 +7,7 @@ import asyncio
 import threading
 import time
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -126,8 +127,7 @@ def _monitor(
         runtime_paths=_paths(tmp_path),
         config_provider=lambda: current[0],
         clock=clock or _Clock(),
-        min_scan_interval_seconds=0,
-        **timing,
+        **{"min_scan_interval_seconds": 0, "scan_spacing_factor": 0, **timing},
     )
     return monitor, current
 
@@ -488,6 +488,7 @@ async def test_rescans_wait_for_the_minimum_interval(tmp_path: Path, monkeypatch
         config_provider=lambda: current[0],
         clock=_Clock(),
         min_scan_interval_seconds=0.3,
+        scan_spacing_factor=0,
     )
     await monitor.sync(_config())
     await _until(lambda: scans.calls == 1)
@@ -500,9 +501,17 @@ async def test_rescans_wait_for_the_minimum_interval(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_slow_scans_are_spaced_by_their_duration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
+async def test_slow_scans_are_spaced_by_their_duration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fails: bool,
+) -> None:
     """A scan holds the GIL the event loop needs, so a slow scan must not restart right after it ends."""
     scans = _Scans(monkeypatch, {})
+    if fails:
+        scans.error = RuntimeError("database locked")
     started: list[float] = []
 
     def slow(*args: object) -> SpendSnapshot:
@@ -526,6 +535,34 @@ async def test_slow_scans_are_spaced_by_their_duration(tmp_path: Path, monkeypat
     # Five 0.1 s scan durations separate the two starts; allow slack for worker dispatch.
     assert started[1] - started[0] >= 0.4
     await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_scan_spacing_excludes_worker_handoff_delays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scans = _Scans(monkeypatch, {ALICE: 1.0})
+    monotonic_now = 0.0
+    to_thread = asyncio.to_thread
+
+    async def delayed_to_thread(func: Callable[..., object], *args: object) -> object:
+        nonlocal monotonic_now
+        monotonic_now += 1.0  # Wait for a worker thread.
+        result = await to_thread(func, *args)
+        monotonic_now += 1.0  # Wait for the event loop to resume.
+        return result
+
+    # Simulate the handoff delays without depending on host load or wall-clock sleeps.
+    monkeypatch.setattr(monitor_module, "time", SimpleNamespace(monotonic=lambda: monotonic_now))
+    monkeypatch.setattr(asyncio, "to_thread", delayed_to_thread)
+    monitor, current = _monitor(tmp_path, _config(), scan_spacing_factor=10)
+    try:
+        await monitor.sync(current[0])
+        await _until(lambda: monitor.status().snapshot is not None)
+
+        scans.spend[ALICE] = 2.0
+        monitor.response_finished(ALICE, None, OCTOBER)
+        await _until(lambda: monitor._spend_usd(ALICE) == 2.0)
+    finally:
+        await monitor.stop()
 
 
 @pytest.mark.asyncio
@@ -862,6 +899,7 @@ async def test_a_rescan_keeps_the_total_a_finished_reply_added(tmp_path: Path) -
         config_provider=lambda: config,
         clock=_Clock(),
         min_scan_interval_seconds=0,
+        scan_spacing_factor=0,
     )
     await monitor.sync(config)
     await _until(lambda: monitor.status().snapshot is not None)

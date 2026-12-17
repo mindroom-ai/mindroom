@@ -21,7 +21,7 @@ from mindroom.api.agent_cli import bind_agent_cli_registry
 from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
 from mindroom.api.app_state import app_state as get_app_state
-from mindroom.api.auth import dashboard_cors_origins, verify_user
+from mindroom.api.auth import CONNECTIONS_USER_HEADER, dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
@@ -33,6 +33,13 @@ from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.config_reload import router as config_reload_router
 from mindroom.api.config_schema import router as config_schema_router
 from mindroom.api.connections import router as connections_router
+from mindroom.api.connections_api_session import (
+    connections_api_cors_origins,
+    is_connections_data_path,
+)
+from mindroom.api.connections_api_session import (
+    router as connections_api_session_router,
+)
 from mindroom.api.connections_contacts import router as connections_contacts_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
@@ -87,7 +94,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import get_matrix_sync_health_snapshot
 from mindroom.orchestration.runtime import matrix_ingestion_grace_seconds, matrix_sync_startup_timeout_seconds
-from mindroom.origins import allowed_client_origins
+from mindroom.origins import BUNDLED_CONNECTIONS_ORIGIN, allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
@@ -154,7 +161,6 @@ _CLIENT_ORIGIN_PATHS = (
 )
 # The trailing slash keeps a sibling such as /api/pluginsX out.
 _CLIENT_ORIGIN_PREFIXES = tuple(f"{path}/" for path in _CLIENT_ORIGIN_PATHS)
-_IOS_APP_ORIGIN = "capacitor://localhost"
 _DASHBOARD_CORS_EXPOSE_HEADERS = (
     config_lifecycle.CONFIG_GENERATION_HEADER,
     config_lifecycle.CONFIG_USES_INCLUDES_HEADER,
@@ -219,7 +225,17 @@ class _RuntimeDashboardCorsMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Under a proxy's root path ``path`` starts with it, so classify the path routes match, as Starlette does.
         path = scope.get("path", "").removeprefix(scope.get("root_path", ""))
-        middleware = self._middleware_for_current_runtime(path)
+        if scope["type"] == "http" and is_connections_data_path(path):
+            # Default local-origin policy can allow arbitrarily many origins; don't cache per-Origin middleware.
+            middleware = CORSMiddleware(
+                self.app,
+                allow_origins=connections_api_cors_origins(Request(scope), self._current_runtime_paths()),
+                allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE"],
+                allow_headers=["Authorization", "Content-Type", "If-None-Match", CONNECTIONS_USER_HEADER],
+                expose_headers=["WWW-Authenticate"],
+            )
+        else:
+            middleware = self._middleware_for_current_runtime(path)
         forced = _forced_response_headers(path)
         if not forced:
             await middleware(scope, receive, send)
@@ -240,7 +256,7 @@ class _RuntimeDashboardCorsMiddleware:
         paths = self._current_runtime_paths()
         if path.startswith(_NATIVE_SIGN_IN_PATH):
             # Only MindRoom Chat's iOS app calls these routes from a page, and it sends no cookies.
-            settings = _DashboardCorsSettings((_IOS_APP_ORIGIN,), allow_credentials=False)
+            settings = _DashboardCorsSettings((BUNDLED_CONNECTIONS_ORIGIN,), allow_credentials=False)
         else:
             origins = (
                 allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
@@ -394,6 +410,7 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
             snapshot=ApiSnapshot(generation=0, runtime_paths=runtime_paths),
         )
     elif config_lifecycle.publish_runtime_paths(app_state.api_state, runtime_paths):
+        app_state.connections_sessions = None
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
         app_state.composer_limiter = None
@@ -417,6 +434,7 @@ def unbind_embedded_runtime(api_app: FastAPI) -> None:
     bind_script_tool_broker(api_app, None)
     bind_agent_cli_registry(api_app, None)
     state = ensure_app_state(api_app)
+    state.connections_sessions = None
     state.codex_usage = None
     state.embedded = None
 
@@ -442,6 +460,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     async with gateway_lifespan(_app):
         yield
 
+    app_state.connections_sessions = None
     withdraw_computer_runtime(_app)
     stop_event.set()
     worker_cleanup.cancel()
@@ -554,6 +573,7 @@ async def _commit_dashboard_save(
 # Include routers
 app.include_router(auth_router)
 app.include_router(connections_session_router)
+app.include_router(connections_api_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)

@@ -7,6 +7,7 @@ import json
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import nio
 import pytest
@@ -28,7 +29,7 @@ from mindroom.desktop.native_host import (
     _NativeHostDependencies,
     desktop_host_lock,
 )
-from mindroom.desktop.native_protocol import _NATIVE_ACTIONS, NativeProtocolError, NativeRequest
+from mindroom.desktop.native_protocol import _NATIVE_ACTIONS, NativeProtocolError, NativeRequest, parse_native_request
 from mindroom.desktop.session import (
     DesktopMatrixSession,
     desktop_session_path,
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 _HOME = "https://example.org"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
+_LIVE_ACTIONS = frozenset({"live_desktop_open", "live_desktop_packet", "live_desktop_close"})
 
 
 def _paths(root: Path) -> RuntimePaths:
@@ -62,6 +64,12 @@ def _paths(root: Path) -> RuntimePaths:
 
 def _request(action: str, **parameters: object) -> NativeRequest:
     return NativeRequest("account-test", action, parameters)
+
+
+def _wire_request(action: str, **parameters: object) -> NativeRequest:
+    version = 2 if action in {"set_excluded_windows", "overlay_event"} else 1
+    frame = {"v": version, "request_id": str(uuid4()), "action": action, "parameters": parameters}
+    return parse_native_request(json.dumps(frame).encode())
 
 
 def _slot_paths(root: Path, key: str) -> RuntimePaths:
@@ -498,7 +506,7 @@ async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *,
 
 @pytest.mark.asyncio
 async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path: Path) -> None:
-    """Only device actions and identity-discovering login can omit account_key."""
+    """Ordinary account commands require a key; device-wide actions reject it."""
     host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
     device_actions = {
@@ -520,26 +528,67 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
     }
     for action in device_actions:
         with pytest.raises(NativeProtocolError) as invalid:
-            await host.handle(_request(action, account_key=key))
+            await host.handle(_wire_request(action, account_key=key))
         assert invalid.value.code == "invalid_request"
-    for action in _NATIVE_ACTIONS - device_actions - {"login"}:
+    for action in _NATIVE_ACTIONS - device_actions - _LIVE_ACTIONS - {"login", "set_excluded_windows", "overlay_event"}:
         with pytest.raises(NativeProtocolError) as missing:
-            await host.handle(_request(action))
+            await host.handle(_wire_request(action))
         assert missing.value.code == "account_key_required", action
     for invalid_key in ("a" * 63, "A" * 64, "a" * 64 + "\n", "../outside", None, 1):
         with pytest.raises(NativeProtocolError) as invalid:
-            await host.handle(_request("start", account_key=invalid_key))
+            await host.handle(_wire_request("start", account_key=invalid_key))
         assert invalid.value.code == "invalid_request"
     with pytest.raises(NativeProtocolError) as unknown:
-        await host.handle(_request("start", account_key=key))
+        await host.handle(_wire_request("start", account_key=key))
     assert unknown.value.code == "account_not_found"
     with pytest.raises(NativeProtocolError) as mismatch:
-        await host.handle(_request("login", account_key=key, homeserver=_HOME, user_id=_BOB))
+        await host.handle(_wire_request("login", account_key=key, homeserver=_HOME, user_id=_BOB))
     assert mismatch.value.code == "invalid_request"
     with pytest.raises(NativeProtocolError) as combined:
-        await host.handle(_request("stop", all=True, account_key=key))
+        await host.handle(_wire_request("stop", all=True, account_key=key))
     assert combined.value.code == "invalid_request"
     assert _accounts(host) == {}
+
+
+@pytest.mark.asyncio
+async def test_overlay_windows_are_device_wide_but_only_the_prompt_owner_can_reply(tmp_path: Path) -> None:
+    """Exercise Chat's v2 frames through the parser before the host's immediate dispatch lane."""
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host._overlays.emit = lambda _: True
+    key = desktop_account_key(_HOME, _ALICE)
+    windows = {"window_ids": [7, 9], "interactive_window_ids": [7], "overlay_available": True}
+    with pytest.raises(NativeProtocolError, match="overlay"):
+        _wire_request("set_excluded_windows", account_key=key, **windows)
+    assert await host.handle(_wire_request("set_excluded_windows", **windows)) == {}
+    assert host._overlays.available
+    assert host._overlays._windows == {7, 9}
+    assert host._overlays._interactive == {7}
+
+    token = str(uuid4())
+    assert host._overlays.show(key, token, {"type": "confirm_show", "requestId": token})
+    event = {"type": "confirm_result", "requestId": token, "decision": "cancel"}
+    for params in ({}, {"account_key": "bad"}):
+        with pytest.raises(NativeProtocolError, match="overlay") as invalid:
+            _wire_request("overlay_event", event=event, **params)
+        assert invalid.value.code == "invalid_request"
+    await host.handle(_wire_request("overlay_event", event=event, account_key=desktop_account_key(_HOME, _BOB)))
+    assert host._overlays.confirming()
+    await host.handle(_wire_request("overlay_event", event=event, account_key=key))
+    assert not host._overlays.confirming()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", sorted(_LIVE_ACTIONS))
+async def test_live_routes_require_an_explicit_account(tmp_path: Path, action: str) -> None:
+    """A missing or malformed key on a v1 live request is a redacted failure, never implicit login."""
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host._emit_live = lambda _: pytest.fail("Unexpected live frame")
+    share = str(uuid4())
+    for params in ({}, {"account_key": "bad"}):
+        with pytest.raises(NativeProtocolError) as rejected:
+            await host.handle(_wire_request(action, share_id=share, **params))
+        assert rejected.value.code == "live_unavailable"
+    assert not host._slots.accounts
 
 
 @pytest.mark.asyncio

@@ -12,9 +12,12 @@ from typing import TYPE_CHECKING, Literal, Self, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import (
+    ALLOWED_SYMBOLIC_HOTKEYS,
     CLICK_MODIFIERS,
     DESKTOP_SAFE_KEYS,
     DESKTOP_SCROLL_DIRECTIONS,
+    MAX_DRAG_WAYPOINTS,
+    MAX_SCROLL_PIXELS,
     PASTE_FORMATS,
     normalize_click_modifiers,
     normalize_key_chord,
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 DESKTOP_COMMAND_EVENT_TYPE = "io.mindroom.desktop.command.v2"
+DESKTOP_LIVE_SESSION_EVENT_TYPE = "io.mindroom.desktop.live_session.v1"
 DESKTOP_RESPONSE_EVENT_TYPE = "io.mindroom.desktop.response.v2"
 DESKTOP_PAIRING_CLAIM_EVENT_TYPE = "io.mindroom.desktop.pairing_claim.v1"
 DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE = "io.mindroom.desktop.pairing_accepted.v1"
@@ -66,11 +70,11 @@ _GUI_ACTION_SPECS: dict[str, tuple[Literal["semantic", "pointer", "input"], froz
     "click": ("pointer", frozenset({"x", "y", "button", "click_count", "modifiers"})),
     "double_click": ("pointer", frozenset({"x", "y", "button"})),
     "hover": ("pointer", frozenset({"x", "y"})),
-    "drag": ("pointer", frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms"})),
+    "drag": ("pointer", frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms", "waypoints"})),
     "type_text": ("input", frozenset({"text", "element_ref", "element_index"})),
     "paste": ("input", frozenset({"text", "format", "element_ref", "element_index"})),
-    "scroll": ("input", frozenset({"direction", "pages", "x", "y", "element_ref", "element_index"})),
-    "keypress": ("input", frozenset({"keys", "element_ref", "element_index"})),
+    "scroll": ("input", frozenset({"direction", "pages", "pixels", "x", "y", "element_ref", "element_index"})),
+    "keypress": ("input", frozenset({"keys", "symbolic_hotkey", "element_ref", "element_index"})),
 }
 _BATCH_GUI_EXTRA_KEYS = frozenset({"action", "state_id"})
 _BATCH_NON_GUI_ALLOWED_KEYS: dict[str, frozenset[str]] = {
@@ -83,6 +87,21 @@ DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
     action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind == "semantic"
 )
 DESKTOP_GUI_CONTROL_ACTIONS = frozenset(_GUI_ACTION_SPECS)
+DESKTOP_OVERLAY_ACTIONS = frozenset({"annotate", "clear_annotations"})
+_OVERLAY_COORDINATES = {
+    "rect": ("x", "y", "width", "height"),
+    "circle": ("cx", "cy", "r"),
+    "arrow": ("x1", "y1", "x2", "y2"),
+    "label": ("x", "y"),
+}
+_OVERLAY_COORDINATE_SCHEMAS: dict[str, dict[str, object]] = {
+    key: {"type": "integer", "minimum": 1 if key in {"width", "height", "r"} else 0, "maximum": 1000}
+    for coordinates in _OVERLAY_COORDINATES.values()
+    for key in coordinates
+}
+_OVERLAY_COLORS = ("blue", "amber", "red", "green", "violet", "neutral")
+_OVERLAY_STYLES = {"strokeWidth": (1, 8, 3), "fillAlpha": (0, 0.35, 0)}
+_ANNOTATION_ID_PATTERN = r"[A-Za-z0-9_-]{1,64}"
 _GUI_BUTTONS = ("left", "middle", "right")
 _GUI_KEY_ENUM = sorted(
     DESKTOP_SAFE_KEYS | {"command", "cmd", "ctrl", "shift", "a", "c", "x", "v", "z", "f", "s", "l", "k"},
@@ -92,8 +111,8 @@ _GUI_PARAMETER_SCHEMAS: dict[str, dict[str, object]] = {
     "element_index": {"type": "integer", "minimum": 0},
     "action_name": {"type": "string"},
     "value": {"type": "string", "maxLength": 2000},
-    "x": {"type": "integer", "minimum": 0, "maximum": 1000},
-    "y": {"type": "integer", "minimum": 0, "maximum": 1000},
+    **_OVERLAY_COORDINATE_SCHEMAS,
+    "ttl_ms": {"type": "integer", "minimum": 1000, "maximum": 60000},
     "button": {"type": "string", "enum": list(_GUI_BUTTONS)},
     "click_count": {"type": "integer", "minimum": 1, "maximum": 3},
     "modifiers": {
@@ -106,12 +125,34 @@ _GUI_PARAMETER_SCHEMAS: dict[str, dict[str, object]] = {
     "end_x": {"type": "integer", "minimum": 0, "maximum": 1000},
     "end_y": {"type": "integer", "minimum": 0, "maximum": 1000},
     "duration_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
+    "waypoints": {
+        "type": "array",
+        "maxItems": MAX_DRAG_WAYPOINTS,
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {axis: {"type": "integer", "minimum": 0, "maximum": 1000} for axis in ("x", "y")},
+            "required": ["x", "y"],
+        },
+        "description": "macOS drag: intermediate points in the same normalized image as both endpoints.",
+    },
     "text": {"type": "string", "minLength": 1, "maxLength": 2000},
     "format": {"type": "string", "enum": sorted(PASTE_FORMATS)},
     "start": {"type": "integer", "minimum": 0},
     "end": {"type": "integer", "minimum": 0},
     "direction": {"type": "string", "enum": sorted(DESKTOP_SCROLL_DIRECTIONS)},
     "pages": {"type": "integer", "minimum": 1, "maximum": 10},
+    "pixels": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_SCROLL_PIXELS,
+        "description": "macOS scroll: pixel delta instead of pages. Omit pages.",
+    },
+    "symbolic_hotkey": {
+        "type": "string",
+        "enum": sorted(ALLOWED_SYMBOLIC_HOTKEYS),
+        "description": "macOS keypress instead of keys: primary-screen under computer control only; no element.",
+    },
     "keys": {
         "type": "array",
         "items": {"type": "string", "enum": _GUI_KEY_ENUM},
@@ -190,6 +231,8 @@ type DesktopAction = Literal[
     "scroll",
     "keypress",
     "batch",
+    "annotate",
+    "clear_annotations",
     "browser_observe",
     "browser_control",
     "list_folders",
@@ -200,10 +243,10 @@ type DesktopAction = Literal[
     "kill_shell",
 ]
 
-DESKTOP_NATIVE_CONTROL_ACTIONS = ("launch_app", *_GUI_ACTION_SPECS, "batch")
+DESKTOP_NATIVE_CONTROL_ACTIONS = ("launch_app", *_GUI_ACTION_SPECS, "batch", *sorted(DESKTOP_OVERLAY_ACTIONS))
 DESKTOP_CONTROL_ACTIONS = frozenset((*DESKTOP_NATIVE_CONTROL_ACTIONS, "browser_control"))
 DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
-DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
+DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS - {"clear_annotations"}
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
 DESKTOP_SHELL_ACTIONS = frozenset({"run_shell", "check_shell", "kill_shell"})
 DESKTOP_APP_ACTIONS = frozenset({"get_app_state", "wait_for", "screenshot", *DESKTOP_APP_CONTROL_ACTIONS})
@@ -213,6 +256,7 @@ _DESKTOP_ACTIONS = frozenset(
         "request_status",
         "list_apps",
         *DESKTOP_APP_ACTIONS,
+        *DESKTOP_OVERLAY_ACTIONS,
         *DESKTOP_BROWSER_ACTIONS,
         *DESKTOP_FILE_ACTIONS,
         *DESKTOP_SHELL_ACTIONS,
@@ -242,6 +286,9 @@ def desktop_observation_mode(action: str, value: object = "both") -> DesktopObse
         case _:
             msg = "Desktop observation must be none, tree, screenshot, or both."
             raise DesktopProtocolError(msg)
+    if mode != "both" and action in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Desktop overlays do not take a follow-up observation. Omit observation."
+        raise DesktopProtocolError(msg)
     if mode != "both" and action not in DESKTOP_APP_ACTIONS:
         msg = "Desktop observation selection requires an application action."
         raise DesktopProtocolError(msg)
@@ -269,6 +316,9 @@ def desktop_settle_ms(
         return 0
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SETTLE_MS:
         msg = f"Desktop settle_ms must be an integer from 0 to {MAX_SETTLE_MS}."
+        raise DesktopProtocolError(msg)
+    if action in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Desktop overlays do not support settle_ms."
         raise DesktopProtocolError(msg)
     if supplied or value > 0:
         if action not in DESKTOP_APP_CONTROL_ACTIONS:
@@ -299,6 +349,24 @@ def desktop_wait_for_timeout_ms(value: object = None, *, supplied: bool = False)
         return DEFAULT_WAIT_FOR_TIMEOUT_MS
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WAIT_FOR_TIMEOUT_MS:
         msg = f"Desktop timeout_ms must be an integer from 1 to {MAX_WAIT_FOR_TIMEOUT_MS}."
+        raise DesktopProtocolError(msg)
+    return value
+
+
+def desktop_display_id(action: str, parameters: Mapping[str, object]) -> str | None:
+    """Only a new whole-screen read can choose a display; controls use the observed binding."""
+    if "display_id" not in parameters:
+        return None
+    if (
+        action not in {"get_app_state", "screenshot"}
+        or parameters.get("app") != "primary-screen"
+        or "window_id" in parameters
+    ):
+        msg = "Desktop display_id requires get_app_state or screenshot of primary-screen without window_id."
+        raise DesktopProtocolError(msg)
+    value = parameters["display_id"]
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_:-]{1,64}", value):
+        msg = "Desktop display_id must contain 1 to 64 ASCII letters, digits, underscores, hyphens or colons."
         raise DesktopProtocolError(msg)
     return value
 
@@ -402,6 +470,42 @@ def desktop_full_state(action: str, value: object = False, *, supplied: bool = F
     return value
 
 
+def _overlay_properties() -> dict[str, object]:
+    return {
+        "annotation_id": {
+            "type": "string",
+            "pattern": f"^{_ANNOTATION_ID_PATTERN}$",
+            "description": "Group ID (generated by annotate if omitted; omit on clear_annotations to clear all yours).",
+        },
+        "ttl_ms": {**_GUI_PARAMETER_SCHEMAS["ttl_ms"], "description": "Annotation lifetime (default 10000)."},
+        "primitives": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "description": (
+                "annotate: rect(x,y,width,height), circle(cx,cy,r), arrow(x1,y1,x2,y2), label(x,y,text). "
+                "Keep shapes inside the observed image (0-1000); no secrets. strokeWidth except labels; "
+                "fillAlpha only on rectangles and circles."
+            ),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {"type": "string", "enum": list(_OVERLAY_COORDINATES)},
+                    "color": {"type": "string", "enum": list(_OVERLAY_COLORS)},
+                    "text": {"type": "string", "minLength": 1, "maxLength": 160},
+                    **_OVERLAY_COORDINATE_SCHEMAS,
+                    **{
+                        key: {"type": "number", "minimum": low, "maximum": high}
+                        for key, (low, high, _) in _OVERLAY_STYLES.items()
+                    },
+                },
+            },
+        },
+    }
+
+
 def gui_control_parameter_properties() -> dict[str, object]:
     """Expose the protocol's GUI parameters and batch step schema for desktop_control."""
     step_schema = {
@@ -417,7 +521,13 @@ def gui_control_parameter_properties() -> dict[str, object]:
     properties: dict[str, object] = {
         "state_id": {
             "type": "string",
-            "description": "App state ID (required except launch_app; default for batch steps; expires after 120s).",
+            "description": "App state ID (required except launch_app and clear_annotations; batch default; expires in 120s).",
+        },
+        **_overlay_properties(),
+        "confirm": {
+            "type": "boolean",
+            "enum": [True],
+            "description": "Require local approval for a standalone click, double_click or drag without waypoints.",
         },
         **{
             key: {**schema, **_GUI_CONTROL_PARAMETER_OVERRIDES.get(key, {})}
@@ -468,6 +578,87 @@ def _gui_parse_context(*, allow_element_ref: bool = True, batch_step_index: int 
     return _GuiParseContext(allow_element_ref, prefix, prefix, batch_step_index)
 
 
+def _overlay_text(parameters: Mapping[str, object], key: str, *, limit: int = 256) -> str:
+    # Keep the native safety module's logging stack out of slim protocol imports.
+    from mindroom.desktop.os_safety import redact_sensitive_text  # noqa: PLC0415
+
+    text = _gui_str(parameters, key, _gui_parse_context(), max_length=limit)
+    if not text.isprintable() or not text.strip() or redact_sensitive_text(text) != text:
+        msg = f"Desktop overlay {key} must be printable, single-line, non-sensitive text."
+        raise DesktopProtocolError(msg)
+    return text
+
+
+def _overlay_coordinates(kind: str, shape: dict[str, object]) -> dict[str, int]:
+    ctx = _gui_parse_context()
+    coords = {key: _gui_int(shape, key, ctx) for key in _OVERLAY_COORDINATES[kind]}
+    if kind == "rect" and (coords["x"] + coords["width"] > 1000 or coords["y"] + coords["height"] > 1000):
+        msg = "Desktop rectangle must fit inside the observed image."
+        raise DesktopProtocolError(msg)
+    if kind == "circle" and any(not coords["r"] <= coords[key] <= 1000 - coords["r"] for key in ("cx", "cy")):
+        msg = "Desktop circle must fit inside the observed image."
+        raise DesktopProtocolError(msg)
+    if kind == "arrow" and (coords["x1"], coords["y1"]) == (coords["x2"], coords["y2"]):
+        msg = "Desktop arrow requires distinct endpoints."
+        raise DesktopProtocolError(msg)
+    return coords
+
+
+def _overlay_primitive(raw: object) -> dict[str, object]:
+    shape = _object_mapping(raw, "Desktop overlay primitive")
+    kind = shape.get("kind")
+    if not isinstance(kind, str) or kind not in _OVERLAY_COORDINATES:
+        msg = "Desktop primitive kind must be rect, circle, arrow or label."
+        raise DesktopProtocolError(msg)
+    color = shape.get("color", "blue")
+    if color not in _OVERLAY_COLORS:
+        msg = "Unsupported desktop overlay color."
+        raise DesktopProtocolError(msg)
+    normalized: dict[str, object] = {"kind": kind, "color": color, **_overlay_coordinates(kind, shape)}
+    if kind == "label":
+        normalized["text"] = _overlay_text(shape, "text", limit=160)
+    else:
+        for key, (low, high, default) in _OVERLAY_STYLES.items():
+            if kind == "arrow" and key == "fillAlpha":
+                continue
+            value = shape.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
+                msg = f"Desktop primitive {key} must be between {low} and {high}."
+                raise DesktopProtocolError(msg)
+            normalized[key] = value
+    if shape.keys() - normalized.keys():
+        msg = f"Unexpected fields for desktop {kind} primitive."
+        raise DesktopProtocolError(msg)
+    return normalized
+
+
+def normalize_overlay_action(action: str, parameters: Mapping[str, object]) -> dict[str, object]:
+    """Validate an entire standalone overlay request before mapping any geometry or clearing groups."""
+    normalized: dict[str, object] = {}
+    if action not in DESKTOP_OVERLAY_ACTIONS:
+        msg = "Unsupported desktop overlay action."
+        raise DesktopProtocolError(msg)
+    if "annotation_id" in parameters:
+        annotation_id = _overlay_text(parameters, "annotation_id", limit=64)
+        if not re.fullmatch(_ANNOTATION_ID_PATTERN, annotation_id):
+            msg = "Desktop annotation_id must use ASCII letters, digits, underscores or hyphens."
+            raise DesktopProtocolError(msg)
+        normalized["annotation_id"] = annotation_id
+    if action == "annotate":
+        normalized["app"] = _overlay_text(parameters, "app")
+        normalized["state_id"] = _overlay_text(parameters, "state_id")
+        normalized["ttl_ms"] = _gui_int(parameters, "ttl_ms", _gui_parse_context(), default=10000)
+        primitives = parameters.get("primitives")
+        if not isinstance(primitives, list) or not 1 <= len(primitives) <= 10:
+            msg = "Desktop annotate requires a list of 1 to 10 primitives."
+            raise DesktopProtocolError(msg)
+        normalized["primitives"] = [_overlay_primitive(shape) for shape in primitives]
+    if parameters.keys() - normalized.keys():
+        msg = f"Unexpected desktop parameters for {action}."
+        raise DesktopProtocolError(msg)
+    return normalized
+
+
 def normalize_gui_control_action(
     action: str,
     parameters: Mapping[str, object],
@@ -483,6 +674,15 @@ def normalize_gui_control_action(
         raise DesktopProtocolError(msg)
     kind, allowed_base = spec
     allowed = (allowed_base if allow_element_ref else allowed_base - {"element_ref"}) | allowed_extra_keys
+    if "confirm" in parameters:
+        if (
+            batch_step_index is not None
+            or action not in {"click", "double_click", "drag"}
+            or parameters["confirm"] is not True
+        ):
+            msg = "Desktop confirm must be true on a standalone click, double_click or drag."
+            raise DesktopProtocolError(msg)
+        allowed |= {"confirm"}
     unexpected = sorted(set(parameters) - allowed)
     if unexpected:
         label = (
@@ -496,7 +696,13 @@ def normalize_gui_control_action(
     if kind == "semantic":
         return _normalize_semantic_gui_action(action, parameters, ctx)
     if kind == "pointer":
-        return _normalize_pointer_gui_action(action, parameters, ctx)
+        normalized = _normalize_pointer_gui_action(action, parameters, ctx)
+        if "confirm" in parameters:
+            if normalized.get("waypoints"):
+                msg = "Desktop confirm does not support drag waypoints; use a straight drag."
+                raise DesktopProtocolError(msg)
+            normalized["confirm"] = True
+        return normalized
     return _normalize_input_gui_action(action, parameters, ctx)
 
 
@@ -618,6 +824,20 @@ def _normalize_select_text_args(parameters: Mapping[str, object], ctx: _GuiParse
     return {"start": start, "end": end}
 
 
+def _drag_waypoints(raw: object, ctx: _GuiParseContext) -> list[dict[str, int]]:
+    if not isinstance(raw, list) or len(raw) > MAX_DRAG_WAYPOINTS:
+        msg = f"{ctx.param_prefix}waypoints must be a list of at most {MAX_DRAG_WAYPOINTS} points."
+        raise DesktopProtocolError(msg)
+    points = []
+    for item in raw:
+        point = _object_mapping(item, "drag waypoint")
+        if point.keys() != {"x", "y"}:
+            msg = f"{ctx.param_prefix}waypoints must contain only x and y."
+            raise DesktopProtocolError(msg)
+        points.append({axis: _gui_int(point, axis, ctx) for axis in ("x", "y")})
+    return points
+
+
 def _normalize_pointer_gui_action(
     action: str,
     parameters: Mapping[str, object],
@@ -627,6 +847,7 @@ def _normalize_pointer_gui_action(
         return {
             **{key: _gui_int(parameters, key, ctx) for key in ("start_x", "start_y", "end_x", "end_y")},
             "duration_ms": _gui_int(parameters, "duration_ms", ctx, default=500),
+            **({"waypoints": _drag_waypoints(parameters["waypoints"], ctx)} if "waypoints" in parameters else {}),
         }
     normalized: dict[str, object] = {
         "x": _gui_int(parameters, "x", ctx),
@@ -657,25 +878,21 @@ def _normalize_paste_action(parameters: Mapping[str, object], ctx: _GuiParseCont
 
 
 def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
-    target = _gui_element_target(parameters, ctx, required=False)
-    if target:
-        if "x" in parameters or "y" in parameters:
-            msg = f"{ctx.action_prefix}scroll cannot combine element target with x or y coordinates."
+    normalized = _gui_element_target(parameters, ctx, required=False)
+    if normalized and ("x" in parameters or "y" in parameters):
+        msg = f"{ctx.action_prefix}scroll cannot combine element target with x or y coordinates."
+        raise DesktopProtocolError(msg)
+    if "pages" in parameters and "pixels" in parameters:
+        msg = f"{ctx.action_prefix}scroll cannot combine pages and pixels."
+        raise DesktopProtocolError(msg)
+    unit = "pixels" if "pixels" in parameters else "pages"
+    if normalized and "direction" not in parameters:
+        if unit in parameters:
+            msg = f"{ctx.action_prefix}scroll {unit} requires direction."
             raise DesktopProtocolError(msg)
-        if "direction" in parameters:
-            return {
-                **target,
-                "direction": _gui_direction(parameters, ctx),
-                "pages": _gui_int(parameters, "pages", ctx, default=1),
-            }
-        if "pages" in parameters:
-            msg = f"{ctx.action_prefix}scroll pages requires direction."
-            raise DesktopProtocolError(msg)
-        return target
-    normalized: dict[str, object] = {
-        "direction": _gui_direction(parameters, ctx),
-        "pages": _gui_int(parameters, "pages", ctx, default=1),
-    }
+        return normalized
+    normalized["direction"] = _gui_direction(parameters, ctx)
+    normalized[unit] = _gui_int(parameters, unit, ctx, default=1)
     if ("x" in parameters) != ("y" in parameters):
         msg = f"{ctx.action_prefix}scroll x and y must be supplied together."
         raise DesktopProtocolError(msg)
@@ -687,6 +904,12 @@ def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseCon
 
 def _normalize_keypress_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     target = _gui_element_target(parameters, ctx, required=False)
+    if "symbolic_hotkey" in parameters:
+        name = parameters["symbolic_hotkey"]
+        if target or "keys" in parameters or not isinstance(name, str) or name not in ALLOWED_SYMBOLIC_HOTKEYS:
+            msg = f"{ctx.param_prefix}symbolic_hotkey requires one allowed name without keys or an element target."
+            raise DesktopProtocolError(msg)
+        return {"symbolic_hotkey": name}
     raw_keys = parameters.get("keys")
     if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):
         msg = f"{ctx.param_prefix}keys must contain a safe app-local key chord."
@@ -1621,7 +1844,9 @@ __all__ = [
     "DESKTOP_DISCONNECT_REQUEST_V2_EVENT_TYPE",
     "DESKTOP_FILE_ACTIONS",
     "DESKTOP_GUI_CONTROL_ACTIONS",
+    "DESKTOP_LIVE_SESSION_EVENT_TYPE",
     "DESKTOP_NATIVE_CONTROL_ACTIONS",
+    "DESKTOP_OVERLAY_ACTIONS",
     "DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE",
     "DESKTOP_PAIRING_CLAIM_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
@@ -1666,6 +1891,7 @@ __all__ = [
     "EncryptedDesktopMedia",
     "batch_duration_ms",
     "desktop_app_state_options",
+    "desktop_display_id",
     "desktop_full_state",
     "desktop_metadata_text",
     "desktop_observation_mode",
@@ -1677,5 +1903,6 @@ __all__ = [
     "event_content",
     "gui_control_parameter_properties",
     "normalize_gui_control_action",
+    "normalize_overlay_action",
     "validate_batch_steps",
 ]

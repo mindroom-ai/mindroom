@@ -128,10 +128,25 @@ jobs:
 
       - name: Push runtime chart
         if: steps.vars.outputs.publish == 'true'
+        env:
+          CHART_VERSION: ${{ steps.vars.outputs.chart_version }}
         run: |
-          helm push \
-            "dist/mindroom-runtime-${{ steps.vars.outputs.chart_version }}.tgz" \
-            "oci://$REGISTRY/$OWNER/charts"
+          set -euo pipefail
+          # GHCR eventual consistency can cause "Tag ... not found" just after manifest upload.
+          max_attempts=5
+          delay=2
+          for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+            if helm push "dist/mindroom-runtime-${CHART_VERSION}.tgz" "oci://$REGISTRY/$OWNER/charts"; then
+              exit 0
+            fi
+            if (( attempt < max_attempts )); then
+              echo "::warning::Helm push failed (attempt $attempt/$max_attempts); retrying in ${delay}s."
+              sleep "$delay"
+              delay=$(( delay * 2 ))
+            fi
+          done
+          echo "::error::Helm push failed after $max_attempts attempts."
+          exit 1
 
   tuwunel-chart:
     runs-on: ubuntu-latest
@@ -222,10 +237,25 @@ jobs:
 
       - name: Push tuwunel chart
         if: steps.vars.outputs.publish == 'true'
+        env:
+          CHART_VERSION: ${{ steps.vars.outputs.chart_version }}
         run: |
-          helm push \
-            "dist/mindroom-tuwunel-${{ steps.vars.outputs.chart_version }}.tgz" \
-            "oci://$REGISTRY/$OWNER/charts"
+          set -euo pipefail
+          # GHCR eventual consistency can cause "Tag ... not found" just after manifest upload.
+          max_attempts=5
+          delay=2
+          for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+            if helm push "dist/mindroom-tuwunel-${CHART_VERSION}.tgz" "oci://$REGISTRY/$OWNER/charts"; then
+              exit 0
+            fi
+            if (( attempt < max_attempts )); then
+              echo "::warning::Helm push failed (attempt $attempt/$max_attempts); retrying in ${delay}s."
+              sleep "$delay"
+              delay=$(( delay * 2 ))
+            fi
+          done
+          echo "::error::Helm push failed after $max_attempts attempts."
+          exit 1
 
   client-chart:
     runs-on: ubuntu-latest
@@ -384,10 +414,25 @@ jobs:
 
       - name: Push client chart
         if: steps.vars.outputs.publish == 'true'
+        env:
+          CHART_VERSION: ${{ steps.vars.outputs.chart_version }}
         run: |
-          helm push \
-            "dist/mindroom-client-${{ steps.vars.outputs.chart_version }}.tgz" \
-            "oci://$REGISTRY/$OWNER/charts"
+          set -euo pipefail
+          # GHCR eventual consistency can cause "Tag ... not found" just after manifest upload.
+          max_attempts=5
+          delay=2
+          for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+            if helm push "dist/mindroom-client-${CHART_VERSION}.tgz" "oci://$REGISTRY/$OWNER/charts"; then
+              exit 0
+            fi
+            if (( attempt < max_attempts )); then
+              echo "::warning::Helm push failed (attempt $attempt/$max_attempts); retrying in ${delay}s."
+              sleep "$delay"
+              delay=$(( delay * 2 ))
+            fi
+          done
+          echo "::error::Helm push failed after $max_attempts attempts."
+          exit 1
 
   matrixrtc-chart:
     runs-on: ubuntu-latest
@@ -499,7 +544,22 @@ jobs:
 
       - name: Push matrixrtc chart
         if: steps.vars.outputs.publish == 'true'
+        env:
+          CHART_VERSION: ${{ steps.vars.outputs.chart_version }}
         run: |
-          helm push \
-            "dist/mindroom-matrixrtc-${{ steps.vars.outputs.chart_version }}.tgz" \
-            "oci://$REGISTRY/$OWNER/charts"
+          set -euo pipefail
+          # GHCR eventual consistency can cause "Tag ... not found" just after manifest upload.
+          max_attempts=5
+          delay=2
+          for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
+            if helm push "dist/mindroom-matrixrtc-${CHART_VERSION}.tgz" "oci://$REGISTRY/$OWNER/charts"; then
+              exit 0
+            fi
+            if (( attempt < max_attempts )); then
+              echo "::warning::Helm push failed (attempt $attempt/$max_attempts); retrying in ${delay}s."
+              sleep "$delay"
+              delay=$(( delay * 2 ))
+            fi
+          done
+          echo "::error::Helm push failed after $max_attempts attempts."
+          exit 1

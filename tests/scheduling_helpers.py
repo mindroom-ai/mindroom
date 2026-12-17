@@ -202,18 +202,20 @@ class SharedScheduleRoom:
         self.room_id = room_id
         self.members = members
         self.events: dict[tuple[str, str], dict[str, Any]] = {}
+        self._server_ts = 0
         self._put("m.room.power_levels", "", {"users": members, "state_default": 50}, next(iter(members)))
         for member in members:
             self._put("m.room.member", member, {"membership": "join"}, member)
 
     def _put(self, event_type: str, state_key: str, content: dict[str, Any], sender: str) -> None:
+        self._server_ts += 1
         self.events[event_type, state_key] = {
             "type": event_type,
             "state_key": state_key,
             "content": content,
             "sender": sender,
             "event_id": f"${event_type}:{state_key}:{len(self.events)}",
-            "origin_server_ts": 1,
+            "origin_server_ts": self._server_ts,
             "room_id": self.room_id,
         }
 

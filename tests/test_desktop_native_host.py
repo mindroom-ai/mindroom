@@ -64,6 +64,7 @@ from mindroom.desktop.native_protocol import (
     NativeRequest,
     parse_native_request,
 )
+from mindroom.desktop.overlay import OverlayHost
 from mindroom.desktop.protocol import (
     DESKTOP_COMMAND_EVENT_TYPE,
     DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE,
@@ -319,7 +320,7 @@ def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: An
 
 def test_hello_advertises_multi_account_capabilities(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account"]
+    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account", "overlay_v1", "live_desktop_v1"]
     assert host.hello()["capabilities"] == capabilities
     assert host.hello()["v"] == host.hello()["protocol_version"] == 2
     assert set(host.status()) == {"device", "accounts"}
@@ -2579,6 +2580,14 @@ async def _read_native_pipe(reader: BinaryIO, *, prefill_bytes: int) -> AsyncIte
         transport.close()
 
 
+def _assert_stalled_output(host: _NativeDesktopHost, fd: int, status: Mock) -> None:
+    """Keep the loop responsive: neither status snapshots nor new presentations can pile up."""
+    status.assert_not_called()
+    assert not os.get_blocking(fd)
+    assert not host._overlays.send(_ACCOUNT_KEY, {"type": "draw"})
+    assert not host._overlays.send(_ACCOUNT_KEY, {"type": "confirm_show"})
+
+
 @pytest.mark.asyncio
 async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
     tmp_path: Path,
@@ -2627,8 +2636,7 @@ async def test_full_stdout_pipe_keeps_serving_and_coalesces_status(
             heartbeat = asyncio.Event()
             asyncio.get_running_loop().call_soon(heartbeat.set)
             await heartbeat.wait()
-            status.assert_not_called()
-            assert not os.get_blocking(fd)
+            _assert_stalled_output(host, fd, status)
 
             async with _read_native_pipe(reader, prefill_bytes=prefill_bytes) as stream:
                 await short_write.wait()
@@ -2742,6 +2750,7 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
             self.release = asyncio.Event()
             self.active = 0
             self.maximum_active = 0
+            self._overlays = OverlayHost()
             self.revoked = False
 
         def hello(self) -> dict[str, object]:
@@ -4310,3 +4319,123 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
             writer.close()
             await host.shutdown()
             await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_yield_status_uses_starting_slots_account_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emit both transitions via the normal NDJSON writer, without attaching Matrix or native APIs."""
+    host = _host(tmp_path)
+    _seed_config(tmp_path)
+    output = io.BytesIO()
+
+    async def start(runtime: _NativeBridgeRuntime) -> None:
+        callback = runtime._on_foreground_yield_changed
+        assert callback is not None
+        callback(True)
+        callback(False)
+
+    async def read(_stream: object) -> bytes:
+        await host.handle(_request("start"))
+        return b""
+
+    monkeypatch.setattr(_NativeBridgeRuntime, "start", start)
+    monkeypatch.setattr(native_host, "_read_native_line", read)
+    await _serve_native_stream(host, input_stream=io.BytesIO(), output_stream=output)
+    frames = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [frame for frame in frames if frame["type"] == "foreground_yield"] == [
+        {"v": 2, "type": "foreground_yield", "account_key": _ACCOUNT_KEY, "yielding": state} for state in (True, False)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_native_runtime_binds_and_retires_account_hud(
+    tmp_path: Path,
+    offline_runtime_session: _OfflineMatrix,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Thread device HUD state through the production runtime/session factories, not a custom runtime."""
+    _mock_macos_permissions(monkeypatch)
+    _seed_config(tmp_path)
+    provider = Mock()
+    monkeypatch.setattr("mindroom.desktop.bridge_session.LocalDesktopProvider", lambda **_: provider)
+    monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
+    monkeypatch.setattr(
+        native_host,
+        "_NativeBridgeRuntime",
+        partial(_NativeBridgeRuntime, deps=offline_runtime_session.deps),
+    )
+    host = _host(tmp_path)
+    host._overlays.windows(frozenset({7}), available=False)
+    try:
+        await host.handle(_request("start"))
+        bridge = offline_runtime_session.bridge()
+        assert bridge.overlay is not None
+        assert bridge.overlay.account == _ACCOUNT_KEY
+        assert bridge.approval_interlock is host._approval_interlock
+        provider.set_excluded_window_ids.assert_called_once_with(frozenset({7}), frozenset({7}))
+        await host.handle(_request("stop"))
+        assert bridge.overlay is None
+        host._overlays.windows(frozenset({8}), available=False)
+        provider.set_excluded_window_ids.assert_called_once_with(frozenset({7}), frozenset({7}))
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX native stdio pipes")
+async def test_broken_stdout_fences_all_slots_while_stdin_stays_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Losing the Stop channel must fence every account before waiting for an active gesture to release."""
+    draining, release = asyncio.Event(), asyncio.Event()
+    fenced: list[FakeRuntime] = []
+
+    class ActiveRuntime(FakeRuntime):
+        def fence(self) -> None:
+            fenced.append(self)
+
+        async def stop(self) -> None:
+            assert len(fenced) == 2
+            draining.set()
+            await release.wait()
+            await super().stop()
+
+    host = _host(tmp_path)
+    runtimes = [ActiveRuntime(), ActiveRuntime()]
+    for key, runtime in zip((_ACCOUNT_KEY, "a" * 64), runtimes, strict=True):
+        slot = host._slots.resolve(key, create=True)
+        slot.runtime = runtime
+        host._slots.accounts[key] = slot
+        await runtime.start()
+    shutdown = AsyncMock(wraps=host.shutdown)
+    monkeypatch.setattr(host, "shutdown", shutdown)
+    with _native_pipe() as (stdin, commands), _native_pipe() as (reader, output):
+        serving = asyncio.create_task(_serve_native_stream(host, input_stream=stdin, output_stream=output))
+        try:
+            assert json.loads(await asyncio.to_thread(reader.readline))["type"] == "hello"
+            host._overlays.windows(frozenset({12}), available=True)
+            assert host._overlays.show(_ACCOUNT_KEY, str(uuid4()), {"type": "confirm_show"})
+            commands.write(b'{"v":')  # A partial record cannot hold shutdown hostage either.
+            reader.close()
+            assert host._on_yield is not None
+            host._on_yield(_ACCOUNT_KEY, True)
+            await asyncio.wait_for(draining.wait(), timeout=2)
+            assert fenced == runtimes
+            assert host._overlays.confirming()
+            assert host._overlays._windows == frozenset({12})
+            assert not serving.done()
+            for request in (_request("grant_control", duration_seconds=60), _request("start")):
+                with pytest.raises(NativeProtocolError, match=r"not running|shutting down"):
+                    await host.handle(request)
+            release.set()
+            await asyncio.wait_for(asyncio.shield(serving), timeout=2)
+            assert not commands.closed
+        finally:
+            release.set()
+            commands.close()
+            await serving
+    shutdown.assert_awaited_once()
+    assert [runtime.stopped for runtime in runtimes] == [1, 1]
+    assert not host._overlays.confirming()
+    assert not host._overlays._windows

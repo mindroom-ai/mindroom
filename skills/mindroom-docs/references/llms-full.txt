@@ -2488,7 +2488,8 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
 `extra_kwargs.auth_scope` is `shared` by default: requests from users and agents using shared models consume the connected ChatGPT account's Codex plan limits.
-Set it to `user` for [personal sign-ins in Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), which never fall back to shared credentials.
+Set it to `user` for [personal sign-ins in Connections](https://docs.mindroom.chat/connections-portal/#model-accounts).
+Credential resolution for a personal alias never falls back to shared credentials; an explicitly configured [fallback alias](#fallback-models) uses its own configured credentials.
 For shared models, MindRoom uses an explicit `extra_kwargs.codex_home` first, then an administrator's shared dashboard connection, then the server's Codex CLI login (`CODEX_HOME` or `~/.codex`).
 Set `CODEX_HOME` in the process environment or the `.env` beside `config.yaml` to change the host fallback; `~` prefixes are expanded.
 In the Admin Dashboard, open **Credentials → Shared Model Connections** and choose **Connect Codex** or **Reconnect**, then enter the displayed code on OpenAI's sign-in page.
@@ -2557,7 +2558,7 @@ models:
     id: gpt-6.2-sol
     display_name: Sol (Work)
     extra_kwargs: {auth_scope: user, connection: work}
-    fallbacks: [approved_api]
+    fallbacks: [personal_sol, approved_api]
   personal_sol:
     provider: codex
     id: gpt-6.2-sol
@@ -2569,15 +2570,14 @@ models:
 ```
 
 Connect both accounts in [Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), then select the work or personal model through your usual agent, room, or thread model setting.
-The work model can use `approved_api` only when configured as shown and allowed by [AI policy](https://docs.mindroom.chat/ai-policy/) and [budgets](https://docs.mindroom.chat/budgets/); that sends the conversation to the API and can incur charges.
-The personal model has no fallback in this example.
-Automatic fallback can use aliases on the selected named Codex connection, but cannot switch Codex connections or enter a named connection from an API model, even through another fallback model.
+When the work model cannot serve a request, [model fallbacks](#fallback-models) can try the personal login, then the API, subject to [AI policy](https://docs.mindroom.chat/ai-policy/) and [monthly budgets](https://docs.mindroom.chat/budgets/).
+Each alias uses its own configured login or credentials; the API can incur charges.
 A dedicated [compaction model](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) also will not reuse the active turn's Codex connection if it belongs to a different slot.
 [Idle compaction](https://docs.mindroom.chat/configuration/history/#idle-compaction) skips a scope with an explicit summary model on a different Codex connection, even if the active provider could run a warm summary.
-For a named Codex summary model, list any approved API fallback in its fallback chain rather than relying on the active turn's model.
-`budgets.fallback_model` cannot target a named connection.
+For a named Codex summary model, configure any approved fallback login or provider explicitly in its `fallbacks` instead of relying on the active turn's model.
+`budgets.fallback_model` and its chain cannot target a named Codex connection.
 When a named connection has a priced model, including a price inherited from an alias with the same provider and upstream model ID, keep the budget fallback and its chain off Codex.
-Unpriced connections do not trigger budget substitution or require any changes to your existing budget fallback.
+Unpriced connections do not trigger budget substitution on their own, but you must update any existing budget fallback chain that reaches a named Codex connection.
 Connection names select sign-ins, not data boundaries: configure only destinations authorized to receive that conversation.
 
 In MindRoom Chat, **Usage & Limits → My Codex accounts** shows up to seven days of reported MindRoom use per personal connection, even if you are not an administrator.
@@ -2587,7 +2587,7 @@ Quota readings update with Codex use and can include other Codex clients; reconn
 ### Stop Codex before continuing on paid credits
 
 Set `extra_kwargs.require_included_usage: true` on every model alias for the named Codex connection you want to protect (a boolean, `false` by default).
-This requires a named user sign-in on the official endpoint and no model fallbacks; priced protected models cannot use budget substitution either.
+This requires a named user sign-in on the official endpoint.
 Leave `extra_kwargs.codex_home` unset on protected models: the guard uses the named sign-in from Connections, not a local Codex CLI login.
 Config reloads apply this setting to new replies; an in-flight reply keeps its original allowance setting.
 As with other provider option edits, changing this setting, even by adding an explicit `false`, can cause an AI tag allowlist to block the reply’s next request.
@@ -2600,40 +2600,15 @@ The check supports personal plans and fixed-seat Business plans that report an i
 If OpenAI reports additional limits, all must permit the request because MindRoom cannot reliably tell which applies to the chosen model.
 The check does not change billing or reserve usage: a single large request or simultaneous requests can cross the limit before usage is reported.
 
-### Use a paid API after verified Codex exhaustion
+If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
+MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
+An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
+An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
-Set `extra_kwargs.paid_overflow` to a nonempty ordered list of distinct configured model aliases on a model protected by `require_included_usage`; omit it to stop when the subscription is exhausted.
-Aliases must not name the guarded model itself or include an `@level` suffix; each uses its configured credentials.
-If you select `codex_alias@level`, MindRoom uses `paid_alias@level` for each paid alias that supports that level, and the paid alias's own default otherwise.
-If you select the bare Codex alias, Codex and each paid alias use their own defaults.
-For example, this tries OpenRouter first, then direct OpenAI, then a second OpenRouter alias with its own credentials:
-
-```yaml
-extra_kwargs:
-  auth_scope: user
-  connection: work
-  require_included_usage: true
-  paid_overflow: [router_sol, direct_sol, router_sol_secondary]
-```
-
-Direct OpenAI aliases must use the same model ID as Codex (such as `gpt-5.6-sol`); OpenRouter aliases must prefix that ID with `openai/`.
-Both routes must use their official endpoints without overriding the model or configuring fallback chains.
-OpenRouter aliases can still set [provider preferences](https://docs.mindroom.chat/configuration/models/#openrouter-provider-routing) in the request body to choose among upstreams for that same model.
-Legacy `openai`/`openrouter` mappings still load in direct-OpenAI-then-OpenRouter order; either route may be omitted.
-Loading a legacy mapping does not rewrite the file, but a structured save can convert it to a list that older versions cannot read.
-Keep a backup and restore the previous mapping or a compatible copy of the configuration before downgrading to a version that does not support lists.
-MindRoom checks included usage anew before dispatching to Codex on a step eligible for paid overflow.
-MindRoom uses a paid destination only when it verifies exhaustion of the primary included allowance before any Codex send, not when a sign-in or usage check fails.
-MindRoom tries the next alias only after the preceding alias returns a clear HTTP 402/429 quota or rate-limit rejection or an HTTP 503 service-unavailable rejection.
-If a retried model step still needs paid overflow, MindRoom resumes at the last paid alias it sent to, rather than restarting the list.
-An opened stream, timeout, or uncertain upstream outcome blocks further aliases for that model step, even across retries.
-Each paid destination must pass [AI policy](https://docs.mindroom.chat/ai-policy/) and [USD budget](https://docs.mindroom.chat/budgets/) checks before every send, including retries; a blocked route or one without credentials is not skipped.
-With monthly budgets enabled, paid overflow is unavailable without a budget monitor, and capped users must wait for spend to be calculated for the current month and settings.
-When a monthly or per-run USD cap applies, MindRoom blocks a paid route unless the cap's effective price table covers that provider and model ID; a price configured on another alias for the same provider and ID counts.
-For a monthly cap, the effective price must also match between the reply's original configuration and the current configuration. If the rate was added or changed mid-reply, that reply cannot use the paid route.
-Under a cap, every paid request must retain `stream: true` after any `extra_body` overrides. Chat Completions requests must also retain `stream_options.include_usage: true`.
-OpenRouter can share the conversation with its chosen upstream provider even for an `openai/` model ID, so include those upstreams in your trust decision.
-Paid overflow applies only to chat replies, not composer edits, conversation history or skill compaction, memory, summaries, routing, judgments, or knowledge tasks.
+If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
+These aliases follow standard failover, AI policy, and monthly budget rules, not a separate paid-only eligibility check.
+Configure prices for any API use you want monthly budgets to track; an unpriced API model can still bill you.
 
 ## Kimi Models with Kimi Code Login
 
@@ -2943,7 +2918,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `groq` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_tokens`, `presence_penalty`, `request_params`, `seed`, `stop`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user` |
 | `cerebras` | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `max_completion_tokens`, `parallel_tool_calls`, `repetition_penalty`, `request_params`, `strict_output`, `temperature`, `timeout`, `top_k`, `top_p` |
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
-| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `paid_overflow`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
+| `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
 | `claude_code` | `api_key`, `cli_path`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
@@ -6674,6 +6649,35 @@ calls:
     assistant: openai-live
 ```
 
+### Showing the agent a screen
+
+In a private, encrypted MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+Wait for the agent to confirm that it is receiving the share, then ask a question aloud.
+This confirmation means the agent received a frame, not that any particular reply used it.
+Stop sharing to keep talking without sending more frames.
+Sharing does not grant desktop control, and the agent does not receive screen audio.
+The `realtime` and `cascaded` profiles decline the share without interrupting voice.
+On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
+
+Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint.
+For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
+A custom endpoint, a text-only model or a client that sends only a generic screen track is not sufficient.
+Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a live image.
+Only the caller and agent may be joined to the call room, with one device each in the call.
+A change of participants, failed encryption, a muted or stalled screen, or a disconnect ends the share; start a new share to resume.
+
+Once MindRoom admits a screen image for an answer, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
+Joining from a second device ends sharing, but the original device can keep talking.
+If only the second device remains, the agent leaves rather than continuing there. End the call and start a new one to switch devices.
+
+The speech model does not watch a live video feed. Silence alone never sends an image to the agent model.
+For a delegated request, MindRoom can send one recent still to the selected agent model when it can attribute speech to the sharing device.
+It skips missing or stale frames, model fallbacks, retries, and turns that need a saved provider compaction checkpoint.
+MindRoom does not save the images in chat, call transcripts, agent history, or request logs.
+The request uses `store: false`, but the provider's own data controls and prompt caching still apply.
+The agent's normal text and tool records can contain information it read on screen, and the speech service receives the delegated answer.
+Do not share information you would not send to these services.
+
 ### Cascaded
 
 Each finalized transcript goes through the agent's normal response path, with the same model resolution, system prompt, instructions, knowledge, skills, tools, requester identity, and history.
@@ -6840,7 +6844,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 
 ## Transcripts and memory
 
-Every call writes a markdown transcript as it goes.
+Calls write a markdown transcript as they go.
+After the first delegated request with an admitted screen image, MindRoom stops adding speech to the live, saved and posted transcripts for the rest of that call, even after sharing stops or the agent reconnects.
+This keeps later spoken references to the screen out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -6872,8 +6878,11 @@ calls:
 | `calls.transcripts.enabled` | bool | `false` | Transcribes calls between people. |
 | `calls.transcripts.notes_model` | string | none | Name of a top-level `models` entry that writes each call's notes; without one, a call gets no notes. |
 | `calls.transcripts.languages` | list of language codes | `[]` | Hints for speech-to-text; only the first is sent. |
+| `calls.transcripts.ogg_opus_uploads` | bool | `false` | Accept the mono Ogg/Opus upload profile as well as WAV. Enable only after verifying that your configured STT endpoint accepts it. |
+| `calls.transcripts.participant_name_hints` | bool | `false` | Send eligible native-call participant display names as vocabulary hints to the speech-to-text provider. |
 
 Speech-to-text uses the voice-message settings under [`voice.stt`](https://docs.mindroom.chat/voice/#configuration-reference), by default OpenAI's `gpt-transcribe` with the `openai` credential, whether or not `voice.enabled` is on.
+When name hints are enabled, MindRoom combines them with any operator vocabulary in `voice.stt.extra_kwargs.prompt` using the same voice STT prompt support. Models without prompt support, such as `gpt-4o-transcribe-diarize`, do not receive it.
 Changes to these settings apply to the next stretch of speech or call, without a restart.
 Turning `calls.transcripts.enabled` off stops all reading and posting in Matrix for calls at once and changes nothing else, except that a call not heard from for a day ends then, and a message still not posted a day after its call's end is dropped along with the call's lines.
 Turned back on within that day, calls carry on as usual: a call nobody checked in to for a minute, as nobody can while it is off, ends at its last check-in and posts its message.
@@ -6901,7 +6910,7 @@ The rules:
 - A call ends when nobody is in it, checked when someone joins or leaves and every 15 seconds; after MindRoom starts, apps get a full minute to check in again.
 - A call's length runs to the last check-in or leave MindRoom recorded from anyone in it, not to when MindRoom notices it is empty, so a call that ended while MindRoom was down shows as shorter than it really was.
 - A pause lasts until someone in the call resumes it or the call ends, and a stretch said during any part of a pause is never transcribed.
-- A stretch of speech is a 16-bit PCM mono WAV of at most 30 seconds and 1 MB, sent by someone in the call; each person sends one stretch at a time, until it is transcribed or, once all of it has arrived, until 25 seconds after its upload began, and at most 240 a minute.
+- A stretch of speech is a 16-bit PCM mono WAV, or negotiated mono Ogg/Opus, of at most 30 seconds and 1,000,000 bytes, sent by someone in the call; each person sends one stretch at a time, until it is transcribed or, once all of it has arrived, until 25 seconds after its upload began, and at most 240 a minute.
 - A stretch that fails to transcribe shows as a `Not transcribed` gap, and the call goes on.
 - A stretch said before the call ended is still added when it arrives within 30 seconds of the end, and refused after that, so the posted message and its notes cover everything that was added.
 - Notes that fail are tried once more a minute later; after that, the message is posted without notes.
@@ -6911,6 +6920,7 @@ The rules:
 Privacy:
 
 - Each stretch of speech goes to the speech-to-text provider, in encrypted rooms too, the transcript goes to the `notes_model` provider when notes are on, and the notes go to the thread summary model that titles the thread.
+- Optional name hints contain only display names of active participants whose joined membership was verified by the upload's authorization read, with the recorder first (at most eight names and 360 characters). MindRoom sends no room title, topic, nonparticipant names, or Matrix IDs as hints. It omits hints when the necessary state is unavailable and for external, ended, or encrypted calls. In a native call in a private assistant room, only the recorder's name can be hinted.
 - MindRoom keeps a call's lines only until its message is posted; the finished transcript lives in the room as that message, encrypted where the room is, readable by whoever the room's history visibility allows, and removed by redacting it.
 - Redacting the message removes it from the room, but a transcript too large for one event leaves its sidecar file in the homeserver's media store until the homeserver's operator purges it, and clients may keep copies they already loaded.
 - A message that cannot be posted, because no agent is in the room any more or MindRoom may not post in it, or for a day after the call, is dropped along with the call's lines, also when MindRoom was down for longer than that.
@@ -6919,25 +6929,77 @@ Privacy:
 ### Routes for clients
 
 Clients reach the transcripts under `/api/call-transcripts/v1` with a client session, `Authorization: Bearer <session_token>` from `POST /api/client-sessions` (see [Plugin HTTP routes](https://docs.mindroom.chat/plugins/#http-routes)).
+URL-encode IDs in path and query parameters, for example `/destination?roomId=%21room%3Aexample.org`.
 
 | Route | Answer |
 |-------|--------|
-| `POST /rooms/{room_id}/call` | `{"call": Call}`: the room's live call, started if there is none; also the heartbeat |
+| `GET /destination?roomId=<room ID>` | `{"id": string, "label": string, "isPersonalAssistant": boolean}` for that exact recording destination only |
+| `POST /rooms/{room_id}/call` | `{"call": Call}` with optional top-level `acceptedAudioTypes`: join or renew a native call, or start or renew [external capture](#recording-calls-from-another-app) |
 | `POST /calls/{call_id}/leave` | `{}` |
 | `POST /calls/{call_id}/pause` with `{"paused": true}` or `{"paused": false}` | `{"call": Call}` |
-| `POST /calls/{call_id}/speech`, multipart form data with `audio` (WAV) and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
-| `GET /rooms/{room_id}/call`, optionally with `?after=<line ID>` | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
+| `POST /calls/{call_id}/speech`, multipart form data with `audio` and `startedAt` (ISO 8601 time with its time zone) | `{"line": Line or null}`: a line, a gap, or null when speech-to-text heard no words |
+| `GET /rooms/{room_id}/call`, with optional `after` and `agentOnly` query parameters | `{"call": Call or null, "lines": [Line], "names": {user ID: display name or null}}`; `lines` are those added after `after`, or all without it |
 
 A `Call` has `id`, `roomId`, `rowEventId` (null until the row is posted), `startedAt`, `endedAt` (null while live), `members` (whose apps are in the call now), and `pausedBy` (who paused, or null while not paused), with times in ISO 8601 UTC.
 A `Line` has `id`, `callId`, `userId`, `saidAt`, `seconds`, `kind` (`speech` or `gap`), and either `text` or, for a gap, `reason` (`paused` or `not-transcribed`).
-`GET /rooms/{room_id}/call` asks for a client session first in every room (401 without one), so nobody without one learns which rooms an agent answers calls in. Every route answers 404 while `calls.transcripts.enabled` is off, except that read in a room an agent answers calls in; the other routes answer 404 before they ask for a session.
+On well-formed requests both GET routes check the client session first; the POST routes return 404 before checking the session when `calls.transcripts.enabled` is off.
+With transcripts off, authenticated destination checks return 404, and live reads return 404 except in rooms an agent answers calls in.
+The destination response uses `Cache-Control: no-store`; `id` and `label` are both the requested Matrix room ID, and `isPersonalAssistant` is true only for the caller's verified private assistant room.
+Destination preflight checks eligibility without starting or reserving a call or authorizing later writes; start independently checks the destination and consent mode.
+A destination check can return 403 for ineligible destinations such as encrypted rooms, 404 for unavailable call transcripts or missing room access, 503 when verification is unavailable, or 422 for a missing or malformed `roomId`.
 In such a room without a live call between people, `GET /rooms/{room_id}/call` answers its caller with the agent's call while it runs (other members of the room read no call): `members` are the caller and the agent, `rowEventId` and `pausedBy` are null, each line is a `speech` line with `seconds` 0 in the order it was heard, and the agent's name is its configured `display_name`.
-A call's routes take the room from the call and answer 404 to anyone not in that room.
-Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused`, 413 `too-large`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
+Routes with `{call_id}` take the room from the call itself and answer 404 to anyone not in that room.
+Refusals answer `{"error": "<sentence>", "code": "<code>"}` with 400 `invalid`, 403 `forbidden`, 404 `not-found`, 409 `paused` or `call-in-progress`, 413 `too-large`, 415 `unsupported-audio`, 429 `too-many-requests` with `Retry-After`, or 503 `unavailable` while the room cannot be checked.
 A missing, unknown, or expired session answers 401 with `{"detail": "<sentence>"}` instead, as other errors from outside these rules do.
 Clients poll `GET /rooms/{room_id}/call` for new lines and the paused state: `lines` come in the order they were added, so the last one's ID is the next `after`, and an `after` that is not one of the live call's lines answers all of them.
-The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the message is posted, `transcript_event_id`.
+To read only the caller's live agent call, pass `agentOnly=true`; this works even during an external capture or when call transcripts are off.
+With that flag, the read returns an empty call if the agent is idle or the signed-in room member is not its caller, and 404 if no agent answers calls in the room.
+The row's content is `io.mindroom.call: {"call_id"}`; its edits add `ended_at`, `duration_seconds`, and, once the transcript is posted, `transcript_event_id`.
+If external speech could not be transcribed at all, its thread gets a diagnostic instead, without a transcript link on the row.
 The message carries `io.mindroom.call_transcript` (see [Calling an agent about a thread](#calling-an-agent-about-a-thread)) and `io.mindroom.call_notes: {"call_id"}`.
+
+#### Speech upload formats
+
+Use WAV when `acceptedAudioTypes` is absent. If enabled, the join/heartbeat response adds `"acceptedAudioTypes": ["audio/wav", "audio/ogg"]` at the top level, not inside `call` or on destination preflight. WAV remains valid either way, and need not be sampled at 16 kHz.
+MindRoom detects the format from the bytes and forwards it as `audio/wav` or `audio/ogg`, without transcoding. `audio/ogg` means only this Ogg/Opus profile, not generic Ogg audio or WebM:
+
+- Every upload is a complete standalone Ogg v0 clip, one logical stream with sequence numbers starting at zero, valid page checksums, BOS and EOS, and no trailing bytes.
+- It starts with an isolated OpusHead v1 packet with one channel and mapping family zero. OpusTags ends its page. Packets including headers and padding are limited to 64 KiB; audio packets are mono and decode to at most 120 ms each.
+- Granules count from zero at 48 kHz, with pre-skip at most 3,840 samples and trimming only from the last packet. Playable samples (`final granule − pre-skip`) must be positive and at most 1,440,000. Decoded samples have a separate bound, so a small final granule cannot hide a long clip.
+
+If Ogg is disabled, an otherwise valid Ogg/Opus upload returns **415 `unsupported-audio` before speech admission or transcription**; a client can submit that clip as WAV instead. Malformed audio is 400 `invalid` and over-limit audio is 413 `too-large`. Do not retry timeouts, lost responses, or a transcription gap as WAV: uploads are not idempotent and the server may already have accepted the clip.
+
+### Recording calls from another app
+
+A client that supports external capture can send microphone and remote app audio separately without starting a MatrixRTC call or inviting a bot into the external meeting.
+The recording is transcribed in the selected Matrix room, so choose a private assistant DM unless you want that room's members to see it.
+The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
+External capture posts to unencrypted rooms only.
+Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
+Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
+Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
+
+MindRoom processes uploaded audio in memory and does not store direct HTTP audio; uploads carried over Matrix HTTP can leave encrypted audio in the homeserver's media store.
+A large transcript can leave an unencrypted attachment in the homeserver's media store even if the final room post is refused, until the homeserver's operator purges it.
+
+For clients:
+
+- Start with `POST /rooms/{room_id}/call` and `{"source":"external","appName":"…"}` (at most 1 KiB; `appName` optional).
+- For a private assistant destination, include `"personalOnly":true` on the initial request; only the recorder can read live, and the same assistant must still be verified.
+  Omit the flag for an explicitly shared room.
+  Either way, the destination and recorder must remain eligible through upload, heartbeat, live reads, and delivery.
+  Confirmed loss discards unsent speech with no fallback; unavailable verification blocks access and delays delivery.
+- Starting external capture in a room with an active transcript call returns `409 call-in-progress`, even for the same recorder.
+- An active external call also blocks a native transcript in the same room, but does not control MatrixRTC media.
+- Every 30 seconds, heartbeat on the same route with `{"source":"external","callId":"<id from start>"}` to renew that call.
+- If the ID does not match the room's live external call or the recorder's 60-second presence expires, the heartbeat returns `404 not-found`; stop capture rather than retrying as a new start.
+- The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
+- Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
+- Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
+- A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
+- Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.
 
 ## Server requirements
 
@@ -6972,7 +7034,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- Audio only: the agent neither sends nor receives video or screen shares.
+- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.
@@ -12281,7 +12343,11 @@ mdls -name kMDItemCFBundleIdentifier /System/Applications/TextEdit.app
 ```
 
 Add only the applications needed for the current task.
-The special app ID `primary-screen` exposes the whole primary display without semantic elements; on Linux and Windows it is the only usable target.
+The special app ID `primary-screen` exposes the primary display without semantic elements; on Linux and Windows it is the only usable target.
+On a Mac with multiple displays, only active whole-computer control permits `desktop_read` to show an overview or select a `display_id` for `get_app_state` or `screenshot`.
+The overview shows the cursor display (otherwise the primary) on the left, plus up to six numbered previews; use the ID from `coordinates.displays` or `status` to inspect one display at full configured width.
+Normalize points against the entire image and stay inside `coordinates.active_view_normalized`; the thumbnail rail is not clickable.
+If displays move, disconnect, or change scale, request fresh state before continuing.
 Controlling `primary-screen`, a terminal emulator, a scripting or automation app, or a browser or Matrix client signed in as you hands the agent your own authority, as the [Security Model](#security-model) warning explains.
 
 ### Choose Folders and Shell Access from the Terminal
@@ -12401,6 +12467,18 @@ If you disconnect the last paired computer, Browser returns `setup_required` ins
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
 
+### Live Window Assistance in a Private Call
+
+Screen sharing by itself is read-only. For live actions, use a supported encrypted GPT-Live call in MindRoom Chat on your Mac with one caller device, one agent device, one active local account, and one computer already paired with that agent. The agent must already be allowed to use both Desktop tools in the call. A policy requiring approval in Matrix cannot be satisfied by voice or by a local click.
+
+1. Grant local control of the application as usual, then share **one application window** with the agent. A shared display cannot be controlled this way.
+2. Separately request live actions and confirm at the Mac within ten seconds. This does not grant Full Access or extend an existing lease. If the local prompt or either encrypted route is unavailable, continue by voice.
+3. Ask the agent to point something out, clear its guidance, click, or drag. Each delegated response can use at most one action against a fresh image of that exact window. Clicks and drags require an additional physical confirmation. The image must still be less than three seconds old when input is delivered, so a slow response or confirmation can fail. Check the window before giving a new instruction; an interrupted action may already have started.
+
+Speaking over a pending action interrupts it and dismisses its prompt. Press **Escape**, revoke control, or stop sharing to end live actions without hanging up. Losing the participant, share, helper, or grant requires a fresh opt-in. Once authenticated sharing or live-control negotiation starts, ordinary Desktop commands (including desktop browser, file, and shell commands) stay unavailable for the rest of that call, even if you decline live control or stop sharing. A separate text chat is not affected.
+
+For live actions, the paired devices exchange ephemeral public keys through encrypted Matrix messages. The Mac sends a fresh window image over a separately authenticated, encrypted LiveKit data channel, not as a Matrix attachment. The delegated model provider receives that image. MindRoom does not save the live image in the desktop journal, call transcript, or tool history. The model may describe what it sees in ordinary responses, and tool arguments and outcomes may appear in history; do not share secrets.
+
 ## Security Model
 
 - **Control is local**: Applications are observe-only until a person at the computer grants timed control in MindRoom Chat or the local terminal, or grants [Full Access](#full-control) in MindRoom Chat.
@@ -12418,6 +12496,12 @@ For app-level control of the browser window, or for Safari and other browsers, a
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: Revoking access in MindRoom Chat or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
+  Mac `primary-screen` input requires verified keyboard monitoring. If unavailable, the helper refuses foreground input rather than delivering it without Escape protection. Check Input Monitoring and Accessibility under System Settings > Privacy & Security, then restart the helper and re-observe.
+  With this monitoring, `primary-screen` input briefly yields when you move the pointer, click, scroll, or type.
+  Continued activity for up to 2.5 seconds, held modifiers or buttons, or a change of focus during the pause or an explicit batch wait can stop the action with `user_takeover`; the agent must re-observe rather than replaying the action.
+  Delayed keyboard input must still target the same focused app, window, and control. If the helper cannot verify the recipient, it refuses the input.
+  Input targeted at a background app does not wait for the pointer or keyboard to go quiet.
+  A pointer action cannot click through an interactive MindRoom control such as **Stop**. Make the target visible and request a fresh observation.
 - **Local audit log**: The bridge logs each completed or rejected command without its parameters, values, or typed text.
 - **One bridge per session**: While a shell command waits for local approval, the bridge refuses GUI input, app launches, and browser control so its own agents cannot interfere with the approval.
   Another bridge's agents could, so run at most one bridge in each logged-in graphical session.
@@ -12483,7 +12567,7 @@ While macOS Secure Event Input is active, MindRoom refuses foreground keystrokes
 It also refuses background keystrokes and any clipboard-backed paste to the app macOS identifies as the owner, even if its Paste menu item is enabled.
 For app-targeted plain-text paste, MindRoom tries direct Accessibility insertion first when supported.
 To retry after a Secure Event Input refusal, leave the password or other secure input field first.
-If a foreground action is refused because a physical modifier or mouse button is held, release it and retry.
+If you take over with the mouse or keyboard, the agent must stop. Release any held buttons or modifiers, check what happened, and ask the agent to observe the current state before giving a new instruction. Do not replay the interrupted action.
 
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
@@ -12498,11 +12582,26 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `launch_app` launches one allowlisted app in the background (or unhides it if hidden) without stealing foreground focus.
 - `click_element`, `perform_action`, `scroll_element`, and `set_value` act on an element from the latest state; `set_value` works only on elements that report they are writable.
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
+  On macOS, `drag` can follow up to 16 intermediate `waypoints` such as `[{"x": 800, "y": 200}]` without releasing the button.
+  For finer macOS scrolling, supply `direction` and `pixels` (1–2,000) instead of `pages` (default 1); the app determines how far the content moves.
+  On MindRoom Chat for macOS, `confirm=true` on a standalone `click`, `double_click`, or `drag` additionally requires a physical click on the local approval button for that action.
+  Confirmed drags must be straight: omit `waypoints` so the approval shows the entire path.
+  This does not replace any configured Matrix approval, and it cannot be requested inside a batch.
+  If the HUD is unavailable, the target changes, the countdown expires, or you press `Esc`, the action is not sent.
+- On MindRoom Chat for macOS, `annotate` uses `app` and a fresh `state_id` to draw up to ten rectangles, circles, arrows, or plain-text labels without clicking.
+  For example, `primitives=[{"kind":"label","x":500,"y":500,"text":"Start here"}]` places a label at the center of the observed image.
+  Keep secrets out of labels.
+  Drawings last 10 seconds by default (`ttl_ms` from `1000` to `60000`), or until dismissed, interrupted, or control ends.
+  Reuse an `annotation_id` to replace a group, or pass it to `clear_annotations` to remove that group without an `app` or `state_id`.
+  Omitting the ID on `clear_annotations` removes only this caller's groups in the current session.
+  Both actions require control, return a receipt without a follow-up observation, and do not accept `settle_ms`.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
 - `keypress` supports navigation keys and Shift plus navigation, Tab, Enter, or Return.
   Use Cmd or Ctrl with A, C, X, V, Z, F, S, L, K, Enter, or Return, or with Shift+Z or Shift+F.
   Cmd+L and Ctrl+L are subject to the same window, focus, and secure-input checks as other app-targeted chords.
-  App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
+  App-local input rejects app-switching, quit, and launch shortcuts because they could reach apps outside the allowlist.
+  With whole-computer control on macOS, `keypress` on `primary-screen` accepts `symbolic_hotkey` instead of `keys` for `next_window`, `input_source_prev`, `input_source_next`, or `spotlight`.
+  If the shortcut is disabled, missing or mapped to an unsupported chord, check System Settings → Keyboard → Keyboard Shortcuts; the helper never guesses a default.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
@@ -12687,7 +12786,9 @@ The agent can report setup status, but it cannot start, confirm, rotate, or disc
 
 ## Current Limits
 
-There is no live screen stream, multi-monitor selector, or unattended service installer.
+Ordinary Desktop requests return individual observations, not a continuous screen stream. On a Mac, `desktop_read` can select a display only while whole-computer control is active. Live screen sharing requires a supported private, encrypted GPT-Live call in MindRoom Chat and a separate sharing decision. Sharing alone never grants control.
+
+There is no unattended service installer.
 
 # Execution & Coding
 
@@ -20157,53 +20258,48 @@ Installation-level connections that are not assigned to an agent scope must be r
 # Connections Portal
 
 The Connections portal at `/connections` lets each person who uses a deployment's agents connect and disconnect their own OAuth accounts without administrator dashboard access.
-It is on by default, and users open it from MindRoom Chat.
+The same workspace is also available in MindRoom Chat.
 
 ## Open It From MindRoom Chat
 
-In MindRoom Chat in your browser, go to **Settings → Agents & servers** and select **Open Connections** on the **Connected accounts** tile under **Connections & computers**.
-This opens the backend's `/connections/` portal in a separate window and signs you in with your Chat account.
-The `/connections/` page on Chat's web address, such as `https://chat.example.org/connections/`, signs you in and opens the backend portal in the same tab when Chat has exactly one MindRoom server and can hand off sign-in to it.
-It shows the **Connected accounts** tile instead if Chat has no server or several servers, cannot get a sign-in token, or uses HTTPS with an HTTP server such as `http://localhost:8765` (the browser omits the Chat origin from the cross-site post).
-On a homeserver that binds tokens to one deployment (MindRoom's Tuwunel fork with `mindroom_openid_audience` on, see [Token Binding](#token-binding)), MindRoom needs no settings for this when Chat opens it at `http://localhost:<MINDROOM_PORT>`, such as MindRoom on the user's own machine beside MindRoom's hosted Chat at `https://chat.mindroom.chat`, or a Docker stack opened on the machine it runs on.
-For any other address, such as a public one or a LAN address like `http://192.168.1.10:8765`, set `MINDROOM_PUBLIC_URL` to the origin Chat opens, so the homeserver accepts the tokens and OAuth callbacks come back to MindRoom.
-On a homeserver that does not bind tokens, list the Chat origins in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which accepts the replay risk described under [Token Binding](#token-binding).
-Chat opens the backend configured for Computers: the user's **Computer service URL** under **Settings → Agents & servers → Advanced → Computers**, or the deployment key `mindroom.computers.apiUrl` in Chat's `config.json`.
-When neither is set, as in hosted MindRoom Chat, Chat on a homeserver that binds tokens opens the backend that the MindRoom agents in the user's rooms publish, the origin of `MINDROOM_PUBLIC_URL` or `http://localhost:<MINDROOM_PORT>`, with one button per backend when it finds several.
-On other homeservers, set a **Computer service URL** if the deployment did not configure one.
-Current MindRoom Chat native apps do not show the **Connected accounts** tile in Settings and open agents' connect and reset links directly, without signing in to the portal through Chat.
+In MindRoom Chat on the web or in the iOS, Android, or desktop app, go to **Settings → Agents & servers** and select **Open Connections** on the **Connected accounts** tile under **Connections & computers**.
+Chat uses only exact backend origins saved for this Matrix account on this device or trusted by the operator through `mindroom.computers.apiUrl` or `mindroom.computers.trustedApiUrls`.
+A link or a server discovered in a room does not establish trust; verify the address with the operator, then select **Use** under **Server in use** or save the origin under **Advanced → Computer service URL**.
+Use HTTPS for in-app Connections except on loopback addresses; saving an empty **Computer service URL** disables it for this account on this device.
 
-Sign-in works as follows:
+In-app Connections requires a compatible MindRoom server and [OpenID token binding](#token-binding), and does not share a session with the browser portal or grant dashboard or report access.
+Choose **Open in Browser** for a separate browser session, including on older servers that lack in-app support; Chat does not show this fallback when it receives a `401` or `403` sign-in refusal.
+When Chat shows **Continue in browser** for provider consent, authorize it there and return to Chat.
+Chat can finish sign-in automatically when it shares the same browser and origin with the return page.
+Otherwise, copy your one-time **Return code** into the original Connections dialog and choose **Submit code**.
+After opening the browser, you can choose **Hide for now** and **Resume sign-in** without losing your place; leaving the initiating service or switching account or server discards the pending sign-in.
+Never paste it into a conversation; a **Model accounts** device code instead goes on the provider's sign-in page.
 
-1. The portal shows nothing until sign-in succeeds, then shows `Signed in as <display name>`, with the Matrix ID on hover.
-   It ignores any session the browser still holds, so the account signed in to Chat replaces another account's session in the same browser.
-2. MindRoom accepts only users of its configured homeserver, and only from the Chat origins it allows (see `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` below).
+## Open The Standalone Portal
 
-In MindRoom Chat on the web, an agent's personal connect and reset links, which it posts when a tool needs an account, open the same way: Chat opens `/connections/?next=<link>` for a link to its Computers backend, and after its sign-in attempt the portal opens the link, which accepts the session of the requester it was made for; if sign-in failed, the link behaves as if opened directly.
-The portal opens only `/api/oauth/<provider>/authorize` and `/api/oauth/<provider>/reset` links on its own origin.
-Opened outside Chat, a link works in a browser that still holds that requester's session, and otherwise asks for the dashboard login.
-
-When the window that opened the portal does not answer within five seconds, such as a page that only linked to it, the portal does not trust the browser's existing session, which may belong to another account than Chat's: it goes to Chat's sign-in page described below, and without one shows its message, which a later answer from Chat still replaces with the signed-in portal.
+You can also open `/connections/` on a MindRoom server you trust directly in a browser without saving it in Chat.
+**Open in Browser** in web Chat starts sign-in in a new window as the Chat account, replacing any other Connections session on success; on iOS, Android, and Electron it only opens the link, without signing the browser in.
 When the portal is opened directly rather than from Chat, or reloaded after the Chat tab that opened it closed, it uses the existing session or a [trusted upstream](https://docs.mindroom.chat/deployment/trusted-upstream-auth/) identity.
-Without a session or upstream identity, it sends the browser to `/connections` on the first web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, so list the Chat origin people use first: Chat keeps its login per origin.
-When that Chat has this backend as its only server and supports same-tab sign-in, it signs the user in and opens the portal again; a browser that comes back still signed out gets a link to that page instead, and without such an origin the portal gives directions for opening Connections from Chat in a browser.
+Without either, the portal sends the browser to the first eligible web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, so list the web Chat people use first.
+If the list is unset, the portal shows sign-in instructions instead of redirecting; choose **Open in Browser** in web Chat to sign in.
+On a remote deployment, the portal and protected reports skip Android's `https://localhost` when choosing a default browser destination, and show sign-in directions if no other web origin is listed.
+If you intentionally serve web Chat at `https://localhost` on the default HTTPS port and connect it to a remote backend, open the portal from Chat instead of relying on that redirect.
+Current web Chat only follows a server hint automatically if it exactly matches a configured or saved origin; otherwise select the correct server where offered.
+An older sign-in link without a server hint can still use one unambiguous room-discovered server when the homeserver binds tokens and there is no configured or saved server.
+HTTPS Chat can open an HTTP localhost portal in a separate window rather than signing in in the same tab.
+If you operate a shared-origin deployment, update web Chat before MindRoom.
+Before updating MindRoom, verify that `/manage-connections/` opens in Chat on both navigation and reload and that `/connections` still reaches the standalone backend.
+If the browser is still running an older copy of Chat, reload Chat to get the update, then reopen the original report or portal link.
+Older split-origin Chat ignores the server hint and signs in automatically only when it finds one server.
 If two Connections tabs, on any of its pages, are signed in as different accounts, the older tab refuses further requests and asks the user to reload.
 
-## From The iOS App
-
-When an iOS client implements the native Connections handoff, opening an agent's connect or reset link signs the browser in as the Chat user through two system sign-in sheets, one after the other.
-Each sheet shows the system's "wants to use ... to Sign In" prompt.
-The first closes by itself, and the second opens the link and continues to the provider's pages; after the provider's success page the user closes it.
-It needs a homeserver that binds tokens (`io.mindroom.openid_audience`, see [Token Binding](#token-binding)), and `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` needs no entry for the app, because no browser origin vouches for its calls.
-The same variable still turns the app's sign-in off: `[]`, or a list made invalid by a bad entry, refuses the app and every Chat.
-The app confirms the browser's session with its own token, so a link forwarded to someone else cannot sign them in as the sender.
-It confirms only a nonce issued by the backend it started with, so another backend, such as one an agent published in a shared room, cannot obtain a nonce from this one through the app.
-The steps are described in [Connections portal sign-in](https://docs.mindroom.chat/architecture/security-posture/#connections-portal-sign-in).
+For a recognized personal connect or reset link, web Chat tries to sign in through the portal before opening the link; the native apps open it directly.
+Opened outside Chat, a link works in a browser that still holds that requester's session, and otherwise asks for the dashboard login.
 
 ## Published Reports
 
 With `MINDROOM_PUBLISHED_REPORTS_ACCESS=signed_in`, a [published report](https://docs.mindroom.chat/tools/agent-orchestration/#report_publishing) opens only for people the portal admits: users of MindRoom's homeserver who may use at least one agent or manage its credentials, or a [trusted upstream](#trusted-upstream-sign-in) identity.
-A signed-out browser goes to Chat's sign-in page described above and comes back to the page of the report it opened, with its query; without such a page it gets a page that asks to sign in from Chat, after which the link opens.
+A signed-out browser uses the [standalone portal sign-in](#open-the-standalone-portal) and returns to the report, including its query; without a configured Chat sign-in page, sign in to the standalone portal in the same browser and reopen the report link.
 Without a sign-in, a link answers the same whether its report exists, was revoked, or never existed.
 A signed-in browser opens the report under a view address with a key for that one report, valid for four hours, so the report's scripts, styles, fonts, and images load.
 Anyone given the view address can open that report until its key expires, the report is revoked, or MindRoom restarts, so share the report's link instead.
@@ -20214,7 +20310,7 @@ Over plain HTTP, sign-in comes back to the report only when Chat and MindRoom sh
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` | unset | JSON list of the exact MindRoom Chat origins that may sign users in, such as `'["https://chat.example.org"]'`; unset or blank allows `https://chat.mindroom.chat`, plus any Chat on a local address while MindRoom itself is on a local address, and only while the homeserver binds tokens; `[]` turns sign-in from Chat, including the iOS app's, off |
+| `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` | unset | JSON list of the exact MindRoom Chat origins that may sign users in, such as `'["https://chat.example.org"]'`; unset or blank allows `https://chat.mindroom.chat`, plus any Chat on a local address while MindRoom itself is on a local address, and only while the homeserver binds tokens; `[]` turns off sign-in from Chat, including the native apps |
 | `MINDROOM_PUBLIC_URL` | unset | The origin users open the portal on, which must be HTTPS or plain HTTP on a local address; unset, the portal accepts the request's own origin, the token audience is `http://localhost:<MINDROOM_PORT>`, and OAuth callbacks use that same localhost origin |
 | `MINDROOM_PUBLISHED_REPORTS_ACCESS` | `anyone_with_link` | Who may open [published reports](#published-reports): `anyone_with_link` (also when unset or blank), or `signed_in` for people signed in through the portal or trusted upstream auth; any other value stops MindRoom from starting |
 | `MINDROOM_CONNECTIONS_AGENT` | unset | Optional private agent (`private.per: user` or `user_agent`) that the [MCP Gateway](https://docs.mindroom.chat/deployment/mcp-gateway/) selects for each user at first; under trusted upstream auth it also limits the dashboard to `administrators` (see [Security Boundary](https://docs.mindroom.chat/deployment/trusted-upstream-auth/#security-boundary)) |
@@ -20222,16 +20318,19 @@ Over plain HTTP, sign-in comes back to the report only when Chat and MindRoom sh
 A configured allowlist replaces both defaults.
 Its entries are HTTPS origins, HTTP origins on a local address, or `capacitor://localhost`, without a path or wildcard, and one invalid entry disables the whole list.
 A local address is `localhost`, a loopback address, or a private address in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `fc00::/7`, such as `http://192.168.1.10:8080`; DNS names need HTTPS even when they resolve to a private address.
-Sign-in, connect, and disconnect requests must come from MindRoom's own origin, `MINDROOM_PUBLIC_URL` when set and otherwise the address the request was sent to, so Chat's **Computer service URL** must be that origin.
+For the standalone portal, connect and disconnect requests must come from MindRoom's own origin, `MINDROOM_PUBLIC_URL` when set and otherwise the address the request was sent to.
 Over plain HTTP, OAuth providers decide which redirect addresses they accept; Google, for example, accepts plain HTTP only for `localhost`.
 
 ## What The Portal Shows
 
-The portal groups OAuth services by agent, covering every agent the user may use, private or shared, and the shared agents whose credentials the user may manage.
+In **Agents & tools**, group OAuth connections **By agent** or **By service**.
+The workspace covers every agent the user may use, private or shared, and the shared agents whose credentials the user may manage.
 Services come from each agent's tools, including deferred tools and plugin or MCP OAuth providers; tools that need no browser sign-in are listed too, and room-dependent tools are marked **MindRoom only**.
 The agent list shows at once, and each agent's counts of connected accounts and set keys fill in as they load.
 Each service's status loads independently, so one failing or unconnected service does not block the others.
-When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, a **Connect all** button above its tools, such as **Connect all Google services**, connects them with one sign-in.
+When an agent has two or more unconnected Google Workspace services, services of an additional Google workspace, or Microsoft 365 services, choose **Check sign-in options** above its tools to see whether they can share a sign-in.
+MindRoom may set up the OAuth client at that point, but it does not start sign-in or grant access.
+Review the exact services and who can use the connection before continuing, or use their individual **Connect** buttons.
 Google Cloud, Gmail, Microsoft Teams, Teams Meetings, and People keep their own **Connect** button, because Google can block a sign-in on MindRoom's provisioned client that asks for Google Cloud or Gmail access and Microsoft refuses one that needs administrator consent.
 Services whose access the user does not grant on the consent screen stay unconnected, and the result page names them.
 Using an agent requires a matching `access.users` grant, administrator authority, or membership in a configured grant room; `access.current_room_members` does not apply because browser requests have no current room.
@@ -20244,7 +20343,7 @@ While the [egress broker](https://docs.mindroom.chat/deployment/egress-broker/) 
 Owners of a personal agent with contacts also get a Contacts page, described under [Contacts Page](https://docs.mindroom.chat/agent-contacts/#contacts-page).
 The portal never shows tokens, model configuration, generic credential editing, or OAuth client settings; operators still configure OAuth clients.
 When a service uses a shared service account, such as `GOOGLE_SERVICE_ACCOUNT_FILE`, the portal does not show it as a personal connection and disables **Connect** for that service.
-Users choose the agents and tools the optional [MCP Gateway](https://docs.mindroom.chat/deployment/mcp-gateway/#choose-exposed-agents-and-tools) exposes on the same page.
+Users choose the agents and tools the optional [MCP Gateway](https://docs.mindroom.chat/deployment/mcp-gateway/#choose-exposed-agents-and-tools) exposes under **External apps**.
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](https://docs.mindroom.chat/deployment/mcp-gateway/#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
 
@@ -20252,8 +20351,8 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
 This section manages only personal sign-ins, not the [shared Codex connection managed by administrators](https://docs.mindroom.chat/configuration/models/#codex-models-with-chatgpt-login).
-`auth_scope: user` never falls back to either the dashboard-managed shared login or the server's Codex CLI login, and cannot be combined with `extra_kwargs.codex_home`.
-Give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
+`auth_scope: user` never silently uses the dashboard-managed shared login or the server's Codex CLI login, and cannot be combined with `extra_kwargs.codex_home`.
+When a user needs to sign in, an explicitly configured [model fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) can route to another alias, including one configured to use a shared or CLI-backed Codex login.
 
 In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
@@ -20261,15 +20360,17 @@ Leave Connections open until it shows **Connected**; future replies use your Cod
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your operator configured [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins), sign in to each row with the intended ChatGPT account, then choose one of that row's listed models when you want to use it.
 **Cancel**, **Reconnect**, and **Disconnect** affect only that row; if a model is removed, you can still disconnect its saved sign-in.
-Select **Show usage** to load usage for all configured rows. It does not load automatically on a visit or sign-in.
+Connected cards show the last reported allowance remaining for the current sign-in, if available.
+A stale reading is last known, not live, and a window disappears at its reported reset time rather than guessing how much is left after reset.
+Select **Show usage** for the reported reset times and seven-day token details across configured rows.
 Each configured row then shows reported tokens for that connection over the last seven days, from currently configured agents and other visible sessions.
 Removing an agent can lower this total even if its sessions are still on disk.
 If any usage snapshots could not be read, the row warns that the displayed total may be incomplete.
 Unreadable snapshots do not necessarily mean tokens are missing from that total.
 This is not an estimate of your subscription allowance; older untracked requests and API fallbacks are not included.
-The row also shows the last reported allowance usage for the current sign-in, but only for windows whose Codex-reported reset time is still in the future.
 The last reported time refers to the allowance reading as a whole, not the reset of any individual window.
-Connections never contacts Codex to refresh those limits. After completing or canceling sign-in or disconnecting, select **Show usage** again.
+Connections never contacts Codex to refresh those limits.
+After completing or canceling sign-in or disconnecting, select **Show usage** again for token details.
 
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
 Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
@@ -20278,9 +20379,9 @@ Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with p
 ## Sessions And Dashboard Access
 
 The session lasts one hour.
-A restart signs everyone out; opening Connections from Chat again signs the user in again.
+A restart clears browser sessions; [sign in to the standalone portal](#open-the-standalone-portal) again.
 The portal shell at `/connections` is served without authentication, and every API route stays protected; API requests without a valid sign-in return `401`.
-`GET /api/connections/session` returns the signed-in Matrix ID, or `401` without a sign-in; the signed-in answer and the `Connections sign-in required` 401 carry `sign_in_url`, naming that Chat page, when `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` lists a web origin.
+`GET /api/connections/session` returns the signed-in Matrix ID, or `401` without a sign-in; the signed-in answer and the `Connections sign-in required` 401 carry `sign_in_url` when MindRoom can choose a [default browser destination](#open-the-standalone-portal).
 
 Apart from the dashboard rule below, a session authenticates only these paths:
 
@@ -20294,7 +20395,7 @@ Without binding, a token could have been replayed from another deployment on the
 So the session reaches the dashboard only when it was started while the homeserver bound tokens, only while the user is still in `administrators`, never in hosted platform mode, and never to finish an OAuth flow that the API key started.
 The Connections header links the dashboard for administrators only, at `MINDROOM_DASHBOARD_URL` when it is set.
 Everyone else, and every session on a homeserver that does not bind tokens, keeps needing `MINDROOM_API_KEY` for the dashboard, which the CLI, MCP clients, and scripts use as before.
-Someone signed in to Connections who is neither in `administrators` nor `MINDROOM_OWNER_USER_ID` and opens a dashboard page goes back to the Chat origin they signed in from instead of the login, while `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` still lists it, else to the first web Chat origin listed there; `/login` still answers.
+Someone signed in to Connections who is neither in `administrators` nor `MINDROOM_OWNER_USER_ID` and opens a dashboard page goes back to the Chat origin they signed in from while `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` still lists it, else to the default browser destination if there is one; `/login` still answers.
 Sign-in from Chat works alongside `MINDROOM_API_KEY` dashboard auth and alongside trusted upstream sign-in.
 
 ## Token Binding
@@ -20304,6 +20405,8 @@ A homeserver that binds tokens, MindRoom's Tuwunel fork with `mindroom_openid_au
 MindRoom never derives the audience from the request, because a replaying backend controls the `Host` header, so on a binding homeserver sign-in fails with 401 when Chat opens another origin than the audience; then set `MINDROOM_PUBLIC_URL` to the origin Chat opens.
 Without binding support tokens are not bound, and a backend that a user points Chat at could replay the token to another deployment on the same homeserver until the token expires.
 On such a homeserver, keep the OpenID token lifetime short (`openid_token_ttl` on Tuwunel); MindRoom then accepts sign-in from Chat only from origins listed in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which accepts that risk.
+In-app Connections always requires binding, even for an allowed Chat origin; use the standalone browser portal if you cannot enable binding.
+For Android to use in-app Connections with a remote backend, explicitly allow `https://localhost` in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, for example `'["https://chat.example.org", "https://localhost"]'` with the web Chat first; the iOS and Electron apps do not need their origin listed.
 Before enabling homeserver binding, upgrade any backend that still verifies Computer tokens without an audience and any Chat client, including iOS, that still requests unbound tokens.
 Enable homeserver binding before deploying a runtime that requires it for new Computer sessions.
 The request-by-request exchange is described in [Connections portal sign-in](https://docs.mindroom.chat/architecture/security-posture/#connections-portal-sign-in).
@@ -20319,17 +20422,19 @@ Portal assets are served under `/connections/assets/`, so root `/assets/` can ke
 
 ## Troubleshooting
 
+If the browser blocks the in-app sign-in CORS preflight, Chat cannot read a `401` or `403` response; check that `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` allows the exact client origin.
+
 | Status and message | Fix |
 | --- | --- |
-| `401 Connections sign-in required` | [Open Connections from MindRoom Chat in your browser](#open-it-from-mindroom-chat), or enable trusted upstream auth |
+| `401 Connections sign-in required` | [Sign in to the standalone portal](#open-the-standalone-portal), or enable trusted upstream auth |
 | `403 Connections require a verified Matrix identity` | Configure a trusted upstream Matrix claim or email-to-Matrix template |
 | `401 Invalid sign-in request` | The sign-in body was malformed, such as an incomplete OpenID token from Chat; open Connections from MindRoom Chat again, and update MindRoom Chat and MindRoom if it keeps failing |
 | `403 Connections sign-in from MindRoom Chat needs a homeserver that binds tokens, or MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` | Turn on token binding on the homeserver (`mindroom_openid_audience` on MindRoom's Tuwunel fork), and set `MINDROOM_PUBLIC_URL` to the origin Chat opens unless that is `http://localhost:<MINDROOM_PORT>`, or list the Chat origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` to accept the replay risk described under [Token Binding](#token-binding) |
 | `403 Sign-in from the MindRoom app needs a homeserver that binds tokens` | Turn on token binding on the homeserver; unlike sign-in from Chat, listing origins in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` does not help |
 | `403 Connections sign-in is not allowed from this client` | Add the exact Chat origin to `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, or remove an `[]` value; fix any invalid entry because one disables the whole list; the iOS app gets it only from an `[]` or invalid list |
 | `401 Matrix OpenID verification failed.`, `Invalid Matrix OpenID response.`, `Invalid Matrix OpenID subject.`, or `OpenID server does not match the configured Matrix server.` | Sign in to MindRoom Chat on the same homeserver as MindRoom, then open Connections again; on a homeserver that binds tokens, also set `MINDROOM_PUBLIC_URL` to the origin Chat opens |
-| An administrator's Dashboard link from Connections asks for the API key | Check that `/_matrix/client/versions` lists `io.mindroom.openid_audience` as `true` and `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when unset, is the origin Chat opens; the warning `Could not check whether the homeserver binds OpenID tokens` means MindRoom could not read `/versions`, and `Dashboard access check failed after the binding probe` means the second token check failed. Open Connections from Chat again afterwards, because the session records dashboard access at sign-in |
-| Opening the dashboard sends me to Chat | Your Connections session is not an administrator's: sign in at `/login` with `MINDROOM_API_KEY`, or add yourself to `administrators` and open Connections from Chat again |
+| An administrator's Dashboard link from Connections asks for the API key | Check that `/_matrix/client/versions` lists `io.mindroom.openid_audience` as `true` and `MINDROOM_PUBLIC_URL`, or `http://localhost:<MINDROOM_PORT>` when unset, is the origin Chat opens; the warning `Could not check whether the homeserver binds OpenID tokens` means MindRoom could not read `/versions`, and `Dashboard access check failed after the binding probe` means the second token check failed. [Sign in to the standalone portal again](#open-the-standalone-portal) afterwards, because the session records dashboard access at sign-in |
+| Opening the dashboard sends me to Chat | Your Connections session is not an administrator's: sign in at `/login` with `MINDROOM_API_KEY`, or add yourself to `administrators` and [sign in to the standalone portal again](#open-the-standalone-portal) |
 | `503 Matrix OpenID verifier is unavailable.` | MindRoom could not reach the configured homeserver; check that it is up and reachable from MindRoom |
 | `403 MINDROOM_CONNECTIONS_AGENT must name a private agent` | Point `MINDROOM_CONNECTIONS_AGENT` at an agent with `private.per: user` or `user_agent`, or unset it |
 | `403 No connections are available for this account` | Give the user agent access or list them in `credential_managers` |
@@ -20641,6 +20746,7 @@ When that requester is an agent and the trigger is visible, the responder the ro
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The legacy thread tag upgrade republishes old tag content only when the room’s shared history covers the original state event and the verified publisher can preserve attribution for the room’s current audience.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
@@ -20672,6 +20778,16 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
+[Live call vision](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) additionally requires an encrypted call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID and exact encrypted screen publication; the agent acknowledges the first fresh sample over Olm, not via room state.
+The receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
+A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
+A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Stopping revokes pending reads, not bytes already sent to a provider.
+The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
+The active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
+After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
@@ -20717,7 +20833,7 @@ A service can also take its secret from an OAuth account that a user connected (
 The broker uses such an account for a service only after someone allowed Agent Keys to use it, an opt-in kept primary-only beside the connection, so connecting an account for its tools, whose writes may ask for approval, never by itself lets an agent's commands act as it.
 A user's own service on a personal agent can instead have an account of its own (`oauth_separate_account`), stored and allowed the same way beside the tools' connection, which the provider's tools never use.
 An opt-in allowed read only, for a service that declares `read_only`, gets the token only for `GET`, `HEAD`, and `POST` to the service's listed read paths, and never for a WebSocket upgrade or a request with a method-override header; that limit holds only as far as the upstream API keeps its writes off those methods and paths.
-A group sign-in on the Connections portal (**Connect all**) stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
+A group sign-in on the Connections portal stores one token per member service, and each token carries every scope of that sign-in, so an Agent Keys allowance for one member acts with the whole grant on the hosts that service allows.
 The primary fetches and refreshes those access tokens through the OAuth credential lifecycle and the broker injects them as the matched rule's auth type; workers never receive an OAuth access token or a refresh token, only the proxy token and placeholder values, and the broker's logs and audit records never contain them.
 Account scope follows each provider's own policy: GitHub and Atlassian are requester-scoped, so a worker's requests use the requester named in its verified proxy token, while the Google providers, and Atlassian connections registered with `requester_scoped=False`, follow the agent's worker scope.
 The broker uses a requester-scoped account only on `user` and `user_agent` workers that run on a dedicated (Docker or Kubernetes) worker backend by default.
@@ -20901,10 +21017,14 @@ The model sees the effective file access and the unconfined tools in its tool ex
 
 This section holds the mechanics behind [opening Connections from MindRoom Chat](https://docs.mindroom.chat/connections-portal/#open-it-from-mindroom-chat).
 The portal asks the window that opened it for a Matrix OpenID token over `postMessage`, waiting up to five seconds; without an answer it signs in through Chat's page below rather than trusting the browser's existing session, which may belong to another account, and while it shows its message instead, an answer that arrives later still signs in.
-That page, also where a signed-out direct visit goes, is the `sign_in_url` that `GET /api/connections/session` names, `/connections` on the first web origin in `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which comes only from configuration; the portal never sends the same tab there twice in a row, and links to it the second time instead.
-It then posts the token and the origin of Chat's message to `POST /api/connections/session`.
-Chat's `/connections` page instead submits the token as a form to `POST /api/connections/session/handoff`, a top-level cross-origin post whose `Origin` header the browser sets, and MindRoom checks that header the same way before redirecting to `/connections/`; the token travels in the form body, never in a URL.
+The `sign_in_url` from `GET /api/connections/session` names the first eligible configured web Chat origin: `/manage-connections/?intent=signin` on a shared origin (where the backend owns `/connections`), or `/connections?intent=signin` on split origins.
+For a known non-loopback deployment, the default skips Android's `https://localhost` WebView origin even when that origin is allowed for in-app Connections.
+Its `server` hint names only the backend origin; Chat may automatically select it only if it exactly matches an operator-trusted or personally saved origin.
+An unhinted legacy `/connections` that reaches web Chat still supports one unambiguous server, including a discovered origin only with token binding; the portal links to Chat instead of redirecting there twice in a row.
+The opener reply is posted with Chat's origin to `POST /api/connections/session`.
+Chat's browser sign-in page instead submits the token in a top-level form to `POST /api/connections/session/handoff`; MindRoom checks the browser-set `Origin` before redirecting to `/connections/`, and the token never travels in a URL.
 When a [published report that requires sign-in](https://docs.mindroom.chat/connections-portal/#published-reports) sent the browser to Chat, the hand-off redirects to the page of that report the browser asked for, `/reports/public/<slug>` plus the requested path and query, instead, read from the ten-minute `__Host-mindroom_report_return` cookie (`mindroom_report_return` over plain HTTP), which holds only that slug, path, and query, percent-encoded; it is `SameSite=None` over HTTPS because the hand-off is a cross-site post, and a value whose slug is malformed or whose path has a `.` or `..` segment or a backslash, before or after one more percent-decoding, lands on the portal.
+The Chat sign-in URL carries no report slug, path, or query.
 Published report URLs reject `loginToken` and `access_token` query parameters regardless of ASCII case, and a return cookie carrying either parameter sends the hand-off to the portal instead.
 MindRoom checks that origin against `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS`, which defaults to MindRoom's hosted Chat plus, for a portal on a local address, any Chat on a local address; under that default, MindRoom also reads `/_matrix/client/versions` and refuses sign-in unless the homeserver binds tokens.
 It verifies the token at the configured homeserver through `/_matrix/federation/v1/openid/userinfo` and accepts only users of that homeserver.
@@ -20913,7 +21033,7 @@ MindRoom then sets the `__Host-mindroom_connections_session` cookie.
 The cookie is `Secure`, `HttpOnly`, `SameSite=Lax`, and `Path=/`.
 Browsers refuse `Secure` cookies over plain HTTP, so a portal on a local address served over HTTP names it `mindroom_connections_session` without `Secure`; an HTTPS portal ignores that name, so a sibling host cannot plant a session for it.
 The cookie is browser-wide, so a second sign-in in another tab replaces it.
-To keep a stale tab from acting as the new account, the Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
+To keep a stale tab from acting as the new account, the standalone Connections pages send the Matrix ID they show in the `X-MindRoom-Connections-User` header on every `/api/connections` request.
 MindRoom answers 401 when that header names a different account than the request authenticates as, whether by a session or by trusted upstream.
 Requests without the header, such as OAuth popup navigations, still work.
 At sign-in, MindRoom also records in the signed cookie whether the session may open the dashboard.
@@ -20934,6 +21054,15 @@ Otherwise a malicious backend the app talks to, such as one an agent published i
 The `redeem` step answers a page that opens the app's URL, rather than a redirect to it, because iOS may drop a cookie set on a redirect to a custom scheme.
 Every step's state is single use and expires after 120 seconds, and a session started this way never opens the dashboard.
 Only `capacitor://localhost`, the app's own origin, may call these routes from a page, without credentials, whatever the dashboard's CORS settings say; the handlers do not check `Origin`, since the app's own bound token is the proof.
+
+### In-app Connections authority
+
+`POST /api/connections/session/token` requires audience-bound Matrix OpenID even with an explicit origin allowlist, then issues a bearer scoped to the exact client origin, deployment origin, and Matrix user.
+The bearer uses `Authorization: MindRoom-Connections <token>` and, with the mandatory `X-MindRoom-Connections-User` header, authenticates only opted-in Connections data routes, which still check eligibility and action permissions; they cannot authenticate the standalone portal, dashboard, reports, or generic client routes.
+Chat omits cookies and refuses redirects; a failed `MindRoom-Connections` attempt never falls back to a cookie or upstream login.
+An unrelated `Authorization` scheme can accompany browser identity, and standalone cookie and upstream mutations keep their same-origin checks.
+Provider consent started in Chat returns a short-lived, one-use code in the browser, not credentials; only the originating flow can redeem it with a bearer for the same user and origins, and MindRoom checks permissions again before storing credentials.
+When the client, deployment and callback share an origin and browser context, the return page can deliver only that code and the flow ID over a channel specific to the flow; it confers no authority by itself.
 
 ## Client sessions for plugin routes
 
@@ -26572,8 +26701,8 @@ Deployment-wide credentials stay shared whatever the agent's scope, such as a co
 
 Users choose what the gateway exposes on the Connections page, which lists agents in a searchable table with filters for personal, shared, and MCP-enabled agents.
 Agents a user can only manage credentials for have no MCP selection controls.
-Expand an agent to see each tool with a connection, and expand **Other tools** for tools that need no setup.
-Under **MCP gateway**, select **All tools** for an agent or choose tools individually.
+Expand an agent to see tools with a connection, and expand **Other tools** for tools that do not use browser sign-in.
+In **Connections → External apps → Tool access**, open an agent and select **All tools** or choose tools individually.
 
 - Each selection applies to one agent, even when another agent has the same tool.
 - An individual selection covers a whole toolkit or MCP server, not single functions inside it.
@@ -26606,7 +26735,7 @@ Forward these paths to the MindRoom API:
 | `/mcp/oauth/.well-known/oauth-authorization-server` | Compatibility discovery alias |
 
 Browser consent lives at `/connections/mcp/authorize`, inside the authenticated browser prefix, so keep it out of any other frontend's service-worker navigation fallback.
-A browser that reaches it without a Connections session gets a page asking the person to sign in to Connections, for example by opening Connections from MindRoom Chat, and reload; other refusals are pages too.
+A browser that reaches it without a Connections session gets a page asking the person to sign in to the standalone Connections portal in that browser, for example by choosing **Open in Browser** from Connections in web MindRoom Chat, and then reload; other refusals are pages too.
 Machine endpoints must receive MCP and OAuth responses, not an access proxy's HTML login page.
 Preserve the public `Host` header and the `Authorization`, `Origin`, `Accept`, `Content-Type`, `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers.
 Forward the exact `/mcp` path without adding a trailing slash.
@@ -29068,7 +29197,7 @@ Another service of the user's own (or, on a shared agent, its credential manager
 
 ## Connections pages
 
-Users see two pages: the Connections portal at `/connections` (their agents, tools, and account cards) and the personal egress page at `/connections/egress` (titled "Agent Keys").
+From the Connections workspace at `/connections`, choose **Agent Keys** or open `/connections/egress` directly.
 Both need trusted upstream auth or Matrix sign-in from MindRoom Chat.
 The portal shows how many of each agent's keys and accounts are set and links to the agent's section on the personal page, where keys are set and services are added, edited, and deleted.
 The personal page lists each agent with how many of its keys and accounts are set; expand an agent to see its services.
@@ -30810,6 +30939,14 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## External call transcription
+
+Mixed Core versions within one deployment are unsupported: the old Core can interpret an external start as a native join.
+Before upgrading, close call transcript ingress over both direct HTTP and Matrix HTTP, stop all writers, and take a coordinated offline backup of configuration and persistent volumes, including `call_transcripts/` with its SQLite companion files.
+Reopen ingress only after all Core processes serving the deployment are on the new version.
+Do not downgrade in place or allow automatic rollback to an older Core against the upgraded transcript database, even with HTTP closed: the older background worker can settle external calls as native calls.
+To roll back, stop all writers and restore the coordinated pre-upgrade backup before starting the older Core.
 
 ## Room Files, share queue, and standing sharing rules removal
 

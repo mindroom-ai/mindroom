@@ -12,7 +12,7 @@ import json
 import struct
 from typing import Any
 
-__all__ = ["AudioProtocolError", "decode_key", "encode_frame", "encode_key", "read_frame"]
+__all__ = ["AudioProtocolError", "decode_key", "desktop_writable", "encode_frame", "encode_key", "read_frame"]
 
 _MAX_FRAME_BYTES = 1 << 20
 _HEADER = struct.Struct(">I")
@@ -20,6 +20,13 @@ _HEADER = struct.Struct(">I")
 
 class AudioProtocolError(Exception):
     """A frame from the other process was malformed or cut off."""
+
+
+def desktop_writable(writer: asyncio.StreamWriter | None) -> bool:
+    """Bound desktop backlog to one IPC frame without waiting on the audio loop."""
+    return (
+        writer is not None and not writer.is_closing() and writer.transport.get_write_buffer_size() < _MAX_FRAME_BYTES
+    )
 
 
 def encode_frame(message: dict[str, Any]) -> bytes:

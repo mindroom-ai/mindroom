@@ -518,6 +518,7 @@ class _MultiAgentOrchestrator:
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
             bots=lambda: self.agent_bots,
+            entity_is_disabled=self.fleet.is_disabled,
         )
         self._runtime_binders = (
             self._external_trigger_runtime,

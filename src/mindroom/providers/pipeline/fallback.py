@@ -4,8 +4,8 @@ The chain wraps the full request pipeline of each model, so every model keeps it
 idle limit, and request log. A failure after the caller received output or a hosted tool committed is final, as is
 any failure another model would repeat (invalid request, context-window overflow, enterprise DLP, cancellation).
 A failure that names when its limit resets moves that route to the end of the chain until then; an uncommitted
-``ProviderUnavailable`` failure without a reset hint cools that route down for a short default window unless the
-model's output was caught repeating; that failure need not affect the next request.
+failure without a reset hint cools that route down for a short default window if the provider was unavailable or
+Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError
 from mindroom.llm.errors import (
@@ -35,7 +35,6 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelSelected,
-    PaidOverflowHistory,
     ReasoningDelta,
     ReasoningReset,
     ReportedUsage,
@@ -52,13 +51,14 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from collections.abc import Set as AbstractSet
-    from typing import Any
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
 __all__ = ["ChainModel", "FallbackEligibility", "clear_cooldowns_for_scope", "fallback_stream"]
+
+type FallbackEligibility = Callable[[str], bool]
 
 logger = get_logger(__name__)
 
@@ -75,32 +75,7 @@ class ChainModel:
     context_window: int | None
     build: Callable[[], ModelProvider]
     cooldown_key: str
-
-
-class _PaidDispatchDeniedError(RuntimeError):
-    """A previously eligible paid fallback can no longer dispatch."""
-
-
-class FallbackEligibility(Protocol):
-    """Check a route at chain entry or with its final usage request at dispatch."""
-
-    def __call__(self, model_name: str, /, *, usage_requested: bool = True) -> bool:
-        """Return whether the fallback route is currently eligible."""
-        ...
-
-
-def _guard_paid_dispatch(
-    request: ModelRequest,
-    model_name: str,
-    allowed: FallbackEligibility,
-    usage_requested: Callable[[Mapping[str, Any]], bool],
-) -> ModelRequest:
-    async def on_send(body: Mapping[str, Any]) -> None:
-        if not allowed(model_name, usage_requested=usage_requested(body)):
-            raise _PaidDispatchDeniedError
-        await request.on_send(body)
-
-    return replace(request, on_send=on_send)
+    connection: str | None = None
 
 
 def _follows_fallback(messages: Sequence[Message]) -> bool:
@@ -139,7 +114,6 @@ def _fallback_request(request: ModelRequest, *, model_name: str) -> ModelRequest
         fallback_model=model_name,
         refused_routes=None,
         retry_budget=None,
-        paid_overflow_history=None,
         prompt_hold=None,
         prompt_hold_pin=None,
     )
@@ -176,7 +150,10 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         return
     if (hint := error.retry_after_seconds) is not None and hint > 0:
         cooldown_seconds = hint
-    elif not committed and isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE:
+    elif not committed and (
+        isinstance(error, CodexIncludedUsageExhausted)
+        or (isinstance(error, ProviderUnavailable) and error.code != STREAM_DEGENERATE)
+    ):
         cooldown_seconds = _UNAVAILABLE_COOLDOWN_SECONDS
     else:
         return
@@ -301,20 +278,6 @@ def _is_refusal(error: ProviderError) -> bool:
     return isinstance(error, ModelSafeguardRefusal) or error.code == SAFEGUARD_REFUSAL
 
 
-def _may_overflow(history: PaidOverflowHistory, error: ProviderError, *, primary: bool) -> bool:
-    if primary:
-        return not history.primary_dispatched and isinstance(error, CodexIncludedUsageExhausted)
-    return not history.uncertain and history.rejection is not None and history.rejection is error.__cause__
-
-
-def _track_codex_send(request: ModelRequest, history: PaidOverflowHistory) -> ModelRequest:
-    async def on_send(body: Mapping[str, Any]) -> None:
-        history.primary_dispatched = True
-        await request.on_send(body)
-
-    return replace(request, on_send=on_send, force_fresh_allowance=True)
-
-
 async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
@@ -324,16 +287,15 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
     cooldown_key: str,
     connection: str | None = None,
     allow_fallback: FallbackEligibility | None = None,
-    paid_overflow: bool = False,
 ) -> AsyncIterator[StreamEvent]:
-    """Stream ``request`` on ``inner`` (``model_name``), then on eligible ``chain`` members while models fail over.
+    """Stream ``request`` on ``inner`` for ``model_name``, then on eligible ``chain`` members while models fail over.
 
     With ``transient_retries="caller"`` (such as compaction summaries), retryable errors defer to the caller's retry
     loop. Warm-cache-only and native compaction requests use only the primary, regardless of cooldown or earlier
     refusals. Other requests can carry loop-local refusal memory, demoting routes until they succeed again without
     starting a global cooldown. Fallback turns are marked so later requests never reuse foreign continuation or
     encrypted replay state. A context rejection before output excludes the route for a continuation whose new input
-    cannot be omitted. Paid overflow is ordered and never skips a candidate or uses cooldowns or refusal memory.
+    cannot be omitted.
     """
     if not request.overrides.allow_fallbacks:
         events = inner.stream(_primary_request(request))
@@ -342,34 +304,19 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield event
         return
 
-    primary = ChainModel(model_name, None, lambda: inner, cooldown_key)
+    primary = ChainModel(model_name, None, lambda: inner, cooldown_key, connection)
     pinned = request.overrides.warm_cache_only or request.compact_on_demand
-    history = request.paid_overflow_history if paid_overflow and not pinned else None
-    last_paid = history.paid_alias if history is not None else None
-    # Resume at the last paid destination; if the alias is missing, try no paid destinations.
-    cursor = (
-        next((index for index, member in enumerate(chain) if member.name == last_paid), len(chain))
-        if last_paid is not None
-        else 0
-    )
-    members = (
-        [primary]
-        if pinned
-        else [primary, *chain[cursor:]]
-        if paid_overflow
-        else _in_turn(primary, chain, request.refused_routes)
-    )
+    members = [primary] if pinned else _in_turn(primary, chain, request.refused_routes)
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
     login_required_provider = None
+    login_required_connection = None
     excluded_by_size = False
     saw_reasoning = False
     for member in members:
         is_fallback = member is not primary
         if is_fallback and allow_fallback is not None and not allow_fallback(member.name):
-            if paid_overflow:
-                break
             continue
         target = (
             await _sendable(member, request, primary_structured_output=inner.capabilities.structured_output)
@@ -378,27 +325,14 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
         )
         if target is None or target == "context_window":
             excluded_by_size |= target == "context_window"
-            if paid_overflow:
-                break
             continue
         provider, sent = target
-        if history is not None:
-            history.rejection = None
-            if not is_fallback:
-                sent = _track_codex_send(sent, history)
-            else:
-                usage_requested = provider.capabilities.paid_usage_requested
-                if allow_fallback is None or usage_requested is None:
-                    break
-                # Retries and reissues must not reuse stale eligibility from chain entry.
-                sent = _guard_paid_dispatch(sent, member.name, allow_fallback, usage_requested)
-                sent = replace(sent, paid_overflow_history=history)
         selected = ModelSelected(
             identity=provider.identity,
             model_name=member.name,
             capabilities=provider.capabilities,
             login_required_provider=login_required_provider if is_fallback else None,
-            login_required_connection=connection if is_fallback and login_required_provider is not None else None,
+            login_required_connection=login_required_connection if is_fallback else None,
         )
         selection: tuple[StreamEvent, ...] = (ReasoningReset(), selected) if saw_reasoning else (selected,)
         committed_output = committed_tool = False
@@ -437,13 +371,9 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                         member.name,
                         omitted_optional_tail=request.optional_tail_id is not None and sent.optional_tail_id is None,
                     )
-        except _PaidDispatchDeniedError:
-            break
         except (AIPolicyError, ProviderError) as error:
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:
-                if paid_overflow:
-                    break
                 continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
@@ -459,19 +389,12 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 yield UsageReported(error.usage)
             defer_transient = request.overrides.transient_retries == "caller" and error.retryable
             rejects_required_input = request.requires_optional_tail and isinstance(error, ContextWindowExceeded)
-            if paid_overflow:
-                can_fail_over = (
-                    history is not None
-                    and request.overrides.transient_retries != "caller"
-                    and _may_overflow(history, error, primary=not is_fallback)
-                )
-            else:
-                can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
-                if can_fail_over:
-                    _remember_reset(member.cooldown_key, error, committed=committed)
+            can_fail_over = not pinned and not defer_transient and (rejects_required_input or fails_over(error))
+            if can_fail_over:
+                _remember_reset(member.cooldown_key, error, committed=committed)
             if committed or not can_fail_over:
                 raise
-            if not paid_overflow and refusal and request.refused_routes is not None:
+            if refusal and request.refused_routes is not None:
                 request.refused_routes.add(member.cooldown_key)
             excluded_by_size |= rejects_required_input
             failure = (member.name, error)
@@ -481,11 +404,11 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 and error.code == PROVIDER_LOGIN_REQUIRED
             ):
                 login_required_provider = error.provider
+                login_required_connection = member.connection
         else:
-            if not paid_overflow:
-                _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
-                if not pinned and request.refused_routes is not None:
-                    request.refused_routes.discard(member.cooldown_key)
+            _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
+            if not pinned and request.refused_routes is not None:
+                request.refused_routes.discard(member.cooldown_key)
             return
         if (report := usage.settle()) is not None:
             yield report

@@ -17,6 +17,7 @@ from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_types import (
+    AGENT_CALL_STATE_EVENT_TYPE,
     CALL_MEMBER_EVENT_TYPE,
     POLL_START_EVENT_TYPES,
     RTC_NOTIFICATION_EVENT_TYPE,
@@ -57,6 +58,7 @@ _SECURITY_METADATA_KEY = "io.mindroom.dispatch_recovery_security"
 _UNKNOWN_EVENT_KINDS = {
     SILENT_SCHEDULE_EVENT_TYPE: EventKind.SCHEDULE_TRIGGER,
     ROUTE_EVENT_TYPE: EventKind.ROUTE,
+    AGENT_CALL_STATE_EVENT_TYPE: EventKind.RTC,
     CALL_MEMBER_EVENT_TYPE: EventKind.RTC,
     RTC_NOTIFICATION_EVENT_TYPE: EventKind.RTC,
     _TOOL_APPROVAL_RESPONSE_EVENT_TYPE: EventKind.APPROVAL,
@@ -334,6 +336,8 @@ def _ingested_kind(parsed: nio.Event, sender_is_managed: Callable[[str], bool]) 
         return None
     if isinstance(parsed, nio.RoomMemberEvent):
         return EventKind.ROOM_LIFECYCLE
+    if isinstance(parsed, nio.RoomJoinRulesEvent) and parsed.source.get("state_key") == "":
+        return EventKind.RTC
     # A timeline event written into a state slot must never dispatch or project as that event.
     return kind if is_timeline or kind is EventKind.RTC else None
 

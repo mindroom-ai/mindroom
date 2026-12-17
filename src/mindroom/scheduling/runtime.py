@@ -23,6 +23,7 @@ from aiohttp import ClientError
 from mindroom.approval import manager as approval_manager
 from mindroom.entity_resolution import entity_identity_registry, owner_matrix_id
 from mindroom.failure_text import failure_text
+from mindroom.legacy_thread_tags import prepare_thread_tag_upgrade
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix_content_keys import (
@@ -57,7 +58,7 @@ from mindroom.scheduling.tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping
     from typing import Literal
 
     from mindroom.bot import AgentBot
@@ -184,9 +185,46 @@ class ScheduledTaskRuntime:
             for room_id in sorted(rooms):
                 await self._restore(bot, room_id, detached=True, epoch=epoch)
 
-        task = bot.create_owned_task(recover(), name=f"schedule_recovery:{bot.agent_name}")
+        self._queue_recovery(bot, recover(), "schedule_recovery")
+
+    def _queue_recovery(self, bot: AgentBot, work: Coroutine[object, object, None], name: str) -> None:
+        task = bot.create_owned_task(work, name=f"{name}:{bot.agent_name}")
         self._recoveries[task] = bot
         task.add_done_callback(self._recoveries.pop)
+
+    # LEGACY_COMPAT: Aggregate thread tag state (format and last release in legacy_thread_tags.py).
+    # Handling: Reuse room recovery's cancellation, without adding tag state to schedule reads.
+    # Coverage: tests/test_legacy_thread_tags.py.
+    def queue_thread_tag_upgrade(
+        self,
+        bot: AgentBot,
+        room_id: str,
+        *,
+        snapshot: nio.RoomGetStateResponse | None = None,
+        admitted: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
+        """Queue legacy tag recovery independently of trigger restoration."""
+        client = bot.client
+        if client is None or self._stopping or bot in self._fenced or not bot.accepting_work:
+            return
+
+        async def still_admitted() -> bool:
+            if admitted is not None:
+                return await admitted() and bot.client is client
+            position = await bot.journal_principal().ingestion_membership_position(room_id)
+            return bot.client is client and await self._current_recovery(bot, position, None)
+
+        work = prepare_thread_tag_upgrade(
+            client,
+            room_id,
+            self.config_provider,
+            self.runtime_paths,
+            still_admitted,
+            watched_tags=bot.orchestrator.reactive_triggers.watched_thread_tags,
+            snapshot=snapshot,
+        )
+        if work is not None:
+            self._queue_recovery(bot, work, "legacy_thread_tag_upgrade")
 
     async def _current_recovery(
         self,
@@ -205,9 +243,15 @@ class ScheduledTaskRuntime:
             await bot.ensure_kept_sliding_room_subscription(request_rejoin)
         return position.membership == "join" and (epoch is None or position.membership_epoch == epoch)
 
-    async def restore_room(self, bot: AgentBot, room_id: str) -> int:
-        """Restore inline after the room lifecycle has validated the configured join, invite or canonical listing."""
-        return await self._restore(bot, room_id)
+    async def restore_room(
+        self,
+        bot: AgentBot,
+        room_id: str,
+        *,
+        on_full_state: Callable[[nio.RoomGetStateResponse], None] | None = None,
+    ) -> int:
+        """Restore after a validated join, sharing the snapshot if the state read fell back to full state."""
+        return await self._restore(bot, room_id, on_full_state=on_full_state)
 
     async def _restore(  # noqa: C901
         self,
@@ -216,6 +260,7 @@ class ScheduledTaskRuntime:
         *,
         detached: bool = False,
         epoch: int | None = None,
+        on_full_state: Callable[[nio.RoomGetStateResponse], None] | None = None,
     ) -> int:
         client = bot.client
         if self._stopping or client is None or bot in self._fenced:
@@ -261,6 +306,13 @@ class ScheduledTaskRuntime:
                     return await self._current_recovery(bot, position, epoch)
 
                 restored = await self._restore_tasks(bot, client, room_id, response, admits_upgrade)
+                # The strict reader marks its response; a full-state fallback already includes tags.
+                snapshot = None if getattr(response, "is_strict_filtered_state", False) is True else response
+                if bot.client is client:
+                    if detached:
+                        self.queue_thread_tag_upgrade(bot, room_id, snapshot=snapshot, admitted=admits_upgrade)
+                    elif snapshot is not None and on_full_state is not None:
+                        on_full_state(snapshot)
         except Exception:
             logger.exception("scheduled_task_restore_failed", agent=bot.agent_name, room_id=room_id)
             return 0

@@ -1360,6 +1360,18 @@
           },
           "title": "Languages",
           "type": "array"
+        },
+        "ogg_opus_uploads": {
+          "default": false,
+          "description": "Accept mono Ogg/Opus call audio; enable only if the configured speech-to-text endpoint accepts it",
+          "title": "Ogg Opus Uploads",
+          "type": "boolean"
+        },
+        "participant_name_hints": {
+          "default": false,
+          "description": "Send verified active native-call participant display names as speech-to-text vocabulary hints",
+          "title": "Participant Name Hints",
+          "type": "boolean"
         }
       },
       "title": "CallTranscriptsConfig",
@@ -1432,7 +1444,9 @@
           "default": {
             "enabled": false,
             "notes_model": null,
-            "languages": []
+            "languages": [],
+            "ogg_opus_uploads": false,
+            "participant_name_hints": false
           },
           "description": "Transcripts of calls between people in rooms with a MindRoom account"
         }
@@ -8056,7 +8070,9 @@
         "transcripts": {
           "enabled": false,
           "languages": [],
-          "notes_model": null
+          "notes_model": null,
+          "ogg_opus_uploads": false,
+          "participant_name_hints": false
         }
       },
       "description": "Voice call (MatrixRTC) configuration"

@@ -780,7 +780,7 @@ def test_compaction_fallbacks_deduplicate_the_active_reference(
         "legacy",
     ],
 )
-def test_compaction_fallbacks_keep_the_summary_connection(
+def test_only_implicit_compaction_fallbacks_keep_the_summary_connection(
     tmp_path: Path,
     summary_slot: str | None,
     pinned_slot: str | None,
@@ -810,7 +810,7 @@ def test_compaction_fallbacks_keep_the_summary_connection(
         active_config=active_config,
     )
     assert (resolve_idle_compaction_threshold(plan, IdleCompactionConfig()) is not None) == add_active
-    expected = [("fallback-model", False), ("summary-alias", False)]
+    expected = [("fallback-model", False), ("other-account", False), ("summary-alias", False)]
     if add_active:
         expected.append(("default", True))
     assert [
