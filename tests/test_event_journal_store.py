@@ -4212,7 +4212,12 @@ class TestInteractiveQuestionClaims:
         delivery = await alice.claim_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
         assert delivery is not None
         assert delivery.payload is not None
-        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(alice.principal_id, ROOM)
+        assert await journal_store.interactive_question_owner("$target") == QuestionOwner(
+            alice.principal_id,
+            ROOM,
+            created_ts=1_000,
+            revision_ts=1_000,
+        )
         assert await answer(allows_timestamp=lambda _: False) == "not_found"
         with pytest.raises(DeliveryProjectionPendingError, match="projection is pending"):
             await answer()

@@ -918,18 +918,21 @@ _PENDING_PROMPT_DELIVERY = """
 
 
 def pending_prompt_owners(transaction: Transaction, *, target_event_id: str) -> tuple[Row, ...]:
-    """Find up to two candidate owners of pending prompt deliveries with this exact target."""
+    """Find up to two candidate owners and any projected timestamps for this pending prompt target."""
     return transaction.fetchall(
         f"""
-        SELECT DISTINCT delivery.principal_id, delivery.room_id
+        SELECT DISTINCT delivery.principal_id, delivery.room_id, vm.created_ts, vm.revision_ts
         FROM matrix_delivery_outbox AS delivery
         JOIN room_membership AS membership
           ON membership.principal_id = delivery.principal_id AND membership.room_id = delivery.room_id
          AND membership.membership_epoch = delivery.membership_epoch AND membership.departure_fenced = 0
+        LEFT JOIN visible_messages AS vm
+          ON vm.principal_id = delivery.principal_id AND vm.room_id = delivery.room_id
+         AND vm.logical_event_id = ? AND vm.membership_epoch = delivery.membership_epoch
         WHERE {_PROMPT_TARGET} = ? AND {_PENDING_PROMPT_DELIVERY}
         LIMIT 2
         """,  # noqa: S608 - fixed predicate, not input
-        (target_event_id, _PROMPT_PAYLOAD_PATTERN),
+        (target_event_id, target_event_id, _PROMPT_PAYLOAD_PATTERN),
     )
 
 

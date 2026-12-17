@@ -62,16 +62,17 @@ Pass the question's Matrix event ID and a one-based index, option emoji, or exac
 For strings, MindRoom checks the exact key before the exact value, then tries the same order without surrounding whitespace.
 Pass a one-based `int` index if values might collide with numbered keys or contain surrounding whitespace.
 The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
-MindRoom checks that one of the person's Matrix identities is joined to the room and can send a reply or reaction there.
+MindRoom checks that one of the person's Matrix identities is joined to the room, can read both the question and its current edit under the room's history visibility, and can send a reply or reaction there.
+In an encrypted room the same identity must have been joined when both the question and its current edit were posted, because the agent's ability to decrypt earlier events does not show that the person has the historical keys.
 In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.
 In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
 
 `InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
-An absent question, an acting user with no joined identity, and an unavailable owning agent or one that has left the room all return `"not_found"`.
+An absent or unreadable question, an acting user with no joined identity, and an unavailable owning agent or one that has left the room all return `"not_found"`.
 Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
 MindRoom queues the normal answer turn in the question's conversation and tries to post a notice; a notice failure does not undo the answer.
 Contact rooms skip the notice and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
-A joined requester without send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
+A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
 Invalid input raises `TypeError` or `ValueError`.
 An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
 While the primary runtime is reloading and admission is closed, the call raises a retryable `RuntimeError` immediately rather than waiting for the reload to finish.

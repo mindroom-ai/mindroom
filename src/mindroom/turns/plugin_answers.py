@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -11,6 +12,8 @@ from mindroom.requester_identity import canonical_human_requester_id, equivalent
 from mindroom.tool_system.plugin_actions import assert_not_in_tool_call, get_plugin_runtime, plugin_runtime_is_current
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import nio
 
     from mindroom.bot import AgentBot
@@ -27,6 +30,7 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
+_HISTORY_ERROR = "Unable to verify interactive question room history visibility"
 
 
 type InteractiveAnswerStatus = Literal["answered", "already_answered", "not_found"]
@@ -54,7 +58,7 @@ class _AuthorizedAnswer:
     run_requester: str
     contact_owner: str | None
     encrypted: bool
-    history: RoomHistory
+    allows_timestamp: Callable[[int], bool]
 
 
 async def answer_interactive_question(
@@ -89,7 +93,7 @@ async def answer_interactive_question(
         # Until membership is verified, an unavailable bot must look like a missing prompt.
         if bot is None or (client := _live_client(runtime, bot)) is None or room_id not in client.rooms:
             return InteractiveAnswerResult("not_found")
-        authorized = await _authorize(runtime, bot, client, owner, acting_user_id, requester)
+        authorized = await _authorize(runtime, bot, client, owner, question_event_id, acting_user_id, requester)
         current_client = _live_client(runtime, bot)
         if authorized is None or room_id not in client.rooms:
             return InteractiveAnswerResult("not_found")
@@ -104,7 +108,7 @@ async def answer_interactive_question(
             physical_sender=authorized.physical_sender,
             run_requester_id=authorized.run_requester,
             contact_owner_id=contact_owner if contact_owner != requester else None,
-            allows_timestamp=authorized.history.allows_timestamp,
+            allows_timestamp=authorized.allows_timestamp,
         )
         if isinstance(claimed, str):
             return InteractiveAnswerResult(claimed)
@@ -158,11 +162,86 @@ def _room_access_lost(response: nio.JoinedMembersError | nio.RoomGetStateError, 
     )
 
 
+async def _joined_answerers(
+    runtime: OrchestratorRuntime,
+    client: nio.AsyncClient,
+    room_id: str,
+    bot_id: str,
+    requester: str,
+) -> set[str]:
+    import aiohttp  # noqa: PLC0415
+    import nio  # noqa: PLC0415
+
+    from mindroom.matrix.joined_members import read_joined_members, require_joined_member_ids  # noqa: PLC0415
+
+    membership_error = "Unable to verify interactive question room membership"
+    try:
+        response = await read_joined_members(client, room_id)
+    except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
+        raise RuntimeError(membership_error) from error
+    if isinstance(response, nio.JoinedMembersError) and _room_access_lost(response, room_id):
+        # /joined_members refuses a bot that is no longer in its room. Other errors cannot establish absence.
+        return set()
+    joined = require_joined_member_ids(response, room_id, error_message=membership_error)
+    if bot_id not in joined:
+        return set()
+    return equivalent_requester_ids(requester, runtime.config, runtime.runtime_paths) & joined
+
+
+def _history_encrypted(response: nio.RoomGetStateResponse) -> bool:
+    if getattr(response, "has_invalid_encryption_state", False) is True:
+        raise RuntimeError(_HISTORY_ERROR)
+    encrypted = False
+    for event in response.events:
+        if event["type"] != "m.room.encryption":
+            continue
+        state_key = event.get("state_key")
+        if not isinstance(state_key, str) or not isinstance(event.get("content"), Mapping):
+            raise RuntimeError(_HISTORY_ERROR)  # noqa: TRY004 - malformed Matrix state is an operational failure
+        if state_key == "":
+            encrypted = True
+    return encrypted
+
+
+def _allows_for_room(history: RoomHistory, *, encrypted: bool) -> Callable[[int], bool]:
+    if not encrypted:
+        return history.allows_timestamp
+    # Being able to read ciphertext does not establish access to historical Megolm keys.
+    floor = history.since("joined")
+    return lambda timestamp_ms: floor is not None and timestamp_ms >= floor
+
+
+async def _answer_timestamps(
+    client: nio.AsyncClient,
+    owner: QuestionOwner,
+    question_event_id: str,
+    *,
+    unrestricted: bool,
+) -> tuple[int, ...] | None:
+    from mindroom.matrix.history_visibility import (  # noqa: PLC0415
+        is_valid_history_timestamp,
+        read_event_timestamp_result,
+    )
+
+    if owner.created_ts is not None and owner.revision_ts is not None:
+        return owner.created_ts, owner.revision_ts
+    if unrestricted:
+        # No event lookup is needed for a pending create in a room with default plaintext shared history.
+        return ()
+    event_ts = await read_event_timestamp_result(client, owner.room_id, question_event_id)
+    if is_valid_history_timestamp(event_ts):
+        return (event_ts,)
+    if event_ts is None:
+        return None
+    raise RuntimeError(_HISTORY_ERROR) from (event_ts if isinstance(event_ts, Exception) else None)
+
+
 async def _authorize(
     runtime: OrchestratorRuntime,
     bot: AgentBot,
     client: nio.AsyncClient,
     owner: QuestionOwner,
+    question_event_id: str,
     acting_user_id: str,
     requester: str,
 ) -> _AuthorizedAnswer | None:
@@ -171,25 +250,14 @@ async def _authorize(
     import nio  # noqa: PLC0415
 
     from mindroom.matrix.history_visibility import RoomHistoryState, read_authorization_room_state  # noqa: PLC0415
-    from mindroom.matrix.joined_members import read_joined_members, require_joined_member_ids  # noqa: PLC0415
 
     room_id = owner.room_id
     bot_id = bot.matrix_id.full_id
-    membership_error = "Unable to verify interactive question room membership"
-    transport_errors = (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError)
-    try:
-        response = await read_joined_members(client, room_id)
-    except transport_errors as error:
-        raise RuntimeError(membership_error) from error
-    if isinstance(response, nio.JoinedMembersError) and _room_access_lost(response, room_id):
-        # /joined_members refuses a bot that is no longer in its room. Other errors cannot establish absence.
-        return None
-    joined = require_joined_member_ids(response, room_id, error_message=membership_error)
-    eligible = equivalent_requester_ids(requester, runtime.config, runtime.runtime_paths) & joined
-    if bot_id not in joined or not eligible:
+    eligible = await _joined_answerers(runtime, client, room_id, bot_id, requester)
+    if not eligible:
         return None
 
-    history_error = "Unable to verify interactive question room history visibility"
+    transport_errors = (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError)
     try:
         history_response = await read_authorization_room_state(client, room_id)
         history_state = (
@@ -198,12 +266,27 @@ async def _authorize(
             else None
         )
     except (*transport_errors, RuntimeError) as error:
-        raise RuntimeError(history_error) from error
+        raise RuntimeError(_HISTORY_ERROR) from error
     if isinstance(history_response, nio.RoomGetStateError) and _room_access_lost(history_response, room_id):
         return None
-    if history_state is None or not history_state.has_visibility_policy:
-        raise RuntimeError(history_error)
-    if bot_id not in history_state.joined_members:
+    if (
+        not isinstance(history_response, nio.RoomGetStateResponse)
+        or history_state is None
+        or history_state.create_event is None
+    ):
+        # The snapshot needs the create event before we trust the absence of an encryption event.
+        raise RuntimeError(_HISTORY_ERROR)
+    history_encrypted = _history_encrypted(history_response)
+    eligible &= history_state.joined_members.keys()
+    if bot_id not in history_state.joined_members or not eligible:
+        return None
+    timestamps = await _answer_timestamps(
+        client,
+        owner,
+        question_event_id,
+        unrestricted=not history_encrypted and history_state.has_initial_visibility,
+    )
+    if timestamps is None:
         return None
     # An unreadable prompt must look missing even to someone without send power or agent access.
     try:
@@ -211,17 +294,23 @@ async def _authorize(
             candidate: history
             for candidate in sorted(eligible)
             if (history := await history_state.history_for(client, room_id, candidate)) is not None
-            and (
-                owner.created_ts is None
-                or owner.revision_ts is None
-                or (history.allows_timestamp(owner.created_ts) and history.allows_timestamp(owner.revision_ts))
-            )
+            and all(map(_allows_for_room(history, encrypted=history_encrypted), timestamps))
         }
     except (*transport_errors, RuntimeError, TypeError, KeyError) as error:
-        raise RuntimeError(history_error) from error
+        raise RuntimeError(_HISTORY_ERROR) from error
     if not readable:
         return None
-    return await _authorize_sender(runtime, bot.agent_name, client, room_id, acting_user_id, requester, readable)
+    return await _authorize_sender(
+        runtime,
+        bot.agent_name,
+        client,
+        room_id,
+        acting_user_id,
+        requester,
+        readable,
+        timestamps,
+        history_encrypted,
+    )
 
 
 async def _authorize_sender(
@@ -232,7 +321,9 @@ async def _authorize_sender(
     acting_user_id: str,
     requester: str,
     readable: dict[str, RoomHistory],
-) -> _AuthorizedAnswer:
+    timestamps: tuple[int, ...],
+    history_encrypted: bool,
+) -> _AuthorizedAnswer | None:
     import aiohttp  # noqa: PLC0415
     import nio  # noqa: PLC0415
 
@@ -246,12 +337,20 @@ async def _authorize_sender(
     except (aiohttp.ClientError, nio.LocalProtocolError, OSError, ValueError) as error:
         msg = "Unable to verify interactive question room send power"
         raise RuntimeError(msg) from error
+    encrypted = history_encrypted or ("m.room.encryption", "") in state.events
+    if encrypted and not history_encrypted:
+        readable = {
+            candidate: history
+            for candidate, history in readable.items()
+            if timestamps and all(map(_allows_for_room(history, encrypted=True), timestamps))
+        }
+        if not readable:
+            return None
     config, paths = runtime.config, runtime.runtime_paths
     if canonical_human_requester_id(acting_user_id, config, paths) != requester:
         msg = "The interactive answer requester changed while checking access"
         raise InteractiveAnswerRefusedError(msg)
     levels = state.events.get(("m.room.power_levels", ""), {})
-    encrypted = ("m.room.encryption", "") in state.events
     # Homeservers see encrypted replies as m.room.encrypted, but reactions remain m.reaction.
     reply_event_type = "m.room.encrypted" if encrypted else "m.room.message"
     for physical_sender in readable:
@@ -286,7 +385,13 @@ async def _authorize_sender(
     ):
         msg = "The requester cannot use the answering agent in this room"
         raise InteractiveAnswerRefusedError(msg)
-    return _AuthorizedAnswer(physical_sender, run_requester, contact_owner, encrypted, readable[physical_sender])
+    return _AuthorizedAnswer(
+        physical_sender,
+        run_requester,
+        contact_owner,
+        encrypted,
+        _allows_for_room(readable[physical_sender], encrypted=encrypted),
+    )
 
 
 async def _send_receipt(

@@ -645,7 +645,7 @@ class PluginAnswerLostError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class QuestionOwner:
-    """The prompt's candidate owner, with timestamps once the prompt is projected."""
+    """The prompt's candidate owner, with timestamps once its target message is projected."""
 
     principal_id: str
     room_id: str
@@ -655,7 +655,7 @@ class QuestionOwner:
 
 def question_owner(transaction: Transaction, *, question_event_id: str) -> QuestionOwner | None:
     """Find the owner candidate without checking options, consumption, or claimability."""
-    projected = transaction.fetchall(
+    owners = transaction.fetchall(
         f"""
         SELECT iq.principal_id, iq.room_id, vm.created_ts, vm.revision_ts
         {_VISIBLE_QUESTIONS}
@@ -664,7 +664,8 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> Quest
         """,
         (question_event_id,),
     )
-    owners = projected or outbox.pending_prompt_owners(transaction, target_event_id=question_event_id)
+    if not owners:
+        owners = outbox.pending_prompt_owners(transaction, target_event_id=question_event_id)
     if len(owners) > 1:
         msg = "Interactive question has ambiguous ownership"
         raise RuntimeError(msg)
@@ -674,8 +675,8 @@ def question_owner(transaction: Transaction, *, question_event_id: str) -> Quest
     return QuestionOwner(
         str(owner["principal_id"]),
         str(owner["room_id"]),
-        int(owner["created_ts"]) if projected else None,
-        int(owner["revision_ts"]) if projected else None,
+        int(owner["created_ts"]) if owner["created_ts"] is not None else None,
+        int(owner["revision_ts"]) if owner["revision_ts"] is not None else None,
     )
 
 

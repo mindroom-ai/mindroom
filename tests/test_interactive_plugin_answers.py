@@ -82,6 +82,7 @@ _BRIDGE = "@bridge:localhost"
 _NEWCOMER = "@newcomer:localhost"
 _QUESTION = "$question"
 _THREAD = "$root"
+_HISTORY_ERROR = "Unable to verify interactive question room history visibility"
 _redaction_targets = pytest.mark.parametrize("target", ["$revision", _QUESTION], ids=["edit", "logical-question"])
 
 
@@ -153,6 +154,32 @@ def _set_power(
         member_events = tuple(_member(member.user_id) for member in client.joined_members.return_value.members)
     events.extend(member_events)
     client.room_get_state.return_value = nio.RoomGetStateResponse(events=events, room_id=room_id)
+
+
+def _set_newcomer_state(
+    bot: AgentBot,
+    client: AsyncMock,
+    *,
+    events_default: int,
+    encrypted: bool,
+    history: str | None,
+) -> None:
+    replaces = "$invite" if history == "invited" else None
+    if replaces is not None:
+        invite = _member(_NEWCOMER, 1500, membership="invite") | {"event_id": replaces, "sender": _REQUESTER}
+        client.room_get_event.side_effect = lambda *_: nio.RoomGetEventResponse.from_dict(invite)
+    _set_power(
+        client,
+        _ROOM,
+        levels={"users": {_REQUESTER: 50}, "events_default": events_default, "events": {"m.reaction": events_default}},
+        member_events=(
+            _member(bot.matrix_id.full_id),
+            _member(_REQUESTER),
+            _member(_NEWCOMER, 2500, replaces=replaces),
+        ),
+        encrypted=encrypted,
+        history=(history, 1) if history is not None else None,
+    )
 
 
 async def _prompt(bot: AgentBot, room_id: str = _ROOM) -> None:
@@ -350,21 +377,22 @@ async def test_encrypted_answer_checks_wire_event_power(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("events_default", [0, 50], ids=["can-send", "read-only"])
+@pytest.mark.parametrize(
+    ("encrypted", "history"),
+    [(False, "joined"), (True, None), (True, "shared"), (True, "world_readable"), (True, "invited")],
+    ids=["joined", "encrypted-default", "encrypted-shared", "encrypted-world-readable", "encrypted-invited"],
+)
 async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
     tmp_path: Path,
     events_default: int,
+    encrypted: bool,
+    history: str | None,
 ) -> None:
-    """A hidden prompt is indistinguishable from a missing ID before and after it is answered."""
+    """Neither an invite nor a visible edit lets a newcomer answer a hidden or pre-join encrypted prompt."""
     bot = _bot(tmp_path)
     client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
-    _set_power(
-        client,
-        _ROOM,
-        levels={"users": {_REQUESTER: 50}, "events_default": events_default, "events": {"m.reaction": events_default}},
-        member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER), _member(_NEWCOMER, 2500)),
-        history=("joined", 1),
-    )
-    await _prompt(bot)
+    _set_newcomer_state(bot, client, events_default=events_default, encrypted=encrypted, history=history)
+    await _project_sdk_prompt(bot, edited=True)
     for option in (1, 999):
         missing = await answer_interactive_question("$missing", option, acting_user_id=_NEWCOMER)
         assert missing == InteractiveAnswerResult("not_found")
@@ -375,8 +403,8 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
     assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
         "answered",
         "1",
-        "Blue",
-        "blue",
+        "Circle",
+        "circle",
     )
     assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
         "already_answered",
@@ -384,7 +412,35 @@ async def test_answer_does_not_reveal_a_prompt_from_before_the_requester_joined(
     assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
         "not_found",
     )
-    _assert_receipt(client, bot.matrix_id.full_id)
+    if encrypted:
+        client.room_send.assert_not_awaited()  # No plaintext receipt from the stale room cache.
+    else:
+        _assert_receipt(client, bot.matrix_id.full_id)
+
+
+@pytest.mark.parametrize("pending_create", [False, True], ids=["projected", "pending-create"])
+async def test_encryption_seen_during_send_state_refuses_before_checking_power(
+    tmp_path: Path,
+    pending_create: bool,
+) -> None:
+    """A later encrypted snapshot cannot reuse an earlier plaintext history proof."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
+    if pending_create:
+        await _pending_prompt_create(bot)
+    else:
+        await _prompt(bot)
+    _set_newcomer_state(bot, client, events_default=50, encrypted=False, history=None)
+    plaintext = client.room_get_state.return_value
+    _set_newcomer_state(bot, client, events_default=50, encrypted=True, history=None)
+    client.room_get_state.side_effect = [plaintext, client.room_get_state.return_value]
+
+    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+        "not_found",
+    )
+    assert not await bot.journal_principal().pending()
+    client.room_get_event.assert_not_awaited()
+    client.room_send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("joined_at", [1500, 2500, 3500], ids=["before-prompt", "before-edit", "after-edit"])
@@ -485,41 +541,25 @@ async def _pending_prompt_edit(bot: AgentBot) -> dict[str, object]:
     return edited
 
 
-async def test_pending_first_prompt_edit_is_hidden_from_nonmembers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encrypted", [False, True], ids=["joined", "encrypted"])
+@pytest.mark.parametrize("events_default", [0, 50], ids=["can-send", "read-only"])
+async def test_pending_first_prompt_edit_is_hidden_from_newcomers(
+    tmp_path: Path,
+    encrypted: bool,
+    events_default: int,
+) -> None:
     """The first prompt can be an unacknowledged edit, but only an authorized user sees that it is pending."""
-    bot, client = _served_bot(tmp_path)
-    principal = bot.journal_principal()
-    await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
-    await admit(
-        principal,
-        _QUESTION,
-        room_id=_ROOM,
-        thread_id=_THREAD,
-        sender=bot.matrix_id.full_id,
-        event_class=EventClass.CONTEXT_ONLY,
-        content={"msgtype": "m.text", "body": "Thinking..."},
-    )
-    await _pending_prompt_edit(bot)
-    assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
-    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
-    client.room_get_state.assert_not_awaited()
-    with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
-        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
-    client.room_send.assert_not_awaited()
-
-
-async def test_answer_rechecks_history_when_a_pending_edit_is_projected_before_claim(tmp_path: Path) -> None:
-    """The locked projection must be readable even if the owner lookup had no timestamps."""
-    bot, client = _served_bot(tmp_path)
-    _set_power(
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
+    _set_newcomer_state(
+        bot,
         client,
-        _ROOM,
-        member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 2500)),
-        history=("joined", 1),
+        events_default=events_default,
+        encrypted=encrypted,
+        history=None if encrypted else "joined",
     )
     principal = bot.journal_principal()
     await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
-    await principal.settle("$turn")
     await admit(
         principal,
         _QUESTION,
@@ -528,35 +568,131 @@ async def test_answer_rechecks_history_when_a_pending_edit_is_projected_before_c
         ts=2000,
         sender=bot.matrix_id.full_id,
         event_class=EventClass.CONTEXT_ONLY,
+        content={"msgtype": "m.text", "body": "Thinking..."},
     )
-    edited = await _pending_prompt_edit(bot)
+    await _pending_prompt_edit(bot)
     assert await principal.claim_matrix_delivery(delivery_id="$edit", stage=WriteStage.FINAL) is not None
+    assert (await answer_interactive_question(_QUESTION, 1, acting_user_id="@outsider:localhost")).status == "not_found"
+    client.room_get_state.assert_not_awaited()
+    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+        "not_found",
+    )
+    with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    client.room_get_event.assert_not_awaited()
+    client.room_send.assert_not_awaited()
 
-    state = client.room_get_state.return_value
 
-    async def project_first_prompt_edit(_room_id: str) -> nio.RoomGetStateResponse:
-        client.room_get_state.side_effect = None
+async def _pending_prompt_create(bot: AgentBot) -> dict[str, object]:
+    principal = bot.journal_principal()
+    await admit(principal, "$turn", room_id=_ROOM, thread_id=_THREAD, sender=_REQUESTER)
+    await principal.settle("$turn")
+    prompt = interactive_prompt("Pick a shape", "circle", source_event_id="$turn")
+    cast("dict[str, object]", prompt[INTERACTIVE_PROMPT_KEY])["creator_agent"] = bot.agent_name
+    await principal.enqueue_matrix_delivery(
+        delivery_id="$turn",
+        stage=WriteStage.FINAL,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        payload=prompt,
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$turn", stage=WriteStage.FINAL) is not None
+    await principal.record_sent_prompt_event(delivery_id="$turn", stage=WriteStage.FINAL, event_id=_QUESTION)
+    return prompt
+
+
+def _prompt_event(ts: int) -> nio.RoomGetEventResponse:
+    response = _make_room_get_event_response(_QUESTION)
+    response.event.source["origin_server_ts"] = ts
+    return response
+
+
+@pytest.mark.parametrize("encrypted", [False, True], ids=["joined", "encrypted"])
+@pytest.mark.parametrize("events_default", [0, 50], ids=["can-send", "read-only"])
+async def test_pending_create_checks_event_history_before_power(
+    tmp_path: Path,
+    encrypted: bool,
+    events_default: int,
+) -> None:
+    """Pending creates without a projected row use the Matrix event timestamp to avoid disclosing existence."""
+    bot = _bot(tmp_path)
+    client = _serve(bot, _ROOM, _REQUESTER, _NEWCOMER)
+    _set_newcomer_state(
+        bot,
+        client,
+        events_default=events_default,
+        encrypted=encrypted,
+        history=None if encrypted else "joined",
+    )
+    await _pending_prompt_create(bot)
+    client.room_get_event.side_effect = lambda *_: _prompt_event(2000)
+
+    assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_NEWCOMER) == InteractiveAnswerResult(
+        "not_found",
+    )
+    with pytest.raises(DeliveryProjectionPendingError, match="delivery projection is pending"):
+        await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    client.room_get_event.assert_awaited_with(_ROOM, _QUESTION)
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("errcode", "status"),
+    [("M_NOT_FOUND", 404), ("M_FORBIDDEN", 403), ("M_UNKNOWN", 503)],
+)
+async def test_pending_create_fails_closed_without_matrix_timestamp(tmp_path: Path, errcode: str, status: int) -> None:
+    """A hidden event looks absent; an unavailable server cannot establish visibility."""
+    bot, client = _served_bot(tmp_path)
+    _set_power(client, _ROOM, history=("joined", 1))
+    await _pending_prompt_create(bot)
+    client.room_get_event.side_effect = [nio.RoomGetEventError("Cannot read event", errcode, http_status=status)]
+    if status == 503:
+        with pytest.raises(RuntimeError, match=_HISTORY_ERROR):
+            await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
+    else:
+        assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
+            "not_found",
+        )
+    assert not await bot.journal_principal().pending()
+    client.room_send.assert_not_awaited()
+
+
+async def test_answer_rechecks_history_when_pending_create_is_projected_before_claim(tmp_path: Path) -> None:
+    """An initially readable lookup cannot bypass the locked projection's own timestamps."""
+    bot, client = _served_bot(tmp_path)
+    _set_power(
+        client,
+        _ROOM,
+        member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, 2500)),
+        encrypted=True,
+    )
+    principal = bot.journal_principal()
+    prompt = await _pending_prompt_create(bot)
+
+    async def observe_then_project(_room_id: str, _event_id: str) -> nio.RoomGetEventResponse:
         await principal.acknowledge_matrix_delivery(
-            delivery_id="$edit",
+            delivery_id="$turn",
             stage=WriteStage.FINAL,
-            event_id="$revision",
+            event_id=_QUESTION,
             delivered_projections=(
                 projection(
-                    "$revision",
+                    _QUESTION,
                     room_id=_ROOM,
                     thread_id=_THREAD,
                     sender=bot.matrix_id.full_id,
-                    ts=3000,
-                    content=edited,
+                    ts=2000,
+                    content=prompt,
                 ),
             ),
         )
-        return state
+        return _prompt_event(3000)
 
-    client.room_get_state.side_effect = project_first_prompt_edit
+    client.room_get_event.side_effect = observe_then_project
     assert await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER) == InteractiveAnswerResult(
         "not_found",
     )
+    client.room_get_event.assert_awaited_once_with(_ROOM, _QUESTION)
     assert not await principal.pending()
     client.room_send.assert_not_awaited()
     _set_power(client, _ROOM)
@@ -1394,9 +1530,9 @@ def _wire_send_state(client: AsyncMock, event: object) -> _RoomStateResponse:
     ("event_type", "message"),
     [
         ("m.room.power_levels", "Unable to read live room send state"),
-        ("m.room.encryption", "Unable to read live room send state"),
-        ("m.room.create", "Unable to verify interactive question room history visibility"),
-        (None, "Unable to verify interactive question room history visibility"),
+        ("m.room.encryption", _HISTORY_ERROR),
+        ("m.room.create", _HISTORY_ERROR),
+        (None, _HISTORY_ERROR),
     ],
     ids=["power", "encryption", "create", "untyped"],
 )
@@ -1435,7 +1571,19 @@ async def test_answer_fails_closed_for_invalid_v12_power_levels(tmp_path: Path) 
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", ["transport", "wrong-room", "server-error", "no-policy", "invalid-policy", "walk"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "transport",
+        "wrong-room",
+        "server-error",
+        "no-policy",
+        "invalid-policy",
+        "no-create",
+        "invalid-encryption",
+        "walk",
+    ],
+)
 async def test_answer_fails_closed_when_history_visibility_cannot_be_verified(tmp_path: Path, failure: str) -> None:
     """Unverified visibility is an operational failure, never permission to claim."""
     bot, client = await _served_prompt(tmp_path)
@@ -1458,6 +1606,10 @@ async def test_answer_fails_closed_when_history_visibility_cannot_be_verified(tm
             )
         case "no-policy":
             state.events = [event for event in state.events if event["type"] != "m.room.create"]
+        case "no-create":
+            _set_power(client, _ROOM, history=("shared", 1))
+            state = client.room_get_state.return_value
+            state.events = [event for event in state.events if event["type"] != "m.room.create"]
         case "invalid-policy":
             state.events.append(
                 {
@@ -1467,6 +1619,11 @@ async def test_answer_fails_closed_when_history_visibility_cannot_be_verified(tm
                     "content": {},
                 },
             )
+        case "invalid-encryption":
+            _set_power(client, _ROOM, encrypted=True)
+            client.room_get_state.return_value.events.append(
+                {"type": "m.room.encryption", "state_key": "other", "content": None},
+            )
         case "walk":
             _set_power(
                 client,
@@ -1474,7 +1631,7 @@ async def test_answer_fails_closed_when_history_visibility_cannot_be_verified(tm
                 member_events=(_member(bot.matrix_id.full_id), _member(_REQUESTER, replaces="$prior")),
             )
             client.room_get_event.side_effect = [nio.RoomGetEventError("Offline", "M_UNKNOWN", http_status=503)]
-    with pytest.raises(RuntimeError, match="Unable to verify interactive question room history visibility"):
+    with pytest.raises(RuntimeError, match=_HISTORY_ERROR):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
     assert not await bot.journal_principal().pending()
     client.room_send.assert_not_awaited()
