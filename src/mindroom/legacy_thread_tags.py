@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from asyncio import sleep
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -91,6 +92,10 @@ type _WatchedTags = Callable[[str], Awaitable[set[tuple[str, str]]]]
 
 class _UnreadableStateError(RuntimeError):
     """A read failed to establish the required state."""
+
+
+class _RateLimitedError(RuntimeError):
+    """An explicit write refusal; the argument is the minimum wait in milliseconds."""
 
 
 _READ_ERRORS = (_UnreadableStateError, ClientError, OSError, nio.LocalProtocolError)
@@ -275,14 +280,6 @@ async def _read_history_proof(
     return create, explicit, ts + (explicit is not None)
 
 
-async def _verified_history(client: nio.AsyncClient, room_id: str, read_authority: _ReadAuthority) -> _HistoryProof:
-    create, policy, floor = await read_authority()
-    # Verify event-envelope support against immutable state before trusting tag point reads.
-    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
-        raise _UnreadableStateError
-    return policy, floor
-
-
 async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[str, Any]) -> bool:
     try:
         with single_attempt_transport():
@@ -294,6 +291,13 @@ async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[st
             )
     except (ClientError, OSError, nio.LocalProtocolError):
         return False
+    if isinstance(result, nio.RoomPutStateError) and (
+        result.http_status == 429 or result.status_code == "M_LIMIT_EXCEEDED"
+    ):
+        transport = result.transport_response
+        header = transport.headers.get("Retry-After", "") if transport is not None else ""
+        retry_ms = float(header) * 1000 if header.isascii() and header.isdecimal() else 0
+        raise _RateLimitedError(retry_ms or result.retry_after_ms or 5000)  # Same fallback as nio.
     return isinstance(result, nio.RoomPutStateResponse)
 
 
@@ -355,11 +359,11 @@ def _coverage_blocker(
     return None
 
 
-async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prerequisites fail
+async def _upgrade_thread(  # noqa: C901, PLR0911, PLR0912 - fail closed before each effect
     client: nio.AsyncClient,
     room_id: str,
     source: Mapping[str, Any],
-    addresses: Mapping[tuple[str, str], list[dict[str, Any]]],
+    addresses: dict[tuple[str, str], list[dict[str, Any]]],
     plan: dict[str, dict[str, Any]],
     history: _HistoryProof,
     read_authority: _ReadAuthority,
@@ -415,10 +419,16 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
                         continue
                     if blocker := await write_blocker():
                         return blocker
-                    if not await _put(client, room_id, key, payload):
-                        failure = failure or "publish_failed"
-                    # A lost response may still have committed a canonical event.
-                    event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
+                    published = await _put(client, room_id, key, payload)
+                    # Stop the source on uncertain publication or read-back, so a later 429 cannot replay it.
+                    try:
+                        event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
+                    except _READ_ERRORS:
+                        event = None
+                    if not published or event is None:
+                        return failure or ("destination_unverified" if published else "publish_failed")
+                if event is not None and known is None:
+                    addresses[root, tag] = [event]
                 reason = _coverage_blocker(event, tag, payload)
             except _READ_ERRORS:
                 reason = "invalid_or_unverified_state"
@@ -430,18 +440,39 @@ async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prer
         return None if await _put(client, room_id, root, {}) else "retirement_failed"
 
 
-async def _upgrade(  # noqa: C901 - keep room and source failures separate
+async def _read_tags(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse:
+    snapshot = await read_filtered_room_state(client, room_id, (THREAD_TAGS_EVENT_TYPE,))
+    if not isinstance(snapshot, nio.RoomGetStateResponse) or snapshot.room_id != room_id or not _ok(snapshot):
+        raise _UnreadableStateError
+    return snapshot
+
+
+def _tag_addresses(snapshot: nio.RoomGetStateResponse) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    addresses: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for event in snapshot.events:
+        if event.get("type") == THREAD_TAGS_EVENT_TYPE and (key := parse_thread_tag_state_key(event["state_key"])):
+            addresses.setdefault(key, []).append(event)
+    return addresses
+
+
+async def _upgrade(  # noqa: C901, PLR0911, PLR0912 - keep room and source failures separate
     client: nio.AsyncClient,
-    snapshot: nio.RoomGetStateResponse,
-    sources: list[dict[str, Any]],
+    room_id: str,
     config: Callable[[], Config],
     paths: RuntimePaths,
     admitted: Callable[[], Awaitable[bool]],
     watched_tags: _WatchedTags,
+    snapshot: nio.RoomGetStateResponse | None,
 ) -> None:
-    room_id = snapshot.room_id
     live_config = config()
     if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
+        return
+    try:
+        snapshot = snapshot if snapshot is not None else await _read_tags(client, room_id)
+    except _READ_ERRORS:
+        logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unreadable_tag_state")
+        return
+    if not (sources := [event for event in snapshot.events if _legacy_source(event)]):
         return
     # Only the ordinary trigger lifecycle may observe transitions or advance checkpoints.
     try:
@@ -451,56 +482,64 @@ async def _upgrade(  # noqa: C901 - keep room and source failures separate
         return
     read_authority = partial(_read_history_proof, client, room_id, config, paths)
     try:
-        history = await _verified_history(client, room_id, read_authority)
+        create, policy, floor = await read_authority()
+        # Verify event-envelope support against immutable state before trusting tag point reads.
+        if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create):
+            raise _UnreadableStateError
     except (*_READ_ERRORS, ValueError):
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
-    addresses: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for event in snapshot.events:
-        if event.get("type") == THREAD_TAGS_EVENT_TYPE and (key := parse_thread_tag_state_key(event["state_key"])):
-            addresses.setdefault(key, []).append(event)
+    addresses = _tag_addresses(snapshot)
     for source in sources:
-        reason = "unverified_source"
-        try:
-            if not await admitted():
-                return
-            if plan := _plan(source, client.user_id, live_config, paths):
-                reason = await _upgrade_thread(
-                    client,
-                    room_id,
-                    source,
-                    addresses,
-                    plan,
-                    history,
-                    read_authority,
-                    admitted,
-                    watched,
-                )
-        except (*_READ_ERRORS, ThreadTagsError, OverflowError, ValueError, RecursionError):
-            reason = "invalid_or_unverified_state"
-        if reason is not None:
-            logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason=reason)
-
-
-async def _discover_and_upgrade(
-    client: nio.AsyncClient,
-    room_id: str,
-    config: Callable[[], Config],
-    paths: RuntimePaths,
-    admitted: Callable[[], Awaitable[bool]],
-    watched_tags: _WatchedTags,
-) -> None:
-    if not await admitted():
-        return
-    try:
-        snapshot = await read_filtered_room_state(client, room_id, (THREAD_TAGS_EVENT_TYPE,))
-    except _READ_ERRORS:
-        logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unreadable_tag_state")
-        return
-    if not isinstance(snapshot, nio.RoomGetStateResponse) or snapshot.room_id != room_id or not _ok(snapshot):
-        return
-    if sources := [event for event in snapshot.events if _legacy_source(event)]:
-        await _upgrade(client, snapshot, sources, config, paths, admitted, watched_tags)
+        retries = 0
+        while True:
+            reason = "unverified_source"
+            try:
+                if not await admitted():
+                    return
+                if plan := _plan(source, client.user_id, live_config, paths):
+                    reason = await _upgrade_thread(
+                        client,
+                        room_id,
+                        source,
+                        addresses,
+                        plan,
+                        (policy, floor),
+                        read_authority,
+                        admitted,
+                        watched,
+                    )
+            except _RateLimitedError as exc:
+                retries += 1
+                delay_ms = exc.args[0]
+                if (
+                    retries > (client.config.max_limit_exceeded or 0)
+                    or not 0 < delay_ms <= 1000 * client.config.request_timeout
+                ):
+                    logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="rate_limited")
+                    return
+                await sleep(delay_ms / 1000)
+                live_config = config()
+                if not await admitted() or not is_persisted_managed_entity_id(client.user_id, live_config, paths):
+                    return
+                try:
+                    fresh = _tag_addresses(await _read_tags(client, room_id))
+                    watched = await watched_tags(room_id)
+                except Exception:
+                    logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="retry_recheck_failed")
+                    return
+                # A lagging snapshot cannot erase a previously seen destination address.
+                for pair, known in addresses.items():
+                    events = fresh.setdefault(pair, [])
+                    seen = {event["state_key"] for event in events}
+                    events.extend(event for event in known if event["state_key"] not in seen)
+                addresses = fresh
+                continue
+            except (*_READ_ERRORS, ThreadTagsError, OverflowError, ValueError, RecursionError):
+                reason = "invalid_or_unverified_state"
+            if reason is not None:
+                logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason=reason)
+            break
 
 
 def prepare_thread_tag_upgrade(
@@ -516,9 +555,8 @@ def prepare_thread_tag_upgrade(
     """Reuse an existing tag snapshot when available; otherwise discover legacy keys in the owned task."""
     if not has_agent_username(client.user_id):
         return None
-    if snapshot is None:
-        return _discover_and_upgrade(client, room_id, config, paths, admitted, watched_tags)
-    if snapshot.room_id != room_id or not _ok(snapshot):
+    if snapshot is not None and (
+        snapshot.room_id != room_id or not _ok(snapshot) or not any(_legacy_source(event) for event in snapshot.events)
+    ):
         return None
-    sources = [event for event in snapshot.events if _legacy_source(event)]
-    return _upgrade(client, snapshot, sources, config, paths, admitted, watched_tags) if sources else None
+    return _upgrade(client, room_id, config, paths, admitted, watched_tags, snapshot)

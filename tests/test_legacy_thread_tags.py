@@ -13,15 +13,27 @@ import aiohttp
 import nio
 import pytest
 
+from mindroom import legacy_thread_tags
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix_content_keys import SCHEDULED_TASK_EVENT_TYPES
-from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, get_thread_tags, thread_tag_mutation_lock
 from mindroom.turn_restrictions import draft_reopen_tombstone
 from tests.journal_membership_helpers import admit_room_membership
 from tests.scheduled_task_room_fixtures import make_schedule_bot
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
-from tests.thread_tag_recovery_helpers import HUMAN, MS, RESOLVED, ROOM, ROOT, SNOOZED, TS, ThreadTagRoom, metadata
+from tests.thread_tag_recovery_helpers import (
+    HUMAN,
+    MS,
+    RESOLVED,
+    ROOM,
+    ROOT,
+    SNOOZED,
+    TS,
+    WAITING,
+    ThreadTagRoom,
+    metadata,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -354,37 +366,70 @@ async def test_tag_publication_does_not_hold_room_restore_or_survive_owner_relea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_key", [RESOLVED, ROOT], ids=["import-timeout", "retirement-429"])
-async def test_historical_puts_return_uncertain_results_to_room_recovery(
+@pytest.mark.parametrize(
+    ("mode", "expected_waits", "expected_writes"),
+    [
+        ("timeout", [], [RESOLVED]),
+        ("converge", [2, 5], [RESOLVED, RESOLVED, WAITING, ROOT, ROOT]),
+        ("tombstone", [2], [RESOLVED, WAITING, ROOT]),
+        ("watch", [2], [RESOLVED, WAITING]),
+        ("persistent", [2, 2], [RESOLVED] * 3),
+    ],
+)
+async def test_historical_puts_back_off_only_for_explicit_throttling(  # noqa: C901, PLR0915 - shared wire and concurrent-edit setup
     native_bot: AgentBot,
-    failure_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_waits: list[int],
+    expected_writes: list[str],
 ) -> None:
-    """Uncertain writes must not replay or retire the source before recovery verifies coverage."""
+    """Wait outside the mutation lock and make fresh decisions, not transport replays."""
     room = ThreadTagRoom(native_bot)
     legacy = {"tags": {"resolved": metadata()}}
+    if mode != "timeout":
+        legacy["tags"]["waiting"] = metadata()
     room.tag(ROOT, legacy)
-    room.matrix_client.rooms.clear()
-    attempts = []
+    if mode == "persistent":
+        room.tag("$later", legacy)
+    attempts: list[str] = []
+    waits: list[float] = []
+    alternate = '["$thread", "resolved"]'
     client = MindRoomAsyncClient(
         "https://matrix.example.org",
         room.writer,
-        config=nio.AsyncClientConfig(max_timeouts=1, max_limit_exceeded=1),
+        config=nio.AsyncClientConfig(max_timeouts=1, max_limit_exceeded=2),
     )
     client.restore_login(room.writer, "TEST", "test-token")
+    room.matrix_client.config = client.config
+
+    async def wait(delay: float) -> None:
+        waits.append(delay)
+        async with asyncio.timeout(0.5), thread_tag_mutation_lock(ROOM, ROOT):
+            if mode == "tombstone":
+                room.tag(alternate, draft_reopen_tombstone())
+            if mode == "watch":
+                room.watch_resolution()
+
+    monkeypatch.setattr(legacy_thread_tags, "sleep", wait, raising=False)
 
     async def transport(method: str, path: str, data: str, *_args: object, **_kwargs: object) -> aiohttp.ClientResponse:
         assert method == "PUT"
         key = unquote(urlsplit(path).path.rsplit("/", 1)[-1])
         attempts.append(key)
-        first_failure = key == failure_key and attempts.count(key) == 1
-        status, body = 200, {"event_id": "$accepted"}
-        if first_failure and key == ROOT:
-            status, body = 429, {"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 1}
+        first = attempts.count(key) == 1
+        status, body, headers = 200, {"event_id": "$accepted"}, {}
+        throttle = (key == RESOLVED and (first or mode == "persistent")) or (
+            key == ROOT and first and mode == "converge"
+        )
+        if mode != "timeout" and throttle:
+            status, body = 429, {"errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 5000}
+            if key == RESOLVED:
+                headers = {"Retry-After": "2"}
         else:
             room._put(THREAD_TAGS_EVENT_TYPE, key, json.loads(data), room.writer)
-            if first_failure:
+            if mode == "timeout" and key == RESOLVED and first:
                 raise TimeoutError  # The homeserver accepted the import but the response was lost.
-        response = Mock(spec=aiohttp.ClientResponse, status=status, content_type="application/json")
+        response = Mock(spec=aiohttp.ClientResponse, status=status, content_type="application/json", headers=headers)
         response.json = AsyncMock(return_value=body)
         return response
 
@@ -392,8 +437,14 @@ async def test_historical_puts_return_uncertain_results_to_room_recovery(
     room.matrix_client.room_put_state.side_effect = client.room_put_state
     await room.recover("retained")
 
-    assert attempts == [RESOLVED] + ([ROOT] if failure_key == ROOT else [])
-    assert room.content(ROOT) == legacy
-    await room.recover("retained")
-    assert room.content(ROOT) == {}
-    assert attempts.count(RESOLVED) == 1
+    assert waits == expected_waits
+    assert attempts == expected_writes
+    if mode == "timeout":
+        assert room.content(ROOT) == legacy
+        await room.recover("retained")
+        assert attempts == [RESOLVED, ROOT]
+    elif mode == "tombstone":
+        assert room.content(alternate) == draft_reopen_tombstone()
+    elif mode == "persistent":
+        assert room.content("$later") == legacy
+    assert room.content(ROOT) == (legacy if mode in {"persistent", "watch"} else {})
