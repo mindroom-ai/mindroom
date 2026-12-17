@@ -12,6 +12,7 @@ import nio
 from aiohttp import ClientError
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_session import single_attempt_transport
 from mindroom.matrix.history_visibility import RoomHistoryState
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.matrix.room_power import (
@@ -25,7 +26,9 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix_filtered_state import read_filtered_room_state
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.requester_identity import is_historical_managed_entity_id, is_persisted_managed_entity_id
+from mindroom.thread_snooze import SNOOZE_STALE_AFTER
 from mindroom.thread_tags import (
+    RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
     THREAD_TAG_ORIGINAL_TS,
     THREAD_TAGS_EVENT_TYPE,
@@ -68,7 +71,7 @@ _READ_ERRORS = (_UnreadableStateError, ClientError, OSError, nio.LocalProtocolEr
 # Legacy format: Chat formerly wrote the entire map, including integer millisecond dates.
 # Last legacy release: schema-based recovery; Chat replaced the aggregate writer before its tagged releases.
 # Handling: Preserve authenticated, history-visible metadata; never replace current per-tag keys or wake old snoozes.
-# Coverage: tests/test_legacy_thread_tags.py.
+# Coverage: tests/test_legacy_thread_tags.py, tests/test_thread_snooze_upgrade.py.
 def _plan(
     source: Mapping[str, Any],
     writer: str,
@@ -133,33 +136,28 @@ async def _read_key(
     room_id: str,
     event_type: str,
     key: str,
-    *,
-    full: bool = False,
 ) -> dict[str, Any] | None:
-    if full:
-        # As for schedules, bare content cannot authenticate a sender or identify a source revision.
-        response = await client._send(
-            nio.RoomGetStateEventResponse,
-            "GET",
-            nio.Api._build_path(["rooms", room_id, "state", event_type, key], {"format": "event"}),
-            response_data=(event_type, key, room_id),
-        )
-    else:
-        response = await client.room_get_state_event(room_id, event_type, key)
-    if isinstance(response, nio.RoomGetStateEventResponse) and _ok(response) and isinstance(response.content, dict):
+    # Bare content cannot prove provenance or distinguish state revisions.
+    response = await client._send(
+        nio.RoomGetStateEventResponse,
+        "GET",
+        nio.Api._build_path(["rooms", room_id, "state", event_type, key], {"format": "event"}),
+        response_data=(event_type, key, room_id),
+    )
+    if isinstance(response, nio.RoomGetStateEventResponse) and _ok(response):
         body = response.content
-        if full and (
-            body.get("room_id", room_id) != room_id
-            or body.get("type") != event_type
-            or body.get("state_key") != key
-            or not isinstance(body.get("content"), dict)
-            or not isinstance(event_id := body.get("event_id"), str)
-            or not event_id.startswith("$")
-            or not isinstance(body.get("sender"), str)
-            or type(body.get("origin_server_ts")) is not int
+        if (
+            isinstance(body, dict)
+            and body.get("room_id", room_id) == room_id
+            and body.get("type") == event_type
+            and body.get("state_key") == key
+            and isinstance(body.get("content"), dict)
+            and isinstance(event_id := body.get("event_id"), str)
+            and event_id.startswith("$")
+            and isinstance(body.get("sender"), str)
+            and type(body.get("origin_server_ts")) is int
         ):
-            raise _UnreadableStateError
-        return body
+            return body
     if isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
         return None
     raise _UnreadableStateError
@@ -224,19 +222,20 @@ async def _read_history_proof(client: nio.AsyncClient, room_id: str) -> _History
     if required is None or user_power_level(power, writer, privileged_creators(create)) < required:
         raise _UnreadableStateError
     # Prove the server honours format=event by matching the immutable create event from authoritative state.
-    if not _same_event(await _read_key(client, room_id, "m.room.create", "", full=True), create, room_id):
+    if not _same_event(await _read_key(client, room_id, "m.room.create", ""), create, room_id):
         raise _UnreadableStateError
     # Default shared covers the whole initial history. An explicit policy covers strictly later events only.
     return explicit, ts + (explicit is not None)
 
 
 async def _put(client: nio.AsyncClient, room_id: str, key: str, content: dict[str, Any]) -> bool:
-    result = await client.room_put_state(
-        room_id=room_id,
-        event_type=THREAD_TAGS_EVENT_TYPE,
-        state_key=key,
-        content=content,
-    )
+    with single_attempt_transport():
+        result = await client.room_put_state(
+            room_id=room_id,
+            event_type=THREAD_TAGS_EVENT_TYPE,
+            state_key=key,
+            content=content,
+        )
     return isinstance(result, nio.RoomPutStateResponse)
 
 
@@ -248,15 +247,40 @@ def _canonical_coverage(tag: str, current: Mapping[str, Any]) -> bool:
     )
 
 
-async def _verify_destination(
+def _old_snooze_tombstone(event: Mapping[str, Any], cutoff: int) -> bool:
+    ts, content = event.get("origin_server_ts"), event.get("content")
+    return type(ts) is int and 0 <= ts < cutoff and isinstance(content, dict) and is_thread_tag_tombstone(content)
+
+
+async def _can_import_resolution(
     client: nio.AsyncClient,
     room_id: str,
+    root: str,
+    observed: list[dict[str, Any]],
+) -> bool:
+    # A cleared snooze can still owe a wake message; its retries check for resolution.
+    cutoff = time.time_ns() // 1_000_000 - SNOOZE_STALE_AFTER // timedelta(milliseconds=1)
+    key = thread_tag_state_key(root, SNOOZED_THREAD_TAG)
+    if observed:
+        if len(observed) != 1 or not _old_snooze_tombstone(observed[0], cutoff):
+            return False
+        observed_key = observed[0]["state_key"]
+        current = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, observed_key)
+        if current is None or not _old_snooze_tombstone(current, cutoff):
+            return False
+        if observed_key == key:
+            return True
+    # A snapshot can miss a newer native write, including when it only showed a noncompact address.
+    current = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
+    return current is None or (not observed and _old_snooze_tombstone(current, cutoff))
+
+
+async def _observe_coverage(
+    event: dict[str, Any] | None,
     tag: str,
-    key: str,
     source_ts: int,
     observe_import: Callable[[Mapping[str, Any]], Awaitable[None]],
 ) -> str | None:
-    event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key, full=True)
     if event is None:
         return "destination_unverified"
     current = event["content"]
@@ -272,11 +296,11 @@ async def _verify_destination(
     return None
 
 
-async def _upgrade_thread(  # noqa: C901, PLR0911 - stop before each effect when its prerequisites fail
+async def _upgrade_thread(  # noqa: C901 - stop before each effect when its prerequisites fail
     client: nio.AsyncClient,
     room_id: str,
     source: Mapping[str, Any],
-    addresses: Mapping[tuple[str, str], list[str]],
+    addresses: Mapping[tuple[str, str], list[dict[str, Any]]],
     plan: dict[str, dict[str, Any]],
     history: _HistoryProof,
     admitted: Callable[[], Awaitable[bool]],
@@ -288,49 +312,53 @@ async def _upgrade_thread(  # noqa: C901, PLR0911 - stop before each effect when
         return "source_not_covered_by_shared_history"
 
     async def unchanged() -> bool:
-        return _same_event(await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, root, full=True), source, room_id)
+        return _same_event(await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, root), source, room_id)
+
+    async def write_blocker() -> str | None:
+        if not await unchanged():
+            return "source_changed_or_unadmitted"
+        current_policy = await _read_key(client, room_id, "m.room.history_visibility", "")
+        if not _same_event(current_policy, policy, room_id):
+            return "history_changed"
+        return None if await admitted() else "source_changed_or_unadmitted"
 
     async with thread_tag_mutation_lock(room_id, root):
         if not await admitted() or not await unchanged():
             return "source_changed_or_unadmitted"
-        current_policy = await _read_key(client, room_id, "m.room.history_visibility", "", full=True)
-        if not _same_event(current_policy, policy, room_id):
-            return "history_changed"
         failure = None
-        # Recover known imports before trying any new writes. A sibling's failure only bars source retirement.
+        # Recover known imports before trying any new writes. Observation is not proof of whole-source coverage.
         for tag in sorted(plan, key=lambda tag: (root, tag) not in addresses):
-            keys = addresses.get((root, tag))
-            if keys is not None and len(keys) != 1:
+            known = addresses.get((root, tag))
+            if known is not None and len(known) != 1:
                 failure = failure or "ambiguous_destination"
                 continue
-            key = thread_tag_state_key(root, tag) if keys is None else keys[0]
-            # Even if a point read lags behind the snapshot, a known state key is not free.
-            may_publish = keys is None and tag != SNOOZED_THREAD_TAG
-            if may_publish and (not await unchanged() or not await admitted()):
-                return "source_changed_or_unadmitted"
+            key = thread_tag_state_key(root, tag) if known is None else known[0]["state_key"]
             try:
-                if (
-                    may_publish
-                    and await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key) is None
-                    and not await _put(client, room_id, key, plan[tag])
-                ):
-                    reason = "publish_failed"
-                else:
-                    reason = await _verify_destination(
+                event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
+                # Even if a point read lags, a key known to the snapshot is not free.
+                if event is None and known is None and tag != SNOOZED_THREAD_TAG:
+                    if tag == RESOLVED_THREAD_TAG and not await _can_import_resolution(
                         client,
                         room_id,
-                        tag,
-                        key,
-                        source["origin_server_ts"],
-                        observe_import,
-                    )
+                        root,
+                        addresses.get((root, SNOOZED_THREAD_TAG), []),
+                    ):
+                        failure = failure or "snooze_wake_pending"
+                        continue
+                    if blocker := await write_blocker():
+                        return blocker
+                    if not await _put(client, room_id, key, plan[tag]):
+                        failure = failure or "publish_failed"
+                        continue
+                    event = await _read_key(client, room_id, THREAD_TAGS_EVENT_TYPE, key)
+                reason = await _observe_coverage(event, tag, source["origin_server_ts"], observe_import)
             except _READ_ERRORS:
                 reason = "invalid_or_unverified_state"
             failure = failure or reason
         if failure is not None:
             return failure
-        if not await unchanged() or not await admitted():
-            return "source_changed_or_unadmitted"
+        if blocker := await write_blocker():
+            return blocker
         return None if await _put(client, room_id, root, {}) else "retirement_failed"
 
 
@@ -368,10 +396,10 @@ async def _upgrade(
         logger.warning("legacy_thread_tag_upgrade_skipped", room_id=room_id, reason="unverified_room")
         return
     observe_import = partial(_observe_import, room_id, live_config, paths, observe)
-    addresses: dict[tuple[str, str], list[str]] = {}
+    addresses: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for event in snapshot.events:
         if event.get("type") == THREAD_TAGS_EVENT_TYPE and (key := parse_thread_tag_state_key(event["state_key"])):
-            addresses.setdefault(key, []).append(event["state_key"])
+            addresses.setdefault(key, []).append(event)
     for source in sources:
         reason = "unverified_source"
         try:

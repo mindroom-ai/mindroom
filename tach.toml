@@ -8141,6 +8141,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
 ]
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
@@ -9036,6 +9037,7 @@ visibility = ["mindroom.orchestrator"]
 path = "mindroom.legacy_thread_tags"
 depends_on = [
     "mindroom.logging_config",
+    "mindroom.matrix.client_session",
     "mindroom.matrix.history_visibility",
     "mindroom.matrix.identity",
     "mindroom.matrix.room_power",
@@ -9043,6 +9045,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
     "mindroom.matrix_identifiers",
     "mindroom.requester_identity",
+    "mindroom.thread_snooze",
     "mindroom.thread_tags",
 ]
 visibility = ["mindroom.scheduling.runtime"]
@@ -12798,7 +12801,7 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+visibility = ["mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]
