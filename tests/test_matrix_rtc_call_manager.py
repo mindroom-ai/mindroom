@@ -9010,7 +9010,7 @@ async def test_screen_consent_requires_agreement_with_room_state_and_original_se
             for mode in (True, False):
                 await manager.on_to_device_event(_screen_event(str(uuid4()), encrypted=mode))
             await bridge.connect(GRANT)
-            assert media[0].matched is None
+            assert not any(call[0] == "screen" for call in media[0].calls)
             room.encrypted = encrypted
             nonce = str(uuid4())
             await manager.on_to_device_event(_screen_event(nonce, encrypted=encrypted))
