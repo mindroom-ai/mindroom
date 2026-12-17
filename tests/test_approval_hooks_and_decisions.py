@@ -384,7 +384,10 @@ async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> N
     """A tool with a room context cannot decide, even when it names the real requester."""
     journal, manager, _heard = approvals
     async with _posted_job_card(journal, manager) as (_waiting, card):
-        with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match="tool call"):
+        with (
+            tool_runtime_context(Mock(spec=ToolRuntimeContext)),
+            pytest.raises(RuntimeError, match=r"^decide_tool_approval\(\) cannot be called from a tool call$"),
+        ):
             await decide_tool_approval(card.delivery_id, acting_user_id=_REQUESTER, approve=True)
 
         assert await _job_decision(journal, card.call) is None
@@ -583,7 +586,7 @@ async def test_a_detached_tool_call_cannot_decide_an_approval() -> None:
     assert get_tool_runtime_context() is None
     with (
         bind_current_tool_call(Mock(spec=ToolCall)),
-        pytest.raises(RuntimeError, match="cannot be called from a tool call"),
+        pytest.raises(RuntimeError, match=r"^decide_tool_approval\(\) cannot be called from a tool call$"),
     ):
         await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
 
@@ -918,6 +921,75 @@ async def test_reading_arguments_returns_full_frozen_evidence_for_a_joined_alias
     assert await tool_approval_arguments(approval_id, acting_user_id=_REQUESTER) is None
 
 
+@pytest.mark.parametrize("decide", [False, True], ids=["read", "decide"])
+async def test_approval_access_survives_live_store_reload(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+    *,
+    decide: bool,
+) -> None:
+    """Rebinding the principal view during membership lookup does not stop the approval service."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+    cards = journal.principal("router@shared")
+    assert cards is not manager.cards
+
+    async def reload_store(room_id: str) -> nio.JoinedMembersResponse:
+        reloaded = approval_manager.initialize_approval_store(
+            approval_runtime.runtime_paths,
+            transport=manager.transport,
+            cards=cards,
+            recovery=None,
+        )
+        assert reloaded is manager
+        assert manager.cards is cards
+        return joined_members_response(room_id, _REQUESTER)
+
+    approval_client.joined_members.side_effect = reload_store
+    if decide:
+        assert (await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)).status == "decided"
+    else:
+        assert await tool_approval_arguments("card-first", acting_user_id=_REQUESTER) == {"command": "first"}
+
+
+@pytest.mark.parametrize("decide", [False, True], ids=["read", "decide"])
+@pytest.mark.parametrize("change", ["no cards", "new manager", "stopped runtime", "new runtime"])
+async def test_approval_access_rejects_service_loss_during_membership_lookup(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    change: str,
+    *,
+    decide: bool,
+) -> None:
+    """Neither operation can finish after losing the runtime or its approval service."""
+    journal, manager, _heard = approvals
+    await _card(journal, manager, "first")
+
+    async def interrupt(room_id: str) -> nio.JoinedMembersResponse:
+        if change == "no cards":
+            manager.cards = None
+        elif change == "new manager":
+            await manager.shutdown()
+            monkeypatch.setattr(approval_manager, "_MANAGER", _manager(journal, tmp_path))
+        elif change == "stopped runtime":
+            approval_runtime.running = False
+        else:
+            bind_plugin_runtime(cast("OrchestratorRuntime", SimpleNamespace(**vars(approval_runtime))))
+        return joined_members_response(room_id, _REQUESTER)
+
+    approval_client.joined_members.side_effect = interrupt
+    action = partial(decide_tool_approval, approve=True) if decide else tool_approval_arguments
+    with pytest.raises(RuntimeError, match="after MindRoom has stopped"):
+        await action("card-first", acting_user_id=_REQUESTER)
+    card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-first")
+    assert card is not None
+    assert not card.decided
+
+
 async def test_argument_reads_do_not_reveal_missing_expired_or_resolving_cards(
     approvals: _Approvals,
     approval_client: SimpleNamespace,
@@ -982,9 +1054,10 @@ async def test_approval_arguments_reject_blank_ids_and_tool_calls() -> None:
         await tool_approval_arguments("card-first", acting_user_id="\n")
     with pytest.raises(RuntimeError, match="until MindRoom has started"):
         await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-    with bind_current_tool_call(Mock(spec=ToolCall)), pytest.raises(RuntimeError, match="tool call"):
+    message = r"^tool_approval_arguments\(\) cannot be called from a tool call$"
+    with bind_current_tool_call(Mock(spec=ToolCall)), pytest.raises(RuntimeError, match=message):
         await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
-    with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match="tool call"):
+    with tool_runtime_context(Mock(spec=ToolRuntimeContext)), pytest.raises(RuntimeError, match=message):
         await tool_approval_arguments("card-first", acting_user_id=_REQUESTER)
 
 

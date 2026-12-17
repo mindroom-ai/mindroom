@@ -55,7 +55,6 @@ class _ApprovalSession:
 
     runtime: OrchestratorRuntime
     manager: ApprovalManager
-    cards: ApprovalDeliveryView
     operation: str
 
     @classmethod
@@ -68,23 +67,24 @@ class _ApprovalSession:
         if runtime is None or not runtime.running or manager is None or cards is None:
             msg = f"Tool approvals cannot be {operation} until MindRoom has started"
             raise RuntimeError(msg)
-        return cls(runtime, manager, cards, operation)
+        return cls(runtime, manager, operation)
 
-    def require_live(self) -> None:
+    def require_live(self) -> ApprovalDeliveryView:
         from mindroom.approval.manager import get_approval_store  # noqa: PLC0415 - keep plugin_api slim
 
         if (
             get_plugin_runtime() is not self.runtime
             or not self.runtime.running
             or get_approval_store() is not self.manager
-            or self.manager.cards is not self.cards
+            or (cards := self.manager.cards) is None
         ):
             msg = f"Tool approvals cannot be {self.operation} after MindRoom has stopped"
             raise RuntimeError(msg)
+        return cards
 
     async def request_card(self, approval_id: str) -> ApprovalCardView | None:
         try:
-            card = await self.cards.approvals.approval_card_for_delivery(delivery_id=approval_id)
+            card = await self.require_live().approvals.approval_card_for_delivery(delivery_id=approval_id)
         except (TypeError, ValueError, RecursionError):
             # The view itself decodes the stored payload. Do not propagate corrupt JSON or its exception context.
             pass
@@ -244,7 +244,7 @@ async def tool_approval_arguments(  # noqa: C901, PLR0911 - recheck access at ea
         return _arguments_allowed(session, card, responder, acting_user_id, members)
 
     try:
-        delivery = await session.cards.load_matrix_delivery(delivery_id=approval_id, stage=WriteStage.INITIAL)
+        delivery = await session.require_live().load_matrix_delivery(delivery_id=approval_id, stage=WriteStage.INITIAL)
     except (TypeError, ValueError, RecursionError):
         delivery = None
     session.require_live()

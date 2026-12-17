@@ -28,5 +28,5 @@ def get_plugin_runtime() -> OrchestratorRuntime | None:
 def assert_not_in_tool_call(api_name: str) -> None:
     """Require an out-of-band caller rather than a running tool."""
     if get_tool_runtime_context() is not None or current_tool_call() is not None:
-        msg = f"{api_name} cannot be called from a tool call"
+        msg = f"{api_name}() cannot be called from a tool call"
         raise RuntimeError(msg)

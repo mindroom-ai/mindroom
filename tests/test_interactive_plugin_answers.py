@@ -554,7 +554,10 @@ async def test_plugin_answer_validates_before_lookup(tmp_path: Path) -> None:
     """Reject tool calls, malformed values, and non-human identities even for an unknown question."""
     bot = _bot(tmp_path)
     _serve(bot, _ROOM, _REQUESTER)
-    with bind_current_tool_call(Mock(spec=ToolCall)), pytest.raises(RuntimeError, match="tool call"):
+    with (
+        bind_current_tool_call(Mock(spec=ToolCall)),
+        pytest.raises(RuntimeError, match=r"^answer_interactive_question\(\) cannot be called from a tool call$"),
+    ):
         await answer_interactive_question(_QUESTION, 1, acting_user_id=_REQUESTER)
     with pytest.raises(TypeError, match="option"):
         await answer_interactive_question(_QUESTION, True, acting_user_id=_REQUESTER)
