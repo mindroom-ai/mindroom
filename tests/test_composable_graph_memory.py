@@ -19,6 +19,7 @@ from mindroom.knowledge_graph.store import set_knowledge_graph_store
 from mindroom.llm.runs import RunStatus
 from mindroom.memory.functions import add_agent_memory, build_memory_prompt_parts, search_agent_memories
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -112,46 +113,63 @@ async def test_standard_turn_pools_writer_and_graph_without_replaying_evidence_a
     assert [row["memory"] for row in writer.results] == [_FILE_TEXT]
 
 
+def _matrix_identity() -> ToolExecutionIdentity:
+    room_id, thread_id = "!room:example.test", "$root"
+    return ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="mind",
+        requester_id="@alice:example.test",
+        room_id=room_id,
+        thread_id=thread_id,
+        resolved_thread_id=thread_id,
+        session_id=create_session_id(room_id, thread_id),
+    )
+
+
+@pytest.mark.parametrize("has_facts", [False, True], ids=["empty-graph", "recalled"])
 @pytest.mark.asyncio
-async def test_recalled_turn_keeps_independent_tool_results_but_not_arguments_or_write_echoes(
+async def test_todo_receipt_remains_visible_but_is_not_graph_evidence_after_recall(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     graph_search: AsyncMock,
+    *,
+    has_facts: bool,
 ) -> None:
-    """The real memory tool's write acknowledgement repeats a recalled fact; a calculation is still evidence."""
+    """A real todo write echoes its model-selected title; only an ordinary turn keeps it as evidence."""
+    if not has_facts:
+        graph_search.return_value = []
     paths = make_runtime_paths(tmp_path)
     config = composed_graph_config(
         "file+knowledge_graph",
-        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["memory", "calculator"]}},
+        agents={"mind": {"display_name": "Mind", "knowledge_graph": True, "tools": ["todo"]}},
+        background_tool_jobs={"enabled": False},
     )
-    ctx = _turn(paths)
+    identity = _matrix_identity()
     persist_entity_accounts(config, paths)
-    model = ScriptedModel(
-        [
-            calls(
-                tool_call("memory", "save", action="add", content=_GRAPH_TEXT),
-                tool_call("calculate", "sum", action="add", a=2, b=3),
-            ),
-            answer("Done."),
-        ],
-    )
+    model = ScriptedModel([calls(tool_call("todo", "save", action="add", title=_GRAPH_TEXT)), answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
 
-    result = await ai_response(ctx, paths, config)
-    assert result.completed is not None, result.text
+    result = await respond("mind", _QUERY, config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(result, str)
+    assert result.endswith("Done.")
     graph_search.assert_awaited_once()
-    assert ctx.session_id is not None
-    turns = create_session_storage("mind", config, paths, ctx.execution_identity).logged_runs(ctx.session_id)
-    assert any(
-        tool.result and tool.result.startswith(f"Memorized: {_GRAPH_TEXT}")
-        for turn in turns
-        for tool in turn.run.tools or []
-        if tool.tool_name == "memory"
-    )
+    assert identity.session_id is not None
+    turns = create_session_storage("mind", config, paths, identity).logged_runs(identity.session_id)
+    [turn] = turns
+    finished = turn.run
+    assert bool((finished.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY)) is has_facts
+    [tool] = finished.tools or []
+    receipt = tool.result
+    assert receipt is not None
+    assert receipt.startswith("Created:")
+    assert _GRAPH_TEXT in receipt
+    assert any(receipt in message.get_content_string() for message in model.requests[-1].messages)
     evidence = _episode_text(config, turns, "tool_results")
-    assert _GRAPH_TEXT not in evidence
-    assert "call calculate() result: " in evidence
-    assert '"result": 5.0' in evidence
+    if has_facts:
+        assert evidence == ""
+    else:
+        assert "call todo(" in evidence
+        assert receipt in evidence
 
 
 @pytest.mark.parametrize("reload", [None, "approval", "generation", "unattended"])
@@ -172,16 +190,7 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
         background_tool_jobs={"enabled": False},
     )
     persist_entity_accounts(config, paths)
-    room_id, thread_id = "!room:example.test", "$root"
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="mind",
-        requester_id="@alice:example.test",
-        room_id=room_id,
-        thread_id=thread_id,
-        resolved_thread_id=thread_id,
-        session_id=create_session_id(room_id, thread_id),
-    )
+    identity = _matrix_identity()
     await add_agent_memory(_FILE_TEXT, "mind", config, paths, execution_identity=identity)
     prompt = f"{_QUERY}: our new dome arrived today. Also, add 1 and 2."
     model = ScriptedModel([calls(tool_call("calculate", "sum", action="add", a=1, b=2)), answer(_GRAPH_TEXT)])
@@ -225,7 +234,9 @@ async def test_approval_continues_with_the_same_selected_evidence_only_if_still_
     assert all(message.id != sent.id for message in finished.messages)
     turns = store.logged_runs(paused.session_id)
     assert "our new dome arrived today" in _episode_text(config, turns, "conversation")
-    assert '"result": 3.0' in _episode_text(config, turns, "tool_results")
+    assert (finished.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
+    assert any('"result": 3.0' in (tool.result or "") for tool in finished.tools or [])
+    assert _episode_text(config, turns, "tool_results") == ""
     assert _GRAPH_TEXT not in _episode_text(config, turns, "conversation")
 
 

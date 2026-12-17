@@ -35,7 +35,7 @@ from mindroom.knowledge_graph.store import (
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.run_metadata_keys import GRAPH_RECALL_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
@@ -597,6 +597,50 @@ async def test_partial_conversation_progress_survives_excluding_own_thread_copie
 
     assert [episode.body for _, episode, _ in store.episodes] == [f"alice: {text}" for text in human]
     assert _state(config, paths)["sessions"][session]["markers"]["conversation"] == [1, RUN_DONE]
+
+
+@pytest.mark.asyncio
+async def test_partial_tool_progress_survives_excluding_generic_recalled_results(tmp_path: Path) -> None:
+    """The former generic tool slots stay in the cursor's source coordinates without returning as evidence."""
+    config, paths, store = _config(max_episode_chars=1000, max_tool_result_chars=500), _paths(tmp_path), _FakeStore()
+    session = "!room:x:$split"
+    documents = [f"Document {index}: " + letter * 470 for index, letter in enumerate("abc")]
+
+    def split(runs: list[RunRecord]) -> None:
+        run = runs[0]
+        run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
+        run.tools = [
+            ToolExecution(tool_call_id="saved", tool_name="todo", result="Created: " + "x" * 490),
+            *[
+                ToolExecution(
+                    tool_call_id=f"search-{index}",
+                    tool_name="search_knowledge_base",
+                    result=json.dumps([{"meta_data": {}, "content": text}]),
+                )
+                for index, text in enumerate(documents)
+            ],
+        ]
+        run.tools.insert(2, ToolExecution(tool_call_id="list", tool_name="todo", result="Listed: " + "y" * 490))
+
+    _seed(config, paths, session, ["split"], edit=split)
+    markers = {"conversation": [1, RUN_DONE], "tool_results": [1, 1]}
+    entry = {**ingestion._new_session_state(), "markers": markers}
+    path = _state_path(config, paths)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"started_at": T0, "sessions": {session: entry}}), encoding="utf-8")
+
+    with patch.object(ingestion, "_MAX_EPISODES_PER_PASS", 2):
+        assert await _pass(_worker(config, paths, store), config, now=T0 + 10)
+    assert _state(config, paths)["sessions"][session]["markers"]["tool_results"] == [1, 4]
+    assert await _pass(_worker(config, paths, store), config, now=T0 + 11)
+
+    bodies = [episode.body for _, episode, _ in store.episodes]
+    assert len(bodies) == 3
+    assert all(
+        body.startswith("call search_knowledge_base() result: ") and text[:80] in body
+        for body, text in zip(bodies, documents, strict=True)
+    )
+    assert _state(config, paths)["sessions"][session]["markers"]["tool_results"] == [1, RUN_DONE]
 
 
 @pytest.mark.asyncio

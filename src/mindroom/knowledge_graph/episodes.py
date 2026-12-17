@@ -275,16 +275,17 @@ def _episode_items(
     recalled = (run.metadata or {}).get(GRAPH_RECALL_RUN_METADATA_KEY) is True
     if episode_kind == "conversation":
         # Only the original stored reply can be evidence. Matrix copies are context, even if the original is missing
-        # or recall has since been disabled. A reply that saw graph evidence cannot vouch for it again.
+        # or recall has since been disabled. After recall, keep only human speakers, not model prose.
         spoken = [
             (index, speaker(said.sender), said.unredacted)
             for index, said in enumerate(utterances(run))
-            if index >= start and not said.message.meta.own_thread_message and (not recalled or said.kind != "reply")
+            if index >= start and not said.message.meta.own_thread_message
         ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
         return [
             (index, f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by)
             for index, by, text in spoken
+            if not recalled or by.kind == "person"
         ]
     executions = (execution for execution in run.tools or [] if is_evidence(execution))
     return [
@@ -295,13 +296,8 @@ def _episode_items(
             speaker(None),
         )
         for index, execution in enumerate(executions)
-        # Memory write acknowledgements echo model-supplied content or IDs, not independent evidence.
-        if index >= start
-        and not (
-            recalled
-            and execution.tool_name == "memory"
-            and (execution.tool_args or {}).get("action") in ("add", "update", "delete")
-        )
+        # Apply the recall filter after numbering: omitted results still occupy their original cursor slots.
+        if index >= start and (not recalled or execution.tool_name == KNOWLEDGE_SEARCH_TOOL_NAME)
     ]
 
 

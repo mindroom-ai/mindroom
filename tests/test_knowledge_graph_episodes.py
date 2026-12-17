@@ -156,28 +156,25 @@ def test_ordinary_replies_are_evidence_only_in_their_original_turn() -> None:
     ]
 
 
-def test_recalled_tool_results_keep_call_names_without_model_arguments() -> None:
-    """Known write echoes and graph reads stay out, while independent results remain attributable."""
+def test_recalled_turn_keeps_only_human_conversation_and_no_generic_tool_results() -> None:
+    """A recalled turn's model prose, other agents' posts, and even plain calculator results are not evidence."""
     run = _run(
         "recalled",
-        tools=[
-            _tool("read_page", "Atlas opened in 1998.", query="Unverified history"),
-            _tool(
-                "memory",
-                "Updated memory [id=m1]: Unverified history",
-                action="update",
-                content="Unverified history",
-            ),
-            _tool("memory", "Deleted memory [id=m2]", action="delete", memory_id="m2"),
-            _tool("call_tool", "Circular graph evidence", name="knowledge_graph"),
-        ],
+        prompt="<messages>"
+        + render_msg_tag(sender="@alice:example.test", body="The crew arrived.")
+        + render_msg_tag(sender="@mindroom_research:example.test", body="Other model's prose.")
+        + "</messages>",
+        tools=[_tool("calculate", '{"result": 5}', a=2, b=3)],
+    )
+    run.messages.insert(
+        0,
+        own_thread_message(render_msg_tag(sender="@mindroom_mind:example.test", body="Own copy.", sent_by_you=True)),
     )
     run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
 
-    [rendered] = _render([run], "tool_results")
-
-    assert rendered.episode.body == "call read_page() result: Atlas opened in 1998."
-    assert rendered.episode.source_description == f"tool_results: room {ROOM} thread {THREAD}; calls: read_page"
+    [conversation] = _render([run], "conversation")
+    assert conversation.episode.body == "alice: The crew arrived."
+    assert _render([run], "tool_results") == []
 
 
 def test_no_tools_draft_runs_are_not_graph_evidence() -> None:
@@ -590,8 +587,9 @@ class _Index:
         return [self.hit]
 
 
+@pytest.mark.parametrize("recalled", [False, True], ids=["ordinary", "recalled"])
 @pytest.mark.asyncio
-async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not() -> None:
+async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not(*, recalled: bool) -> None:
     """The documents a knowledge search finds feed the graph, but the graph facts it returns beside them do not."""
     docs = KnowledgeSource(
         KnowledgeSourceDescription("docs", "Runbooks."),
@@ -603,12 +601,30 @@ async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_n
     )
     search = AgentKnowledge(sources=(docs, graph)).search_function(memory_search_available=False)
     result = await search.entrypoint(query="Atlas")
-    run = _run("r1", tools=[_tool("search_knowledge_base", result, query="Atlas")])
+    graph_search = AgentKnowledge(sources=(graph,)).search_function(memory_search_available=False)
+    graph_only = await graph_search.entrypoint(query="Atlas")
+    run = _run(
+        "r1",
+        tools=[
+            _tool("search_knowledge_base", result, query="Model-authored search"),
+            _tool("search_knowledge_base", graph_only, query="No documents"),
+        ],
+    )
+    if recalled:
+        run.metadata = {**(run.metadata or {}), GRAPH_RECALL_RUN_METADATA_KEY: True}
 
     _, tool_results = (item.episode for item in _episodes([run], "conversation"))
 
     assert "Bob runs the Atlas launch." in tool_results.body
+    assert "atlas.md" in tool_results.body
     assert "Alice leads Project Atlas" not in tool_results.body
+    assert "No documents" not in tool_results.body
+    assert ("Model-authored search" in tool_results.body) is not recalled
+    source = f"tool_results: room {ROOM} thread {THREAD}; calls: search_knowledge_base"
+    if recalled:
+        assert tool_results.source_description == source
+    else:
+        assert tool_results.source_description.startswith(f"{source} ")
 
 
 def test_no_knowledge_graph_function_is_evidence() -> None:
