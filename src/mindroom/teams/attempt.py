@@ -114,7 +114,17 @@ class TeamAttempt:
         return self.presentation
 
     def restore_paused_text(self, paused: TeamRunRecord) -> None:
-        """Sanitize legacy slots; a run with carried prose no longer needs to hold its prefix."""
+        """Resume from the shown slots without replacing restored tool and paragraph state."""
+        if self.quiet:
+            presentation = self.presentation
+            shown = presentation.without_no_report_tails()
+            presentation.consensus, presentation.per_member = shown.consensus, shown.per_member
+            presentation.separate_next_slots.difference_update(
+                slot for slot, text in shown.per_member.items() if not text
+            )
+            if not shown.consensus:
+                presentation.separate_next_slots.discard(None)
+            return
         if not self.hold_no_reply:
             return
         self.presentation.normalize_restored_markers()

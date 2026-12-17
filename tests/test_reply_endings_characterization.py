@@ -3842,18 +3842,28 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
 @pytest.mark.parametrize(
-    ("finding", "checker_answer", "members_shown", "members_hidden"),
+    ("before_approval", "finding", "checker_answer", "members_shown", "members_hidden"),
     [
-        pytest.param("", "NO_REPLY", None, None, id="nothing-found"),
+        pytest.param(None, "", "NO_REPLY", None, None, id="nothing-found"),
         pytest.param(
+            "NO_REPLY",
             "Writer found a leak.",
             "NO_REPLY",
             "**Writer**:\n\n🔧 `echo` [1]\n\nWriter found a leak.",
             "**Writer**: Writer found a leak.",
             id="member-finding",
         ),
+        pytest.param(
+            "NO_REPLY",
+            "Writer found this log entry:\n\n```text\nNO_REPLY\n```",
+            "NO_REPLY",
+            "**Writer**:\n\n🔧 `echo` [1]\n\nWriter found this log entry:\n\n```text\nNO_REPLY\n```",
+            "**Writer**: Writer found this log entry:\n\n```text\nNO_REPLY\n```",
+            id="member-finding-with-literal",
+        ),
         # The checker reported before the writer's call paused, so its run ended before the resume.
         pytest.param(
+            None,
             "NO_REPLY",
             "Checker found a leak.",
             "**Writer**:\n\n🔧 `echo` [1]\n\n**Checker**: Checker found a leak.",
@@ -3866,6 +3876,7 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     show_tool_calls: bool,
+    before_approval: str | None,
     finding: str,
     checker_answer: str,
     members_shown: str | None,
@@ -3873,8 +3884,7 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
 ) -> None:
     """Pins a silent schedule's team whose leader answers the no-report token after a member's approved call.
 
-    With nothing found, the waiting message ends with the nothing-to-show note; a member's finding stays shown, even one
-    reported before the pause, without any token.
+    A member's finding survives either side of the pause, including literal examples without the paused control line.
     """
     turn = await _turn(
         tmp_path,
@@ -3883,7 +3893,7 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
         show_tool_calls=show_tool_calls,
         scripts={
             "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check")), answer("NO_REPLY")],
-            "writer-model": [calls(tool_call("echo", "call-1", text="hi")), answer(finding)],
+            "writer-model": [calls(tool_call("echo", "call-1", text="hi"), content=before_approval), answer(finding)],
             "checker-model": [answer(checker_answer)],
         },
     )
@@ -3904,6 +3914,9 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
     reply = await turn.reply()
     assert all(write["m.relates_to"]["event_id"] == reply.event_id for write in turn.homeserver.writes[1:])
     assert turn.homeserver.bodies[-1] == ended
+    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies[:-1])
+    expected_calls = ["call-1", "call-all"] if show_tool_calls else []
+    assert [entry.tool_call_id for entry in render_body(await turn.presentation())[1]] == expected_calls
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
 
