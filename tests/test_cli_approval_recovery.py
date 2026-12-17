@@ -66,6 +66,7 @@ from mindroom.owner_run_options import (
     owner_run_metadata,
     resolve_owner_run,
     restore_owner_run,
+    resume_owner_run,
 )
 from mindroom.prompts import BACKGROUND_JOBS_FOLLOW_UP_PROMPT
 from mindroom.providers.identity import model_identity
@@ -2579,7 +2580,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             restarted = replace(restarted, config=lambda: changed)
         else:
             context = replace(runtime, config=changed)
-        resume_owner = AsyncMock(wraps=approval_execution.resume_owner_run)
+        resume_owner = AsyncMock(wraps=resume_owner_run)
         monkeypatch.setattr(approval_execution, "resume_owner_run", resume_owner)
         requests = len(alternate.requests)
         with pytest.raises(ValueError, match=r"thread worker placement changed.*retry"):
