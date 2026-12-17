@@ -193,6 +193,24 @@ async def test_local_open_requires_exact_grant_controller_account_and_window(hos
     host.ax.get_app_state.assert_not_called()
 
 
+@pytest.mark.parametrize("browser", [False, True])
+async def test_live_recovery_never_bypasses_unwinding_input_or_browser_escape(host: _Host, *, browser: bool) -> None:
+    """Neither a still-running worker nor an outstanding browser requery admits a fresh prompt."""
+    live = await host.open()
+    bridge = host.bridge
+    key = bridge._primary_controller_key()
+    with bridge._active_control_scope(key, "browser_setup" if browser else None):
+        bridge._on_physical_escape()
+        live.cancel()
+        with pytest.raises(ValueError, match="Live desktop"):
+            await host.open()
+    if browser:
+        with pytest.raises(ValueError, match="Live desktop"):
+            await host.open()
+        assert bridge._is_controller_interrupted(key, "browser")
+    host.gate.assert_awaited_once()
+
+
 async def test_observe_and_consume_exact_window_once_without_olm_or_journal(
     host: _Host,
     monkeypatch: pytest.MonkeyPatch,

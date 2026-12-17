@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -14,7 +15,10 @@ from mindroom.desktop import macos_input, os_safety
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.live_helper import LiveHelper
 from mindroom.desktop.native_host import _NativeBridgeRuntime, _NativeDesktopHost
+from mindroom.desktop.protocol import DesktopProtocolError
 from mindroom.desktop.shell import DesktopShellError
+from mindroom.matrix_rtc.live_desktop import LiveDesktop
+from tests.desktop_helpers import APP_ID, STATE, _command
 from tests.test_desktop_live_session import _Link
 from tests.test_desktop_macos_input import quartz as quartz  # noqa: PLC0414
 from tests.test_desktop_macos_input import skylight as skylight  # noqa: PLC0414
@@ -61,17 +65,31 @@ class _Session:
     async def event(self, kind: str, **params: object) -> None:
         await self.host.handle(_rpc("overlay_event", account_key=_ACCOUNT, event={"type": kind, **params}))
 
-    async def start(self) -> None:
-        await self.host.handle(_rpc("set_excluded_windows", window_ids=[11], overlay_available=True))
+    async def prompt(self) -> tuple[asyncio.Task[None], str]:
         self.link.helper = LiveHelper(self.runtime.live_bridge(), self.link.parameters, self.link.emit)
         opening = asyncio.create_task(self.link.helper.open())
         pill = await self.frame("confirm_show")
         assert "Enable live control" in pill["summary"]
         assert self.link.host.bridge.live_answer is None
+        return opening, pill["requestId"]
+
+    async def start(self) -> None:
+        await self.host.handle(_rpc("set_excluded_windows", window_ids=[11], overlay_available=True))
+        opening, token = await self.prompt()
         self.link.olm.assert_not_called()
-        await self.event("confirm_result", requestId=pill["requestId"], decision="approve")
+        await self.event("confirm_result", requestId=token, decision="approve")
         await asyncio.wait_for(opening, 2)
         assert self.link.olm.await_count == 2
+
+    async def reshare(self) -> tuple[asyncio.Task[None], str]:
+        link = self.link
+        link.helper.close()
+        assert link.agent.closed
+        link.share = replace(link.share, share_id=str(uuid4()), track_sid="TR_new")
+        link.media.current_screen_share.return_value = link.share
+        link.parameters.update(share_id=link.share.share_id, track_sid=link.share.track_sid)
+        link.agent = LiveDesktop(link.agent._client, link.media, link.pairing, lambda: True)
+        return await self.prompt()
 
 
 @pytest_asyncio.fixture
@@ -85,6 +103,65 @@ async def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         live.link.helper.close()
         live.link.agent.close()
         live.link.host.bridge.close()
+
+
+@pytest.mark.parametrize("decision", ["approve", "cancel", "revoke", "escape"])
+async def test_escape_recovery_requires_fresh_live_consent(
+    session: _Session,
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    decision: str,
+) -> None:
+    """A new share can opt in, not resume the old session or unblock ordinary desktop input."""
+    link = session.link
+    bridge = link.host.bridge
+    key = bridge._primary_controller_key()
+    ordinary = _command(
+        "click",
+        agent_name="agent",
+        parameters={"app": APP_ID, "state_id": STATE.state_id, "x": 1, "y": 2},
+    )
+    bridge._observations.remember(STATE, ordinary, controller_key=key)
+    assert bridge._policy_error(ordinary, key) is None
+    old = link.helper._live
+    image = await link.agent.observe()
+    assert image
+    await asyncio.to_thread(bridge._on_physical_escape)
+    assert not old.valid()
+
+    opening, token = await session.reshare()
+    assert link.olm.await_count == 2
+    assert not (await link.helper._live.execute({"action": "observe"}))["ok"]
+    assert bridge._policy_error(ordinary, key) == os_safety.USER_INTERRUPTED_ERROR
+    await session.event("confirm_result", requestId=token, decision="cancel" if decision == "cancel" else "approve")
+    # The decision has arrived, but the task has not resumed yet.
+    if decision == "revoke":
+        bridge.revoke_local_control()
+    elif decision == "escape":
+        bridge._on_physical_escape()
+    if decision != "approve":
+        with pytest.raises(ValueError, match="negotiation failed"):
+            await asyncio.wait_for(opening, 2)
+        assert link.olm.await_count == 2
+        assert bridge._is_controller_interrupted(key, "native")
+        assert not skylight.posts
+        return
+
+    await asyncio.wait_for(opening, 2)
+    click = {"action": "click", "x": 0, "y": 1000}
+    assert not (await link.helper._live.execute({**click, "state_id": image.state_id}))["ok"]
+    fresh = await link.agent.observe()
+    assert fresh and fresh.state_id != image.state_id
+    task = asyncio.create_task(link.agent.act(fresh, click))
+    action = await session.frame("confirm_show")
+    assert not skylight.posts
+    await session.event("confirm_result", requestId=action["requestId"], decision="approve")
+    assert await task == {"ok": True}
+    assert skylight.posts and not quartz.posted
+    assert not old.valid()
+    assert bridge._policy_error(ordinary, key) == os_safety.USER_INTERRUPTED_ERROR
+    with pytest.raises(DesktopProtocolError, match="User interrupted control"):
+        bridge._observations.resolve(ordinary, controller_key=key)
 
 
 @pytest.mark.parametrize(
