@@ -28,12 +28,12 @@ from mindroom.reply_lifecycle import (
 
 from . import approval_continuations, goals, journal, outbox, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
-from .membership_state import claim_membership_epoch
+from .membership_state import claim_membership_epoch, current_active_membership_epoch
 from .models import EventKind
 from .principal_rows import PrincipalRows
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     from .backend import Transaction
     from .models import MatrixDelivery
@@ -667,6 +667,32 @@ def end_entity_replies(transaction: Transaction, ends: Callable[[str], bool], *,
     return ended
 
 
+def _retire_quiet_replies(
+    transaction: Transaction,
+    principal_id: str,
+    generation: str,
+    joined_rooms: Collection[str],
+    *,
+    now_ns: int,
+) -> tuple[AppliedTransition, ...]:
+    """Retire only unheld quiet drafts of the principal still preparing to leave."""
+    if reply_messages.active_generation(transaction, principal_id) != generation:
+        return ()
+    ended = []
+    for found in reply_messages.in_states(transaction, principal_id, (rl.ReplyState.ACTIVE,)):
+        if found.room_id not in joined_rooms or not found.quiet_progress:
+            continue
+        reply = reply_messages.lock(transaction, principal_id, found.reply_id)
+        if reply is None or reply.terminal or not reply.quiet_progress or reply.approval_id is not None:
+            continue
+        if current_active_membership_epoch(transaction, principal_id, reply.room_id) != reply.membership_epoch:
+            continue
+        span = reply_spans.load(transaction, principal_id, reply.current_span_id or reply.last_span_id)
+        assert span is not None, "a reply's last span exists"
+        ended.append(apply(transaction, principal_id, rl.removed_entity(reply, span, now_ns=now_ns)))
+    return tuple(ended)
+
+
 def _owner_lost(
     transaction: Transaction,
     principal_id: str,
@@ -1095,6 +1121,14 @@ class ReplyStore(PrincipalRows):
     async def record_stop_button(self, reply_id: str, event_id: str, *, now_ns: int) -> AppliedTransition | None:
         """Record the Stop button sent for a reply, in the membership the reply was written in."""
         return await self._write(_record_stop_button, reply_id, event_id, now_ns=now_ns)
+
+    async def retire_quiet_replies(
+        self,
+        generation: str,
+        joined_rooms: Collection[str],
+    ) -> tuple[AppliedTransition, ...]:
+        """Retire this principal's quiet drafts without ending public work or approvals."""
+        return await self._write(_retire_quiet_replies, generation, joined_rooms, now_ns=time.time_ns())
 
     async def owner_lost(self, active_generation: str, *, now_ns: int) -> tuple[AppliedTransition, ...]:
         """End what an older bot instance left running on these replies; see ``_owner_lost``."""

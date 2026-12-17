@@ -446,6 +446,7 @@ async def test_entity_removal_recovers_original_final_before_bot_cleanup(tmp_pat
 
     bot = MagicMock(agent_name="removed")
     bot.prepare_for_sync_shutdown = AsyncMock(side_effect=lambda **_kwargs: order.append("quiesce"))
+    bot.retire_quiet_replies_before_removal = AsyncMock(side_effect=lambda: order.append("retire_quiet"))
     bot.leave_rooms = AsyncMock(side_effect=cleanup)
     bot.stop = AsyncMock(side_effect=lambda **_kwargs: order.append("stop"))
     orchestrator.fleet.add("removed", bot)
@@ -462,7 +463,7 @@ async def test_entity_removal_recovers_original_final_before_bot_cleanup(tmp_pat
         await orchestrator.fleet.remove({"removed"})
 
     # With no bot left to finish them, the removed entity's replies end last.
-    assert order == ["quiesce", "recover", "cleanup", "cancel_sync", "stop", "end_replies"]
+    assert order == ["quiesce", "recover", "retire_quiet", "cleanup", "cancel_sync", "stop", "end_replies"]
     ((ends,), _kwargs) = journal.end_entity_replies.call_args
     assert ends("removed")
     assert not ends("kept")
@@ -478,6 +479,7 @@ async def test_a_removed_entity_leaves_its_rooms_while_the_config_naming_it_is_p
     published_at_leave: list[Config] = []
     bot = MagicMock(agent_name="removed")
     bot.prepare_for_sync_shutdown = AsyncMock()
+    bot.retire_quiet_replies_before_removal = AsyncMock()
     bot.leave_rooms = AsyncMock(side_effect=lambda: published_at_leave.append(orchestrator.config))
     # A failing stop ends the reload before it publishes anything.
     bot.stop = AsyncMock(side_effect=RuntimeError("stop boundary"))
@@ -886,6 +888,7 @@ async def test_entity_removal_keeps_bot_registered_until_cleanup_succeeds(
     orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=Config())
     bot = MagicMock()
     bot.prepare_for_sync_shutdown = AsyncMock()
+    bot.retire_quiet_replies_before_removal = AsyncMock()
     bot.leave_rooms = AsyncMock()
     bot.stop = AsyncMock(side_effect=RuntimeError("cleanup failed"))
     orchestrator.fleet.add("removed", bot)

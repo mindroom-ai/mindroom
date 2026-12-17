@@ -291,8 +291,8 @@ class EntityFleet:
         """Remove entities no longer configured: settle approvals, leave rooms, stop, and end their replies.
 
         Each step that acts on Matrix or the journal runs only for entities whose
-        earlier steps succeeded, so a failed preparation never leaves rooms and a
-        reply ends only once its bot is gone. Returns the removed entities whose
+        earlier steps succeeded, so a failed preparation never leaves rooms. Ordinary
+        replies end only once their bot is gone. Returns the removed entities whose
         approval settlement is still unresolved.
         """
         slots = self._existing(entity_names)
@@ -468,6 +468,8 @@ async def _cancel_sync(slot: _EntitySlot, intent: RuntimeShutdownIntent) -> None
 
 async def _leave_then_cancel_sync(slot: _EntitySlot, *, leave: bool) -> None:
     try:
+        if slot.bot.client is not None:
+            await slot.bot.retire_quiet_replies_before_removal()
         if leave:
             await slot.bot.leave_rooms()
     finally:

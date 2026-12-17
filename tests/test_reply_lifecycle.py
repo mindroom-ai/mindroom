@@ -440,7 +440,7 @@ def test_initial_create_acknowledgement_binds_the_event() -> None:
     initial = rl.enqueue_initial(
         reply,
         span,
-        shown="ph",
+        shown=encode_presentation(Presentation(placeholder="Thinking...")),
         placeholder_only=True,
         prepared_revision=reply.revision,
         now_ns=NOW,
@@ -1954,7 +1954,7 @@ def test_progress_confirmation_clears_placeholder_only_before_a_failed_final() -
     initial = rl.enqueue_initial(
         reply,
         span,
-        shown="ph",
+        shown=encode_presentation(Presentation(placeholder="Thinking...")),
         placeholder_only=True,
         prepared_revision=reply.revision,
         now_ns=NOW,

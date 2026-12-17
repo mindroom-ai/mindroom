@@ -57,7 +57,7 @@ from tests.bot_helpers import (
     make_test_agent_bot,
     unique_room_send_responses,
 )
-from tests.fakes.scripted_model import answer
+from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
 from tests.reply_span_helpers import seed_finished_reply
@@ -66,6 +66,7 @@ from tests.response_runner_helpers import _plain_request, _target, recorded_repl
 from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.common import TEST_PASSWORD
 from tests.support.delivery import delivered_matrix_event, delivered_matrix_side_effect
 from tests.support.turn_deps import replace_response_runner_deps, unwrap_extracted_collaborator
@@ -73,8 +74,11 @@ from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import make_visible_message, patch_response_runner_module
 from tests.team_turn_helpers import scripted_team_stream
 from tests.test_reply_endings_characterization import (
+    _ECHO_TOOL,
     _auditable_schedule,
     _body,
+    _EchoTools,
+    _respond_auto_approved,
     _team_reply,
     _team_scripts,
     _trace_events,
@@ -1728,6 +1732,42 @@ async def test_silent_team_audit_keeps_a_completed_delegation_without_visible_pr
     [delegation] = _trace_events(audit)
     assert delegation["tool_name"] == "delegate_task_to_members"
     assert delegation["type"] == "tool_call_completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("show_tools", [False, True], ids=["hidden-with-before-hook", "shown-without-streaming"])
+async def test_a_collected_silent_team_pause_and_public_resume_keep_the_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tools: bool,
+) -> None:
+    """The pre-approval progress projection is not the public pause or the document approval resumes."""
+    scripts = _team_scripts(consensus=answer("Checked."))
+    scripts["checker-model"] = [answer("No", chunk=1)]
+    scripts["writer-model"] = [calls(tool_call("echo", "inspect", text="hi")), answer("NO_REPLY", chunk=2)]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        team=True,
+        scripts=scripts,
+        before_response=not show_tools,
+        show_tool_calls=show_tools,
+    )
+    turn.bot.config.defaults.enable_streaming = not show_tools
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+
+    with registered_toolkit(_ECHO_TOOL, _EchoTools):
+        await _respond_auto_approved(turn, _auditable_schedule(_plain_request(_target(thread_id="$thread"))), team=True)
+
+    assert turn.homeserver.pending_bodies, turn.homeserver.bodies
+    pause = turn.homeserver.pending_bodies[-1]
+    final = turn.homeserver.bodies[-1]
+    assert "**Checker**: No" in pause
+    assert "**Checker**: No" in final
+    assert ("🔧 `echo`" in pause) is show_tools
+    assert all(fragment not in (pause + final) for fragment in ("NO_", "_R", "EP", "LY"))
+    assert all("m.new_content" not in event for event in turn.homeserver.live_writes.values())
 
 
 @pytest.mark.asyncio

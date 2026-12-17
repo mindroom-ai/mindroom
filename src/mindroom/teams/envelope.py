@@ -876,15 +876,11 @@ class _TeamTurn:
         record = attempt.terminal_record()
         if record.status is RunStatus.paused:
             paused = self.resolve_paused(attempt, record)
-            if paused.response_text or shown is not None:
-                yield (
-                    attempt.chunk(finished=False, quiet=True)
-                    if quiet
-                    else StructuredStreamChunk(
-                        content=paused.response_text,
-                        tool_trace=list(paused.tool_trace),
-                        presentation_state=paused.response_presentation_state,
-                    )
+            if not quiet and (paused.response_text or shown is not None):
+                yield StructuredStreamChunk(
+                    content=paused.response_text,
+                    tool_trace=list(paused.tool_trace),
+                    presentation_state=paused.response_presentation_state,
                 )
             yield AttemptResolved(paused)
             return

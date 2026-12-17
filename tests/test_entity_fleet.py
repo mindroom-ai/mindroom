@@ -57,6 +57,9 @@ class _Bot:
         if self.prepare_error is not None:
             raise self.prepare_error
 
+    async def retire_quiet_replies_before_removal(self) -> None:
+        self.order.append(f"retire_quiet:{self.agent_name}")
+
     async def leave_rooms(self) -> None:
         if self.client is None:
             msg = "Matrix client is not ready for room lifecycle work"
@@ -183,6 +186,7 @@ async def test_removal_settles_approvals_with_the_bot_present_then_leaves_stops_
         "changing:gone",
         f"prepare:gone:{ENTITY_REMOVED_SHUTDOWN}",
         "reconcile:gone",
+        "retire_quiet:gone",
         "leave:gone",
         "cancel_sync:gone",
         f"stop:gone:{ENTITY_REMOVED_SHUTDOWN}",
@@ -204,6 +208,7 @@ async def test_removal_keeps_rooms_while_approval_recovery_is_unresolved(fake_sy
 
     await harness.fleet.remove({"gone", "other"})
 
+    assert harness.order.index("reconcile:gone,other") < harness.order.index("retire_quiet:gone")
     assert "leave:gone" not in harness.order
     assert "leave:other" in harness.order
     assert "end_replies:gone,other" in harness.order
@@ -224,7 +229,9 @@ async def test_failed_removal_preparation_never_leaves_stops_or_ends_replies(fak
         await harness.fleet.remove({"broken", "fine"})
 
     assert "reconcile:fine" in harness.order
-    assert not [entry for entry in harness.order if entry.startswith(("leave:broken", "stop:broken"))]
+    assert not [
+        entry for entry in harness.order if entry.startswith(("retire_quiet:broken", "leave:broken", "stop:broken"))
+    ]
     assert "end_replies:fine" in harness.order
     assert set(harness.fleet.bots) == {"broken"}
 
@@ -554,6 +561,7 @@ async def test_removing_a_bot_that_never_started_skips_leaving_and_still_removes
 
     assert await harness.fleet.remove({"held"}) == set()
 
+    assert "retire_quiet:held" not in harness.order
     assert "leave:held" not in harness.order
     assert f"stop:held:{ENTITY_REMOVED_SHUTDOWN}" in harness.order
     assert "end_replies:held" in harness.order

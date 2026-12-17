@@ -2166,6 +2166,16 @@ class AgentBot:
             context=Context(),
         )
 
+    async def retire_quiet_replies_before_removal(self) -> None:
+        """Retire private drafts while this original sender can still redact them."""
+        try:
+            async with asyncio.timeout(SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS), self._local_membership_lock:
+                client = self.client
+                if client is not None and client.user_id == self.agent_user.user_id:
+                    await self._delivery_gateway.retire_quiet_replies(client, self._reply_runtime.generation)
+        except TimeoutError:
+            self.logger.warning("quiet_reply_retirement_timed_out")
+
     async def leave_rooms(self) -> None:
         """Leave rooms for entity removal while the orchestrator keeps sync alive."""
         await self._room_lifecycle.leave_all_rooms(timeout_seconds=SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS)

@@ -721,14 +721,15 @@ async def collect_streamed_response_content[ChunkT: StreamInputChunk](
                 if on_update is not None:
                     await on_update(chunk)
     except ResponsePausedForApproval as error:
-        # The collected presentation, a team's document state included, is what the approval card shows.
-        error.capture_presentation(
-            StreamingPresentation(
-                response_text=presentation.final_text().rstrip(),
-                tool_trace=tuple(deepcopy(presentation.tool_trace)),
-                state=presentation.document_state,
-            ),
-        )
+        # A team supplies the canonical pause document; collected chunks can be quiet projections of it.
+        if not error.paused.response_presentation_state:
+            error.capture_presentation(
+                StreamingPresentation(
+                    response_text=presentation.final_text().rstrip(),
+                    tool_trace=tuple(deepcopy(presentation.tool_trace)),
+                    state=presentation.document_state,
+                ),
+            )
         raise
 
     return presentation.final_text(), presentation.tool_trace

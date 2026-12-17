@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ from nio.durable import DurableSync, DurableSyncConfig, RecordKind, SlidingSyncC
 from nio.durable.transport import HttpError
 
 from mindroom import bot as bot_module
+from mindroom import reply_lifecycle as rl
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_room_lifecycle import BotRoomLifecycle
@@ -38,6 +40,7 @@ from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.state import MatrixState
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration import entity_fleet
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.personal_room_lifecycle import PersonalRoomTarget
@@ -51,6 +54,7 @@ from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_helpers import admit_dispatch_event, membership_position
 from tests.matrix_state_helpers import save_matrix_state
+from tests.reply_span_helpers import reply_span
 from tests.room_settings_helpers import set_room_model_override
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import legacy_default_store_client, start_call_manager
@@ -1116,12 +1120,38 @@ async def _retain_membership_before_admission(bot: AgentBot, retained: str) -> N
             await asyncio.gather(runner, return_exceptions=True)
 
 
+async def _released_quiet_notice(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write the quiet notice, then let its span release while the source waits for replay."""
+    send = AsyncMock(return_value=nio.RoomSendResponse("$quiet", ROOM))
+    monkeypatch.setattr(bot.client, "room_send", send)
+    async with reply_span(
+        bot.journal_principal(),
+        room_id=ROOM,
+        source_event_id="$quiet-source",
+        runtime=bot._reply_runtime,
+    ) as handle:
+        assert (
+            await bot._delivery_gateway.send_reply_placeholder(
+                handle,
+                MessageTarget.resolve(ROOM, None, None),
+                "Thinking...",
+                notice=True,
+                quiet=True,
+            )
+            == "$quiet"
+        )
+        await handle.runtime.decide(handle, lambda reply, span: rl.release(reply, span, now_ns=time.time_ns()))
+    assert await bot.journal_principal().is_pending("$quiet-source")
+
+
 @pytest.mark.asyncio
-async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
+@pytest.mark.parametrize("redaction_refused", [False, True])
+async def test_entity_removal_leaves_with_retained_input_before_closing_stores(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    redaction_refused: bool,
 ) -> None:
-    """Removal keeps the real source and pump available until the leave finishes."""
+    """Removal retires the released notice before leave, even if Matrix refuses the redaction."""
     bot = _agent_bot(tmp_path)
     await _retain_membership_before_admission(bot, "join")
     bot._room_lifecycle.deps = replace(
@@ -1130,19 +1160,45 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
     )
     monkeypatch.setattr("mindroom.matrix.rooms.is_dm_room", AsyncMock(return_value=False))
     monkeypatch.setattr(bot, "_on_ingestion_frame_completion", AsyncMock())
-    leaves: list[str] = []
+    writes: list[str] = []
+    redacting = asyncio.Event()
+    finish_redaction = asyncio.Event()
+
+    async def redact(room_id: str, event_id: str, *, reason: str) -> nio.RoomRedactResponse | nio.RoomRedactError:
+        assert (room_id, event_id, reason) == (ROOM, "$quiet", "Reply removed")
+        redacting.set()
+        await finish_redaction.wait()
+        writes.append("redact")
+        if redaction_refused:
+            return nio.RoomRedactError("Forbidden", "M_FORBIDDEN")
+        return nio.RoomRedactResponse("$redaction", ROOM)
 
     async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
         if "/sync" in path:
             await asyncio.Event().wait()
         assert path.partition("?")[0].endswith("/leave")
-        leaves.append(path)
+        public = await bot.journal_principal().replies.for_event("$public")
+        assert public is not None
+        assert public.state is rl.ReplyState.ACTIVE
+        writes.append("leave")
         return b"{}"
 
     async with _owned_session(bot) as session:
         assert bot.client is not None
         monkeypatch.setattr(bot.client, "joined_rooms", AsyncMock(return_value=nio.JoinedRoomsResponse(rooms=[ROOM])))
         assert ROOM in bot.client.rooms
+        await _released_quiet_notice(bot, monkeypatch)
+        async with reply_span(
+            bot.journal_principal(),
+            room_id=ROOM,
+            source_event_id="$public-source",
+            placeholder_event_id="$public",
+            runtime=bot._reply_runtime,
+        ):
+            pass
+        monkeypatch.setattr(bot.client, "room_redact", redact)
+        send = AsyncMock(side_effect=AssertionError("removal must not publish a reply"))
+        monkeypatch.setattr(bot.client, "room_send", send)
         # The room's settings are read as the client, not through the transport, before an event of it is handled.
         no_setting = nio.RoomGetStateEventError("Not found", "M_NOT_FOUND")
         monkeypatch.setattr(bot.client, "room_get_state_event", AsyncMock(return_value=no_setting))
@@ -1167,12 +1223,21 @@ async def test_entity_removal_leaves_with_retained_input_before_closing_stores(
 
         monkeypatch.setattr(entity_fleet, "sync_forever_with_restart", run_source)
         orchestrator.fleet.start_sync([bot])
+        removal = asyncio.create_task(orchestrator.fleet.remove({bot.agent_name}))
         try:
-            await asyncio.wait_for(orchestrator.fleet.remove({bot.agent_name}), timeout=SETTLE_TIMEOUT_SECONDS)
-            assert len(leaves) == 1
+            async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+                await redacting.wait()
+                assert writes == []
+                finish_redaction.set()
+                await removal
+            assert writes == ["redact", "leave"]
+            send.assert_not_awaited()
+            assert not await bot.journal_principal().is_pending("$quiet-source")
             assert bot.agent_name not in orchestrator.agent_bots
             assert [task.done() for task in sync_tasks] == [True]
         finally:
+            finish_redaction.set()
+            await asyncio.gather(removal, return_exceptions=True)
             for task in sync_tasks:
                 task.cancel()
             await asyncio.gather(*sync_tasks, return_exceptions=True)

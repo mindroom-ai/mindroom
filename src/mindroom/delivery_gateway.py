@@ -1771,6 +1771,24 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
+    async def retire_quiet_replies(self, client: nio.AsyncClient, generation: str) -> None:
+        """Give this sender one chance to remove its retired quiet drafts before it leaves."""
+        store = self.deps.outbox
+
+        async def still_authorized(reply: rl.Reply) -> bool:
+            return (
+                await store.replies.active_generation() == generation
+                and await store.active_membership_epoch(reply.room_id) == reply.membership_epoch
+                and self.deps.runtime.client is client
+                and reply.room_id in client.rooms
+            )
+
+        for applied in await store.replies.retire_quiet_replies(generation, frozenset(client.rooms)):
+            await self._run_reply_effects(applied.post_commit)
+            reply = applied.transition.reply
+            assert reply is not None
+            await self._settle_reply_debt(reply.reply_id, redact_only_if=still_authorized)
+
     async def settle_reply_debt(self, reply_id: str) -> bool:
         """Redact what a reply owes removed and deliver its note; return whether both are settled."""
         return await self._settle_reply_debt(reply_id) is None
@@ -1780,6 +1798,7 @@ class DeliveryGateway:
         reply_id: str,
         *,
         failed_deliveries: _FailedDeliveries | None = None,
+        redact_only_if: Callable[[rl.Reply], Awaitable[bool]] | None = None,
     ) -> RecoveryReason | None:
         """Return the reason reply debt remains unsettled, if any.
 
@@ -1799,7 +1818,10 @@ class DeliveryGateway:
             if reply is None:
                 return None
             done = [
-                event_id for event_id in reply.redaction_pending if await self._redact_owed(reply.room_id, event_id)
+                event_id
+                for event_id in reply.redaction_pending
+                if (redact_only_if is None or await redact_only_if(reply))
+                and await self._redact_owed(reply.room_id, event_id)
             ]
             if done:
                 await self.deps.outbox.replies.update(
@@ -1807,7 +1829,7 @@ class DeliveryGateway:
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
             note_failure = None
-            if reply.owed_write is not None:
+            if redact_only_if is None and reply.owed_write is not None:
                 note_failure = await self._flush_owed_write(reply_id, failed_deliveries=failed_deliveries)
             return "redaction_pending" if len(done) != len(reply.redaction_pending) else note_failure
 

@@ -1845,10 +1845,16 @@ def removed_entity(reply: Reply, span: Span, *, now_ns: int) -> Transition:
     if reply.approval_id is not None:
         # Its approval ends it: discarded while the entity stays gone, or settled by an owner that comes back.
         return Transition(outcome=Outcome.APPLIED, reply=_touch(updated, now_ns), spans=spans)
-    # No bot remains to answer anything for this entity.
+    # No bot will finish the reply; private progress was never an answer.
     return Transition(
         outcome=Outcome.APPLIED,
-        reply=_set_state(_stop_applied(updated), ReplyState.FAILED, now_ns),
+        reply=_gone(updated, now_ns)
+        if reply.quiet_progress
+        else _set_state(
+            _stop_applied(updated),
+            ReplyState.FAILED,
+            now_ns,
+        ),
         spans=spans,
         effects=_settle_sources(reply, span, answered=False),
     )

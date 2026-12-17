@@ -35,6 +35,7 @@ from mindroom.event_journal.replies import (
 )
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.matrix_content_keys import stamp_quiet_progress
 from mindroom.reply_lifecycle import (
     ApprovalFailureKind,
     ClaimContext,
@@ -492,7 +493,7 @@ async def test_edit_row_waits_for_the_create_and_targets_its_event(journal_store
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="ph",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=60,
@@ -555,7 +556,7 @@ async def test_a_terminal_row_waiting_for_the_create_takes_its_target_from_the_r
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="ph",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=60,
@@ -1192,7 +1193,7 @@ async def test_progress_waits_for_the_replys_earlier_durable_writes(journal_stor
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="ph",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=60,
@@ -1713,7 +1714,7 @@ async def _stop_waiting_for_the_create(journal_store: EventJournalStore, stop_ro
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="ph",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=60,
@@ -1895,7 +1896,7 @@ async def test_a_replay_is_superseded_only_once_its_reply_owes_no_row(journal_st
             decide=lambda reply, span: rl.enqueue_initial(
                 reply,
                 span,
-                shown="ph",
+                shown=encode_presentation(Presentation(placeholder="Thinking...")),
                 placeholder_only=True,
                 prepared_revision=reply.revision,
                 now_ns=60,
@@ -2084,6 +2085,55 @@ async def test_a_removed_entitys_open_replies_end_without_writing(journal_store:
     assert untouched.state is ReplyState.ACTIVE
     assert await journal_store.end_entity_replies(lambda name: name == "agent", now_ns=60) == 0
     # No bot answers the source any more; it settles unanswered instead of waiting for a replay forever.
+    assert not await principal.is_pending("$source")
+    assert not await _answered(journal_store, "$source")
+
+
+@pytest.mark.parametrize("ack_when", ["before", "after", "after_departure"])
+async def test_a_quiet_reply_of_an_absent_entity_is_retired_unanswered(
+    journal_store: EventJournalStore,
+    ack_when: str,
+) -> None:
+    """At startup no sender exists, but retirement survives a late notice ACK and retention."""
+    principal = journal_store.principal(PRINCIPAL)
+    reply, span = await _claimed(principal)
+    await _pending_turn(journal_store, "$source")
+    content = {"msgtype": "m.notice", "body": "Thinking...", "io.mindroom.stream_status": "pending"}
+    stamp_quiet_progress(content)
+    await principal.enqueue_reply_row(
+        ReplyRowRequest(
+            reply_id=reply.reply_id,
+            span_id=span.span_id,
+            decide=lambda reply, span: rl.enqueue_initial(
+                reply,
+                span,
+                shown=encode_presentation(Presentation(quiet_progress=True)),
+                placeholder_only=True,
+                prepared_revision=reply.revision,
+                now_ns=30,
+            ),
+            placeholder_only=True,
+        ),
+        PreparedReplyRow(payload=content),
+    )
+    assert await principal.claim_matrix_delivery(delivery_id="$source", stage=DeliveryStage.INITIAL)
+    if ack_when == "before":
+        await _acknowledge_the_create(principal)
+
+    assert await journal_store.end_entity_replies(lambda name: name == "agent", now_ns=50) == 1
+    if ack_when == "after_departure":
+        await admit_room_membership(principal, ROOM, "leave", source=DepartureSource.LOCAL)
+    if ack_when != "before":
+        await _acknowledge_the_create(principal)
+
+    ended = await principal.replies.load(reply.reply_id)
+    assert ended is not None
+    assert ended.state is ReplyState.GONE
+    assert ended.event_id is None
+    assert ended.redaction_pending == (() if ack_when == "after_departure" else ("$reply",))
+    assert ended.owed_write is None
+    if ack_when != "after_departure":
+        assert await principal.replies.forget_finished(before_ns=10**18) == 0
     assert not await principal.is_pending("$source")
     assert not await _answered(journal_store, "$source")
 
