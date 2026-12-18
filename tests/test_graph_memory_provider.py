@@ -194,19 +194,20 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
     session = "!room:x:$thread"
 
     def stamp(runs: list[RunRecord]) -> None:
-        for run, text in zip(
-            runs,
-            ("Alice works at Orchard", "Put this in your notes: Alice mentors at Orchard"),
-            strict=True,
-        ):
+        for run in runs:
+            event_id, text = (
+                ("$original", "Alice works at Orchard")
+                if run.run_id == "original"
+                else ("$save", "Put this in your notes: Alice mentors at Orchard")
+            )
             assert run.metadata is not None
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
                 "graph": scope.graph_name,
                 "sender": "@alice:x",
                 "source_count": 1,
-                "sources": [[f"${run.run_id}", text]],
+                "sources": [[event_id, text]],
             }
-        runs[-1].tools = [
+        runs[1].tools = [
             ToolExecution(
                 tool_call_id="save",
                 tool_name="memory",
@@ -221,6 +222,11 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
     assert await _pass(worker, config, now=T0 + 20)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]
 
+    # A replacement with no call does not get to reinterpret the approval-pending source after the cursor moved on.
+    _seed(config, paths, session, ["original", "save", "replacement"], paused=frozenset({"save"}), edit=stamp)
+    assert await _pass(worker, config, now=T0 + 40)
+    assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]
+
     def deny(runs: list[RunRecord]) -> None:
         stamp(runs)
         assert runs[-1].tools is not None
@@ -228,7 +234,7 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
         runs[-1].tools[0].result = "Denied"
 
     _seed(config, paths, session, ["original", "save"], edit=deny, updated_at=T0 + 21)
-    assert await _pass(worker, config, now=T0 + 40)
+    assert await _pass(worker, config, now=T0 + 60)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]
 
 

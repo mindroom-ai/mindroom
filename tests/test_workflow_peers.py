@@ -453,6 +453,33 @@ async def test_peer_delivery_defers_to_the_matrix_tool_read_hook(stack: Workflow
     assert _unread_texts(stack, "@1", "reviewer") == ["Review the appendix", "Check the references"]
 
 
+@pytest.mark.asyncio
+async def test_peer_delivery_keeps_the_turns_pinned_hooks(stack: WorkflowStack) -> None:
+    """A plugin-only publication during a provider call does not change this child's tool hooks."""
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def decline_read(ctx: ToolBeforeCallContext) -> None:
+        if ctx.tool_name == "read_peer_messages":
+            ctx.decline("Inbox read declined")
+
+    context = stack.context
+    note = "Check the references"
+
+    async def publish_and_send() -> None:
+        plugins = publish_hook_plugin(context.config, context.runtime_paths, "inbox-policy", [decline_read])
+        assert plugins.hooks.has_hooks(EVENT_TOOL_BEFORE_CALL)
+        assert not context.hooks.registry.has_hooks(EVENT_TOOL_BEFORE_CALL)
+        await stack.result("@1", "send", {"to": "reviewer", "text": note})
+
+    model = stack.child_script([Await(publish_and_send), *answer("draft")], answer("done"))
+    args = {"prompt": "Review the draft", "name": "reviewer"}
+    assert await stack.result("@0", "agent", args, {"name": "reviewer"}) == "done"
+    first, final = model.requests
+    assert not _delivered_mail(first)
+    assert _delivered_mail(final) == [note]
+    assert not _unread_texts(stack, "@0", "reviewer")
+
+
 def _script_peer_fallbacks(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,

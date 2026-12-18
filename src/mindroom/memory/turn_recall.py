@@ -88,6 +88,7 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
         detached_registry=build.tool_hook_registry,
         live=live,
         provider_facing=True,
+        check_live_hooks=True,
     ):
         return None
     return scope

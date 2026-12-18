@@ -20,11 +20,13 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
+from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunRecord
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -288,9 +290,40 @@ def human_input_record(
     }
 
 
+def _graph_admission(run: AnyRunRecord, graph_name: str) -> dict[str, object] | None:
+    proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
+    if isinstance(proof, dict) and proof.get("graph") == graph_name and proof.get("sender") == run_requester(run):
+        return proof
+    return None
+
+
+def _mutation_sources(attempts: Sequence[LoggedRun], graph_name: str) -> set[str]:
+    """Collect source IDs, not text, even from paused, interrupted and failed attempts."""
+    excluded: set[str] = set()
+    for _, run in attempts:
+        if not isinstance(run, RunRecord):
+            continue
+        proof = _graph_admission(run, graph_name)
+        if proof is None or proof.get("source_count") != 1:
+            continue  # A batch cannot attribute a mutation to any one sibling.
+        if not any(
+            call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
+            for call in run.tools or ()
+        ):
+            continue
+        sources = proof.get("sources")
+        if isinstance(sources, list) and len(sources) == 1:
+            source = sources[0]
+            if isinstance(source, list) and len(source) == 2 and isinstance(source[0], str):
+                excluded.add(source[0])
+    return excluded
+
+
 def render_human_episodes(
-    turns: Sequence[LoggedRun],
+    completed: Sequence[LoggedRun],
+    attempts: Sequence[LoggedRun],
     *,
+    after: _Progress,
     graph_name: str,
     agent_name: str,
     settings: KnowledgeGraphIngestConfig,
@@ -298,26 +331,29 @@ def render_human_episodes(
     display_names: Mapping[str, str],
     bot_ids: AbstractSet[str],
 ) -> list[RenderedEpisode]:
-    """Read positively stamped originals, never model prompts, replies, or tool output."""
+    """Project eligible input from the redaction-checked turns, with vetoes from the same snapshot's whole log.
+
+    The first eligible occurrence owns the event's position, even if the cursor is already past it.
+    Unfinished attempts can supply a veto, never episode text.
+    """
     episodes: list[RenderedEpisode] = []
-    for seq, run in turns:
-        if run.status is not RunStatus.completed:
-            continue
+    seen = _mutation_sources(attempts, graph_name)
+    for seq, run in completed:
         requester = run_requester(run)
         if requester is None or requester in bot_ids or is_draft_run(run):
             continue
-        proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
-        if not isinstance(proof, dict) or proof.get("graph") != graph_name or proof.get("sender") != requester:
+        proof = _graph_admission(run, graph_name)
+        if proof is None:
+            continue
+        # Recovery makes unfinished work replayable; stopping at a tool also leaves the model's turn unanswered.
+        if (
+            is_recovered_run(run)
+            or is_interrupted_replay_run(run)
+            or any(call.stop_after_call for call in run.tools or ())
+        ):
             continue
         sources = proof.get("sources")
         if not isinstance(sources, list):
-            continue
-        # A solitary source that led to an explicit mutation is not independent evidence. In a batch,
-        # the call cannot identify its source; skip recognizable commands without dropping sibling assertions.
-        if proof.get("source_count") == 1 and any(
-            call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
-            for call in run.tools or ()
-        ):
             continue
         by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
         known = names.known_entities(agent_name, [by])
@@ -326,7 +362,11 @@ def render_human_episodes(
             if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
                 continue
             event_id, text = source
-            if not event_id.startswith("$") or not text.strip() or _MEMORY_COMMAND.match(text.lstrip()):
+            if event_id in seen or not event_id.startswith("$"):
+                continue
+            seen.add(event_id)
+            progress = (seq, index)
+            if progress <= after or not text.strip() or _MEMORY_COMMAND.match(text.lstrip()):
                 continue
             episode = _episode(
                 "memory_human",
@@ -340,7 +380,7 @@ def render_human_episodes(
             episodes.append(
                 RenderedEpisode(
                     replace(episode, name=f"memory_human {event_id}"),
-                    (seq, index),
+                    progress,
                     requester,
                 ),
             )

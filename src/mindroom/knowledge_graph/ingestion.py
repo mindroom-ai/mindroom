@@ -429,15 +429,15 @@ class KnowledgeGraphIngestionWorker:
         for kind in kinds:
             seq, lines = entry["markers"][kind]
             marker = (seq, lines)
-            # A run whose pieces are partly done is rendered again, and its done pieces are skipped below.
-            new_turns = [turn for turn in kept if (turn.seq, RUN_DONE) > marker]
             # Rendering redacts every tool result of the backlog, which must not stall the event loop.
             if scope.memory:
                 bot_ids = await asyncio.to_thread(persisted_bot_user_ids, self.runtime_paths)
                 episodes = (
                     await asyncio.to_thread(
                         render_human_episodes,
-                        new_turns,
+                        kept,
+                        session.logged,
+                        after=marker,
                         graph_name=scope.graph_name,
                         agent_name=scope.agent_name,
                         settings=settings,
@@ -451,7 +451,7 @@ class KnowledgeGraphIngestionWorker:
             else:
                 episodes = await asyncio.to_thread(
                     render_episodes,
-                    new_turns,
+                    [turn for turn in kept if (turn.seq, RUN_DONE) > marker],
                     thread_kind=thread_kind,
                     episode_kind=kind,
                     agent_name=scope.agent_name,
@@ -480,8 +480,8 @@ class KnowledgeGraphIngestionWorker:
                 # A long backlog spreads over passes; the conversation stays due because its update time is unchanged.
                 if added >= _MAX_EPISODES_PER_PASS:
                     return clean
-            if new_turns:
-                entry["markers"][kind] = [new_turns[-1].seq, RUN_DONE]
+            if kept and (kept[-1].seq, RUN_DONE) > marker:
+                entry["markers"][kind] = [kept[-1].seq, RUN_DONE]
         _finish(entry, session.updated_at)
         await self._persist(scope.graph_name, state)
         return clean

@@ -22,6 +22,7 @@ from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
+from mindroom.llm.runs import RunStatus
 from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -146,6 +147,65 @@ async def test_graph_replay_keeps_only_the_original_admission(
     assert await turn.runner.generate_response(request) == Owned()
     assert turn.agent_runs()[-1].content == "Finished"
     assert (turn.agent_runs()[-1].metadata or {}).get(GRAPH_MEMORY_INPUT_KEY) == original_stamp
+    store = _FakeStore()
+    worker = _worker(config, turn.bot.runtime_paths, store)
+    now = time.time() + 5
+    assert await _pass(worker, config, now=now)
+    assert [episode.name for _, episode, _ in store.episodes] == (
+        [f"memory_human {_SOURCE}"] if prior == "same-graph" else []
+    )
+    assert not await _pass(worker, config, now=now + 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation_first", [True, False], ids=["save-then-replay", "save-on-replay"])
+async def test_graph_mutation_excludes_the_source_across_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mutation_first: bool,
+) -> None:
+    """Neither the original attempt nor its replay makes a solitary save request independent evidence."""
+    running = asyncio.Event()
+    save = calls(tool_call("memory", "save", action="add", content="I work at Orchard"))
+    # A tool call leaves native work to recover even when the provider's last text was cut off.
+    check = calls(tool_call("calculate", "check", action="multiply", a=2, b=3))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=["memory", "calculator"],
+        scripts={
+            "default": [
+                save if mutation_first else check,
+                _streams_then_blocks("Working on it.", running),
+                *([] if mutation_first else [save]),
+                answer("Finished"),
+            ],
+        },
+    )
+    _enable_matrix_graph(turn)
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    text = "Put this in my notes: I work at Orchard"
+    request = replace(
+        _plain_request(_target()),
+        prompt=text,
+        original_human_prompts=((_SOURCE, text),),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    )
+    await _shut_down_after_showing(turn, running, "Working on it.", request=request)
+    await _restart_reply_runtime(turn)
+    assert await turn.runner.generate_response(request) == Owned()
+    original, replay = turn.agent_runs()
+    assert original.status is replay.status is RunStatus.completed
+    assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY] == (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]
+    mutated, other = (original, replay) if mutation_first else (replay, original)
+    [mutation] = mutated.tools or ()
+    assert mutation.tool_name == "memory" and mutation.is_error is False
+    assert all(call.tool_name != "memory" for call in other.tools or ())
+    store = _FakeStore()
+    assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
+    assert not store.episodes
 
 
 @pytest.mark.asyncio

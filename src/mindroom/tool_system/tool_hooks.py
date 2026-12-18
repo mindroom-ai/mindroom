@@ -445,6 +445,7 @@ def implicit_tool_read_allowed(
     detached_registry: HookRegistry | None,
     live: Config | None,
     provider_facing: bool = False,
+    check_live_hooks: bool = False,
 ) -> bool:
     """Allow a read without a tool call only when no call policy could gate or transform its default result."""
     fallback = HookBindings() if detached_registry is None else HookBindings(registry=detached_registry)
@@ -460,8 +461,8 @@ def implicit_tool_read_allowed(
         events = (*events, EVENT_TOOL_BEFORE_BATCH)
     if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
         return False
-    # Provider input must also honor newly published hooks, even on a plugin-only reload.
-    if resolved.hooks is fallback or provider_facing:
+    # Graph recall also opts into newly published hooks, even on a plugin-only reload.
+    if resolved.hooks is fallback or check_live_hooks:
         return not any(map(config_plugins(live or config, runtime_paths).hooks.has_hooks, events))
     return True
 
