@@ -49,6 +49,10 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.computer_provider import (
+    resolve_computer_browser_provider,
+    worker_computer_enabled_for_agent,
+)
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.settings import (
@@ -56,7 +60,6 @@ from mindroom.tool_system.settings import (
     offered_functions,
     validate_authored_tool_entry_overrides,
 )
-from mindroom.worker_computer.provider import worker_computer_provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -237,7 +240,11 @@ def _validate_runtime_data(
         raise ConfigRuntimeValidationError(str(exc)) from exc
     if not runner_mode:
         for name, agent in config.agents.items():
-            if agent.thread_workers and worker_computer_provider(name, config, runtime_paths, tools=tools) is not None:
+            if (
+                agent.thread_workers
+                and worker_computer_enabled_for_agent(name, config, runtime_paths)
+                and isinstance(resolve_computer_browser_provider(name, config, runtime_paths, tools=tools), str)
+            ):
                 msg = (
                     f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "
                     "for this agent to keep its browser, preview services, and network grants on one worker."

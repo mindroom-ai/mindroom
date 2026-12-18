@@ -402,7 +402,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
             msg = "Sandboxed subagent placement does not match its retained child before approval resume"
             raise RuntimeError(msg)
     child_context = child_tool_runtime_context(context, child, config=config)
-    persisted.check_thread_worker_key(child_context.resolve_worker_target().thread_worker_key)
+    persisted.check_thread_worker_key(child_context.worker_target().thread_worker_key)
     approved_calls = own_approved_calls(persisted, approval_calls)
     required_tool_names = await required_approval_tool_names(
         child.child_agent_name,

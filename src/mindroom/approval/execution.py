@@ -686,7 +686,7 @@ def _check_resume_thread_placement(
     persisted.check_thread_worker_key(tool_context.resolve_worker_target().thread_worker_key)
     if config is not tool_context.config:
         live_context = replace(tool_context, config=config, runtime_paths=runtime_paths)
-        persisted.check_thread_worker_key(live_context.resolve_worker_target().thread_worker_key)
+        persisted.check_thread_worker_key(live_context.worker_target().thread_worker_key)
 
 
 @dataclass(frozen=True)
