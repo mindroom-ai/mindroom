@@ -177,14 +177,18 @@ async def model_accounts(request: Request, owner: _CurrentOwner) -> ModelAccount
     return ModelAccountsResponse(accounts=entries)
 
 
+def _owner_is_current(request: Request, owner: _Owner, authenticated_id: str) -> bool:
+    current = config_lifecycle.require_api_state(request.app).snapshot
+    return (
+        current.runtime_paths == owner.paths
+        and current.runtime_config is owner.config
+        and canonical_human_requester_id(authenticated_id, owner.config, owner.paths) == owner.user_id
+    )
+
+
 async def _revalidate_owner(request: Request, owner: _Owner) -> None:
     auth_user = await _portal_user(request)
-    current = config_lifecycle.require_api_state(request.app).snapshot
-    if (
-        current.runtime_paths != owner.paths
-        or current.runtime_config is not owner.config
-        or canonical_human_requester_id(auth_user.matrix_user_id, owner.config, owner.paths) != owner.user_id
-    ):
+    if not _owner_is_current(request, owner, auth_user.matrix_user_id):
         raise HTTPException(409, "Codex account configuration changed", headers=CONNECTIONS_HEADERS)
 
 
@@ -243,7 +247,14 @@ async def refresh(
     reader = app_state(request.app).codex_usage
     if reader is not None and entry is not None and entry.models and entry.connected:
         await _revalidate_owner(request, owner)
-        await reader.probe_quota(owner.config, owner.paths, owner.user_id, connection, force=body.force)
+        await reader.probe_quota(
+            owner.config,
+            owner.paths,
+            owner.user_id,
+            connection,
+            can_probe=partial(_owner_is_current, request, owner, owner.authenticated_id),
+            force=body.force,
+        )
         entry = await _personal_account(owner, connection, models)
     if entry is not None:
         await _read_allowances(request, owner, [entry])

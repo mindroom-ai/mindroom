@@ -185,6 +185,7 @@ class CodexUsageReader:
         user_id: str,
         connection: str | None,
         *,
+        can_probe: Callable[[], bool],
         force: bool = False,
     ) -> None:
         """Check live allowance with per-generation freshness, deduplication, and backoff."""
@@ -204,6 +205,9 @@ class CodexUsageReader:
             async def run() -> None:
                 try:
                     async with asyncio.timeout(_PROBE_TIMEOUT), self._probe_slots:
+                        # A reload can invalidate the owner or model while this flight is queued.
+                        if not can_probe():
+                            return
                         ok = await probe_codex_quota(
                             paths,
                             user_id,

@@ -35,6 +35,10 @@ if TYPE_CHECKING:
     from mindroom.providers.openai.codex_auth import BorrowedCodexLogin
 
 
+def _allow_probe() -> bool:
+    return True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", ["borrow", "http"])
 async def test_close_drains_quota_probe(
@@ -82,7 +86,7 @@ async def test_close_drains_quota_probe(
     monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
     if blocked == "borrow":
         monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow_login)
-    flight = asyncio.create_task(reader.probe_quota(config, paths, _ALICE, None))
+    flight = asyncio.create_task(reader.probe_quota(config, paths, _ALICE, None, can_probe=_allow_probe))
     await asyncio.wait_for(started.wait(), timeout=5)
     flight.cancel()  # A tab closing does not make the runtime lose track of accepted work.
     await asyncio.gather(flight, return_exceptions=True)
@@ -96,7 +100,7 @@ async def test_close_drains_quota_probe(
         release.set()
         await asyncio.wait_for(closing, timeout=5)
     assert borrowed.is_set() if blocked == "borrow" else http_cancelled.is_set()
-    await reader.probe_quota(config, paths, _ALICE, None, force=True)
+    await reader.probe_quota(config, paths, _ALICE, None, can_probe=_allow_probe, force=True)
 
 
 @pytest.mark.asyncio
@@ -123,8 +127,12 @@ async def test_probes_join_the_same_flight_and_bound_concurrent_upstream_calls(
         return {"plan_type": "pro"}
 
     monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
-    tasks = [asyncio.create_task(reader.probe_quota(config, paths, _ALICE, slot)) for slot in slots]
-    duplicate = asyncio.create_task(reader.probe_quota(config, paths, _ALICE, slots[0], force=True))
+    tasks = [
+        asyncio.create_task(reader.probe_quota(config, paths, _ALICE, slot, can_probe=_allow_probe)) for slot in slots
+    ]
+    duplicate = asyncio.create_task(
+        reader.probe_quota(config, paths, _ALICE, slots[0], can_probe=_allow_probe, force=True),
+    )
     try:
         await asyncio.wait_for(four_started.wait(), timeout=5)
         # Neither an extra slot nor the forced duplicate can finish while the first batch is held.

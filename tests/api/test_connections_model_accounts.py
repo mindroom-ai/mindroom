@@ -29,6 +29,7 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
 from mindroom.providers.openai.codex_auth import (
+    borrow_managed_codex_login,
     codex_login_owner,
     shared_codex_home,
     user_codex_home,
@@ -216,6 +217,73 @@ async def test_refresh_only_probes_policy_approved_official_models(
         assert response.json()["connected"] is True
         assert response.json()["allowance"]["windows"] == []
     borrow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoked_by", ["slot_removal", "policy"])
+async def test_queued_refresh_does_not_borrow_after_config_reload(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    revoked_by: str,
+) -> None:
+    paths, headers = portal
+    active_slots = [f"slot-{i}" for i in range(4)]
+    models = {slot: _named(slot) for slot in [*active_slots, "work"]}
+    publish_api_payload(main.app, {"models": models})
+    manager = get_runtime_credentials_manager(paths)
+    for slot in models:
+        write_codex_auth(
+            user_codex_home(paths.storage_root, _ALICE, slot),
+            {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+            credentials_manager=manager,
+        )
+
+    reader = app_state(main.app).codex_usage
+    assert reader is not None
+    four_started, queued, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    acquire = reader._probe_slots.acquire
+
+    async def acquire_probe_slot() -> bool:
+        if reader._probe_slots.locked():
+            queued.set()
+        return await acquire()
+
+    async def fetch_usage(_token: str, _account_id: str | None) -> dict[str, str]:
+        if fetch.await_count == len(active_slots):
+            four_started.set()
+        await release.wait()
+        return {"plan_type": "pro"}
+
+    borrow = Mock(wraps=borrow_managed_codex_login)
+    fetch = AsyncMock(side_effect=fetch_usage)
+    monkeypatch.setattr(reader._probe_slots, "acquire", acquire_probe_slot)
+    monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow)
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    try:
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client,
+            asyncio.timeout(5),
+            asyncio.TaskGroup() as requests,
+        ):
+
+            async def refresh(slot: str) -> httpx.Response:
+                return await client.post(f"{_PATH}/codex/{slot}/refresh", headers=headers["alice"], json={})
+
+            for slot in active_slots:
+                requests.create_task(refresh(slot))
+            await four_started.wait()
+            fifth = requests.create_task(refresh("work"))
+            await queued.wait()
+            if revoked_by == "slot_removal":
+                publish_api_payload(main.app, {"models": {slot: models[slot] for slot in active_slots}})
+            else:
+                publish_api_payload(main.app, {"models": models, "ai_policy": {"default": []}})
+            release.set()
+    finally:
+        await reader.close()
+
+    assert fifth.result().status_code == 409
+    assert borrow.call_count == fetch.await_count == len(active_slots)
 
 
 @pytest.mark.asyncio
