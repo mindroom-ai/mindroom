@@ -2099,6 +2099,26 @@ async def test_file_backend_conversation_keeps_its_entrypoint_whose_first_line_i
 
 
 @pytest.mark.asyncio
+async def test_file_backend_keyword_search_matches_non_ascii_words(config: Config) -> None:
+    """Keyword search splits the query into whole Unicode words, so accented and non-Latin words find their memory."""
+    for content in (
+        "User prefers dark mode",
+        "L'utilisateur préfère le café noir",
+        "Пользователь живёт в Москве",
+        "ユーザーは東京に住んでいる",
+    ):
+        await add_agent_memory(content, "general", config)
+
+    async def found(query: str) -> list[str]:
+        return [result["memory"] for result in await search_agent_memories(query, "general", config)]
+
+    assert await found("préfère café") == ["L'utilisateur préfère le café noir"]
+    assert await found("Москве") == ["Пользователь живёт в Москве"]
+    assert await found("東京") == ["ユーザーは東京に住んでいる"]
+    assert await found("dark mode") == ["User prefers dark mode"]
+
+
+@pytest.mark.asyncio
 async def test_file_backend_search_skips_structured_line_duplicates(storage_path: Path, config: Config) -> None:
 
     await add_agent_memory("Project owner is Bas", "general", config)

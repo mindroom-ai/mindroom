@@ -465,7 +465,7 @@ def _load_scope_entries_for_search(scope: MemoryScope) -> list[MemoryResult]:
 
 
 def _extract_query_tokens(query: str) -> set[str]:
-    return {token for token in re.findall(r"[a-z0-9_]+", query.lower()) if len(token) > 1}
+    return {token for token in re.findall(r"\w+", query.lower()) if len(token) > 1}
 
 
 def _match_score(query_tokens: set[str], text: str) -> float:
