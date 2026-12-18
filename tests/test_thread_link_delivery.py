@@ -27,13 +27,6 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authori
 _MARKER = "io.mindroom.thread.link"
 
 
-@pytest.fixture(autouse=True)
-def _restrict_marker_history(server: ThreadLinksMatrix) -> None:
-    work, notes = server.rooms
-    server.rooms[work].history_visibility = "joined"
-    server.rooms[notes].history_visibility = "invited"
-
-
 async def _message(server: ThreadLinksMatrix, **args: Any) -> dict[str, Any]:  # noqa: ANN401
     with tool_runtime_context(server.context):
         return json.loads(await MatrixMessageTools().matrix_message(**args))
@@ -87,10 +80,7 @@ async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     assert (await server.tool())["links"] == []
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    ["timeline", "ordinary-reply", "source-timeline", "not-a-root", "privacy", "shared-history"],
-)
+@pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root", "privacy"])
 async def test_sends_without_two_authorized_distinct_roots_do_not_link(
     server: ThreadLinksMatrix,
     scenario: str,
@@ -108,8 +98,6 @@ async def test_sends_without_two_authorized_distinct_roots_do_not_link(
         server.context = replace(server.context, target=MessageTarget.resolve(work, None, None))
     elif scenario == "not-a-root":
         server.context = replace(server.context, target=MessageTarget.resolve(work, "$missing", None))
-    elif scenario == "shared-history":
-        server.rooms[work].history_visibility = "shared"
     else:
         server.rooms[notes].add_member("@other:example.org", "Other", None)
     result = await _message(server, action="send", room_id=dest, thread_id=target, message="Allowed message")

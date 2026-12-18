@@ -110,7 +110,6 @@ The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.
 `send` requires text, attachments, or both.
 After a fresh successful send from one thread to another, MindRoom tries to link the two threads if the [link privacy checks](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) allow it.
 This applies to new threads and attachment sends.
-If either room uses `shared` history, a successful cross-room send does not create a new link.
 Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
 Edit a native Matrix poll through [`polls(action="edit")`](https://docs.mindroom.chat/tools/polls/) instead.

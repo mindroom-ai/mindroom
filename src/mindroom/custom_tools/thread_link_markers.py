@@ -209,13 +209,12 @@ async def _write_link_pair(
     other: Endpoint,
     restrictions: TurnRestrictions,
 ) -> None:
-    if focus.room_id != other.room_id:
-        # Current audience checks cannot authorize the peer IDs for future readers of shared history.
-        for room_id in (focus.room_id, other.room_id):
-            room = await access.room(room_id)
-            if room is None or room[0].history.visibility not in ("invited", "joined"):
-                msg = "Cross-room links require invited or joined history in both rooms."
-                raise ThreadLinkError(msg)
+    # Check for encryption reported by sync while the link records were being read.
+    if focus.room_id != other.room_id and (
+        await access.room(focus.room_id) is None or await access.room(other.room_id) is None
+    ):
+        msg = "No accessible current thread or distinct counterpart."
+        raise ThreadLinkError(msg)
     link_id = new_link_id()
     if not (
         await _write_marker(access, focus, "link", link_id, restrictions, peer=other)
