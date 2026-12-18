@@ -1685,7 +1685,7 @@ depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaul
 [[modules]]
 path = "mindroom.providers.key_checks"
 depends_on = ["mindroom.model_defaults", "mindroom.origins", "mindroom.providers.names"]
-visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.providers.credentials", "mindroom.providers.login_notices", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
+visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.providers.credentials", "mindroom.providers.login_notices", "mindroom.usage.codex_connections", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
 
 [[modules]]
 path = "mindroom.metadata_merge"
@@ -17059,11 +17059,15 @@ depends_on = ["mindroom.llm", "mindroom.native_compaction", "mindroom.token_coun
 [[modules]]
 path = "mindroom.usage.codex_connections"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.logging_config",
+    "mindroom.model_defaults",
+    "mindroom.providers.key_checks",
     "mindroom.providers.openai",
     "mindroom.requester_identity",
     "mindroom.usage.codex_quota",
     "mindroom.usage.codex_spend",
+    "mindroom.usage.limit_store",
     "mindroom.usage.provider_usage_scan",
 ]
 visibility = ["mindroom.api.client_codex_usage", "mindroom.api.connections_model_accounts", "mindroom.api.main"]
@@ -17072,10 +17076,12 @@ visibility = ["mindroom.api.client_codex_usage", "mindroom.api.connections_model
 path = "mindroom.usage.codex_quota"
 depends_on = [
     "mindroom.atomic_file",
+    "mindroom.background_tasks",
     "mindroom.credentials.manager",
     "mindroom.path_confinement",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
+    "mindroom.usage.provider_probes",
 ]
 visibility = ["mindroom.usage.codex_connections"]
 
@@ -17158,13 +17164,14 @@ depends_on = []
 [[modules]]
 path = "mindroom.usage.provider_probes"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.llm",
     "mindroom.providers.claude_code",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
     "mindroom.model_defaults",
 ]
-visibility = ["mindroom.usage.provider_limits"]
+visibility = ["mindroom.usage.codex_quota", "mindroom.usage.provider_limits"]
 
 [[modules]]
 path = "mindroom.usage.provider_accounts"

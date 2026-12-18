@@ -20,8 +20,22 @@ export interface RequestErrorMessages {
   preconditionOnConflict?: boolean;
 }
 
+/** An unsuccessful HTTP response, with the same user-facing message as before. */
+export class HttpStatusError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 /** A stale mutation precondition requires review, not retrying the same action. */
-export class PreconditionFailedError extends Error {}
+export class PreconditionFailedError extends HttpStatusError {
+  constructor(message: string, status = 412) {
+    super(message, status);
+  }
+}
 
 // Conflicts, failed preconditions, oversized bodies, and invalid bodies explain themselves.
 const USER_FACING_DETAIL_STATUSES = new Set([409, 412, 413, 422]);
@@ -178,39 +192,44 @@ async function readResponse<T>(
   response: Response,
   messages: RequestErrorMessages,
 ): Promise<T> {
-  if (response.status === 401)
-    throw new Error(
+  const { status } = response;
+  if (status === 401)
+    throw new HttpStatusError(
       "Your session has expired. Reload this page to sign in again.",
+      status,
     );
-  if (response.status === 403) {
+  if (status === 403) {
     const detail = messages.forbiddenDetail ? await readDetail(response) : null;
-    throw new Error(
+    throw new HttpStatusError(
       (typeof detail === "string" && detail) ||
         (messages.forbidden ??
           "Connections are not available for this account."),
+      status,
     );
   }
-  if (response.status === 404 && messages.notFound)
-    throw new Error(messages.notFound);
-  if (USER_FACING_DETAIL_STATUSES.has(response.status)) {
+  if (status === 404 && messages.notFound)
+    throw new HttpStatusError(messages.notFound, status);
+  if (USER_FACING_DETAIL_STATUSES.has(status)) {
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
-    if (
-      response.status === 412 ||
-      (response.status === 409 && messages.preconditionOnConflict)
-    )
+    if (status === 412 || (status === 409 && messages.preconditionOnConflict))
       throw new PreconditionFailedError(
         message ?? "Could not complete the request.",
+        status,
       );
-    if (message) throw new Error(message);
+    if (message) throw new HttpStatusError(message, status);
   }
-  if (response.status === 503 && messages.unavailableDetail) {
+  if (status === 503 && messages.unavailableDetail) {
     const detail = await readDetail(response);
-    if (typeof detail === "string" && detail) throw new Error(detail);
+    if (typeof detail === "string" && detail)
+      throw new HttpStatusError(detail, status);
   }
   if (!response.ok)
-    throw new Error("Could not complete the request. Try again.");
-  if (response.status === 204) return undefined as T;
+    throw new HttpStatusError(
+      "Could not complete the request. Try again.",
+      status,
+    );
+  if (status === 204) return undefined as T;
   try {
     return (await response.json()) as T;
   } catch {

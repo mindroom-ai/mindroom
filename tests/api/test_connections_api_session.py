@@ -870,6 +870,22 @@ def test_same_origin_get_without_origin_header(
     assert client.delete(_TOKEN, headers=fetch_site).status_code == 403
 
 
+def test_codex_refresh_requires_same_origin_or_origin_bound_bearer(
+    signin: dict[str, Any],
+    binding_homeserver: ComputerPeer,
+) -> None:
+    """The new mutation requires the same origin proof as Codex connect and disconnect."""
+    path = "/api/connections/model-accounts/codex/refresh"
+    client = signin["client"]
+    assert sign_in(client, "openid-secret").status_code == 200
+    assert client.post(path, json={}).status_code == 403
+    assert client.post(path, headers={"Origin": CHAT_ORIGIN}, json={}).status_code == 403
+    assert client.post(path, headers={"Origin": PORTAL_ORIGIN}, json={}).status_code == 204
+    headers = _bearer(client, binding_homeserver)
+    assert client.post(path, headers=headers, json={}).status_code == 204
+    assert client.post(path, headers={**headers, "Origin": PORTAL_ORIGIN}, json={}).status_code == 403
+
+
 def test_no_fallback_to_valid_cookie_and_no_stale_user_access(
     signin: dict[str, Any],
     binding_homeserver: ComputerPeer,
