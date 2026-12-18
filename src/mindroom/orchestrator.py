@@ -33,7 +33,6 @@ from mindroom.api.app_state import EmbeddedRuntime, ensure_app_state
 from mindroom.api.startup_probes import serve_startup_probes
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.manager import approval_card_store, initialize_approval_store
-from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.approval.transport import ApprovalMatrixTransport
@@ -114,6 +113,7 @@ from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisoned
 from mindroom.startup_maintenance import StartupMaintenanceController
 from mindroom.storage_format import check_storage_format, finalize_storage_format
 from mindroom.token_counting.families import start_loading_o200k
+from mindroom.tool_system.plugin_actions import bind_plugin_runtime, get_plugin_runtime
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import (
     ConfigPlugins,
@@ -1532,8 +1532,8 @@ class _MultiAgentOrchestrator:
                     name="embedder_startup_health_check",
                 )
                 self.config_reload.startup_published(config)
-                if not self._stopping:
-                    bind_tool_approval_decisions(self)
+                if not self.config_reload.shutting_down:
+                    bind_plugin_runtime(self)
                     await self._reminders.sync(self.config)
                     await self._budgets.sync(self.config)
                 maintenance_bots = self._running_bots_for_entities(self.agent_bots)
@@ -1930,11 +1930,47 @@ class _MultiAgentOrchestrator:
         journal = self._open_journal
         return journal is None or not self._journal_held or await journal.store.still_usable()
 
-    async def _audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+    async def audit_redactions(self, refs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
         """Return the refs to mask, including any whose sync gaps could not be repaired."""
+        masked, _ = await self._audit_redactions(refs)
+        return masked
+
+    async def approval_card_visible(self, ref: tuple[str, str], prove_card: Callable[[bool], Awaitable[bool]]) -> bool:
+        """Audit redactions and require exact evidence, with a join floor when coverage is incomplete."""
+        journal = self._open_journal
+        masked, truncated_only = await self._audit_redactions((ref,))
+        if journal is None or (ref in masked and ref not in truncated_only):
+            return False
+        joined = self._joined_audit_bots(ref[0])
+        if not joined or not all(bot.first_sync_complete for bot in joined):
+            return False
+        require_current_join = ref in truncated_only or not all(
+            bot.interactive_projection_ready(ref[0]) for bot in joined
+        )
+        if not await prove_card(require_current_join):
+            return False
+        unfinished, repairable, redacted = await journal.store.audit_redactions_snapshot((ref[0],), (ref,))
+        joined = self._joined_audit_bots(ref[0])
+        if repairable or redacted or not joined or not all(bot.first_sync_complete for bot in joined):
+            return False
+        return require_current_join or (
+            not unfinished and all(bot.interactive_projection_ready(ref[0]) for bot in joined)
+        )
+
+    def _joined_audit_bots(self, room_id: str) -> list[AgentBot]:
+        return [
+            bot
+            for bot in self.agent_bots.values()
+            if bot.running and bot.client is not None and room_id in bot.client.rooms
+        ]
+
+    async def _audit_redactions(
+        self,
+        refs: Sequence[tuple[str, str]],
+    ) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
         journal = self._open_journal
         if journal is None:
-            return set(refs)
+            return set(refs), set()
 
         async def repair(room_id: str, bot: AgentBot) -> None:
             client = bot.client
@@ -1947,9 +1983,8 @@ class _MultiAgentOrchestrator:
 
         uncovered: set[str] = set()
         candidates: dict[str, dict[str, AgentBot]] = {}
-        bots = self.agent_bots.values()
         for room_id in dict.fromkeys(room for room, _ in refs):
-            joined = [bot for bot in bots if bot.running and bot.client is not None and room_id in bot.client.rooms]
+            joined = self._joined_audit_bots(room_id)
             if not joined or any(not bot.first_sync_complete for bot in joined):
                 uncovered.add(room_id)
             else:
@@ -1967,12 +2002,15 @@ class _MultiAgentOrchestrator:
             )
             for batch in batched(repairs, 16, strict=False):
                 await asyncio.gather(*(repair(room_id, bot) for room_id, bot in batch))
-        snapshot_unfinished, redacted = await journal.store.audit_redactions_snapshot(
+        snapshot_unfinished, repairable, redacted = await journal.store.audit_redactions_snapshot(
             list(candidates),
             [ref for ref in refs if ref[0] not in uncovered],
         )
-        uncovered.update(snapshot_unfinished)
-        return redacted | {ref for ref in refs if ref[0] in uncovered}
+        truncated_only = snapshot_unfinished - repairable - uncovered
+        return (
+            redacted | {ref for ref in refs if ref[0] in uncovered | snapshot_unfinished},
+            {ref for ref in refs if ref[0] in truncated_only and ref not in redacted},
+        )
 
     def embedded_runtime(self) -> EmbeddedRuntime:
         """Return what this runtime lends the dashboard API it serves."""
@@ -2000,7 +2038,7 @@ class _MultiAgentOrchestrator:
             reminders=self._reminders,
             owner_client=lambda: self.running_entity_client(ROUTER_AGENT_NAME),
             activity_store=None if self._activity is None else self._activity.store,
-            redacted_event_ids=self._audit_redactions,
+            redacted_event_ids=self.audit_redactions,
         )
 
     async def _reply_delivery_open(self, entity_name: str, reply_id: str, delivery_id: str) -> bool:
@@ -2035,6 +2073,8 @@ class _MultiAgentOrchestrator:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self.reactive_triggers.begin_shutdown()
         self.config_reload.begin_shutdown()
+        if get_plugin_runtime() is self:
+            bind_plugin_runtime(None)
         self.workflow_engine.begin_shutdown()
         self.agent_cli_registry.begin_shutdown()
 
@@ -2047,7 +2087,6 @@ class _MultiAgentOrchestrator:
         self._runtime_ready_event.clear()
         # First, so integration events that arrive from now on are refused instead of reaching stopping bots.
         integration_runtimes = self._unbind_integrations()
-        bind_tool_approval_decisions(None)
         self.begin_shutdown()
         self.fleet.begin_process_shutdown()
         self._tool_job_runtime.begin_shutdown()

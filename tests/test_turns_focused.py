@@ -192,6 +192,7 @@ from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
+from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import no_reply_jobs
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _bot
@@ -278,7 +279,12 @@ class _RecordingConversations:
     def continues_interrupted_reply(self, key: ResponseLifecycleKey, sources: Iterable[str]) -> bool:  # noqa: ARG002
         return False
 
-    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ImmediateLifecycleReservation:  # noqa: ARG002
+    async def reserve_response_lifecycle(
+        self,
+        response_envelope: MessageEnvelope,  # noqa: ARG002
+        *,
+        visible_event_ids: tuple[str, ...] | None = None,  # noqa: ARG002
+    ) -> _ImmediateLifecycleReservation:
         return _ImmediateLifecycleReservation()
 
     def reserve_waiting_human_message(
@@ -908,6 +914,7 @@ def _build_harness(
             visible_responses=visible_responses,
             retry_dispatch_sources=_retry_dispatch_sources,
             settle_dispatch_sources=_settle_ignored_dispatch_sources,
+            read_selection=AsyncMock(return_value=None),
             dispatch_source_is_terminal=_dispatch_source_is_terminal,
         ),
     )
@@ -7723,16 +7730,38 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_answered", [False, True], ids=["open", "owner-finished"])
-async def test_steward_does_not_route_another_bots_numeric_selection(
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    "disposition",
+    [
+        "open",
+        "won",
+        "lost-pending",
+        "lost-settled",
+        "never-eligible",
+        "revoked-before",
+        "revoked-after",
+        "departed-confirmed",
+        "departed-passive",
+    ],
+)
+async def test_steward_does_not_route_another_bots_numeric_selection(  # noqa: C901, PLR0915 - one owner/steward journey
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     journal_store: EventJournalStore,
-    *,
-    already_answered: bool,
+    disposition: str,
 ) -> None:
-    """A two-agent thread's steward leaves a matching digit to the bot that asked the question."""
+    """A steward respects current access until the prompt owner confirms the digit has lost."""
     config = _two_agent_config(tmp_path)
-    room = _room_with_members(config, "general", "research")
+    config.agents["writer"] = AgentConfig(display_name="Writer")
+    persist_entity_accounts(config, runtime_paths_for(config))
+    allow = ResponderAccessConfig(users=[_OWNER, _SENDER])
+    for agent in config.agents.values():
+        agent.access = allow
+    config.router.access = allow
+    if disposition == "never-eligible":
+        config.agents["general"].access = ResponderAccessConfig(users=[_OWNER])
+    room = _joined_room(config, ROUTER_AGENT_NAME, "general", "research", "writer", requester=_SENDER)
     bot_a_id = _entity_user_id(config, "general")
     bot_b_id = _entity_user_id(config, "research")
     root = _text_event("Help me choose", event_id=_THREAD_ROOT)
@@ -7753,15 +7782,27 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
         is_full_history=True,
     )
     owner = _build_harness(config, tmp_path / "owner", agent_name="general", thread_history=history)
-    steward = _build_harness(config, tmp_path / "steward", agent_name="research", thread_history=history)
+    # Leave the steward free to route: it has not seen any agent take over this thread.
+    steward_history = thread_history_result(
+        [make_visible_message(body=root.body, event_id=root.event_id)],
+        is_full_history=True,
+    )
+    steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME, thread_history=steward_history)
     assert isinstance(steward.runtime.orchestrator, ReadyRuntime)
-    steward.runtime.orchestrator.steward = "research"
+    steward.runtime.orchestrator.steward = ROUTER_AGENT_NAME
     steward.runtime.orchestrator.journal_store = journal_store
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("writer")),
+    )
     principal = journal_store.principal(journal_principal_id("general", bot_a_id))
+    await admit_room_membership(principal, room.room_id, "join")
     _replace_harness_deps(owner, interactive_questions=principal)
     _replace_harness_deps(
         steward,
-        interactive_questions=journal_store.principal(journal_principal_id("research", bot_b_id)),
+        interactive_questions=journal_store.principal(
+            journal_principal_id(ROUTER_AGENT_NAME, _entity_user_id(config, ROUTER_AGENT_NAME)),
+        ),
     )
     for event in (root, question):
         await principal.admit(
@@ -7770,23 +7811,90 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
         )
 
     answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
+    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    assert await principal.stored_selection_revision(answer.event_id) == question.event_id
+    lost = disposition not in {"open", "won"}
+    if lost:
+        winner = _text_event("1", event_id="$winner", thread_id=_THREAD_ROOT, origin_server_ts=1_000_003)
+        await principal.admit(_inbound_event(room.room_id, winner, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        assert isinstance(await principal.claim_interactive_text(source_event_id=winner.event_id), InteractiveSelection)
+        await principal.settle(winner.event_id)
+        await _redact_steward_prompt(principal, room, question)
+        assert await principal.is_pending(answer.event_id)
 
-    async def answer_on_owner() -> None:
-        await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
-        await owner.deliver(room, answer)
-        await principal.settle(answer.event_id)
-        [request] = owner.runner.requests
-        assert request.response_envelope.target.reply_to_event_id == question.event_id
+    async def answer_on_owner(*, settle: bool = True) -> None:
+        if lost:
+            assert await owner.ingress.handle_text_event(room, answer) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+            assert not owner.runner.requests
+        else:
+            await owner.deliver(room, answer)
+            [request] = owner.runner.requests
+            assert request.response_envelope.target.reply_to_event_id == question.event_id
+        if settle:
+            await principal.settle(answer.event_id)
 
-    if already_answered:
-        await answer_on_owner()
+    departed = disposition.startswith("departed-")
+    owner_first = disposition in {"won", "lost-settled", "revoked-after", "departed-confirmed"}
+    if owner_first:
+        await answer_on_owner(settle=not departed)
+    if disposition.startswith("revoked"):
+        config.agents["general"].access = ResponderAccessConfig(users=[_OWNER])
+    route = disposition in {"never-eligible", "revoked-before", "departed-passive"}
+    confirmed = SemanticConsumer.INTERACTIVE_TEXT_LOST.value if owner_first else None
+
+    async def loss_state() -> tuple[str, str | None, int]:
+        row = await journal_store.backend.read(
+            lambda tx: tx.fetchone(
+                "SELECT source_json, semantic_consumer, lost_interactive_text FROM journal_events WHERE event_id = ?",
+                (answer.event_id,),
+            ),
+        )
+        assert row is not None
+        return row["source_json"], row["semantic_consumer"], row["lost_interactive_text"]
+
+    if departed:
+        assert (await loss_state())[1:] == (confirmed, int(not owner_first))
+        assert await principal.is_pending(answer.event_id)
+        await admit_room_membership(principal, room.room_id, "leave")
+        room.remove_member(bot_a_id)
+        candidates = await steward.policy.responder_candidates_for_room(room, _SENDER)
+        assert {candidate.full_id for candidate in candidates} == {bot_b_id, _entity_user_id(config, "writer")}
+    else:
+        owner_eligible = not (route or disposition == "revoked-after")
+        assert owner.policy.can_reply_to_sender_in_room(_SENDER, room.room_id) is owner_eligible
     await steward.deliver(room, answer)
     assert steward.policy.plan_turn_calls == 1
+    # Even a successful relay settles the steward's local copy without a local turn.
     assert steward.ignored_dispatch_sources == [(answer.event_id,)]
-    assert steward.gateway.routes == []
-    assert steward.runner.requests == []
-    if not already_answered:
+    assert [entry["body"] for entry in steward.gateway.routes] == (["1"] if route else [])
+    assert not steward.runner.requests
+    if departed:
+        assert await principal.is_settled(answer.event_id)
+        assert await loss_state() == ("", confirmed, 0)
+    if not owner_first and not route:
         await answer_on_owner()
+
+
+async def _redact_steward_prompt(
+    principal: PrincipalStore,
+    room: nio.MatrixRoom,
+    question: nio.RoomMessageText,
+) -> None:
+    redaction = nio.RedactionEvent.from_dict(
+        {
+            "type": "m.room.redaction",
+            "event_id": "$redaction",
+            "origin_server_ts": 1_000_004,
+            "sender": question.sender,
+            "redacts": question.event_id,
+            "content": {},
+        },
+    )
+    assert isinstance(redaction, nio.RedactionEvent)
+    await principal.admit(
+        _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
+        _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=question.sender),
+    )
 
 
 async def _project_text_prompt(

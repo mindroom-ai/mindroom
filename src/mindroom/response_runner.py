@@ -261,6 +261,14 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
     return existing_event(request)[1]
 
 
+def _last_visible_source_event_id(request: ResponseRequest) -> str | None:
+    """Use the explicit Matrix sources, including no source for a synthetic turn."""
+    sources = (
+        request.sources.logical_source_event_ids if request.visible_event_ids is None else request.visible_event_ids
+    )
+    return sources[-1] if sources else None
+
+
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """Record what started this turn, so stored runs show which automation asked or that MindRoom wrote the prompt.
 
@@ -506,6 +514,10 @@ class ResponseRunner:
     cli_waiters: CliWaiters = field(repr=False)
     active_runs: ActiveRunPublisher | None = field(default=None, repr=False)
     prepare_rerun_replay: Callable[[JournalEvent], Awaitable[ResponseRequest | None]] | None = field(
+        default=None,
+        repr=False,
+    )
+    enqueue_interactive_answer: Callable[[JournalEvent], Coroutine[Any, Any, None]] | None = field(
         default=None,
         repr=False,
     )
@@ -952,18 +964,25 @@ class ResponseRunner:
         EventKind.JOB_FOLLOW_UP: lambda self, event: self._run_job_follow_up(event),
         EventKind.COMPACTION: lambda self, event: self._run_compaction(event),
         EventKind.TURN_RERUN: lambda self, event: self._run_turn_rerun(event),
+        EventKind.INTERACTIVE_ANSWER: lambda self, event: self._enqueue_interactive_answer(event),
     }
 
     async def handoff_runtime_source(self, event: JournalEvent) -> None:
-        """Hand a runtime source to a detached response owner; its reply, or that owner, settles it.
+        """Give an unowned runtime source to the inbox or, for an interactive answer, to its selection barrier.
 
-        The dispatcher hands over only a source no live owner holds. One that parked while the dispatcher prepared
-        the handoff gets no owner here, so a stop never finds a task it registered after draining began.
+        The barrier queues behind earlier ingress before transferring the answer to inbox ownership. The inbox owner
+        or its reply settles the source. A source that parks during handoff stays pending rather than starting new work
+        after draining begins.
         """
         if self.runtime_source_parked(event) or self.inbox.has_live_inbox_response(event.event_id):
             return
+        run = self._RUNTIME_SOURCE_HANDLERS[event.kind]
+        if event.kind is EventKind.INTERACTIVE_ANSWER:
+            # Coalescing owns it first; the selection barrier will hand it to the inbox.
+            await run(self, event)
+            return
         self.inbox.track_inbox_response(
-            self._RUNTIME_SOURCE_HANDLERS[event.kind](self, event),
+            run(self, event),
             name=f"{event.kind}:{event.event_id}",
             room_id=event.room_id,
             source_event_ids=(event.event_id,),
@@ -971,9 +990,9 @@ class ResponseRunner:
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
-        """Keep new folds and reruns pending while this runtime is not accepting work."""
+        """Keep new folds, reruns, and plugin answers pending while this runtime is not accepting work."""
         return (
-            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
+            event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN, EventKind.INTERACTIVE_ANSWER}
             and self.deps.runtime.phase is not RunPhase.ACCEPTING
         )
 
@@ -983,6 +1002,11 @@ class ResponseRunner:
         request = await self.prepare_rerun_replay(event)
         if request is None or isinstance(await self.generate_response(request), Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
+
+    async def _enqueue_interactive_answer(self, event: JournalEvent) -> None:
+        """Queue a claimed plugin answer in the normal ingress lane."""
+        assert self.enqueue_interactive_answer is not None
+        await self.enqueue_interactive_answer(event)
 
     async def _run_job_follow_up(self, event: JournalEvent) -> None:
         """Run the turn a follow-up asks for, then settle a follow-up no reply took."""
@@ -1972,6 +1996,9 @@ class ResponseRunner:
         it reads the contact again: a contact removed while the turn prepared or waited on its participation gets none.
         Like typing, it is best-effort, so failing to send it never fails the turn.
         """
+        visible_source = _last_visible_source_event_id(request)
+        if visible_source is None:
+            return
         try:
             if self._runs_nothing(request) is not None:
                 return
@@ -1979,7 +2006,7 @@ class ResponseRunner:
                 await self.deps.delivery_gateway.send_judgment_reaction(
                     turn_id=request.response_envelope.source_event_id,
                     room_id=request.room_id,
-                    event_id=request.sources.logical_source_event_ids[-1],
+                    event_id=visible_source,
                     key="👀",
                     kind="contact_turn",
                 )
@@ -2471,15 +2498,17 @@ class ResponseRunner:
                     progress=progress,
                 )
                 # Only a participation check that chose to stay silent ends a turn declined.
+                visible_source = _last_visible_source_event_id(request)
                 if (
-                    request.participation is not None
+                    visible_source is not None
+                    and request.participation is not None
                     and request.participation.decline_reaction is not None
                     and delivery.ending == DECLINED.ending
                 ):
                     await self.deps.delivery_gateway.send_judgment_reaction(
                         turn_id=request.response_envelope.source_event_id,
                         room_id=request.room_id,
-                        event_id=request.sources.logical_source_event_ids[-1],
+                        event_id=visible_source,
                         key=request.participation.decline_reaction,
                         kind="participation_decline",
                     )

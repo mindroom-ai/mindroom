@@ -36,6 +36,7 @@ from . import (
     approval_continuations,
     interactive_questions,
     membership_hooks,
+    membership_state,
     outbox,
     reads,
     replies,
@@ -847,8 +848,8 @@ def _advance_membership_epoch(
     # survive, as everything above does, because they are still the proof that
     # these events already had their one turn.
     #
-    # Only the turn-backed kinds and reactions already claimed by an interactive
-    # response. Other reactions do not enqueue an answer and still owe their
+    # Only the turn-backed kinds, plugin answers, and reactions already claimed
+    # by an interactive response. Other reactions do not enqueue an answer and still owe their
     # hook work. A redaction in particular still owes real cleanup -- removing
     # the redacted request from durable turn and session state -- and sweeping
     # it up here would drop that work silently and let the redacted content
@@ -856,18 +857,21 @@ def _advance_membership_epoch(
     transaction.execute(
         f"""
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', lost_interactive_text = 0,
+            semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
-            kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+            kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS}, ?)
             OR (kind = ? AND semantic_consumer = ?)
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
         (
             SETTLED_STATE,
+            SemanticConsumer.INTERACTIVE_TEXT_LOST.value,
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
+            EventKind.INTERACTIVE_ANSWER.value,
             EventKind.REACTION.value,
             SemanticConsumer.INTERACTIVE_REACTION.value,
         ),
@@ -1157,16 +1161,17 @@ def _settle_redacted_turn_source(
     Approval continuations dispatch before event-kind ingress, so preserving
     one cannot replay its source through a message or media callback.
     """
-    transaction.execute(
+    retired = transaction.fetchone(
         f"""
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', semantic_consumer = NULL, lost_interactive_text = 0
         WHERE principal_id = ? AND room_id = ? AND event_id = ? AND state = ?
           AND kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
           AND NOT EXISTS (
               SELECT 1 FROM {approval_continuations.HELD_SOURCES}
               WHERE held_source.principal_id = ? AND held_source.event_id = ?
           )
+        RETURNING event_id
         """,  # noqa: S608 - placeholders are generated, values are still bound
         (
             SETTLED_STATE,
@@ -1179,6 +1184,8 @@ def _settle_redacted_turn_source(
             event_id,
         ),
     )
+    if retired is not None:
+        _discard_selection(transaction, principal_id, event_id)
 
 
 def admitted_thread_id(
@@ -1223,11 +1230,7 @@ def admitted_membership_owner(
     The row survives every fence on purpose, so this answer stays available
     for as long as the turn it authorized can still be running.
     """
-    row = transaction.fetchone(
-        "SELECT room_id, membership_epoch FROM journal_events WHERE principal_id = ? AND event_id = ?",
-        (principal_id, event_id),
-    )
-    return None if row is None else (str(row["room_id"]), int(row["membership_epoch"]))
+    return membership_state.admitted_membership_owner(transaction, principal_id, event_id)
 
 
 def pending(
@@ -1637,17 +1640,22 @@ def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:
 
     Settled is the whole source fact. Why ordinary work ended -- answered, or
     deliberately not answered -- was recorded for a while and never once read
-    back. An interactive prompt revision is different: its consumed-by source
-    remains on that immutable revision so projection repair cannot revive it.
+    back. An exact text loss stays classified so a later steward cannot route it.
+    A prompt revision's consumed-by source also remains so projection repair cannot revive it.
     """
     transaction.execute(
         """
         UPDATE journal_events
-        SET state = ?, source_json = '', semantic_consumer = NULL
+        SET state = ?, source_json = '', lost_interactive_text = 0,
+            semantic_consumer = CASE WHEN semantic_consumer = ? THEN semantic_consumer END
         WHERE principal_id = ? AND event_id = ? AND state = 'pending'
         """,
-        (SETTLED_STATE, principal_id, event_id),
+        (SETTLED_STATE, SemanticConsumer.INTERACTIVE_TEXT_LOST.value, principal_id, event_id),
     )
+    _discard_selection(transaction, principal_id, event_id)
+
+
+def _discard_selection(transaction: Transaction, principal_id: str, event_id: str) -> None:
     transaction.execute(
         "DELETE FROM interactive_selections WHERE principal_id = ? AND source_event_id = ?",
         (principal_id, event_id),

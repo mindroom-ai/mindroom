@@ -75,6 +75,7 @@ Users answer where the question was asked, in its thread or in the main room, in
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.
 Only human users can answer; reactions and messages from agents are ignored.
+A trusted plugin can [offer the same question in another interface](https://docs.mindroom.chat/plugins/#answering-interactive-questions) and record an authenticated human's choice without impersonating them on Matrix.
 
 ## Limitations
 

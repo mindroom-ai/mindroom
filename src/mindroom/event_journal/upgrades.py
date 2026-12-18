@@ -102,6 +102,31 @@ def _upgrade_projected_event_type(transaction: Transaction, inspector: SchemaIns
     transaction.execute("ALTER TABLE unresolved_edits_with_type RENAME TO unresolved_edits")
 
 
+# LEGACY_COMPAT: outbox rows that did not retain new prompt event IDs before acknowledgement.
+# Legacy format: delivery rows name the new event only after projection.
+# Last legacy release: all releases before trusted-plugin answers.
+# Handling: leave the hint NULL; only an exact send or reconciliation result can fill it.
+# Coverage: tests/test_event_journal_store.py::test_upgrade_outbox_for_sent_prompt_event_ids.
+def _upgrade_outbox_sent_prompt_event_id(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("matrix_delivery_outbox")
+    if columns and "sent_prompt_event_id" not in columns:
+        transaction.execute("ALTER TABLE matrix_delivery_outbox ADD COLUMN sent_prompt_event_id TEXT")
+
+
+# LEGACY_COMPAT: journal sources without a passive text-loss marker.
+# Legacy format: pending sources have no record of a lost text selection once its snapshot is gone.
+# Last legacy release: all releases before trusted-plugin answers.
+# Handling: default the marker to zero; only new exact revision claims can mark losses.
+# Coverage: tests/test_event_journal_store.py::test_upgrade_journal_events_lost_interactive_text.
+def _upgrade_journal_events_lost_interactive_text(transaction: Transaction, inspector: SchemaInspector) -> None:
+    columns = inspector.columns("journal_events")
+    if columns and "lost_interactive_text" not in columns:
+        transaction.execute("""
+            ALTER TABLE journal_events ADD COLUMN lost_interactive_text INTEGER NOT NULL DEFAULT 0
+                CHECK (lost_interactive_text IN (0, 1))
+            """)
+
+
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
@@ -109,6 +134,8 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_hydration_walk_version,
     upgrade_outbox_reply_rows,
     upgrade_outbox_response_intent,
+    # Cancelling legacy continuations settles their sources through the current journal code.
+    _upgrade_journal_events_lost_interactive_text,
     upgrade_continuation_identity,
     upgrade_failure_kind,
     upgrade_approval_records,
@@ -117,6 +144,7 @@ _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     _upgrade_turn_media_provenance,
     _upgrade_source_disposition,
     _upgrade_projected_event_type,
+    _upgrade_outbox_sent_prompt_event_id,
 )
 
 

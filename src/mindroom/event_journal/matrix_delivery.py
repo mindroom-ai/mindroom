@@ -173,6 +173,20 @@ class _PrepareDelivery(Protocol):
         ...
 
 
+class _ClaimDelivery(Protocol):
+    """Claim a row that requires proof before its attempt is recorded."""
+
+    async def __call__(
+        self,
+        *,
+        delivery_id: str,
+        stage: DeliveryStage,
+        sending_device_id: str | None,
+    ) -> MatrixDelivery | None:
+        """Claim under the delivery lock but outside any existing database transaction."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class MatrixDeliveryWorker:
     """Claim-before-send delivery against one principal's outbox."""
@@ -218,6 +232,9 @@ class MatrixDeliveryWorker:
     )
 
     prepare_before_claim: _PrepareDelivery | None = None
+    claim: _ClaimDelivery | None = None
+    # Some event types can change their send endpoint when the room enables encryption.
+    transaction_endpoint_matches: Callable[[MatrixDelivery], bool] | None = None
 
     def _delivery_lock(self, delivery_id: str) -> asyncio.Lock:
         """Return the lock ordering visible delivery for one durable identity."""
@@ -455,7 +472,9 @@ class MatrixDeliveryWorker:
             return True
         if claimed.sending_device_id is None or self.sending_device_id is None:
             return False
-        return claimed.sending_device_id == self.sending_device_id
+        return claimed.sending_device_id == self.sending_device_id and (
+            self.transaction_endpoint_matches is None or self.transaction_endpoint_matches(claimed)
+        )
 
     async def flush(self, *, delivery_id: str, stage: DeliveryStage) -> str | None:
         """Send one enqueued delivery, or resend the identical one.
@@ -465,8 +484,8 @@ class MatrixDeliveryWorker:
 
         Between the claim and the send sits the one question the outbox cannot
         answer from its own state: is the frozen transaction ID still proof
-        that a resend cannot duplicate? When it is not -- when the device that
-        attempted this row is not the device about to retry it -- the room is
+        that a resend cannot duplicate? If the retry would use a different
+        device or send endpoint than the earlier attempt, the room is
         asked directly, and an answer already there is adopted instead of sent
         again.
         """
@@ -568,7 +587,8 @@ class MatrixDeliveryWorker:
         """Claim the prepared row and resolve it without letting a later live write overtake it."""
         if cancellation.stopping():
             return _FlushOutcome(event_id=None)
-        claimed = await self.store.claim_matrix_delivery(
+        claim = self.claim or self.store.claim_matrix_delivery
+        claimed = await claim(
             delivery_id=delivery_id,
             stage=stage,
             sending_device_id=self.sending_device_id,
@@ -577,8 +597,8 @@ class MatrixDeliveryWorker:
             stored = await self.store.load_matrix_delivery(delivery_id=delivery_id, stage=stage)
             live = stored is not None and not stored.resolved
             needs_preparation = stored is not None and stored.response_intent is not None
-            blocked_final = live and stage is DeliveryStage.FINAL and not needs_preparation
-            retry_required = live and (blocked_final or needs_preparation)
+            blocked_final = live and stage is DeliveryStage.FINAL and not needs_preparation and self.claim is None
+            retry_required = live and (blocked_final or needs_preparation or self.claim is not None)
             logger.info(
                 "matrix_delivery_stage_blocked" if retry_required else "matrix_delivery_row_withdrawn",
                 delivery_id=delivery_id,
@@ -716,7 +736,7 @@ class MatrixDeliveryWorker:
         claimed: MatrixDelivery,
         event_id: str,
     ) -> tuple[ProjectedEvent, ...]:
-        """Avoid Matrix reads once this delivery's membership is already stale."""
+        """Record the sent prompt ID before observing it, skipping stale membership."""
         if self.observe_delivered is None:
             return ()
         # This is only an I/O short-circuit. The acknowledgement transaction
@@ -724,6 +744,12 @@ class MatrixDeliveryWorker:
         # races this read.
         if claimed.membership_epoch != await self.store.membership_epoch(claimed.room_id):
             return ()
+        if claimed.edits_event_id is None and claimed.has_interactive_prompt:
+            await self.store.record_sent_prompt_event(
+                delivery_id=claimed.delivery_id,
+                stage=claimed.stage,
+                event_id=event_id,
+            )
         return await self.observe_delivered(claimed, event_id)
 
     async def _finish_flush(self, outcome: _FlushOutcome, cancellation: _DeliveryPass) -> str | None:

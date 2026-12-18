@@ -45,6 +45,7 @@ from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
     bot_ingestion_config,
     has_received_sliding_input,
+    has_retained_classic_sync_work,
     probe_initial_room_state,
     subscribe_sliding_rooms,
 )
@@ -265,6 +266,7 @@ class AgentBot:
     last_sync_time: datetime | None
     _last_sync_monotonic: float | None
     _first_sync_done: bool
+    _interactive_sync_completions_needed: int
     _kept_rooms: set[str]
     _sliding_room_demand: dict[str, Literal["requested", "observed"]]
     _bot_ready_hooks_task: asyncio.Task[None] | None = None
@@ -334,6 +336,7 @@ class AgentBot:
         self.last_sync_time = None
         self._last_sync_monotonic = None
         self._first_sync_done = False
+        self._interactive_sync_completions_needed = 0
         self._kept_rooms = set()
         self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
@@ -488,6 +491,7 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
+                interactive_projection_ready=self.interactive_projection_ready,
             ),
         )
         self._conversation_resolver = ConversationResolver(
@@ -654,6 +658,7 @@ class AgentBot:
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
+                hydrator=self._conversation_reader.hydrator,
             ),
         )
         self._post_response_effects_support = PostResponseEffectsSupport(
@@ -793,9 +798,11 @@ class AgentBot:
                 visible_responses=self._visible_responses,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
                 settle_dispatch_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
+                read_selection=principal.stored_selection,
                 dispatch_source_is_terminal=self._journal_dispatcher.source_is_terminal,
                 active_runs=active_runs,
                 can_publish_active_run=can_publish_active_run,
+                prepare_plugin_answer=self._prepare_plugin_answer_replay,
             ),
         )
         self._voice_ingress = VoiceIngress(
@@ -1185,6 +1192,24 @@ class AgentBot:
         )
         self._journal_dispatcher.wake()
 
+    def wake_journal_dispatch(self) -> None:
+        """Wake this bot after an SDK caller commits a runtime source."""
+        self._journal_dispatcher.wake()
+
+    async def _prepare_plugin_answer_replay(self, room_id: str, question_id: str, source_id: str) -> bool:
+        hydrator = self._conversation_reader.hydrator
+        principal = self.journal_principal()
+        await hydrator.repair_room_history(room_id)
+        revision_id = await principal.stored_selection_revision(source_id)
+        if revision_id is None:
+            return False
+        intact, _, read_matrix = await hydrator.prove_interactive_prompt(room_id, question_id, revision_id)
+        return intact and (not read_matrix or await principal.stored_selection_revision(source_id) == revision_id)
+
+    async def flush_interactive_answer_receipt(self, revision_event_id: str) -> None:
+        """Try to deliver the outbox receipt for an accepted plugin answer."""
+        await self._delivery_gateway.flush_interactive_answer_receipt(revision_event_id)
+
     async def after_goal_stop(self, stopped: AppliedTransition) -> None:
         """Wake the local span or approval after the goal command committed its Stop."""
         await self._delivery_gateway.after_reply_commit(stopped)
@@ -1244,6 +1269,11 @@ class AgentBot:
         self._response_runner = ResponseRunner(
             locked=locked_turns,
             prepare_rerun_replay=partial(prepare_rerun_replay, self),
+            enqueue_interactive_answer=lambda event: self._interactive_selections.enqueue_plugin_answer(
+                self._room_for_journal_event(event.room_id),
+                event,
+                self._turn_ingress.reserve_prompt_ingress_order,
+            ),
             approvals=self._approval_runner,
             inbox=inbox,
             lifecycle_coordinator=lifecycle_coordinator,
@@ -1831,6 +1861,18 @@ class AgentBot:
         """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
         return await self._room_lifecycle.is_room_retained(room_id)
 
+    def interactive_projection_ready(self, room_id: str) -> bool:
+        """Return whether this session has observed the room past any startup replay."""
+        return (
+            self.first_sync_complete
+            and self._interactive_sync_completions_needed == 0
+            and self._sliding_room_is_observed(room_id)
+        )
+
+    def _sliding_room_is_observed(self, room_id: str) -> bool:
+        """Require fresh per-room observation in Sliding mode, not just a restored nio room."""
+        return self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed"
+
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
         session = self._ingestion_session
@@ -1838,7 +1880,7 @@ class AgentBot:
             session is not None
             and not self.matrix_session_poisoned
             # A surviving runner can borrow this session before cleanup supplies any inventory.
-            and (self.config.matrix_sync.mode != "sliding" or self._sliding_room_demand.get(room_id) == "observed")
+            and self._sliding_room_is_observed(room_id)
             and await probe_initial_room_state(session, room_id) is True
         )
 
@@ -1948,6 +1990,11 @@ class AgentBot:
         if client is not None:
             await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
+        needed = self._interactive_sync_completions_needed
+        # Retained work may have a new or replayed receipt. Only a new receipt can
+        # finish the countdown: a retry of the same completion is not another frame.
+        if needed == 2 or (needed == 1 and receipt_new):
+            self._interactive_sync_completions_needed -= 1
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
@@ -2001,6 +2048,7 @@ class AgentBot:
         )
         self.client = opened.client
         self._ingestion_session = opened.session
+        self._interactive_sync_completions_needed = 2 if has_retained_classic_sync_work(opened.session) else 0
         self._sliding_room_demand.clear()
         return opened.client
 

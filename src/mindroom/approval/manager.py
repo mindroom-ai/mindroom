@@ -101,7 +101,7 @@ logger = get_logger(__name__)
 
 def _approval_action_authorized(card: ApprovalCardView, authorize_responder: Callable[[str], bool]) -> bool:
     """Authorize an actionable card against its trusted originating responder."""
-    entity_name = card.responder_entity_name if card.owner_kind == "reply" else card.invoking_agent
+    entity_name = card.authorization_responder
     return entity_name is not None and authorize_responder(entity_name)
 
 

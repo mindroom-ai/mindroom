@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
     from mindroom.hooks.context import HookContextSupport, MessageEnvelope
+    from mindroom.interactive_models import InteractivePrompt
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -696,9 +697,18 @@ class ResponseLifecycleCoordinator:
         while (conversation := self._conversations.get(lifecycle_key)) is not None and conversation.has_response_work():
             await conversation.wait_until_idle()
 
-    async def reserve_response_lifecycle(self, response_envelope: MessageEnvelope) -> _ResponseLifecycleReservation:
+    async def reserve_response_lifecycle(
+        self,
+        response_envelope: MessageEnvelope,
+        *,
+        visible_event_ids: tuple[str, ...] | None = None,
+    ) -> _ResponseLifecycleReservation:
         """Reserve FIFO admission on one canonical lifecycle before response preparation."""
-        reservation = self._begin_response_turn(response_envelope, signal_queued_message=True)
+        reservation = self._begin_response_turn(
+            response_envelope,
+            signal_queued_message=True,
+            visible_event_ids=visible_event_ids,
+        )
         try:
             await reservation._wait_until_reserved()
         except BaseException:
@@ -1061,6 +1071,8 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
+        revision_event_id: str | None,
+        interactive_prompt: InteractivePrompt | None,
         run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
@@ -1092,6 +1104,8 @@ class ResponseHookService:
                 delivery_kind=delivery_kind,
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
+                revision_event_id=revision_event_id,
+                interactive_prompt=interactive_prompt,
             ),
             run=run,
         )
@@ -1344,6 +1358,8 @@ class ResponseLifecycle:
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
+                        revision_event_id=final_delivery_outcome.revision_event_id,
+                        interactive_prompt=final_delivery_outcome.interactive_prompt,
                         run=run,
                     )
             elif (failure_reason := hook_failure_reason(final_delivery_outcome.ending)) is not None:

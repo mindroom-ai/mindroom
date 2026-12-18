@@ -25,6 +25,9 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
+A plugin answer instead claims the visible prompt revision and inserts its runtime source in one journal transaction.
+Replay enters the same coalescing barrier so the answer cannot overtake earlier messages from its requester.
+Its synthetic source has no visible Matrix event to mark as waiting and never becomes the source of a subsequent Matrix prompt.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
 A callback that runs payload building back inside turn dispatch after the lock was rejected, because data must cross the seam as values, not closures.
@@ -61,6 +64,7 @@ Interactive selections:
 - The selecting source, not the reusable question event, is the turn's execution and deduplication identity.
 - The selection's history ends at the selecting source while the question stays the reply target, so clarification in between remains available.
 - An interactive reaction stays pending while its detached response owns the selection, so a restart can replay it until delivery is durable.
+- Matrix assigns a new prompt's event ID, so an answer can recognize a pending create only after we know that exact ID; an edit already has its target before sending.
 
 When the current event is in thread history, its turn's history is bounded at that event, so later entries cannot enter a backlog turn's context or displace its earlier history from the budget.
 

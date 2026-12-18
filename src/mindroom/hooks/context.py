@@ -12,6 +12,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
+from mindroom.interactive_models import InteractivePrompt  # noqa: TC001 - public hook annotation
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.requester_identity import (
@@ -490,13 +491,15 @@ class FinalResponseDraft:
 
 @dataclass(frozen=True, slots=True)
 class ResponseResult:
-    """Final outcome after send or edit."""
+    """Final outcome after send or edit: the logical reply and its acknowledged Matrix revision."""
 
     response_text: str
     response_event_id: str
     delivery_kind: str
     response_kind: str
     envelope: MessageEnvelope
+    revision_event_id: str | None = field(default=None, kw_only=True)
+    interactive_prompt: InteractivePrompt | None = field(default=None, kw_only=True)
 
 
 @dataclass(slots=True)

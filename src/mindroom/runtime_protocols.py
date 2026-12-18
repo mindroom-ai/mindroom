@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     import nio
 
@@ -128,6 +128,14 @@ class OrchestratorRuntime(SupportsRunningState, Protocol):
 
     def event_journal_store(self) -> EventJournalStore:
         """Return the one event-journal store every bot of this runtime borrows."""
+        ...
+
+    def approval_card_visible(
+        self,
+        ref: tuple[str, str],
+        prove_card: Callable[[bool], Awaitable[bool]],
+    ) -> Awaitable[bool]:
+        """Audit redactions and check exact card access, requiring a current join floor if coverage is incomplete."""
         ...
 
     def observe_room_activity(self, room_id: str) -> None:

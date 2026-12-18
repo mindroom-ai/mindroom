@@ -7284,6 +7284,7 @@ Users answer where the question was asked, in its thread or in the main room, in
 Either way, the agent that asked receives the question text and the selected option's label and value, and continues the conversation there.
 Each question accepts one answer, and questions stay answerable across restarts.
 Only human users can answer; reactions and messages from agents are ignored.
+A trusted plugin can [offer the same question in another interface](https://docs.mindroom.chat/plugins/#answering-interactive-questions) and record an authenticated human's choice without impersonating them on Matrix.
 
 ## Limitations
 
@@ -21247,6 +21248,13 @@ Do not report or "fix" these; they are deliberate.
   Restricting it by where a turn came from was considered and rejected, because a refused turn that schedules a task or starts a background job would come back as an allowed one.
   A file it downloads becomes an attachment of the conversation it was asked in.
 - The `job` function never asks for approval, even under `tool_approval.default: require_approval`, because it only reads and cancels the caller's own jobs, each of which passed its own approval.
+- Trusted plugins authenticate the human before using the out-of-band answer or approval APIs.
+  Tool calls cannot use them.
+  Interactive answers require the same joined Matrix identity to be able to read the prompt and its current edit under room history visibility, have send power, and pass the responder and contact rules.
+  Encrypted prompts and edits also require the identity to have been joined when they were posted, because the agent's decryption does not prove the requester has historical keys.
+  Full approval arguments are returned only to the current approval's authorized requester.
+  Unverified room history masks approval arguments.
+  A sync gap that still needs repair blocks interactive answers, but a gap that exhausted the repair budget does not.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
 - Inviting an agent to a shared directory makes it readable to every requester of that agent.
   An invitation from a user who may use that agent takes effect at once, because that user could already relay the files in chat; any other invitation waits until a user who may use the invited agent accepts it through that agent, and declining needs such a user too.
@@ -21702,6 +21710,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.72 adds [answering interactive questions](#answering-interactive-questions) and [reading full tool approval arguments](#reading-tool-approval-arguments).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -24108,6 +24117,49 @@ MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who 
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
 A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
 
+### Reading tool approval arguments
+
+Call `await tool_approval_arguments(approval_id, acting_user_id=user_id)` from `mindroom.plugin_api` to show the complete reviewable arguments before asking the requester for a decision.
+It returns a fresh dictionary (possibly empty) from the pending approval's frozen, redacted card payload, including full arguments stored as an attachment in encrypted rooms.
+It never returns the truncated preview.
+It returns `None` if the card is missing, no longer pending, cannot be approved, or the requester does not have access.
+MindRoom verifies the exact card and checks that a currently joined identity of the requester can see it under the room's history policy, both before and after reading any attachment.
+In encrypted rooms or when sync coverage is incomplete, the card must be from the requester's current membership.
+MindRoom returns `None` when it cannot verify the card or rule out a redaction.
+If the runtime, membership check, or argument download is unavailable, it raises `RuntimeError`.
+The plugin must authenticate the requester and show these arguments only to them.
+Fetch the arguments when they open the review, not in a tool call or as part of an automatic decision.
+
+## Answering interactive questions
+
+A trusted plugin can call `await answer_interactive_question(question_event_id, option, revision_event_id=revision_event_id, acting_user_id=user_id)` from `mindroom.plugin_api`.
+Read the question and both IDs from the [`message:after_response` result](https://docs.mindroom.chat/hooks/#message-objects) and keep them with the buttons you render.
+Pass the button's one-based `int` number, not an emoji, a string, or `bool`.
+To show reaction icons beside those numbered buttons, use the prompt's optional `option_order` rather than matching labels or values.
+For a Matrix original, the question and revision IDs match; for a replacement, use the original question ID and the edit's own ID.
+Do not fetch the latest revision when the person clicks: an old button must not answer a replacement question.
+The plugin must authenticate the human choosing the option. Use the Matrix ID that person verified with the plugin, not a user ID supplied alongside an unverified callback.
+MindRoom checks that one of the person's Matrix identities is joined to the room, can read both the question and its current edit under the room's history visibility, and can send a reply or reaction there.
+In an encrypted room the same identity must have been joined when both the question and its current edit were posted, because the agent's ability to decrypt earlier events does not show that the person has the historical keys.
+In encrypted rooms, replies use `m.room.encrypted` and reactions still use `m.reaction` for Matrix's send-power check.
+In a contact room, only the agent's owner or the counterparty can answer, and MindRoom checks agent access as the agent's owner.
+
+`InteractiveAnswerResult.status` is `"answered"`, `"already_answered"`, or `"not_found"`.
+An absent, unreadable, or replaced revision, an acting user with no joined identity, and an unavailable owning agent or one already gone from the room at lookup all return `"not_found"`.
+Only the winning answer includes `selected_key`, `selected_label`, and `selected_value`.
+MindRoom queues the normal answer turn in the question's conversation and publishes the winner for clients that display answered choices.
+Contact rooms skip winner publication and the Thinking placeholder, and the turn runs as the agent's owner under the contact's send rules.
+A joined requester who can read the question but lacks send power, agent access, or contact permission receives `InteractiveAnswerRefusedError` without learning the choice, answer status, or whether delivery is pending.
+Outside contact rooms, MindRoom also raises `InteractiveAnswerRefusedError` without consuming the answer if the agent lacks send power for the winner receipt (`io.mindroom.interactive_answer` in plaintext rooms or `m.room.encrypted` in encrypted rooms).
+Invalid input raises `TypeError` or `ValueError`.
+An unavailable primary runtime or Matrix state, a change of agent session after authorization, or calling from a tool raises `RuntimeError`.
+The call raises `RuntimeError` without waiting if the primary runtime is shutting down or has closed admission for reload.
+An authorized requester also receives a retryable `RuntimeError` if the question's delivery has not finished projecting or if the agent leaves the room during the claim.
+If a gap in the room's recent history still needs repair, the answer remains unclaimed and the call raises a retryable `RuntimeError`.
+After the repair budget is exhausted, MindRoom verifies the original and the exact revision in Matrix before accepting the click or resuming a pending answer.
+A missing or redacted event returns `"not_found"` for a click and stops a pending answer; a failed verification read is retryable.
+A plugin using either of these new APIs declares `"mindroom_plugin_api": "1.72"` in its manifest.
+
 ## People, agents, and administrators
 
 These functions in `mindroom.plugin_api` tell people from MindRoom's own accounts and check administrators.
@@ -25013,11 +25065,17 @@ Direct workflow replies also report `shown=False` for their workflow start, sinc
 In plugin API `1.67`, `BeforeResponseContext`, `FinalResponseTransformContext`, and `AfterResponseContext` expose `ctx.memory_exposures`, an immutable `tuple[MemoryExposure, ...]` captured at each hook dispatch, or `()` if none were recorded.
 Each `MemoryExposure` has a `backend` selector and an opaque `token` recorded by a [memory provider](https://docs.mindroom.chat/plugins/#prompt-reuse-and-reply-references).
 These are the contributions recorded for this reply, in recording order with repetitions preserved, not a deduplicated log of provenance for the reply text or its history.
-In `message:after_response`, `ctx.result.response_event_id` identifies the delivered message; for an edit it is the original visible event's ID, not the Matrix edit receipt.
 A reply that pauses for tool approval retains these references when it resumes, and MindRoom can store them in the approval continuation in plaintext until the continuation is deleted.
 Tokens must therefore be non-secret references, never memory text, credentials, or permission to read a record.
 
 ### Message objects
+
+In `message:after_response`, `ctx.result.response_event_id` is the original visible message and `revision_event_id` is the actual Matrix event that delivered this revision, even when the final streamed reply was sent as an edit.
+When the delivered revision carries a question, `ctx.result.interactive_prompt` has its `question_text`, read-only `options` and `option_labels` mappings, and an optional `recommended_key`.
+Both mappings contain one-based numeric string keys such as `"1"` and emoji aliases for the same choices.
+When present, `option_order` is an immutable tuple of reaction keys, with its first entry paired to `"1"`, its second to `"2"`, and so on, even when choices have identical labels and values.
+If `option_order` is `None` (for example, on an older prompt), use the numeric keys to order the buttons rather than inferring the order from the mappings.
+Render one button per numeric string key, and pass its corresponding integer (for example, `1`, not `"1"`) and both event IDs when [answering from a plugin](https://docs.mindroom.chat/plugins/#answering-interactive-questions).
 
 ```python
 MessageEnvelope(
@@ -25069,6 +25127,9 @@ ResponseResult(
     delivery_kind: str,  # "sent" or "edited"
     response_kind: str,
     envelope: MessageEnvelope,
+    *,
+    revision_event_id: str | None = None,
+    interactive_prompt: InteractivePrompt | None = None,
 )
 ```
 

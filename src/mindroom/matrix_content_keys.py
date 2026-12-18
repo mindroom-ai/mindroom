@@ -19,6 +19,7 @@ __all__ = [
     "EDIT_REPLACEMENT_ONLY_CONTENT_KEYS",
     "EXTERNAL_TRIGGER_ID_KEY",
     "INLINE_MEDIA_CONTENT_KEY",
+    "INTERACTIVE_ANSWER_EVENT_TYPE",
     "MEMBER_NOTIFICATION_CONTENT_KEY",
     "NONTERMINAL_STREAM_STATUSES",
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
@@ -108,6 +109,7 @@ SCHEDULED_TASK_ID_KEY = "io.mindroom.scheduled_task_id"
 REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"
 EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
+INTERACTIVE_ANSWER_EVENT_TYPE = "io.mindroom.interactive_answer"
 SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
 SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
 SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"

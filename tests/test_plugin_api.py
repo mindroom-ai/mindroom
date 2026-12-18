@@ -132,6 +132,10 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -217,6 +221,7 @@ _EXPORTS = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -263,6 +268,7 @@ _EXPORTS = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
@@ -416,7 +422,7 @@ _SIGNATURES = {
         "placement)"
     ),
     "ResponseDraft": "(response_text, response_kind, tool_trace, extra_content, envelope, suppress)",
-    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope)",
+    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope, *, revision_event_id, interactive_prompt)",
     "RoomMemberJoinedContext": (
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
@@ -444,6 +450,8 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
+    "InteractiveAnswerResult": "(status, selected_key, selected_label, selected_value)",
     "ToolApprovalDecisionResult": "(status)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
@@ -502,6 +510,8 @@ _SIGNATURES = {
     "current_call": "()",
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
+    "answer_interactive_question": "(question_event_id, option, *, revision_event_id, acting_user_id)",
+    "tool_approval_arguments": "(approval_id, *, acting_user_id)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
@@ -562,6 +572,7 @@ _SIGNATURES = {
 # pinning a constructor's parameters would make every new config, path, or trace field a plugin API change.
 _ANNOTATION_TYPES = [
     "Config",
+    "InteractiveAnswerRefusedError",
     "EventSourceInactiveError",
     "EventSourceReceiptReadError",
     "MemoryCallContext",
@@ -932,7 +943,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 72), "3705989e9a17038e03659193dc6e46c861461c179cd72e5cd9377ac36f755036")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1541,3 +1552,15 @@ def test_compaction_hook_context_keeps_positional_construction(tmp_path: Path) -
         ctx.compacted_run_count,
         ctx.requester_id,
     ) == (None, None, None, None, None, None, None)
+
+
+def test_room_power_may_send_honors_level_override() -> None:
+    """The public RoomPower subclass contract applies to every event a send checks."""
+
+    class FixedPower(plugin_http.RoomPower):
+        def level(self, user_id: str) -> float:
+            return 50.0 if user_id == "@trusted:example.org" else 0.0
+
+    power = FixedPower({"events": {"m.room.message": 30, "m.room.encrypted": 50}}, frozenset(), encrypted=True)
+    assert power.may_send("@trusted:example.org", "m.room.message")
+    assert not power.may_send("@other:example.org", "m.room.message")

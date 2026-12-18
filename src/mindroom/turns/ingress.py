@@ -340,6 +340,8 @@ class TurnIngress:
                     selection = await self.deps.interactive_questions.claim_interactive_text(
                         source_event_id=prepared_event.event_id,
                     )
+            if selection == "lost":
+                return TurnDispatchOutcome.INTENTIONALLY_IGNORED
             if selection is not None:
                 # As a reaction's answer does, the response runs on a runner-owned task behind this conversation's
                 # earlier messages, so neither its run nor an approval it waits for holds the room's event lane. The

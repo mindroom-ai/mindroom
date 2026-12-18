@@ -1579,6 +1579,7 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
             visible_responses=cast("Any", Mock()),
             retry_dispatch_sources=Mock(),
             settle_dispatch_sources=AsyncMock(),
+            read_selection=AsyncMock(return_value=None),
             dispatch_source_is_terminal=AsyncMock(return_value=False),
             active_runs=publisher,
             can_publish_active_run=lambda _room_id: True,

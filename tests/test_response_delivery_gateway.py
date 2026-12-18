@@ -1473,6 +1473,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert (await _turn_row(alice, DeliveryStage.FINAL)).payload["io.mindroom.interactive"] == {
             "creator_agent": "agent",
             "option_labels": {"1": "PDF", "2": "Spreadsheet", "📄": "PDF", "📊": "Spreadsheet"},
+            "option_order": ["📄", "📊"],
             "options": {"1": "pdf", "2": "xlsx", "📄": "pdf", "📊": "xlsx"},
             "question_text": "Pick",
             "recommended_key": "📊",

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mindroom import interactive
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content
@@ -17,6 +17,7 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.error_handling import log_reply_error
 from mindroom.hooks.context import MessageEnvelope
+from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix_content_keys import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
@@ -26,9 +27,11 @@ from mindroom.response_lifecycle import response_lifecycle_reservation_context
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_store import SourcePreparation
+from mindroom.turns.facts import IngressFacts
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
     import nio
     import structlog
@@ -39,19 +42,20 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.ingress_validation import IngressValidator
     from mindroom.interactive_models import InteractiveSelection
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
-    from mindroom.turns.facts import IngressFacts
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
 __all__ = ["InteractiveSelectionDispatch", "InteractiveSelections", "InteractiveSelectionsDeps"]
 
-# A selection queues as an ``interactive_selection`` barrier behind earlier ingress, but its
-# answer replies to a message, so mid-turn judging treats it as one.
-_SELECTION_RESPONSE_SOURCE_KIND = MESSAGE_SOURCE_KIND
+
+def _selection_visible_event_ids(prompt_source_event_id: str | None) -> tuple[str, ...] | None:
+    return () if prompt_source_event_id is not None else None
 
 
 @dataclass(frozen=True)
@@ -63,9 +67,19 @@ class InteractiveSelectionDispatch:
 
     selection: InteractiveSelection
     response_target: MessageTarget
+    interactive_prompt_source_event_id: str | None = None
+
+    @property
+    def visible_event_ids(self) -> tuple[str, ...] | None:
+        """SDK selections have no physical Matrix source event to mark."""
+        return _selection_visible_event_ids(self.interactive_prompt_source_event_id)
 
 
 def _allow_active_run(_room_id: str) -> bool:
+    return True
+
+
+async def _allow_plugin_answer(_room_id: str, _question_id: str, _source_id: str) -> bool:
     return True
 
 
@@ -84,9 +98,11 @@ class InteractiveSelectionsDeps:
     visible_responses: VisibleResponseReconciler
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     settle_dispatch_sources: Callable[[tuple[str, ...]], Awaitable[None]]
+    read_selection: Callable[[str], Awaitable[InteractiveSelection | None]]
     dispatch_source_is_terminal: Callable[[str], Coroutine[Any, Any, bool]]
     active_runs: ActiveRunPublisher | None = None
     can_publish_active_run: Callable[[str], bool] = _allow_active_run
+    prepare_plugin_answer: Callable[[str, str, str], Awaitable[bool]] = _allow_plugin_answer
 
 
 @dataclass
@@ -111,7 +127,8 @@ class InteractiveSelections:
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=self.deps.agent_name,
-            origin=replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin,
+            # Though queued behind a selection barrier, the answer replies to a message.
+            origin=replace(facts, source_kind=MESSAGE_SOURCE_KIND).origin,
         )
 
     def _selection_turn_record(
@@ -126,14 +143,47 @@ class InteractiveSelections:
         return self.deps.turn_store.attach_response_context(
             TurnRecord.create(
                 [source_event_id],
-                discovery_event_ids=(
-                    (selection.question_event_id,) if source_event_id != selection.question_event_id else ()
-                ),
+                discovery_event_ids=(selection.question_event_id,),
                 requester_id=facts.run_requester_id,
             ),
             history_scope=self.deps.turn_store.response_history_scope(ResponseAction(kind="individual")),
             conversation_target=response_target,
         )
+
+    async def enqueue_plugin_answer(
+        self,
+        room: nio.MatrixRoom,
+        event: JournalEvent,
+        reserve_ingress: Callable[[nio.MatrixRoom, str], IngressTicket],
+    ) -> None:
+        """Place one journaled choice behind earlier work in the requester's lane."""
+        selection = await self.deps.read_selection(event.event_id)
+        if selection is None:
+            await self.deps.settle_dispatch_sources((event.event_id,))
+            return
+        requester = cast("str", event.source["run_requester_id"])
+        contact_owner = cast("str | None", event.source["contact_owner_id"])
+        facts = IngressFacts(
+            physical_sender=event.sender,
+            physical_sender_is_human=True,
+            source_kind=MESSAGE_SOURCE_KIND,
+            lane_requester_id=requester,
+            acting_requester_id=contact_owner,
+            contact_owner_substituted=contact_owner is not None,
+        )
+        with closing(reserve_ingress(room, requester)) as ticket:
+            await self.enqueue_interactive_selection(
+                ticket,
+                room,
+                selection=selection,
+                facts=facts,
+                source_event_id=event.event_id,
+                interactive_prompt_source_event_id=cast("str", event.source["prompt_source_event_id"]),
+            )
+
+    def _active_runs_for(self, room_id: str) -> ActiveRunPublisher | None:
+        publisher = self.deps.active_runs
+        return publisher if publisher is not None and self.deps.can_publish_active_run(room_id) else None
 
     async def _start_interactive_selection(
         self,
@@ -160,6 +210,7 @@ class InteractiveSelections:
         try:
             reservation = await self.deps.response_runner.lifecycle_coordinator.reserve_response_lifecycle(
                 response_envelope,
+                visible_event_ids=dispatch.visible_event_ids,
             )
         except BaseException:
             self.deps.retry_dispatch_sources(response_target.room_id, (source_event_id,))
@@ -168,10 +219,11 @@ class InteractiveSelections:
         async def run_owned_response() -> None:
             response_claim_transferred = False
             try:
+                publisher = self._active_runs_for(room.room_id)
                 on_lock_wait = (
-                    partial(self.deps.active_runs.track, room.room_id, response_target.resolved_thread_id)
-                    if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
-                    else None
+                    None
+                    if publisher is None
+                    else partial(publisher.track, room.room_id, response_target.resolved_thread_id)
                 )
                 with response_lifecycle_reservation_context(reservation):
                     await reservation.wait_until_acquired(on_lock_wait=on_lock_wait)
@@ -182,6 +234,7 @@ class InteractiveSelections:
                         facts=facts,
                         source_event_id=source_event_id,
                         response_target=response_target,
+                        interactive_prompt_source_event_id=dispatch.interactive_prompt_source_event_id,
                     )
                 # A reply's terminal delivery settles the selection in its outbox
                 # transaction; a selection no reply took, such as an
@@ -232,10 +285,11 @@ class InteractiveSelections:
         selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> None:
         """Queue a selection handoff as a FIFO barrier behind earlier ingress.
 
-        ``facts`` classify the answering event: a digit message or a reaction.
+        ``facts`` classify the answering event: a digit message, a reaction, or a trusted-plugin answer.
         """
         response_target = self._interactive_selection_target(room.room_id, selection)
         facts = replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND)
@@ -248,7 +302,11 @@ class InteractiveSelections:
             ),
             room=room,
             facts=facts,
-            selection=InteractiveSelectionDispatch(selection=selection, response_target=response_target),
+            selection=InteractiveSelectionDispatch(
+                selection=selection,
+                response_target=response_target,
+                interactive_prompt_source_event_id=interactive_prompt_source_event_id,
+            ),
         )
         ticket.admit(
             requester_coalescing_key(
@@ -283,6 +341,7 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Authorize and execute one selection after its caller transfers claim ownership, and own its settlement."""
         try:
@@ -299,15 +358,19 @@ class InteractiveSelections:
                     facts=facts,
                     source_event_id=source_event_id,
                     response_target=response_target,
+                    interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                 )
         except BaseException as error:
-            if await run_coroutine_until_complete(self.deps.dispatch_source_is_terminal(source_event_id)):
-                if isinstance(error, asyncio.CancelledError):
-                    raise
+            if await run_coroutine_until_complete(
+                self.deps.dispatch_source_is_terminal(source_event_id),
+            ) and not isinstance(
+                error,
+                asyncio.CancelledError,
+            ):
                 return False
             raise
 
-    async def _execute_admitted_interactive_selection(
+    async def _execute_admitted_interactive_selection(  # noqa: C901 - keep the ordered source checks with reply ownership.
         self,
         room: nio.MatrixRoom,
         *,
@@ -315,9 +378,19 @@ class InteractiveSelections:
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
+        interactive_prompt_source_event_id: str | None = None,
     ) -> bool:
         """Execute one authorized selection while replacement admission remains reserved."""
-        if await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id):
+        plugin_answer = interactive_prompt_source_event_id is not None
+        terminal = await self._interactive_selection_is_durably_terminal(room.room_id, source_event_id)
+        if terminal or (
+            plugin_answer
+            and not await self.deps.prepare_plugin_answer(
+                room.room_id,
+                selection.question_event_id,
+                source_event_id,
+            )
+        ):
             return False
         selection_handled_turn = self._selection_turn_record(
             selection,
@@ -326,44 +399,53 @@ class InteractiveSelections:
             response_target=response_target,
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(selection_handled_turn)
+        # Redaction can discard an edited revision while leaving the logical question visible.
+        # Check before retrying a missing turn, and even if the turn record succeeded.
+        if plugin_answer and await self.deps.read_selection(source_event_id) is None:
+            return False
         if pending_turn is None or pending_turn.deleted_sources:
             await self._require_durable_interactive_selection(room.room_id, source_event_id)
             return False
         selection_handled_turn = pending_turn.record
+
+        async def prepare_source_turn(history: Sequence[ResolvedVisibleMessage]) -> SourcePreparation:
+            preparation = await self.deps.turn_store.prepare_pending_response_source(
+                target=response_target,
+                source_event_ids=selection_handled_turn.source_event_ids,
+                thread_history=history,
+            )
+            # A refreshed history can lose the revision while the logical question still exists.
+            if plugin_answer and not preparation.invalid and await self.deps.read_selection(source_event_id) is None:
+                return SourcePreparation(invalid=(source_event_id,), surviving=())
+            return preparation
+
+        publisher = self._active_runs_for(room.room_id)
         lease_cm = (
-            self.deps.active_runs.track(room.room_id, response_target.resolved_thread_id)
-            if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
-            else nullcontext()
+            nullcontext() if publisher is None else publisher.track(room.room_id, response_target.resolved_thread_id)
         )
         async with lease_cm:
-            # This acknowledgement is the placeholder the selection's answer then
-            # edits, which is what its `interactive_span_id` below says, so it
-            # is the turn's initial delivery and not its answer. Staging it that way
-            # also keeps it from settling the journal source: a placeholder
-            # discharges nothing, and a crash before the model finished would
-            # otherwise leave "Thinking..." in the room with
-            # nothing pending to replay.
-            ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
-                selection_handled_turn,
-                target=response_target,
-                # The answered question card already shows the choice, so this is the
-                # Thinking placeholder every reply starts with.
-                response_text=PROGRESS_PLACEHOLDER,
-                delivery_turn_id=source_event_id,
-                # The answer sends no placeholder of its own, so this one names the model as that placeholder would.
-                ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
-                    response_target,
-                    requester_id=facts.run_requester_id,
-                ),
-                turn_restrictions=facts.restrictions,
-            )
-            if not ack_event_id:
-                self.deps.logger.error(
-                    "Failed to send acknowledgment for interactive selection",
-                    source_event_id=source_event_id,
+            # Contact turns run under the room's send guard; they have no visible Thinking placeholder.
+            ack_event_id = interactive_span_id = None
+            if not send_refused(room.room_id):
+                # The acknowledgement is the initial reply placeholder (with model metadata), not the SDK receipt.
+                # The answer edits it; until then it must leave the journal source pending so a crash can replay it.
+                ack_event_id, interactive_span_id = await self.deps.visible_responses.deliver_selection_acknowledgement(
+                    selection_handled_turn,
+                    target=response_target,
+                    response_text=PROGRESS_PLACEHOLDER,
+                    delivery_turn_id=source_event_id,
+                    ai_run_content=self.deps.response_runner.placeholder_ai_run_content(
+                        response_target,
+                        requester_id=facts.run_requester_id,
+                    ),
+                    turn_restrictions=facts.restrictions,
                 )
-                raise self._interactive_selection_retry_error(source_event_id)
-            pending_event_ids = tuple(dict.fromkeys((source_event_id, *selection_handled_turn.source_event_ids)))
+                if not ack_event_id:
+                    self.deps.logger.error(
+                        "Failed to send acknowledgment for interactive selection",
+                        source_event_id=source_event_id,
+                    )
+                    raise self._interactive_selection_retry_error(source_event_id)
             try:
                 # The selection has no inbound attachments. Its reply builds those from the final thread history.
                 request = ResponseRequest(
@@ -372,11 +454,13 @@ class InteractiveSelections:
                     requires_model_history_refresh=selection.thread_id is not None,
                     selection_thread_id=selection.thread_id,
                     sources=ResponseSources(
-                        pending_event_ids=pending_event_ids,
+                        pending_event_ids=(source_event_id,),
                         logical_source_event_ids=selection_handled_turn.source_event_ids,
                         discovery_event_ids=selection_handled_turn.discovery_event_ids,
                     ),
                     history_boundary_event_id=source_event_id,
+                    visible_event_ids=_selection_visible_event_ids(interactive_prompt_source_event_id),
+                    interactive_prompt_source_event_id=interactive_prompt_source_event_id,
                     member_display_names=room_member_display_names(room),
                     existing_event_id=ack_event_id,
                     interactive_span_id=interactive_span_id,
@@ -388,13 +472,11 @@ class InteractiveSelections:
                         selected_value=selection.selected_value,
                     ),
                     matrix_run_metadata=self.deps.turn_store.build_run_metadata(selection_handled_turn),
-                    prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
-                        target=response_target,
-                        source_event_ids=selection_handled_turn.source_event_ids,
-                        thread_history=history,
-                    ),
+                    prepare_source_turn=prepare_source_turn,
                 )
             except Exception as error:
+                if ack_event_id is None:
+                    raise
                 response_event_id = await self._finalize_dispatch_failure(
                     target=response_target,
                     error=error,
@@ -410,7 +492,7 @@ class InteractiveSelections:
             if isinstance(fate, Owned):
                 return True
             # No answer took the acknowledgement's reply, so end it rather than leave it saying it is still processing.
-            await self.deps.delivery_gateway.settle_unclaimed_reply(pending_event_ids, source_deleted=False)
+            await self.deps.delivery_gateway.settle_unclaimed_reply((source_event_id,), source_deleted=False)
             return False
 
     async def _interactive_selection_is_durably_terminal(self, room_id: str, source_event_id: str) -> bool:

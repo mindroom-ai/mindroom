@@ -14,8 +14,9 @@ from mindroom.topic_generator import ensure_room_has_topic
 from tests.access_schema_support import membership_config
 from tests.runtime_fixture_helpers import runtime_paths_for
 
+pytestmark = pytest.mark.asyncio
 
-@pytest.mark.asyncio
+
 async def test_one_snapshot_serves_name_join_rule_and_space_children() -> None:
     """Satisfied policy uses one complete state GET and no per-event GET or PUT."""
     client = AsyncMock()
@@ -52,7 +53,6 @@ async def test_one_snapshot_serves_name_join_rule_and_space_children() -> None:
     client.room_put_state.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_narrow_snapshot_distinguishes_absent_from_unfetched_state() -> None:
     """A fallback may return more events, but only types the caller requested are covered."""
     client = AsyncMock()
@@ -78,7 +78,6 @@ async def test_narrow_snapshot_distinguishes_absent_from_unfetched_state() -> No
     client.room_get_state_event.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_unavailable_snapshot_is_not_an_empty_room() -> None:
     """A state failure cannot turn missing knowledge into permission to write."""
     client = AsyncMock()
@@ -87,7 +86,6 @@ async def test_unavailable_snapshot_is_not_an_empty_room() -> None:
     client.room_put_state.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("content", [None, [], "invalid"])
 async def test_snapshot_rejects_content_not_validated_by_nio(content: object) -> None:
     """Nio validates the state envelope but leaves content shape unchecked."""
@@ -110,7 +108,6 @@ async def test_snapshot_rejects_content_not_validated_by_nio(content: object) ->
     assert await room_reconciliation.read_room_state(client, room_id) is None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [aiohttp.ClientConnectionError(), TimeoutError(), ValueError("bad JSON")])
 async def test_snapshot_transport_failure_is_unavailable(error: Exception) -> None:
     """A failed external read cannot abort unrelated room administration."""
@@ -119,7 +116,6 @@ async def test_snapshot_transport_failure_is_unavailable(error: Exception) -> No
     assert await room_reconciliation.read_room_state(client, "!room:example.com") is None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("http_status", "expected"), [(404, False), (503, None)])
 async def test_member_state_not_found_requires_http_404(http_status: int, expected: bool | None) -> None:
     """An unavailable homeserver cannot prove that a user is not joined."""
@@ -137,7 +133,6 @@ async def test_member_state_not_found_requires_http_404(http_status: int, expect
     client.room_get_state_event.assert_awaited_once_with(room_id, "m.room.member", user_id)
 
 
-@pytest.mark.asyncio
 async def test_snapshot_preserves_power_levels_and_existing_topic(tmp_path: Path) -> None:
     """Managed policy updates preserve foreign power keys and reuse known topic/encryption."""
     config = membership_config(tmp_path, agent_rooms=["lobby"])
@@ -176,7 +171,6 @@ async def test_snapshot_preserves_power_levels_and_existing_topic(tmp_path: Path
     assert client.room_put_state.await_count == 1
 
 
-@pytest.mark.asyncio
 async def test_power_write_does_not_restore_revoked_admin_from_snapshot() -> None:
     """A stale policy snapshot may avoid a write but cannot supply a write's user grants."""
     client = AsyncMock()
@@ -200,7 +194,6 @@ async def test_power_write_does_not_restore_revoked_admin_from_snapshot() -> Non
     assert client.room_put_state.await_args.kwargs["content"]["new_custom"] == "preserve"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [RuntimeError("policy failed"), ValueError("bad policy"), aiohttp.ClientError()])
 async def test_one_failed_room_does_not_cancel_healthy_reconciliation(tmp_path: Path, error: Exception) -> None:
     """A room-local policy failure cannot abort sibling rooms."""
@@ -228,7 +221,6 @@ async def test_one_failed_room_does_not_cancel_healthy_reconciliation(tmp_path: 
     assert set(result) == {"!healthy:example.com"}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("membership", ["join", "invite", "leave"])
 async def test_readable_unjoined_room_does_not_start_policy_work(tmp_path: Path, membership: str) -> None:
     """State readability alone does not make a room joined or router-managed."""
@@ -253,7 +245,6 @@ async def test_readable_unjoined_room_does_not_start_policy_work(tmp_path: Path,
     assert set(result) == ({room_id} if membership == "join" else set())
 
 
-@pytest.mark.asyncio
 async def test_root_space_reuses_one_fresh_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A large existing Space does not issue one GET per child on each startup."""
     config = membership_config(tmp_path, agent_rooms=["lobby"])
@@ -286,7 +277,6 @@ async def test_root_space_reuses_one_fresh_snapshot(tmp_path: Path, monkeypatch:
     client.room_put_state.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_managed_policy_snapshot_failure_skips_mutations(tmp_path: Path) -> None:
     """An inaccessible room cannot trigger topic generation or policy writes."""
     config = membership_config(tmp_path, agent_rooms=["lobby"])
@@ -306,7 +296,6 @@ async def test_managed_policy_snapshot_failure_skips_mutations(tmp_path: Path) -
     client.room_get_visibility.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_each_policy_pass_repairs_fresh_remote_drift(tmp_path: Path) -> None:
     """An unchanged config does not hide an administrator's later remote change."""
     config = membership_config(tmp_path, agent_rooms=["lobby"], rooms={"lobby": {"display_name": "Lobby"}})
@@ -342,3 +331,64 @@ async def test_each_policy_pass_repairs_fresh_remote_drift(tmp_path: Path) -> No
         "m.room.power_levels",
         "m.room.power_levels",
     ]
+
+
+@pytest.mark.parametrize(
+    ("extra_types", "version"),
+    [(("m.room.create",), "12"), (("m.room.power_levels",) * 2, "12"), (("m.room.encryption",) * 2, "12"), ((), 12)],
+    ids=["duplicate-create", "duplicate-power", "duplicate-encryption", "invalid-room-version"],
+)
+async def test_send_state_rejects_ambiguous_or_invalid_authorization_events(
+    extra_types: tuple[str, ...],
+    version: str | int,
+) -> None:
+    """Send authorization requires unique, well-formed state."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    create = {"type": "m.room.create", "state_key": "", "content": {"room_version": version}}
+    events = [create, *({"type": event_type, "state_key": "", "content": {}} for event_type in extra_types)]
+    client.room_get_state.return_value = nio.RoomGetStateResponse(events, room_id)
+    with pytest.raises(RuntimeError, match="Unable to read live room send state"):
+        await room_reconciliation.read_room_send_state(client, room_id)
+
+
+class _UnattestedStateResponse(nio.RoomGetStateResponse):
+    """A custom decoder may filter state, so it must attest completeness."""
+
+
+@pytest.mark.parametrize("stock", [True, False], ids=["stock", "filtering"])
+@pytest.mark.parametrize(
+    ("report", "event_types", "readable"),
+    [
+        ({"has_dropped_untyped_state_event": True}, ("m.room.member",), False),
+        ({"dropped_state_event_types": frozenset({"", 1})}, ("m.room.member",), False),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, None, False),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, ("m.room.member",), True),
+        ({"dropped_state_event_types": frozenset({"m.room.topic"})}, ("m.room.topic",), False),
+    ],
+)
+async def test_room_snapshot_honors_drop_reports_even_on_stock_responses(
+    stock: bool,
+    report: dict[str, object],
+    event_types: tuple[str, ...] | None,
+    readable: bool,
+) -> None:
+    """Attested drops affect full snapshots and matching requested types, not unrelated types."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    response_cls = nio.RoomGetStateResponse if stock else _UnattestedStateResponse
+    response = response_cls([], room_id)
+    complete: dict[str, object] = {"has_dropped_untyped_state_event": False, "dropped_state_event_types": frozenset()}
+    for key, value in (complete | report).items():
+        setattr(response, key, value)
+    client.room_get_state.return_value = response
+    snapshot = await room_reconciliation.read_room_state(client, room_id, event_types)
+    assert (snapshot is not None) is readable
+
+
+async def test_custom_decoder_without_a_drop_report_cannot_supply_a_snapshot() -> None:
+    """Absent metadata is not an attestation from a non-stock decoder."""
+    client = AsyncMock()
+    room_id = "!room:example.com"
+    client.room_get_state.return_value = _UnattestedStateResponse([], room_id)
+    assert await room_reconciliation.read_room_state(client, room_id, ("m.room.member",)) is None
