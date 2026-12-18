@@ -127,6 +127,7 @@ def _execute(
     on_frame: Callable[[dict[str, object]], None] | None = None,
     stream: Any = None,  # noqa: ANN401
     posts: list[tuple[str, object]] | None = None,
+    client_factory: type | None = None,
 ) -> object:
     return execute_worker_proxy_request(
         config=WorkerProxyClientConfig(
@@ -142,7 +143,7 @@ def _execute(
         worker_target=None,
         worker_handle=_HANDLE,
         worker_manager=manager or _Manager(),
-        client_factory=_client(lines, [] if seen is None else seen, posts),
+        client_factory=client_factory or _client(lines, [] if seen is None else seen, posts),
         cancellation=cancellation,
         stream=stream,
         on_frame=on_frame,
@@ -178,6 +179,62 @@ def test_a_stream_that_ends_without_a_result_is_a_worker_failure() -> None:
     with pytest.raises(RuntimeError, match="ended without a result"):
         _execute(lines, manager=manager)
     assert manager.failures == ["Sandbox proxy stream ended without a result."]
+
+
+def _dropped_answer(_payload: dict[str, Any]) -> Iterator[str]:
+    yield json.dumps({"keepalive": True})
+    msg = "peer closed connection without sending complete message body (incomplete chunked read)"
+    raise httpx.RemoteProtocolError(msg)
+
+
+def _probing_client(monkeypatch: pytest.MonkeyPatch, status: int | None, probed: list[str]) -> type:
+    """A real-client stand-in whose stream drops its answer and whose health probe answers ``status``, or refuses."""
+    streaming: type[Any] = _client(_dropped_answer, [])
+
+    class _Probing(streaming):
+        def __init__(self, *, timeout: float, **_kwargs: object) -> None:
+            super().__init__(timeout=timeout)
+
+        def get(self, url: str) -> httpx.Response:
+            probed.append(url)
+            request = httpx.Request("GET", url)
+            if status is None:
+                msg = "connection refused"
+                raise httpx.ConnectError(msg, request=request)
+            return httpx.Response(status, request=request)
+
+    monkeypatch.setattr(worker_proxy_client, "_REAL_HTTPX_CLIENT", _Probing)
+    return _Probing
+
+
+def test_a_dropped_answer_from_a_healthy_worker_leaves_it_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopping the worker would end every other command it runs, so a worker that still answers stays."""
+    probed: list[str] = []
+    factory = _probing_client(monkeypatch, 200, probed)
+    manager = _Manager()
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        _execute(_dropped_answer, manager=manager, client_factory=factory)
+    assert probed == ["http://worker/healthz"]
+    assert manager.failures == []
+    assert manager.touched == ["agent:test"]
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_a_dropped_answer_from_a_worker_that_fails_its_probe_is_a_worker_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int | None,
+) -> None:
+    """A worker that no longer answers its health probe, or answers it with an error, is stopped."""
+    probed: list[str] = []
+    factory = _probing_client(monkeypatch, status, probed)
+    manager = _Manager()
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        _execute(_dropped_answer, manager=manager, client_factory=factory)
+    assert probed == ["http://worker/healthz"]
+    assert len(manager.failures) == 1
+    assert "peer closed connection" in manager.failures[0]
 
 
 def test_only_a_job_call_runs_past_its_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
