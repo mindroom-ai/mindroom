@@ -328,19 +328,17 @@ def test_agent_sends_its_turn_and_returns_the_answer(gateway: FakeWorkflowGatewa
 
 @pytest.mark.usefixtures("in_main")
 @pytest.mark.parametrize(("dedicated", "sandbox"), [(False, True), (True, False)])
-def test_agent_and_spawn_omit_historical_default_sandbox_false(
+def test_agent_and_spawn_forward_explicit_placement_options(
     gateway: FakeWorkflowGateway,
     sdk: ModuleType,
     dedicated: bool,
     sandbox: bool,
 ) -> None:
-    """Retain historical ordinary requests while preserving a contradiction with explicit sandboxing."""
+    """Send both selectors so the engine can reject contradictory placement."""
     placement = {"dedicated_worker": dedicated, "sandbox": sandbox}
     sdk.agent("Check the draft.", **placement)
     sdk.spawn("reviewer", **placement)
 
-    if sandbox is False:
-        del placement["sandbox"]
     assert [(node["kind"], node["args"]) for node in gateway.nodes] == [
         ("agent", {"prompt": "Check the draft.", **placement}),
         ("session", {"name": "reviewer", **placement}),

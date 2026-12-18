@@ -1547,6 +1547,16 @@ async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
                 assert turn.digest == result_digest(
                     {"kind": "turn", "args": turn_args, "lineage": [(session.digest, 1)]},
                 )
+                await stack.finish_attempt(error="replay with explicit sandbox=false")
+                await stack.resume(stack.run_id)
+                replayed = [
+                    await stack.submit("@0", "agent", {**agent_args, "sandbox": False}),
+                    await stack.submit("@1", "session", {**session_args, "sandbox": False}),
+                    await stack.submit("@2", "turn", turn_args),
+                ]
+                assert [entry.cached for entry in replayed] == [True, True, True]
+                with pytest.raises(NodeFailed, match="mount_dir always runs in sandbox mode"):
+                    await stack.result("@3", "agent", {**agent_args, "sandbox": False, "mount_dir": "repo"})
         finally:
             await stack.close()
 

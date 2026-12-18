@@ -390,6 +390,16 @@ async def _admit_gated(
         raise SupersededAttemptError(msg)
     if refusal := engine.scratch_mode_refusal(run):
         raise WorkflowRunStoreError(refusal)
+    if (
+        not run.scratch_workers
+        and request.kind in ("agent", "session")
+        and request.args.get("dedicated_worker") is True
+        and request.args.get("sandbox") is False
+        and request.args.get("mount_dir") is None
+        and request.args.get("mount_read_only") is not True
+    ):
+        # Keep the ordinary digest from SDKs that omitted this default.
+        request = replace(request, args={key: value for key, value in request.args.items() if key != "sandbox"})
     turn_ctx = (
         await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
         if request.kind == "turn"
