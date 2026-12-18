@@ -90,6 +90,7 @@ from mindroom.workflow_runs.replay import (
     TIMED_PREFIX,
     Outcome,
     indeterminate,
+    is_direct_agent,
     may_have_written,
     receipt,
     unless_proven,
@@ -744,7 +745,9 @@ async def launch_child(
             **({"turn": turn, "made": made} if turn > 1 else {}),
         }
         node = replace(node, state=WorkflowNodeState.RUNNING, handle=handle, links=links)
-        if (saved := await asyncio.to_thread(store.save_dispatched, node, epoch)) is None:
+        if (saved := await asyncio.to_thread(store.save_dispatched, node, epoch)) is None or (
+            correction is not None and engine.is_stopping(run.run_id, epoch=epoch)
+        ):
             # The node that waited for its place has an end by now: its run ended.
             raise AgentNodeError(_NODE_ENDED)
         node = saved
@@ -1532,7 +1535,7 @@ async def _settle_turn(
                 child_outcome,
                 last=turn >= SCHEMA_TURNS,
                 made=made,
-                stopping=engine.is_stopping(node.run_id),
+                stopping=engine.is_stopping(node.run_id, epoch=epoch),
             )
             stop_override = None
             if isinstance(outcome, str):
@@ -1566,7 +1569,7 @@ async def _settle_turn(
                 abandoned = (
                     not block
                     and node.attempt != run.attempt
-                    and node.kind == "agent"
+                    and is_direct_agent(node)
                     and turn == 1
                     and not made
                     and child_outcome.unstarted

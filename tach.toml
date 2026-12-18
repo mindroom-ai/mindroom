@@ -4370,6 +4370,7 @@ expose = [
     "changed",
     "decide",
     "indeterminate",
+    "is_direct_agent",
     "has_amendment_proof",
     "mandatory_history",
     "may_have_written",

@@ -86,6 +86,7 @@ from mindroom.workflow_runs.replay import (
     changed,
     decide,
     indeterminate,
+    is_direct_agent,
     mandatory_history,
     nested_key,
     node_digest,
@@ -608,7 +609,7 @@ async def _changed_replay(
     _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
 
 
-async def _reuse_saved(  # noqa: C901 - shared adoption and reattachment
+async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachment
     engine: WorkflowEngine,
     run: WorkflowRun,
     saved: WorkflowNode,
@@ -651,6 +652,9 @@ async def _reuse_saved(  # noqa: C901 - shared adoption and reattachment
     if action == "attach":
         if saved.kind == "ask":
             await asked(engine, run, saved, run.epoch)
+        elif saved.kind == "inbox":
+            if not await engine.check_budget(run):
+                _spawn_inbox_wait(engine, run, saved)
         elif saved.kind != "sleep":
             wait_for_agent(engine, run, replace(saved, label=label), run.epoch)
         elif sleep_remaining(saved) <= 0:
@@ -993,6 +997,11 @@ async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNod
     return receipt(saved)
 
 
+def _spawn_inbox_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode) -> None:
+    wait = valid_wait_seconds(node.request["wait_seconds"])
+    engine.spawn(run.run_id, wait_inbox(engine, node, run.epoch, wait))
+
+
 async def _save_immediate(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -1015,8 +1024,7 @@ async def _save_immediate(
                 await engine.stamp(saved, run.epoch, state=WorkflowNodeState.QUEUED, waiting_on=None)
                 saved = replace(saved, state=WorkflowNodeState.QUEUED, waiting_on=None)
             else:
-                wait = valid_wait_seconds(saved.request["wait_seconds"])
-                engine.spawn(run.run_id, wait_inbox(engine, saved, run.epoch, wait))
+                _spawn_inbox_wait(engine, run, saved)
         return receipt(saved)
     if kind == "value":
         node = replace(node, result=_value(args))
@@ -1412,7 +1420,7 @@ async def _cancel_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowN
         await close_card(engine, run, node, "cancelled")
 
 
-async def reconcile(  # noqa: C901
+async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the saved handle
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -1430,19 +1438,12 @@ async def reconcile(  # noqa: C901
         if stop:
             await _cancel_wait(engine, run, node, epoch)
         return not stop
-    if (
-        node.kind == "inbox"
-        and node.state is WorkflowNodeState.WAITING
-        and await asyncio.to_thread(
-            finish_inbox,
-            engine.store,
-            node,
-            epoch,
-            recover=True,
-        )
-    ):
-        engine.wake_node(run.run_id, f"n{node.seq}")
-        return False
+    if node.kind == "inbox" and node.state is WorkflowNodeState.WAITING:
+        if await asyncio.to_thread(finish_inbox, engine.store, node, epoch, recover=True):
+            engine.wake_node(run.run_id, f"n{node.seq}")
+            return False
+        if not stop:
+            return True  # Only the reattached caller may start reading fresh mail again.
     if node.handle is None or node.handle.kind == "run":
         # A queued call started nothing. A group only displays a child; `_stop_agents` stops runs by current owner.
         end = WorkflowNodeState.CANCELLED if stop else WorkflowNodeState.FAILED
@@ -1457,10 +1458,7 @@ async def reconcile(  # noqa: C901
             abandoned=not stop
             and node.state is WorkflowNodeState.QUEUED
             and node.handle is None
-            and (
-                (node.kind == "tool" and not _binds_worker_before_broker(node))
-                or (node.kind == "agent" and node.digest == node_digest("agent", node.request))
-            ),
+            and ((node.kind == "tool" and not _binds_worker_before_broker(node)) or is_direct_agent(node)),
         )
         return False
     if node.handle.kind != "job":

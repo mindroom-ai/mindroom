@@ -2321,6 +2321,45 @@ def test_concurrent_peer_receipts_and_node_updates_are_serialized(
     assert [m["seq"] for m in peers.all_messages(second, run.run_id)] == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize(
+    ("attempt", "protected", "can_offer"),
+    [(2, NodeProtection.NONE, False), (1, NodeProtection.RECOVERING, False), (1, NodeProtection.NONE, True)],
+    ids=["current", "protected-before-reattach", "orphan"],
+)
+def test_offer_waits_for_inbox_that_still_has_to_join(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    attempt: int,
+    protected: NodeProtection,
+    *,
+    can_offer: bool,
+) -> None:
+    """A retained unprotected orphan has no caller and must not block a later cut."""
+    store = open_backend_store(tmp_path / "workflow-runs.sqlite3")
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=2)
+    inbox = _node(
+        kind="inbox",
+        request={"wait_seconds": 60},
+        attempt=attempt,
+        protected=protected,
+        state=WorkflowNodeState.WAITING,
+        waiting_on="peer",
+        wire_digest="wire-v1:inbox",
+    )
+    store.put_node(inbox, run.epoch)
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    offered = store.decide_amendment(run, proposal.id, "validating", lambda: None)
+    assert offered == (None if not can_offer else ("def main(args): return None", []))
+    [waiting] = store.nodes(run.run_id)
+    assert (waiting.state, waiting.protected) == (WorkflowNodeState.WAITING, protected)
+
+
 @pytest.mark.parametrize("status", ["rejected", "interrupted", "applied"])
 def test_only_the_offered_cut_changes_protection(
     open_backend_store: OpenStore,

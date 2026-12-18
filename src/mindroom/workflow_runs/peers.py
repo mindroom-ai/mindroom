@@ -186,9 +186,26 @@ def _all_state_rows(conn: WorkflowConnection, run_id: str) -> dict[str, object]:
 _OWNER_SENDER = NodeRef("!owner", 1, "owner")
 
 
-def steer(store: WorkflowRunStore, run_id: str, *, op_id: str, text: str, epoch: int | None) -> dict[str, object]:
+def steer(
+    store: WorkflowRunStore,
+    run_id: str,
+    *,
+    op_id: str,
+    text: str,
+    epoch: int | None,
+    refusal: Callable[[], str | None] | None = None,
+) -> dict[str, object]:
     """Deliver authenticated owner mail to the same inbox that receives script peers."""
-    return send(store, run_id, op_id=op_id, sender=_OWNER_SENDER, to="script", text=text, owner_epoch=epoch)
+    return send(
+        store,
+        run_id,
+        op_id=op_id,
+        sender=_OWNER_SENDER,
+        to="script",
+        text=text,
+        owner_epoch=epoch,
+        refusal=refusal,
+    )
 
 
 def send(
@@ -200,9 +217,10 @@ def send(
     to: str,
     text: str,
     owner_epoch: int | None = None,
+    refusal: Callable[[], str | None] | None = None,
 ) -> dict[str, object]:
     """Send one message in one transaction keyed by *op_id*; freeze `*` recipients at send time."""
-    effect = partial(_send, run_id=run_id, sender=sender, to=to, text=text, owner_epoch=owner_epoch)
+    effect = partial(_send, run_id=run_id, sender=sender, to=to, text=text, owner_epoch=owner_epoch, refusal=refusal)
     return cast("dict[str, object]", _once(store, run_id, op_id, effect, changed=run_id))
 
 
@@ -214,6 +232,7 @@ def _send(
     to: str,
     text: str,
     owner_epoch: int | None = None,
+    refusal: Callable[[], str | None] | None = None,
 ) -> dict[str, object]:
     if not to:
         msg = "Recipient 'to' must be a non-empty peer name, '*', or 'script'."
@@ -222,7 +241,7 @@ def _send(
     _check_size(raw_text)
 
     if sender == _OWNER_SENDER:
-        require_live_control(conn, run_id, owner_epoch)
+        require_live_control(conn, run_id, owner_epoch, refusal=refusal)
     pg = isinstance(conn, PostgresConnection)
     frozen, delivered = None, 1
     if to != "script":

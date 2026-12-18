@@ -501,13 +501,21 @@ class WorkflowRunStore:
         with self.read_connection() as connection:
             return _select_amendment(connection, run_id, proposal_id)
 
-    def propose_amendment(self, run_id: str, proposal: Amendment, source: str, *, available: bool) -> Amendment:
+    def propose_amendment(
+        self,
+        run_id: str,
+        proposal: Amendment,
+        source: str,
+        *,
+        available: bool,
+        refusal: Callable[[], str | None] | None = None,
+    ) -> Amendment:
         """Queue one candidate, or return the original receipt of a redelivered call."""
 
         def queue(connection: WorkflowConnection) -> Amendment:
             if (prior := _select_amendment(connection, run_id, proposal.id)) is not None:
                 return prior
-            require_live_control(connection, run_id, proposal.epoch if available else None)
+            require_live_control(connection, run_id, proposal.epoch if available else None, refusal=refusal)
             if _pending_amendment(connection, run_id, "id") is not None:
                 msg = "An amendment is already queued for this run."
                 raise WorkflowRunStoreError(msg)
@@ -2024,10 +2032,14 @@ def _offer_cut(
     pending: WorkflowRow,
 ) -> tuple[str, list[WorkflowNode]] | None:
     rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
-    # Orphan questions from earlier attempts do not have a live caller to join.
+    # An orphan wait from an earlier attempt has no live caller; protected inboxes still have to join.
     if any(
         row.state in LIVE_NODE_STATES
-        and not (row.attempt != run.attempt and row.kind == "ask" and row.state is WorkflowNodeState.WAITING)
+        and not (
+            row.attempt != run.attempt
+            and row.state is WorkflowNodeState.WAITING
+            and (row.kind == "ask" or (row.kind == "inbox" and not row.protected))
+        )
         for row in rows
     ):
         return None
@@ -2080,8 +2092,14 @@ def withdraw_unread(connection: WorkflowConnection, run_id: str, sender_key: str
     ).rowcount
 
 
-def require_live_control(connection: WorkflowConnection, run_id: str, epoch: int | None) -> None:
-    """Check liveness and report under the transaction's run lock, after deduplication."""
+def require_live_control(
+    connection: WorkflowConnection,
+    run_id: str,
+    epoch: int | None,
+    *,
+    refusal: Callable[[], str | None] | None = None,
+) -> None:
+    """Check liveness, report and current access under the run lock, after deduplication."""
     row = connection.execute(
         "SELECT epoch, state, finished_at, parent_run_id FROM workflow_runs WHERE run_id = ?",
         (run_id,),
@@ -2094,6 +2112,8 @@ def require_live_control(connection: WorkflowConnection, run_id: str, epoch: int
     ):
         msg = "This workflow is no longer accepting live controls."
         raise WorkflowRunStoreError(msg)
+    if refusal is not None and (detail := refusal()) is not None:
+        raise WorkflowRunStoreError(detail)
 
 
 def _append_log(connection: WorkflowConnection, run_id: str, text: str) -> None:

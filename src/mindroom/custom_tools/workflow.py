@@ -781,7 +781,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         return reopened
 
 
-def _require_live_owner(engine: WorkflowEngine, context: ToolRuntimeContext, run: WorkflowRun) -> None:
+def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
     identity = context.execution_identity
     call = current_tool_call()
     if (
@@ -809,7 +809,6 @@ def _require_live_owner(engine: WorkflowEngine, context: ToolRuntimeContext, run
         or call is None
         or (call.function.registered_toolkit, call.function.name) != ("workflow", _WORKFLOW_WRITE)
         or call.context.session_id != identity.session_id
-        or engine.live_control_refusal(run)() is not None
     ):
         msg = "Live workflow controls require the direct owner in the same conversation with current workflow access."
         raise WorkflowRunStoreError(msg)
@@ -832,13 +831,15 @@ def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
 async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
     engine, context = _runtime()
     run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
-    _require_live_owner(engine, context, run)
+    _require_live_owner(context, run)
     op_id = f"owner:{_inline_origin(context)}"
     source, reason = None, ""
     if action == "amend":
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
             return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
+        if (detail := engine.live_control_refusal(run)()) is not None:
+            raise WorkflowRunStoreError(detail)
         reason = arguments["reason"].strip()
         if len(reason) > 1000 or "\0" in reason:
             msg = "Give an amendment reason of at most 1,000 characters."
@@ -848,7 +849,8 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
         )
     async with (condition := engine.condition(run.run_id)):
         current = await run_blocking_until_complete(_owned, engine.store, context, run_id)
-        _require_live_owner(engine, context, current)
+        _require_live_owner(context, current)
+        refusal = engine.live_control_refusal(current)
         available = current.epoch == run.epoch and not (
             engine.is_stopping(run.run_id, epoch=current.epoch) or engine.shutting_down
         )
@@ -861,6 +863,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
                     op_id=op_id,
                     text=arguments["message"],
                     epoch=current.epoch if available else None,
+                    refusal=refusal,
                 ),
             )
         else:
@@ -874,6 +877,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
                         proposed,
                         source,
                         available=available,
+                        refusal=refusal,
                     ),
                 ),
             )

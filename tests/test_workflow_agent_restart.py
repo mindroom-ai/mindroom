@@ -37,15 +37,17 @@ from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import JobApprovalCards, wait_for_status
-from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
+from tests.workflow_helpers import HeldWrite, NodeFailed, WorkflowStack, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
+    from mindroom.budgets.run_budget import RunCostBudget
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
-    from mindroom.workflow_runs.models import WorkflowNode
+    from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 _PROMPT: dict[str, object] = {"prompt": "Do the long task"}
@@ -438,7 +440,14 @@ async def recovery_stack(
     workflow_database: ResolvedStoreDatabase,
 ) -> AsyncIterator[WorkflowStack]:
     """Exercise the same recovery job path using either real workflow database."""
-    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+    with workflow_stack(
+        tmp_path,
+        database=workflow_database,
+        extra_tools=("workflow",),
+        require_approval=("run_subagent",),
+        other_agents=("helper",),
+        delegate_to=("helper",),
+    ) as stack:
         await _opened(stack, monkeypatch)
         try:
             yield stack
@@ -718,6 +727,133 @@ async def test_offered_cut_keeps_live_caught_agent_failure(
         )
     await nodes_module.finish(stack.engine, attempt, result="caught", error=None, continuation=original)
     assert stack.store.get_run(stack.run_id).result == "caught"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("gate", ["awaiting", "slot", "granted"])
+async def test_amendment_cannot_omit_an_interrupted_broker_gate(
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: str,
+) -> None:
+    """A real broker approval is observable even if the downstream agent job never ran."""
+    stack = recovery_stack
+    stack.resolver.hold_approvals = asyncio.Event()
+    request = NodeRequest("@0", "tool", tool_args("delegate", "run_subagent", task="Review", agent_name="helper"), {})
+    waiter = asyncio.Event()
+    run = stack.store.get_run(stack.run_id)
+    places = stack.engine.places_for(run)
+    if gate == "slot":
+        # Fill the real slot pool without introducing a second call into this cut.
+        places.working.update(f"test-slot-{i}" for i in range(places.limit))
+
+    async def hold_live(*_args: object, on_waiting: object) -> None:
+        assert on_waiting is not None
+        waiter.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.jobs, "start_spec", _unavailable_job)
+        patch.setattr(agent_nodes, "await_child", hold_live)
+        await stack.submit(request.key, request.kind, request.args)
+        await stack.until(lambda: stack.resolver.asks == ["delegate.run_subagent"])
+        assert _node(stack).state is WorkflowNodeState.WAITING
+        if gate != "awaiting":
+            stack.resolver.hold_approvals.set()
+        if gate == "slot":
+            await stack.until(lambda: bool(places.queued))
+            queued = _node(stack)
+            assert (queued.state, queued.handle) == (WorkflowNodeState.QUEUED, None)
+        elif gate == "granted":
+            await stack.until(waiter.is_set)
+            handle = _node(stack).handle
+            assert handle is not None
+            assert not handle.dispatched
+            assert stack.jobs.retained_job(handle.ref) is None
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args):\n    return 'omitted approval'\n",
+            reason="Review",
+        ),
+    )
+    await _restarted(stack, continued=False)
+    attempt, original = stack.attempt, WORKFLOW_INITIAL_CONTINUATION
+    receipt = await nodes_module.submit_node(stack.engine, attempt, request, continuation=original)
+    assert receipt.state == "failed"
+    assert (_node(stack).generation, _node(stack).abandoned) == (1, False)
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes_module.finish(stack.engine, attempt, result="caught", error=None, continuation=original)
+    with pytest.raises(amendments.AmendmentControl, match=r"^rejected$"):
+        await nodes_module.finish(
+            stack.engine,
+            attempt,
+            result="omitted approval",
+            error=None,
+            continuation=f"v:{proposal['id']}",
+        )
+    await nodes_module.finish(stack.engine, attempt, result="caught", error=None, continuation=original)
+    assert stack.store.get_run(stack.run_id).result == "caught"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seam", ["answer", "admission", "dispatch"])
+async def test_stop_intent_does_not_launch_a_schema_correction(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    seam: str,
+) -> None:
+    """Stop wins before an outcome, at budget admission, and while persisting a dispatch handle."""
+    reply, revoking, revoked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    correcting, admit = asyncio.Event(), asyncio.Event()
+    revoke, check_budget = stack.scripts.revoke, agent_nodes._admit_node_budget
+
+    async def held_revoke(run_id: str, *, reason: str) -> None:
+        revoking.set()
+        await revoked.wait()
+        await revoke(run_id, reason=reason)
+
+    async def held_admission(
+        engine: WorkflowEngine,
+        run: WorkflowRun,
+        node: WorkflowNode,
+        *,
+        is_correction: bool,
+    ) -> tuple[RunCostBudget | None, str | None]:
+        if seam == "admission" and is_correction:
+            correcting.set()
+            await admit.wait()
+        return await check_budget(engine, run, node, is_correction=is_correction)
+
+    monkeypatch.setattr(stack.scripts, "revoke", held_revoke)
+    monkeypatch.setattr(agent_nodes, "_admit_node_budget", held_admission)
+    dispatch = HeldWrite(stack.store, "save_dispatched", monkeypatch, lambda node, _: node.links.get("turn") == 2)
+    model = stack.child_script([Await(reply.wait), *answer("wrong")], answer('{"ok": true}'))
+    schema = {"type": "object", "required": ["ok"]}
+    await stack.submit("@0", "agent", _PROMPT | {"schema": schema})
+    await stack.until(lambda: len(model.requests) == 1)
+    if seam != "answer":
+        reply.set()
+        if seam == "dispatch":
+            await dispatch.reached()
+        else:
+            await stack.until(correcting.is_set)
+    stopping = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="Stop before correction"))
+    try:
+        await stack.until(revoking.is_set)
+        reply.set()
+        admit.set()
+        if seam == "dispatch":
+            await dispatch.release()
+        await stack.until(lambda: _node(stack).state not in (WorkflowNodeState.RUNNING, WorkflowNodeState.WAITING))
+        expected = WorkflowNodeState.CANCELLED if seam == "answer" else WorkflowNodeState.FAILED
+        assert (len(_node_jobs(stack)), len(model.requests), _node(stack).state) == (1, 1, expected)
+    finally:
+        revoked.set()
+        await stopping
 
 
 @pytest.mark.asyncio

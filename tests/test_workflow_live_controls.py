@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.workflow_runs import nodes
+from mindroom.workflow_runs import nodes, peers
 from mindroom.workflow_runs.interactions import ask_child_question
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
@@ -181,6 +181,80 @@ def main(args):
         assert "changed original call" in (decision.detail or "")
     assert local_stack.counting_tool.lines == ["test"]
     assert got_child_answer == ["Proceed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("restart", ["unamended", "queued", "reattach"])
+async def test_inbox_wait_rejoins_before_an_amendment_is_offered(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    restart: str,
+) -> None:
+    """Resume the real worker's wait and do not consume later mail while validating its settled read."""
+    stack = parity_stack
+    source = """\
+from mindroom.workflow import inbox
+
+
+def main(args):
+    first = [message["text"] for message in inbox(60)["messages"]]
+    return ["original", first]
+"""
+    handle = await _start_job(stack, source)
+    run_id = stack.run_id
+
+    def waiting(attempt: int) -> bool:
+        node = stack.store.get_node(run_id, "@0")
+        return node is not None and node.attempt == attempt and node.state is WorkflowNodeState.WAITING
+
+    await stack.until(lambda: waiting(1))
+    if restart != "unamended":
+        edited = source.replace(
+            'return ["original", first]',
+            'return ["edited", first, [message["text"] for message in inbox()["messages"]]]',
+        )
+        assert (await _amend(stack, run_id, source=edited, reason="Review"))["status"] == "queued"
+        submit = nodes.submit_node
+
+        async def later_mail(
+            engine: WorkflowEngine,
+            attempt: ScriptRunRecord,
+            request: NodeRequest,
+            *,
+            continuation: str | None = None,
+        ) -> NodeReceipt:
+            if request.key == "@0" and continuation and continuation.startswith("v:"):
+                await asyncio.to_thread(
+                    peers.send,
+                    stack.store,
+                    run_id,
+                    op_id="later-peer-mail",
+                    sender=peers.NodeRef("!test", 1, "reviewer"),
+                    to="script",
+                    text="next",
+                )
+            return await submit(engine, attempt, request, continuation=continuation)
+
+        monkeypatch.setattr(nodes, "submit_node", later_mail)
+    count = 3 if restart == "reattach" else 2
+    for attempt in range(2, count + 1):
+        await stack.restart(kill=True)
+        await stack.next_primary()
+        await stack.until(lambda: waiting(attempt) or stack.store.get_run(run_id).finished_at is not None)  # noqa: B023
+        assert waiting(attempt), "The original call must still be waiting on the restarted worker."
+        if restart != "unamended":
+            [receipt] = stack.store.amendments(run_id)
+            assert receipt.status == "queued"
+    await stack.call("workflow_write", action="steer", run_id=run_id, message="steered")
+    done = await stack.engine.wait(run_id)
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+    if restart == "unamended":
+        assert (done.result, done.attempt) == (["original", ["steered"]], count)
+    else:
+        [decision] = stack.store.amendments(run_id)
+        assert (done.result, decision.status) == (["edited", ["steered"], ["next"]], "applied")
+        assert [node.generation for node in stack.store.nodes(run_id)] == [1, 1]
 
 
 _FAN_OUT_PREFIX = """\

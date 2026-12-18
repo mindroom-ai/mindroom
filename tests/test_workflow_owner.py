@@ -18,6 +18,7 @@ from psycopg.errors import SerializationFailure
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.models import ToolConfigEntry
+from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.orchestration import tool_job_runtime as coordinator_module
@@ -30,7 +31,7 @@ from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.workflow_runs import amendments, nodes
+from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.limits import WorkflowLimits
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.database import ResolvedStoreDatabase
+    from mindroom.config.main import Config
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
@@ -673,6 +675,109 @@ async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
             yield stack
         finally:
             await stack.engine.close()
+
+
+def _code_mode_only(config: Config, agent_name: str) -> Config:
+    updated = config.model_copy(deep=True)  # Publish a new config, as on a production reload.
+    updated.agents[agent_name].tools = ["code_mode", ToolConfigEntry(name="workflow", defer="code_mode")]
+    return updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_live_control_submission_rechecks_reload_at_writer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Revocation between the live check and writer admission cannot create new mail or a proposal."""
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    arguments = {"message": "fresh mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    hold = (
+        HeldWrite(workflow_module, "steer", monkeypatch)
+        if action == "steer"
+        else HeldWrite(stack.store, "propose_amendment", monkeypatch)
+    )
+    submitting = asyncio.create_task(stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments))
+    try:
+        await hold.reached()
+        config = _code_mode_only(config, stack.context.agent_name)
+    finally:
+        await hold.release()
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await submitting
+    assert stack.store.amendments(stack.run_id) == []
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_reload_keeps_receipts_but_does_not_open_fresh_amendment_paths(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a committed receipt may be returned to an owner without fresh live-control access."""
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    path = stack.context.agent_workspace_root(create=True) / "amend.py"
+    path.write_text(SCRIPT)
+    amend = {"action": "amend", "run_id": stack.run_id, "path": path.name, "reason": "review"}
+    steer = {"action": "steer", "run_id": stack.run_id, "message": "once"}
+    committed = [
+        await stack.call("workflow_write", **control, call_id="original-" + control["action"])
+        for control in (amend, steer)
+    ]
+    config = _code_mode_only(config, stack.context.agent_name)
+
+    async def unexpected_source(*_args: object, **_kwargs: object) -> bytes:
+        pytest.fail("An unauthorized fresh amendment must not resolve its source path.")
+
+    monkeypatch.setattr(stack.scripts, "resolve_source", unexpected_source)
+    for control, receipt in zip((amend, steer), committed, strict=True):
+        assert await stack.call("workflow_write", **control, call_id="original-" + control["action"]) == receipt
+        with pytest.raises(CallFailed, match="access is unavailable"):
+            await stack.call("workflow_write", **control, call_id="fresh-" + control["action"])
+    messages = (await stack.result("@0", "inbox", {}))["messages"]
+    assert [mail["text"] for mail in messages] == ["once"]
+    assert len(stack.store.amendments(stack.run_id)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_live_control_rechecks_access_on_postgres_retry(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A fresh transaction that lost its first write to serialization must not use a stale admission."""
+    stack = reload_stack
+    config = stack.context.config
+    stack.context = replace(stack.context, config_provider=lambda: config)
+    revised = _code_mode_only(config, stack.context.agent_name)
+    rolled_back = False
+    target, name = (peers, "_send") if action == "steer" else (store_module, "_append_log")
+    write = getattr(target, name)
+
+    def reload_before_retry(*args: object, **kwargs: object) -> object:
+        nonlocal config, rolled_back
+        result = write(*args, **kwargs)
+        if not rolled_back and (action == "steer" or args[2] == "Workflow amendment queued."):
+            config, rolled_back = revised, True
+            raise SerializationFailure
+        return result
+
+    monkeypatch.setattr(target, name, reload_before_retry)
+    arguments = {"message": "no mail"} if action == "steer" else {"source": SCRIPT, "reason": "review"}
+    with pytest.raises(CallFailed, match="access is unavailable"):
+        await stack.call("workflow_write", run_id=stack.run_id, action=action, **arguments)
+    assert rolled_back
+    assert stack.store.amendments(stack.run_id) == []
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
 
 
 @pytest.mark.asyncio

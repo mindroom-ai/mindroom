@@ -13,6 +13,7 @@ from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, Scrip
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState
 from mindroom.workflow_runs.replay import (
     DIRTY_DIGEST,
+    Prefix,
     call_outcome,
     decide,
     node_digest,
@@ -159,3 +160,13 @@ def test_missing_wire_recovers_but_cannot_prove_an_edit() -> None:
     assert decide(row, "d", cached=True, strict=True, wire="wire-v1:current") == "mismatch"
     assert decide(row, "d", cached=True, wire="wire-v1:current") == "recorded"
     assert decide(row, "changed", cached=True, wire="wire-v1:current") == "mismatch"
+
+
+@pytest.mark.parametrize("later_lane", ["", "/1:p1"])
+def test_group_join_uses_its_lanes_highest_index_not_allocation_order(later_lane: str) -> None:
+    """Replacing an older logical key may allocate its row after a later position in that lane."""
+    group = replace(_done("@0", "group", 1), kind="group", seq=2, protected=NodeProtection.RECOVERING)
+    later = replace(_done(f"{later_lane}@1", "later", 1), seq=1, protected=NodeProtection.RECOVERING, abandoned=True)
+    prefix = Prefix.load([later, group])
+    assert prefix.closed_parent("/0:p0@0") == (None if later_lane else group)
+    assert prefix.omitted() == group

@@ -42,6 +42,7 @@ __all__ = [
     "decide",
     "has_amendment_proof",
     "indeterminate",
+    "is_direct_agent",
     "mandatory_history",
     "may_have_written",
     "nested_key",
@@ -144,6 +145,11 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
     return digest
 
 
+def is_direct_agent(node: WorkflowNode) -> bool:
+    """A broker-gated delegation displays as an agent but retains the original tool identity."""
+    return node.kind == "agent" and node.digest == node_digest("agent", node.request)
+
+
 def _unstarted_wait(node: WorkflowNode) -> bool:
     return node.state is WorkflowNodeState.QUEUED and node.kind in ATTEMPT_DURABLE_WAITS
 
@@ -204,13 +210,15 @@ class Prefix:
     @classmethod
     def load(cls, rows: Iterable[WorkflowNode]) -> Prefix:
         """Load the prefix and infer which groups must already have joined."""
-        entries: dict[str, _Entry] = {}
+        rows = list(rows)
         last: dict[str, int] = {}
-        for row in reversed(list(rows)):
-            joined = row.protected is NodeProtection.SEALED or last.get(row.lane, -1) > row.idx
-            entries[row.key] = _Entry(row, joined=joined)
+        for row in rows:
             last[row.lane] = max(last.get(row.lane, -1), row.idx)
-        return cls(dict(reversed(entries.items())))
+        entries = {
+            row.key: _Entry(row, joined=row.protected is NodeProtection.SEALED or last[row.lane] > row.idx)
+            for row in rows
+        }
+        return cls(entries)
 
     def refresh(self, node: WorkflowNode | None) -> None:
         """Retire matching obligations after late settlement without losing their structural position."""
