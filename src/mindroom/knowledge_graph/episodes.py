@@ -339,18 +339,14 @@ def render_human_episodes(
     episodes: list[RenderedEpisode] = []
     seen = _mutation_sources(attempts, graph_name)
     for seq, run in completed:
+        if not isinstance(run, RunRecord) or is_recovered_run(run) or is_interrupted_replay_run(run):
+            continue
         requester = run_requester(run)
         if requester is None or requester in bot_ids or is_draft_run(run):
             continue
         proof = _graph_admission(run, graph_name)
-        if proof is None:
-            continue
-        # Recovery makes unfinished work replayable; stopping at a tool also leaves the model's turn unanswered.
-        if (
-            is_recovered_run(run)
-            or is_interrupted_replay_run(run)
-            or any(call.stop_after_call for call in run.tools or ())
-        ):
+        # A Steer can leave a completed run for tool replay without a terminal model answer.
+        if proof is None or run.terminal_answer() is None:
             continue
         sources = proof.get("sources")
         if not isinstance(sources, list):

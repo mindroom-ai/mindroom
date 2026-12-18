@@ -20,6 +20,7 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.llm.runs import RunStatus
+from mindroom.llm.tool_search import portable_tool_search_request
 from mindroom.memory._graph_backend import GraphMemoryBackend
 from mindroom.memory.functions import (
     add_agent_memory,
@@ -61,28 +62,35 @@ if TYPE_CHECKING:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("revocation", ["waiting-for-session", "during-search"])
-async def test_api_graph_recall_requires_live_responder_grant(
+@pytest.mark.parametrize("revocation", ["waiting-for-session", "during-search", "portable-before", "portable-during"])
+async def test_api_graph_recall_requires_live_responder_grant_and_search_route(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     revocation: str,
 ) -> None:
-    """An authenticated request cannot retrieve new facts with a grant revoked by reload."""
+    """An authenticated request cannot retrieve new facts without a current grant and a reachable search tool."""
+    portable = revocation.startswith("portable-")
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         seed_source=False,
-        tools=["memory"],
+        tools=[ToolConfigEntry(name="memory", defer=portable)],
         scripts={"default": [answer("OK")]},
     )
     _enable_matrix_graph(turn)
     config, paths = turn.bot.config, turn.bot.runtime_paths
     with_responder_access(config, "general", users=[_REQUESTER])
     live = config.model_copy(deep=True)
-    with_responder_access(live, "general", users=["@someone-else:localhost"])
+    if portable:
+        # A non-resumable API build hides call_tool when policy would ask for approval.
+        live.tool_approval = ToolApprovalConfig(
+            rules=[ApprovalRuleConfig(match="call_tool", action="require_approval")]
+        )
+    else:
+        with_responder_access(live, "general", users=["@someone-else:localhost"])
     app = openai_compat_app(paths)
-    publish_api_config(app, config)
+    publish_api_config(app, live if revocation == "portable-before" else config)
     monkeypatch.setattr(
         openai_compat,
         "_authenticate_request",
@@ -105,7 +113,7 @@ async def test_api_graph_recall_requires_live_responder_grant(
         queries.append(query)
         outcome = await original_search(backend, ctx, query, limit=limit, editable=editable, recall=recall)
         assert any(hit["memory"] == note for hit in outcome.results)
-        if revocation == "during-search":
+        if revocation in {"during-search", "portable-during"}:
             publish_api_config(app, live)
         return outcome
 
@@ -137,8 +145,14 @@ async def test_api_graph_recall_requires_live_responder_grant(
                 publish_api_config(app, live)
             lock.release()
         assert response.result().status_code == 200
-    assert len(queries) == (revocation == "during-search")
+    assert len(queries) == (revocation in {"during-search", "portable-during"})
     [request] = turn.models["default"].requests
+    if portable:
+        wire_names = {tool.name for tool in portable_tool_search_request(request).tools}
+        assert "memory" in request.deferred_tools.names
+        assert "memory" not in wire_names
+        assert "tool_search" in wire_names
+        assert ("call_tool" in wire_names) == (revocation == "portable-during")
     assert all(note not in message.get_content_string() for message in request.messages)
 
 

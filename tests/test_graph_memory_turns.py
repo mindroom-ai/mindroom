@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 
     from tests.test_reply_endings_characterization import _Turn
 
+_BRIDGE = "@bridge_user:localhost"
+
 
 def _enable_matrix_graph(turn: _Turn, *, private: bool = False) -> None:
     config = turn.bot.config
@@ -93,7 +95,10 @@ async def test_new_private_instance_learns_turn_completed_before_first_poll(
     """The first worker after a restart learns an already admitted private original once."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": [answer("OK")]})
     _enable_matrix_graph(turn, private=True)
-    await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "I mentor at Orchard"))
+    turn.bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE]}
+    assert turn.bot.client is not None
+    turn.bot.client.rooms[_ROOM].add_member(_BRIDGE, "Alice (bridge)", None)
+    await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "I mentor at Orchard"), sender=_BRIDGE)
     await drain_coalescing(turn.bot)
     assert turn.homeserver.bodies[-1] == "OK"
     config, paths = turn.bot.config, turn.bot.runtime_paths
@@ -210,7 +215,7 @@ async def test_graph_mutation_excludes_the_source_across_replay(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-voice"])
+@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-voice", "with-bridge"])
 async def test_graph_learns_authored_sources_of_a_routed_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -224,6 +229,9 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
     assert bot.client is not None
     room = bot.client.rooms[_ROOM]
     room.add_member(steward, "Router", None)
+    if case == "with-bridge":
+        bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE]}
+        room.add_member(_BRIDGE, "Alice (bridge)", None)
     texts = {"$first": "I work at Orchard", "$second": "I play the flute"}
     transcripts = {"$second": texts["$second"]} if case == "with-voice" else {}
     for index, (event_id, text) in enumerate(texts.items(), 2):
@@ -237,6 +245,7 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
             event_id,
             index,
             content,
+            sender=_BRIDGE if case == "with-bridge" and event_id == "$first" else _REQUESTER,
             kind=EventKind.MEDIA if voice else EventKind.MESSAGE,
             event_class=EventClass.CONTEXT_ONLY,
         )

@@ -193,12 +193,11 @@ class ResponsePayloadPreparer:
                 or not source.original_content_known
                 or source.latest_event_id != event_id
                 or source.edited_timestamp is not None
-                or source.sender != request.response_envelope.requester_id
                 or carries_agent_authored_marker(source.content)
             ):
                 continue
             facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
-            if facts.is_requester_authored_message:
+            if facts.is_requester_authored_message and facts.run_requester_id == request.response_envelope.requester_id:
                 msgtype = source.content.get("msgtype")
                 body = source.body if msgtype == "m.text" else None
                 if msgtype == "m.audio":

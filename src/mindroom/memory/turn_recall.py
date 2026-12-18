@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 __all__ = ["authorized_recall_scope"]
 
+_PORTABLE_SEARCH_TOOLS = frozenset({"tool_search", "call_tool"})
+
 
 def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authority checks
     build: AgentBuild,
@@ -37,7 +39,8 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
     identity = identity or current_execution_identity()
     context = get_tool_runtime_context()
     authority = context or get_detached_requester_context()
-    reader = build.spec.model_functions.get("memory")
+    functions = build.spec.model_functions
+    reader = functions.get("memory")
     if (
         build.surface.mode != "standard"
         or build.surface.worker_sandbox is not None
@@ -53,6 +56,11 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
         or reader.gate is ToolGate.CONFIRM
     ):
         return None
+    deferred = build.request_template.deferred_tools
+    if deferred.portable and reader.name in deferred.names:
+        wrappers = {name for name, tool in functions.items() if tool.registered_toolkit == "dynamic_tools"}
+        if not _PORTABLE_SEARCH_TOOLS.issubset(wrappers - deferred.names):
+            return None
     live = live_runtime_config()
     scope = authorized_graph_memory_scope(agent, config, paths, identity, live)
     memberships = authority.agent_reply_memberships
@@ -70,6 +78,7 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
         )
     ):
         return None
+    portable_search = not build.spec.model.capabilities.native_tool_search
     for policy in (config,) if live is None or live is config else (config, live):
         with agent_ai_policy_scope(policy, agent):
             accepted = allowed_tags(policy.ai_policy, "embedding")
@@ -77,9 +86,7 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
                 retained_destination(config.memory.embedder, policy.memory.embedder).tags,
             ):
                 return None
-        if not _offers_memory_search(policy, agent, paths, identity):
-            return None
-        if tool_may_require_approval(policy, reader.name, agent_name=agent, fixed_arguments={"action": "search"}):
+        if not _offers_memory_search(policy, agent, paths, identity, portable=portable_search):
             return None
     if not implicit_tool_read_allowed(
         reader,
@@ -99,15 +106,34 @@ def _offers_memory_search(
     agent: str,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity | None,
+    *,
+    portable: bool,
 ) -> bool:
-    """Check effective function filters without constructing another set of tools."""
+    """Check the configured direct or deferred route without constructing another set of tools."""
     try:
         tools = resolve_agent_tools(config, agent, config_plugins(config, paths).tools)
-        entry = next((entry for entry in tools.candidates() if entry.name == "memory"), None)
-        if entry is None or entry.defer == "code_mode":
+        entries = {entry.name: entry for entry in tools.candidates(portable_search=portable)}
+        entry = entries.get("memory")
+        if (
+            entry is None
+            or entry.defer == "code_mode"
+            or tool_may_require_approval(config, "memory", agent_name=agent, fixed_arguments={"action": "search"})
+        ):
             return False
         target = resolve_agent_execution(agent, config, paths, identity).worker_target
         functions, _ = tools.functions_for(entry, paths, target, validate_filters=True)
+        if functions is None or "memory" not in functions:
+            return False
+        if not (portable and entry.defer is True and not entry.initial):
+            return True
+        dynamic = entries.get("dynamic_tools")
+        if dynamic is None:
+            return False
+        functions, _ = tools.functions_for(dynamic, paths, target, validate_filters=True)
     except ValueError:
         return False
-    return functions is not None and "memory" in functions
+    return (
+        functions is not None
+        and _PORTABLE_SEARCH_TOOLS.issubset(functions)
+        and not any(tool_may_require_approval(config, name, agent_name=agent) for name in _PORTABLE_SEARCH_TOOLS)
+    )

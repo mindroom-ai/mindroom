@@ -8,6 +8,7 @@ once the reply ends. Both replies answer in one room conversation, so one stored
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
@@ -52,6 +53,8 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_graph_memory_turns import _enable_matrix_graph
+from tests.test_knowledge_graph_ingestion import _FakeStore, _pass, _worker
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
@@ -783,6 +786,34 @@ async def test_hidden_tool_only_steer_has_no_failed_or_stuck_placeholder(
     assert turn.homeserver.bodies[-1] == "Carried on."
     assert _last_edit(turn, new_reply.event_id)[STREAM_STATUS_KEY] == "completed"
     await _assert_settled(turn, _STEER)
+
+
+async def test_graph_does_not_learn_the_input_a_reply_yielded_to_steer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+) -> None:
+    """A run saved as completed for tool replay is not a completed answer for Graph ingestion."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": [calls(tool_call("echo", "check", text="hi")), answer("Carried on.")]},
+    )
+    _enable_matrix_graph(turn)
+    notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    text = "I work at Orchard"
+    request = replace(_first_request(), prompt=text, original_human_prompts=((_SOURCE, text),))
+    await turn.runner.generate_response(request)
+    [notice] = notices
+    assert notice.stopped_reply
+    [yielded] = turn.agent_runs()
+    assert yielded.status is RunStatus.completed
+    await _dispatch(turn, notice)
+    assert turn.homeserver.bodies[-1] == "Carried on."
+    config = turn.bot.config
+    store = _FakeStore()
+    assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
+    assert not store.episodes
 
 
 async def test_hidden_tool_only_steer_whose_progress_edits_failed_still_removes_its_placeholder(
