@@ -39,6 +39,7 @@ from mindroom.desktop.accessibility import (
     state_fingerprint,
 )
 from mindroom.desktop.provider import LocalDesktopProvider
+from tests.desktop_helpers import synthetic_macos_input as synthetic_macos_input  # noqa: PLC0414
 
 
 @pytest.fixture(autouse=True)
@@ -3763,7 +3764,17 @@ def test_mac_missing_menu_binding_uses_guarded_pinned_pid_input(monkeypatch: pyt
     )
     sent: list[tuple[int, int, tuple[str, ...]]] = []
 
-    def send_key(pid: int, window_id: int, keys: tuple[str, ...], *, before_deliver: Callable[[], None]) -> None:
+    def send_key(
+        pid: int,
+        window_id: int,
+        keys: tuple[str, ...],
+        *,
+        before_focus: Callable[[], None],
+        on_focus: Callable[[], None],
+        before_deliver: Callable[[], None],
+    ) -> None:
+        before_focus()
+        on_focus()
         before_deliver()
         sent.append((pid, window_id, keys))
 

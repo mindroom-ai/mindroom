@@ -116,6 +116,7 @@ from mindroom.reply_scope import (
     initial_write,
     interrupted_end,
     owed_note_write,
+    recorded_pending_tool_calls,
     release_decision,
     replaced_for_config_change,
     suppress_decision,
@@ -250,12 +251,17 @@ def _reply_body(
     return body, trace if shown.show_tool_calls else ()
 
 
-def _with_note(shown: Presentation, note: Segment) -> Presentation:
+def _with_note(
+    shown: Presentation,
+    note: Segment,
+    *,
+    recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]] | None = None,
+) -> Presentation:
     """Return what a reply shows with one note: below its content, or instead of content Matrix refused."""
     if note.note is NoteKind.DELIVERY_FAILED:
         # Matrix refused this content for good, so the note cannot carry it.
         return with_trailing_note(replace(shown, segments=()), note)
-    return with_trailing_note(shown, note)
+    return with_trailing_note(shown, note, recorded_by_span=recorded_by_span)
 
 
 def _is_model_switch(saved_model: object, live_model: Mapping[str, str]) -> bool:
@@ -1331,6 +1337,13 @@ class DeliveryGateway:
         await self.end_reply_span(handle, release_decision(handle))
         return None
 
+    async def _note_presentation(self, reply_id: str, shown: Presentation, note: Segment) -> Presentation:
+        """Resolve pending cards for a terminal note that keeps the earlier presentation."""
+        if note.note in {NoteKind.APPROVAL_WAIT, NoteKind.DELIVERY_FAILED}:
+            return _with_note(shown, note)
+        recorded = await recorded_pending_tool_calls(self.deps.outbox.replies, reply_id, shown)
+        return _with_note(shown, note, recorded_by_span=recorded)
+
     async def _end_reply_span_with_note(
         self,
         handle: SpanHandle,
@@ -1354,7 +1367,7 @@ class DeliveryGateway:
             # A Stop committed before this span ended; its note is the cancellation.
             stopped = stopped or reply.unapplied_stop
             row_state, row_note = (ReplyState.CANCELLED, note_segment(NoteKind.CANCELLED)) if stopped else (state, note)
-            shown = _with_note(_shown_before(reply, handle), row_note)
+            shown = await self._note_presentation(reply.reply_id, _shown_before(reply, handle), row_note)
             # An interruption's note keeps its sources pending, yet shows as a failure.
             rendered = render(shown, state=ReplyState.FAILED if row_state is ReplyState.ACTIVE else row_state)
             row_error_info = (
@@ -1622,7 +1635,7 @@ class DeliveryGateway:
             presentation = _shown_before(reply, matching_handle)
             if turn_restrictions is not None:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
-            shown = _with_note(presentation, approval_note)
+            shown = await self._note_presentation(reply.reply_id, presentation, approval_note)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(
                 reply,
@@ -1840,7 +1853,7 @@ class DeliveryGateway:
                 note = restart_note(config_change=replaced_for_config_change(span.bot_generation))
             else:
                 note = note_segment(owed.note, owed.text)
-            shown = _with_note(_shown_before(reply, None), note)
+            shown = await self._note_presentation(reply.reply_id, _shown_before(reply, None), note)
             final = await self.deps.outbox.load_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
             write = owed_note_write(reply, span, shown, span_has_final=final is not None)
             target = MessageTarget.resolve(room_id=reply.room_id, thread_id=reply.thread_id, reply_to_event_id=None)

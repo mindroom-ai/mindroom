@@ -24,13 +24,15 @@ from mindroom.reply_presentation import (
     encode_presentation,
     format_error_note,
     note_segment,
+    pending_span_ids,
     project_answer,
     render,
     render_body,
     with_answer,
+    with_display_body,
     with_trailing_note,
 )
-from mindroom.tool_system.events import ToolTraceEntry
+from mindroom.tool_system.events import ToolTraceEntry, deserialize_tool_trace, serialize_tool_trace
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
@@ -268,6 +270,37 @@ def test_restart_after_a_noted_interruption_carries_one_note() -> None:
 _RUNNING = ToolTraceEntry(type="tool_call_started", tool_name="counter", tool_call_id="call-1")
 
 
+def test_codec_round_trips_frozen_card_provenance_only_while_pending() -> None:
+    """Freezing display text keeps per-card provenance without claiming the segment belongs to one span."""
+    earlier = Segment(kind="answer", text="Earlier work", tool_trace=(_trace("search"),))
+    paused = Presentation(segments=(earlier, _answer("🔧 `counter` [1] ⏳", _RUNNING)))
+    body = "Earlier work\n\nFormatted question\n\n🔧 `counter` [2] ⏳"
+    frozen = with_display_body(paused, body, render_body(paused)[1])
+
+    stored = json.loads(encode_presentation(frozen))
+    [part] = stored["segments"]
+    assert "span_id" not in part
+    assert part["trace_span_ids"] == [None, "span-1"]
+    restored = decode_presentation(json.dumps(stored))
+    assert restored == frozen
+    assert pending_span_ids(restored) == ("span-1",)
+
+    completed = _trace("counter", call_id="call-1")
+    unrelated = after_restart(restored, recorded_by_span={"another-span": (completed,)})
+    assert unrelated.segments[0].tool_trace[-1].is_error
+    ended = after_restart(restored, recorded_by_span={"span-1": (completed,)})
+    assert ended.segments[0].tool_trace[-1].result_preview == "ok"
+    assert ended.segments[0].trace_span_ids == ()
+    assert "trace_span_ids" not in json.loads(encode_presentation(ended))["segments"][0]
+
+    # A formatted display with only completed cards never needs the field.
+    finished = Presentation(segments=(_answer("Done", completed),))
+    formatted = with_display_body(finished, "Formatted answer", (completed,))
+    encoded = encode_presentation(formatted)
+    assert "trace_span_ids" not in json.loads(encoded)["segments"][0]
+    assert decode_presentation(encoded).segments[0].trace_span_ids == ()
+
+
 def test_a_restart_no_longer_shows_the_stopped_attempts_running_call_as_running() -> None:
     """Nothing completes a stopped attempt's running call, so the work a replay continues below drops its hourglass."""
     stopped = _answer("before\n\n🔧 `search` [1]\n\n🔧 `counter` [2] ⏳", _trace("search"), _RUNNING)
@@ -294,6 +327,121 @@ def test_an_ending_note_no_longer_shows_a_running_call_as_running(kind: NoteKind
     assert [entry.type for entry in ended.tool_trace] == ["tool_call_completed"]
     assert waiting[0] == "🔧 `counter` [1] ⏳"
     assert [entry.type for entry in waiting[1]] == ["tool_call_started"]
+
+
+@pytest.mark.parametrize("kind", [NoteKind.RESTART, NoteKind.CANCELLED, NoteKind.INTERRUPTED])
+def test_a_cut_short_reply_marks_only_unconfirmed_calls_as_errors(kind: NoteKind) -> None:
+    """A stopped card says its outcome is unknown, without rewriting finished results or exposing private previews."""
+    success = ToolTraceEntry(type="tool_call_completed", tool_name="noop")
+    failure = ToolTraceEntry(type="tool_call_completed", tool_name="fetch", result_preview="Not found", is_error=True)
+    confidential = ToolTraceEntry(
+        type="tool_call_started",
+        tool_name="sharing_write",
+        args_preview="action=stage_item",
+        result_preview="Unconfirmed",
+    )
+    shown = Presentation(segments=(_answer("🔧 `counter` [3] ⏳", success, failure, _RUNNING, confidential),))
+
+    def end(presentation: Presentation) -> Presentation:
+        if kind is NoteKind.RESTART:
+            return after_restart(presentation)
+        return with_trailing_note(presentation, note_segment(kind))
+
+    ended = end(shown)
+    body, trace = render_body(ended)
+    assert "⏳" not in body
+    assert all(entry.type == "tool_call_completed" for entry in trace)
+    succeeded, failed, interrupted, hidden = trace
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert failed.is_error is True
+    assert failed.result_preview == "Not found"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+    assert hidden.is_error is True
+    assert hidden.result_preview == "Unconfirmed"
+    assert hidden.public_previews() == (None, None)
+    assert _RUNNING.type == "tool_call_started"
+    assert _RUNNING.is_error is False
+
+    wire = serialize_tool_trace(trace)
+    assert wire[2]["is_error"] is True
+    assert wire[2]["result_preview"] == interrupted.result_preview
+    assert wire[3] == {"type": "tool_call_completed", "tool_name": "sharing_write", "is_error": True}
+    restored = deserialize_tool_trace(wire)
+    assert restored[2].is_error is True
+    assert restored[2].result_preview == interrupted.result_preview
+    repeated_body, repeated_trace = render_body(end(ended))
+    assert repeated_body == body
+    internal_wire = serialize_tool_trace(trace, include_internal=True)
+    assert serialize_tool_trace(repeated_trace, include_internal=True) == internal_wire
+
+
+def test_a_stopped_segment_recovers_tool_results_from_its_own_span() -> None:
+    """A stale display marker is not evidence that a matching recorded completion was interrupted."""
+    pending = tuple(
+        ToolTraceEntry(
+            type="tool_call_started",
+            tool_name=name,
+            tool_call_id=call_id,
+            args_preview="shown",
+            started_at=1,
+        )
+        for name, call_id in (("write", "1"), ("fetch", "2"), ("counter", "3"))
+    )
+    shown = Presentation(segments=(_answer("Partial", *pending),))
+    recorded = {
+        "span-1": (
+            ToolTraceEntry(type="tool_call_completed", tool_name="write", tool_call_id="1", args_preview="recorded"),
+            ToolTraceEntry(
+                type="tool_call_completed",
+                tool_name="fetch",
+                tool_call_id="2",
+                result_preview="Offline",
+                truncated=True,
+                is_error=True,
+            ),
+            ToolTraceEntry(type="tool_call_completed", tool_name="other", tool_call_id="3"),
+        ),
+        "another-span": (ToolTraceEntry(type="tool_call_completed", tool_name="counter", tool_call_id="3"),),
+    }
+
+    _, (succeeded, failed, interrupted) = render_body(after_restart(shown, recorded_by_span=recorded))
+
+    assert [entry.type for entry in (succeeded, failed, interrupted)] == ["tool_call_completed"] * 3
+    assert all(entry.started_at is None for entry in (succeeded, failed, interrupted))
+    assert succeeded.is_error is False
+    assert succeeded.result_preview is None
+    assert succeeded.args_preview == "shown"
+    assert failed.is_error is True
+    assert failed.result_preview == "Offline"
+    assert failed.truncated
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
+
+
+@pytest.mark.parametrize("duplicate_in", ["recorded", "displayed", "both"])
+def test_a_reused_call_id_does_not_apply_an_earlier_result_to_a_pending_card(duplicate_in: str) -> None:
+    """A repeated ID in either trace makes it unsafe to match the pending card to the recorded success."""
+    completed = _trace("counter", call_id="call-1")
+    recorded = (completed, _RUNNING) if duplicate_in != "displayed" else (completed,)
+    shown = (
+        _answer("🔧 `counter` [1]\n\n🔧 `counter` [2] ⏳", completed, _RUNNING)
+        if duplicate_in != "recorded"
+        else _answer("🔧 `counter` [1] ⏳", _RUNNING)
+    )
+
+    body, (*earlier, interrupted) = render_body(
+        after_restart(Presentation(segments=(shown,)), recorded_by_span={"span-1": recorded}),
+    )
+
+    assert "⏳" not in body
+    assert [(card.is_error, card.result_preview) for card in earlier] == (
+        [(False, "ok")] if duplicate_in != "recorded" else []
+    )
+    assert interrupted.type == "tool_call_completed"
+    assert interrupted.is_error is True
+    assert interrupted.result_preview == "Interrupted before returning a result; outcome unknown."
 
 
 @pytest.mark.parametrize("kind", [NoteKind.DELIVERY_FAILED, NoteKind.CANCELLED])

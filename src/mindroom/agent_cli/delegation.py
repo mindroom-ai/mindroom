@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.approval import CliApprovalCall
-from mindroom.delegation.execution import advance_hidden_delegation_call
+from mindroom.delegation.execution import advance_hidden_delegation_call, refuse_hidden_delegation_call
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.llm.runs import RunStatus
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRequirement, ToolExecution
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
 
-__all__ = ["advance_cli_delegation", "approval_calls_for_cli_pause"]
+__all__ = ["advance_cli_delegation", "approval_calls_for_cli_pause", "refuse_cli_delegation"]
 
 
 def approval_calls_for_cli_pause(
@@ -125,3 +125,30 @@ async def advance_cli_delegation(
             delegation_depth=delegation_depth,
         ).to_dict(),
     )
+
+
+async def refuse_cli_delegation(
+    binding: PreparedAgentToolBinding,
+    requirement: RunRequirement,
+    *,
+    reason: str,
+    on_event: Callable[[object], None],
+) -> bool:
+    """Close a live child wait without granting dispatch from a refused catalog."""
+    catalog = binding.catalog
+    response, pause_id = catalog.record, requirement.tool_execution.pause_id
+    if response is None or pause_id is None:
+        return False
+    context = catalog.runtime_context
+    with catalog.tool_scope():
+        return await refuse_hidden_delegation_call(
+            pause_id,
+            response=response,
+            store=catalog.store,
+            session=catalog.session,
+            config=context.current_config if context is not None else catalog.config,
+            runtime_paths=catalog.runtime_paths,
+            execution_identity=catalog.effective_execution_identity,
+            reason=reason,
+            on_event=on_event,
+        )

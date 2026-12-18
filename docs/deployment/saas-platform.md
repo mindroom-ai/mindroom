@@ -277,10 +277,41 @@ Admins see the last run, instances pending teardown, and stuck states on the adm
 A failed step is stored in `instances.lifecycle_error` and retried on the next run.
 For Stripe-billed subscriptions the lifecycle rechecks the subscription with Stripe, so a lost or out-of-order webhook converges by the next night; if Stripe cannot be reached, nothing is stopped except the instances of an account pending deletion.
 When a price cannot be mapped to a tier and billing cycle, the lifecycle logs a warning and still refreshes status and trial end so inactive subscriptions are held.
-Changing a plan's `included_ai_budget_usd` redeploys every running instance of that tier, one after another, on its next reconcile.
+A budget-only change updates the existing OpenRouter key in place during reconciliation, without restarting pods.
+Set the non-resetting trial cap with `trial.included_ai_budget_usd` in `saas-platform/pricing-config.yaml`; the cap cannot exceed the plan's included budget.
+A 100%-off coupon leaves the included AI allowance at the trial cap until Stripe records a positive payment on the current subscription, even if it is active and did not start with a trial.
+Before deploying the cap, check that each paid Stripe subscription in `active` or `past_due` has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
+Preview the backfill with `python -m backend.scripts.backfill_payments`, then add `--apply` to write the missing history.
+The lifecycle also checks recent paid invoices when Stripe reports a subscription as active or past due but the platform has no record of a positive payment.
 Operator reprovisioning (`/system/provision`, admin provision) redeploys a held instance but keeps it stopped with its key disabled.
-If an instance's OpenRouter key was deleted in OpenRouter or is missing from its instance Secret, re-provisioning replaces it.
+Reprovisioning reuses a usable OpenRouter key, and a paid instance can recover a lost key or missing Secret by reprovisioning.
+An unpaid instance whose issued key or Secret was lost must recover the original key or pay before it can get a replacement; do not clear its issuance metadata to grant more trial credit.
+Starting an instance with an over-budget trial key applies the cap before scaling, and a failed limit update blocks the start.
 Each subscription has at most one instance, so a concurrent second provision request for it gets `409`.
+
+### Trial cap rollout
+
+After all replicas of the old backend are gone, inventory every live OpenRouter key for an unpaid instance, including keys for customer-stopped instances and instances on lifecycle hold.
+Apply the new key policy in place to every key in that inventory, not just keys previously capped by hand.
+Before changing a key, recheck its binding to the instance and confirm the instance's current subscription binding and eligibility.
+Use lifecycle reconciliation only for a confirmed limit-only change on an already entitled, running or customer-stopped instance whose deployed tier matches its subscription, with no lifecycle hold, lifecycle error, or pending account deletion.
+Never run lifecycle reconciliation on a held instance during this rollout.
+For an unpaid held key or another unpaid key that reconciliation cannot safely cap in place, use `backend.services.provisioner_service.set_instance_openrouter_key_limit` with the verified instance row and its confirmed policy.
+This helper updates only the live limit and reset schedule and writes the matching cache entry for the same key hash, without changing the disabled flag or the lifecycle hold.
+Do not start, restart, or reprovision customer instances for this rollout.
+
+Compare the recorded limit and reset schedule with OpenRouter for any keys changed directly, including on instances that have since paid or checked out again.
+A stale cached monthly limit can otherwise hide a live key that is still capped at the trial allowance after payment.
+For keys eligible for limit-only lifecycle reconciliation, run this once per key with stale metadata in the platform backend container:
+
+```bash
+python -m backend.scripts.invalidate_openrouter_key_limit <instance-id> <key-hash>
+```
+
+The command checks the instance ID and current key hash before clearing the cached limit and reset schedule, without changing the live key, its usage, or its issuance record.
+Cache invalidation alone does not repair a held key.
+Before closing the rollout, read back every unpaid live key from OpenRouter and verify its policy limit and non-resetting schedule, or a zero limit for BYOK.
+Confirm that stopped instances stayed stopped, held keys stayed disabled, and keys on subscriptions with verified positive payment have the expected paid allowance.
 
 ### Changing a Plan Price
 

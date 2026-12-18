@@ -40,6 +40,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
+from mindroom.llm.media import Image
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import ModelIdentity, ModelRequest
 from mindroom.llm.runs import RunStatus
@@ -2985,3 +2986,49 @@ async def test_set_speaking_rate_obeys_tool_approval_on_realtime_and_responder(
     assert applied == []
     assert responder_tooling.close is not None
     await responder_tooling.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [False, True])
+async def test_only_the_prepared_delegate_can_advertise_or_receive_a_screen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    supported: bool,
+) -> None:
+    """A text fallback, including a failed image send, never claims to have seen the screen."""
+    paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(paths, include_default_tools=False, memory_backend="none")
+    model = ScriptedModel([])
+    model.capabilities = replace(model.capabilities, live_screen=supported)
+    install_model_providers(monkeypatch, {"default": model})
+    source = MagicMock(return_value=Image(content=b"synthetic", mime_type="image/jpeg"))
+    monkeypatch.setattr("mindroom.matrix_rtc.call_tools.current_screen_image", source)
+
+    async def no_receipt(turn: ResponseTurnContext, *_args: object, **_kwargs: object) -> TurnResult:
+        assert (turn.live_vision is not None) is supported
+        return TurnResult("A text-only response.")
+
+    monkeypatch.setattr("mindroom.ai.ai_response", no_receipt)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+        enable_responder=True,
+        reconcile_spoken_response=False,
+    )
+    assert tooling.screen_available is not None
+    assert not tooling.screen_available()
+    assert tooling.get_system_prompt is not None
+    await tooling.get_system_prompt()
+    assert tooling.screen_available() is supported
+    assert tooling.responder is not None
+    result = await tooling.responder("Read my screen.", None)
+    assert "No live screen image received" in result.text
+    assert source.call_count == (2 if supported else 1)
+    assert tooling.close is not None
+    await tooling.close()

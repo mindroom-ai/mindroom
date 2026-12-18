@@ -302,6 +302,7 @@ from = ["mindroom.agent_cli.delegation"]
 expose = [
     "advance_cli_delegation",
     "approval_calls_for_cli_pause",
+    "refuse_cli_delegation",
 ]
 
 [[modules]]
@@ -7993,6 +7994,7 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 path = "mindroom.matrix_filtered_state"
 depends_on = []
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.api.verified_room_state",
     "mindroom.bot_room_lifecycle",
     "mindroom.call_transcripts.call_room",
@@ -8024,6 +8026,7 @@ visibility = [
 path = "mindroom.matrix.history_visibility"
 depends_on = ["mindroom.matrix.identity", "mindroom.matrix_filtered_state"]
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.matrix.client_session",
     "mindroom.thread_tags",
     "mindroom.thread_tag_vocabulary",
@@ -8066,6 +8069,7 @@ visibility = [
 path = "mindroom.matrix.room_power"
 depends_on = []
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.api.verified_room_state",
     "mindroom.custom_tools.poll_write",
     "mindroom.call_transcripts.call_room",
@@ -8171,6 +8175,7 @@ depends_on = [
     "mindroom.matrix_filtered_state",
 ]
 visibility = [
+    "mindroom.legacy_thread_tags",
     "mindroom.bot",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.large_messages",
@@ -8228,6 +8233,7 @@ visibility = [
     "mindroom.custom_tools.desktop_shell",
     "mindroom.desktop.client",
     "mindroom.desktop.pairing_receiver",
+    "mindroom.matrix_rtc.call_manager",
     "mindroom.matrix_rtc.key_transport",
     "mindroom.command_catalog_receiver",
     "mindroom.model_catalog_receiver",
@@ -8331,6 +8337,7 @@ visibility = [
     "mindroom.commands.desktop_commands",
     "mindroom.custom_tools.desktop",
     "mindroom.desktop.pairing_receiver",
+    "mindroom.matrix_rtc.call_manager",
     "mindroom.tool_jobs.authorization",
 ]
 
@@ -8445,7 +8452,7 @@ visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
 
 [[modules]]
 path = "mindroom.desktop.protocol"
-depends_on = ["mindroom.desktop.input", "mindroom.matrix.encrypted_file"]
+depends_on = ["mindroom.desktop.input", "mindroom.desktop.os_safety", "mindroom.matrix.encrypted_file"]
 
 [[interfaces]]
 from = ["mindroom.matrix.http_protocol"]
@@ -8569,6 +8576,7 @@ depends_on = [
     "mindroom.desktop.input",
     "mindroom.desktop.macos_ax_activation",
     "mindroom.desktop.macos_ax_helpers",
+    "mindroom.desktop.macos_input_monitor",
     "mindroom.desktop.macos_skylight",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.state_diff",
@@ -8772,6 +8780,7 @@ path = "mindroom.desktop.gui_actions"
 depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
+    "mindroom.desktop.macos_input_monitor",
     "mindroom.desktop.macos_keycodes",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
@@ -8793,6 +8802,7 @@ visibility = ["mindroom.desktop.bridge"]
 [[modules]]
 path = "mindroom.desktop.bridge"
 depends_on = [
+    "mindroom.desktop.macos_input_monitor",
     "mindroom.browser.input_authority",
     "mindroom.desktop.observations",
     "mindroom.desktop.os_safety",
@@ -9063,6 +9073,24 @@ depends_on = [
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]
+path = "mindroom.legacy_thread_tags"
+depends_on = [
+    "mindroom.logging_config",
+    "mindroom.matrix.client_session",
+    "mindroom.matrix.event_types",
+    "mindroom.matrix.history_visibility",
+    "mindroom.matrix.identity",
+    "mindroom.matrix.room_power",
+    "mindroom.matrix.state_failures",
+    "mindroom.matrix_filtered_state",
+    "mindroom.matrix_identifiers",
+    "mindroom.requester_identity",
+    "mindroom.thread_snooze",
+    "mindroom.thread_tags",
+]
+visibility = ["mindroom.scheduling.runtime"]
+
+[[modules]]
 path = "mindroom.thread_tags"
 depends_on = [
     "mindroom.matrix.history_visibility",
@@ -9212,6 +9240,12 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix_rtc.call_manager"
 depends_on = [
+    "mindroom.desktop.client",
+    "mindroom.desktop.protocol",
+    "mindroom.matrix.device_identity",
+    "mindroom.matrix_rtc.screen_share",
+    "mindroom.desktop.credentials",
+    "mindroom.matrix_rtc.live_desktop",
     "mindroom.hooks.state",
     "mindroom.tool_system.plugins",
     "mindroom.background_tasks",
@@ -9267,6 +9301,10 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
+    "mindroom.matrix_rtc.screen_share",
+    "mindroom.desktop.client",
+    "mindroom.matrix_rtc.live_control",
+    "mindroom.matrix_rtc.live_desktop",
     "mindroom.ai_policy",
     "mindroom.providers.registry",
     "mindroom.session_storage.agent_storage",
@@ -9312,6 +9350,7 @@ depends_on = [
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.room_read_history",
     "mindroom.entity_resolution",
+    "mindroom.matrix.event_types",
     "mindroom.matrix.conversation_reads",
     "mindroom.thread_summary.state",
     "mindroom.tool_system.events",
@@ -9332,8 +9371,76 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.desktop.live_bridge"
+depends_on = [
+    "mindroom.desktop.accessibility",
+    "mindroom.desktop.observations",
+    "mindroom.desktop.os_safety",
+    "mindroom.desktop.protocol",
+    "mindroom.desktop.provider",
+]
+visibility = [
+    "mindroom.desktop.live_helper",
+]
+
+[[modules]]
+path = "mindroom.desktop.live_crypto"
+depends_on = []
+visibility = [
+    "mindroom.desktop.live_helper",
+    "mindroom.matrix_rtc.live_desktop",
+]
+
+[[modules]]
+path = "mindroom.desktop.live_helper"
+depends_on = [
+    "mindroom.desktop.live_bridge",
+    "mindroom.desktop.live_crypto",
+    "mindroom.desktop.protocol",
+    "mindroom.matrix.olm_to_device",
+]
+visibility = [
+    "mindroom.desktop.native_host",
+]
+
+[[modules]]
+path = "mindroom.matrix_rtc.live_desktop"
+depends_on = [
+    "mindroom.desktop.live_crypto",
+    "mindroom.desktop.protocol",
+    "mindroom.matrix.olm_to_device",
+]
+visibility = [
+    "mindroom.matrix_rtc.audio_process",
+    "mindroom.matrix_rtc.call_manager",
+    "mindroom.matrix_rtc.call_tools",
+]
+
+[[modules]]
+path = "mindroom.matrix_rtc.live_relay"
+depends_on = []
+visibility = [
+    "mindroom.matrix_rtc.audio_child",
+    "mindroom.matrix_rtc.audio_process",
+    "mindroom.matrix_rtc.live_voice_agent",
+]
+
+[[modules]]
+path = "mindroom.matrix_rtc.live_control"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.tool_jobs.execution",
+    "mindroom.tool_system.invocation",
+]
+visibility = [
+    "mindroom.matrix_rtc.call_tools",
+]
+
+[[modules]]
 path = "mindroom.matrix_rtc.live_voice_agent"
 depends_on = [
+    "mindroom.matrix_rtc.screen_track",
+    "mindroom.matrix_rtc.live_relay",
     "mindroom.matrix_rtc.spoken_turns",
     "mindroom.matrix_rtc.voice_agent",
     "mindroom.background_tasks",
@@ -9434,12 +9541,25 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.matrix_rtc.screen_share"
+depends_on = ["mindroom.llm"]
+visibility = ["mindroom.matrix_rtc.audio_process", "mindroom.matrix_rtc.call_manager", "mindroom.matrix_rtc.call_tools"]
+
+[[modules]]
+path = "mindroom.matrix_rtc.screen_track"
+depends_on = []
+visibility = ["mindroom.matrix_rtc.live_voice_agent"]
+
+[[modules]]
 path = "mindroom.matrix_rtc.audio_protocol"
 depends_on = []
 
 [[modules]]
 path = "mindroom.matrix_rtc.audio_process"
 depends_on = [
+    "mindroom.matrix_rtc.screen_share",
+    "mindroom.matrix_rtc.live_desktop",
+    "mindroom.matrix_rtc.live_relay",
     "mindroom.matrix_rtc.audio_protocol",
     "mindroom.matrix_rtc.voice_agent",
     "mindroom.logging_config",
@@ -9448,6 +9568,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.audio_child"
 depends_on = [
+    "mindroom.matrix_rtc.live_relay",
     "mindroom.matrix_rtc.audio_protocol",
     "mindroom.matrix_rtc.focus",
     "mindroom.matrix_rtc.live_voice_agent",
@@ -10228,6 +10349,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.scheduling.runtime"
 depends_on = [
+    "mindroom.legacy_thread_tags",
     "mindroom.scheduling.legacy_schedules",
     "mindroom.scheduling.slots",
     "mindroom.approval.manager",
@@ -12811,7 +12933,7 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+visibility = ["mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]
@@ -15626,6 +15748,16 @@ path = "mindroom.desktop.os_safety"
 depends_on = ["mindroom.logging_config"]
 
 [[modules]]
+path = "mindroom.desktop.overlay"
+depends_on = [
+    "mindroom.desktop.native_protocol",
+    "mindroom.desktop.os_safety",
+    "mindroom.desktop.protocol",
+    "mindroom.desktop.provider",
+]
+visibility = ["mindroom.desktop.native_host"]
+
+[[modules]]
 path = "mindroom.desktop.observations"
 depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.os_safety", "mindroom.desktop.protocol"]
 
@@ -15658,7 +15790,17 @@ visibility = ["mindroom.desktop.provider"]
 [[modules]]
 path = "mindroom.desktop.macos_event_source"
 depends_on = ["mindroom.desktop.os_safety"]
-visibility = ["mindroom.desktop.macos_input", "mindroom.desktop.provider"]
+visibility = ["mindroom.desktop.macos_input", "mindroom.desktop.macos_input_monitor", "mindroom.desktop.provider"]
+
+[[modules]]
+path = "mindroom.desktop.macos_input_monitor"
+depends_on = ["mindroom.desktop.macos_event_source", "mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.accessibility", "mindroom.desktop.bridge", "mindroom.desktop.gui_actions"]
+
+[[modules]]
+path = "mindroom.desktop.macos_symbolic_hotkeys"
+depends_on = ["mindroom.desktop.input", "mindroom.desktop.os_safety"]
+visibility = ["mindroom.desktop.macos_input"]
 
 [[modules]]
 path = "mindroom.desktop.macos_input"
@@ -15667,6 +15809,7 @@ depends_on = [
     "mindroom.desktop.macos_event_source",
     "mindroom.desktop.macos_keycodes",
     "mindroom.desktop.macos_skylight",
+    "mindroom.desktop.macos_symbolic_hotkeys",
     "mindroom.desktop.os_safety",
 ]
 
@@ -15692,12 +15835,12 @@ visibility = ["mindroom.desktop.provider"]
 
 [[modules]]
 path = "mindroom.desktop.macos_paste"
-depends_on = ["mindroom.desktop.input"]
+depends_on = ["mindroom.desktop.input", "mindroom.desktop.os_safety"]
 visibility = ["mindroom.desktop.provider"]
 
 [[modules]]
 path = "mindroom.desktop.macos_capture"
-depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.macos_skylight"]
+depends_on = ["mindroom.desktop.accessibility", "mindroom.desktop.displays", "mindroom.desktop.macos_skylight"]
 
 [[modules]]
 path = "mindroom.desktop.native_config"
@@ -15720,6 +15863,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
+    "mindroom.desktop.overlay",
+    "mindroom.desktop.live_helper",
     "mindroom.desktop.account_key",
     "mindroom.desktop.bridge_session",
     "mindroom.desktop.browser_extension_install",
@@ -16294,6 +16439,7 @@ visibility = [
     # The CLI catalogs and a voice call's realtime tools run an agent's calls as its loop does.
     "mindroom.agent_cli.response_owner",
     "mindroom.matrix_rtc.call_tools",
+    "mindroom.matrix_rtc.live_control",
 ]
 
 # Plugin tests inspect how a tool's wait mode is classified.
@@ -21034,6 +21180,7 @@ depends_on = []
 from = ["mindroom.matrix.event_types"]
 expose = [
     "ACTIVE_RUNS_EVENT_TYPE",
+    "AGENT_CALL_STATE_EVENT_TYPE",
     "AUTO_APPROVE_WINDOWS_EVENT_TYPE",
     "BACKGROUND_JOBS_EVENT_TYPE",
     "CALL_ENCRYPTION_KEYS_EVENT_TYPE",

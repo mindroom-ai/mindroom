@@ -1991,8 +1991,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2094,8 +2094,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         turn = answer.call_args.args[0]
         assert turn.prompt == "What time is it?"
@@ -2647,8 +2647,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         assert len(sent_contents) == 1
         content = sent_contents[0]
@@ -2748,8 +2748,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         assert mock_fetch_thread_history.await_count >= 1
         assert all(
@@ -2888,8 +2888,8 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        if scheduled_tasks:
-            await asyncio.gather(*scheduled_tasks)
+            if scheduled_tasks:
+                await asyncio.gather(*scheduled_tasks)
 
         mock_thread_summary.assert_awaited_once_with(
             client=bot.client,
@@ -3078,7 +3078,7 @@ class TestAgentBot(AgentBotTestBase):
                     response_envelope=response_envelope,
                 ),
             )
-        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
         assert not any(COMPACTION_NOTICE_CONTENT_KEY in content for content in sent_contents)
         # The final answer edits the reply's placeholder; its new content carries the compaction.

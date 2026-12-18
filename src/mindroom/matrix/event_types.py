@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTIVE_RUNS_EVENT_TYPE",
+    "AGENT_CALL_STATE_EVENT_TYPE",
     "AUTO_APPROVE_WINDOWS_EVENT_TYPE",
     "BACKGROUND_JOBS_EVENT_TYPE",
     "CALL_ENCRYPTION_KEYS_EVENT_TYPE",
@@ -38,6 +39,7 @@ __all__ = [
     "is_timeline_event",
 ]
 
+AGENT_CALL_STATE_EVENT_TYPE = "io.mindroom.agent_call"
 CALL_MEMBER_EVENT_TYPE = "org.matrix.msc3401.call.member"
 CALL_ENCRYPTION_KEYS_EVENT_TYPE = "io.element.call.encryption_keys"
 RTC_NOTIFICATION_EVENT_TYPE = "org.matrix.msc4075.rtc.notification"

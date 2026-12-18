@@ -160,6 +160,41 @@ calls:
     assistant: openai-live
 ```
 
+### Showing the agent a screen
+
+In a private, invite-only MatrixRTC call from a supported MindRoom Chat Mac client, choose the option to share with the agent and select a source.
+Sharing uses the call room's existing encryption mode.
+In a call without end-to-end encryption the media server can read or alter audio and screen video, so share only if you trust it.
+[Live desktop actions](tools/desktop.md#live-window-assistance-in-a-private-call) require separate consent and stay end-to-end encrypted in either mode.
+Wait for the agent to confirm that it is receiving the share, then ask a question aloud.
+This confirmation means the agent received a frame, not that any particular reply used it.
+Stop sharing to keep talking without sending more frames.
+Sharing does not grant desktop control, and the agent does not receive screen audio.
+The `realtime` and `cascaded` profiles decline the share without interrupting voice.
+On any profile, once the agent verifies your request to share, the call cannot use ordinary paired desktop or browser commands, even if sharing fails, you stop, or the call reconnects.
+
+Use a `live` profile with a vision-capable GPT-5 or newer delegate on the official OpenAI Responses or Codex endpoint.
+For example, point the profile's `agent_model` at an OpenAI model with `api: responses` and `id: gpt-5.4`, rather than the Anthropic model in the example above.
+A custom endpoint, a text-only model or a client that sends only a generic screen track is not sufficient.
+Requests that prewarm a cache, explicitly extend retention or disable generation cannot carry a live image.
+Only the caller and agent may be joined to the call room, with one device each in the call.
+A change of participants or encryption mode, failed encryption, a muted or stalled screen, or a disconnect ends the share.
+If your screen stalls, start sharing again once the connection is stable.
+Joining from a second device can disable sharing for the rest of the call, even after that device leaves.
+To resume sharing in that case, leave the private call on all devices and rejoin on just one.
+
+Once MindRoom admits a screen image for an answer, only the sharing device can continue that voice conversation, even after Stop or a reconnect.
+If only the second device remains, the agent leaves rather than continuing there.
+End the call and start a new one to switch devices.
+
+The speech model does not watch a live video feed. Silence alone never sends an image to the agent model.
+For a delegated request, MindRoom can send one recent still to the selected agent model when it can attribute speech to the sharing device.
+It skips missing or stale frames, model fallbacks, retries, and turns that need a saved provider compaction checkpoint.
+MindRoom does not save the images in chat, call transcripts, agent history, or request logs.
+The request uses `store: false`, but the provider's own data controls and prompt caching still apply.
+The agent's normal text and tool records can contain information it read on screen, and the speech service receives the delegated answer.
+Do not share information you would not send to these services.
+
 ### Cascaded
 
 Each finalized transcript goes through the agent's normal response path, with the same model resolution, system prompt, instructions, knowledge, skills, tools, requester identity, and history.
@@ -326,7 +361,9 @@ Write `origin` before each call, because the agent reads it when it joins.
 
 ## Transcripts and memory
 
-Every call writes a markdown transcript as it goes.
+Calls write a markdown transcript as they go.
+After the first delegated request with an admitted screen image, MindRoom stops adding speech to the live, saved and posted transcripts for the rest of that call, even after sharing stops or the agent reconnects.
+This keeps later spoken references to the screen out of the original room or thread.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -456,7 +493,9 @@ The recording is transcribed in the selected Matrix room, so choose a private as
 The recorder and the elected MindRoom posting account must be joined and allowed to post in the destination; the posting account can be the deployment's owner, an agent, or a team.
 External capture posts to unencrypted rooms only.
 Only the recorder can pause, resume, upload to, or end that capture. Members of an explicitly shared destination can read the live transcript and the posted notes.
-Remote audio is labeled **Others**, not attributed to the recorder or to a named Matrix account.
+Remote audio is labeled **Others** unless it carries an anonymous estimate such as **Speaker 2**.
+These labels apply only within that call and do not identify anyone, including the recorder or a named Matrix account.
+The built-in transcriber does not estimate speakers.
 Later assistant replies can read the attributed transcript from the call's thread even without a notes model, but if the transcript attachment exceeds the 2 MiB assistant history limit, the assistant sees only the preview.
 Stopping does not confirm delivery: a successor posting account can deliver the transcript in the original thread even if it cannot edit the old row to link it, so check the thread if no receipt appears.
 
@@ -477,6 +516,8 @@ For clients:
 - The call's JSON includes `source: "external"` and `appName` (a fixed single-line label up to 64 characters, or `null`).
 - Speech forms may pass `source: "self"` (default) or `"remote"` (external only); use a separate upload slot for each source, still capped at 240 stretches per minute in total.
 - Remote lines and finished turns have `speaker: "others"`, with `userId` and `sender` still identifying the authenticated recorder; the Matrix row and transcript include `source: "external"` and `app_name`, and finished external turns also carry `offset_seconds`.
+- Only remote speech may include an optional integer `remoteSpeaker` on live lines or `remote_speaker` on finished turns (`1`–`16`); without it, show **Others**.
+- Speech uploads cannot assign labels, and POST returns only the first persisted `line` (or `null` if none); live polling supplies the rest even when using that first line's ID as a cursor.
 - Pause and leave use the same routes as native transcripts; leave does not wait for the notes or transcript to be posted.
 - A live pause refuses all uploads until resumed, even audio recorded before it. For completed pauses, both external sources are checked over `[said_at, said_at + seconds)`, using the server-adjusted start and validated audio duration, so delayed pre-pause audio can be accepted. Native calls use `max(now, said_at + seconds)` as the upper bound to account for participant clocks running behind.
 - Client-side offline buffering does not extend backend presence, pause, or end-of-call deadlines. Replay still targets the original call and is accepted only under its normal upload rules (including the 30-second window for speech recorded before the call ended). There is no backend catch-up or duplicate suppression protocol.
@@ -514,7 +555,7 @@ A lingering membership keeps the agent in the call, and counted as active work b
 
 ## Limitations
 
-- Audio only: the agent neither sends nor receives video or screen shares.
+- No camera video, outgoing video, or generic screen shares; [screen assistance](#showing-the-agent-a-screen) requires the private `live` call path.
 - One human Matrix user per call, possibly on several devices.
 - Cascaded speech services must be OpenAI-compatible transcription and speech endpoints.
 - Legacy 1:1 `m.call.*` calls (non-MatrixRTC) are not supported.

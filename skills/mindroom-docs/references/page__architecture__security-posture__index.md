@@ -38,6 +38,7 @@ When that requester is an agent and the trigger is visible, the responder the ro
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The legacy thread tag upgrade republishes old tag content only when the room’s shared history covers the original state event and the verified publisher can preserve attribution for the room’s current audience.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
 Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
@@ -69,6 +70,18 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
+[Live call vision](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) additionally requires an invite-only call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact screen publication and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
+In an end-to-end encrypted call the receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
+A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
+A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Stopping revokes pending reads, not bytes already sent to a provider.
+The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
+Without media E2EE the caller trusts the media server not to read or alter speech and screen video.
+In either mode the paired helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
+In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
+After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
 Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.

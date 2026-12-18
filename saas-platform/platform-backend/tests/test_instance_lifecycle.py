@@ -17,6 +17,7 @@ import stripe
 from backend.deps import verify_admin, verify_user, verify_user_allow_deleted
 from backend.openrouter import CreatedOpenRouterKey, OpenRouterError, OpenRouterKeyNotFoundError
 from backend.pricing import get_plan_details
+from backend.scripts import invalidate_openrouter_key_limit
 from backend.services.instance_lifecycle import (
     DELETION_BILLING_MARKER,
     LifecycleSummary,
@@ -26,10 +27,10 @@ from backend.services.instance_lifecycle import (
 )
 from backend.services.provisioner_service import (
     InstanceClaimLostError,
-    allowed_openrouter_limit_usd,
     provision_instance,
     revoke_instance_openrouter_key,
     set_instance_openrouter_key_disabled,
+    set_instance_openrouter_key_limit,
 )
 from backend.tasks.cleanup import run_cleanup_job
 from fastapi import HTTPException
@@ -112,6 +113,8 @@ def platform() -> Iterator[Platform]:
             "accounts": [{"id": ACCOUNT_ID, "email": "customer@example.com", "stripe_customer_id": "cus_1"}],
             "subscriptions": [],
             "instances": [],
+            # Most lifecycle tests model a paying workspace on the default Stripe subscription.
+            "payments": [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}],
             "webhook_events": [],
             "cleanup_runs": [],
         }
@@ -131,6 +134,7 @@ def platform() -> Iterator[Platform]:
         background_tasks: Any,  # noqa: ANN401, ARG001
         resume_lifecycle_hold: bool,  # noqa: ARG001
         expected_status: str | None,  # noqa: ARG001
+        now: datetime,  # noqa: ARG001
     ) -> dict[str, Any]:
         # Like provision_instance, a successful deploy records the tier it deployed.
         db.row("instances", instance_id=data["instance_id"]).update(
@@ -524,6 +528,7 @@ async def test_past_due_subscription_keeps_instance_running(platform: Platform) 
 
     platform.kubectl.assert_not_awaited()
     platform.set_key_disabled.assert_not_awaited()
+    platform.limit_key.assert_not_awaited()
     assert platform.instance()["status"] == "running"
     assert platform.instance()["teardown_after"] is None
     assert summary.errors == []
@@ -659,6 +664,131 @@ def test_admin_lifecycle_overview_reports_last_run_pending_and_stuck(platform: P
     ]
 
 
+@pytest.mark.parametrize(
+    "refusal_path",
+    ["/my/instances/provision", "/admin/instances/7/provision", "/system/provision"],
+    ids=["self-service", "admin", "system"],
+)
+def test_self_service_can_retry_trial_reprovision_after_payment(platform: Platform, refusal_path: str) -> None:
+    now = datetime.now(UTC)
+    trial_end = now + timedelta(days=1)
+    issued_at = (trial_end - timedelta(days=3)).isoformat()
+    platform.db.tables["subscriptions"].append(_subscription("trialing", trial_ends_at=trial_end.isoformat()))
+    platform.db.tables["instances"].append(
+        _instance(
+            "deprovisioned",
+            openrouter_key_hash=None,
+            openrouter_key_created_at=issued_at,
+            openrouter_key_limit_usd=None,
+            openrouter_key_limit_reset=None,
+        )
+    )
+    platform.db.tables["payments"].clear()
+    platform.stripe.api_key = "test"
+    trial = _stripe_subscription("trialing") | {"trial_end": int(trial_end.timestamp())}
+    platform.stripe.Subscription.retrieve.return_value = trial
+    helm = AsyncMock(return_value=(0, "deployed", ""))
+    publish_secret = AsyncMock(return_value="hash")
+    app.dependency_overrides[verify_user] = lambda: {"account_id": ACCOUNT_ID, "email": "customer@example.com"}
+    app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin", "email": "admin@example.com"}
+    try:
+        with (
+            patch("backend.routes.instances.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.admin.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.provisioner.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.provisioner.PROVISIONER_API_KEY", "test-api-key"),
+            patch(f"{SERVICE}.ensure_supabase", return_value=platform.db),
+            patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
+            patch(f"{SERVICE}._apply_instance_secret", publish_secret),
+            patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),
+            patch(f"{SERVICE}.run_helm", helm),
+            patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
+            patch(
+                f"{SERVICE}.create_openrouter_key",
+                return_value=CreatedOpenRouterKey("key_paid", "hash_paid", "paid", 20, "monthly"),
+            ) as create_key,
+        ):
+            client = TestClient(app)
+            if refusal_path == "/system/provision":
+                refused = client.post(
+                    refusal_path,
+                    json={"instance_id": 7, "account_id": ACCOUNT_ID, "tier": "hobby", "keep_stopped": True},
+                    headers={"Authorization": "Bearer test-api-key"},
+                )
+            else:
+                refused = client.post(refusal_path)
+            assert refused.status_code == 409
+            assert "cannot replace" in refused.json()["detail"]
+            create_key.assert_not_called()
+            publish_secret.assert_not_awaited()
+            helm.assert_not_awaited()
+            assert platform.instance()["openrouter_key_hash"] is None
+            assert platform.instance()["openrouter_key_created_at"] == issued_at
+            assert platform.instance()["status"] == "deprovisioned"
+
+            platform.stripe.Subscription.retrieve.return_value = trial | {
+                "status": "active",
+                "trial_end": int(now.timestamp()),
+            }
+            platform.db.tables["payments"].append(
+                {"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}
+            )
+            recovered = client.post("/my/instances/provision")
+            assert recovered.status_code == 200
+            assert recovered.json()["success"]
+            create_key.assert_called_once()
+            helm.assert_awaited_once()
+            assert platform.instance()["openrouter_key_hash"] == "hash_paid"
+            assert platform.instance()["status"] == "running"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("status", "held", "expected_status"),
+    [("stopped", False, "stopped"), ("stopped", True, "stopped"), ("running", False, "error")],
+    ids=["customer-stopped", "held", "running"],
+)
+def test_operator_trial_key_refusal_preserves_stopped_status(
+    platform: Platform, status: str, held: bool, expected_status: str
+) -> None:
+    hold = _held(datetime.now(UTC)) if held else {"lifecycle_stopped_at": None, "teardown_after": None}
+    issued_at = "2026-11-01T00:00:00Z"
+    platform.db.tables["subscriptions"].append(_subscription("trialing"))
+    platform.db.tables["instances"].append(
+        _instance(
+            status,
+            **hold,
+            openrouter_key_created_at=issued_at,
+            openrouter_key_limit_usd=5,
+            openrouter_key_limit_reset="none",
+        )
+    )
+    with (
+        patch("backend.routes.provisioner.ensure_supabase", return_value=platform.db),
+        patch("backend.routes.provisioner.PROVISIONER_API_KEY", "test-api-key"),
+        patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
+        patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),  # The Secret is missing.
+        patch(f"{SERVICE}.run_helm", AsyncMock()) as helm,
+        patch(f"{SERVICE}.create_openrouter_key") as create_key,
+    ):
+        response = TestClient(app).post(
+            "/system/provision",
+            json={"instance_id": 7, "account_id": ACCOUNT_ID, "tier": "hobby", "keep_stopped": status == "stopped"},
+            headers={"Authorization": "Bearer test-api-key"},
+        )
+
+    assert response.status_code == 409
+    assert "cannot replace" in response.json()["detail"]
+    helm.assert_not_awaited()
+    create_key.assert_not_called()
+    row = platform.instance()
+    assert row["openrouter_key_hash"] == "key_hash_7"
+    assert row["openrouter_key_created_at"] == issued_at
+    assert {field: row[field] for field in hold} == hold
+    assert row["status"] == expected_status
+
+
 @pytest.mark.asyncio
 async def test_disabling_a_missing_key_succeeds_but_reenabling_it_raises() -> None:
     missing = Mock(side_effect=OpenRouterKeyNotFoundError("status 404"))
@@ -708,6 +838,9 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
         if stripe_subscription_id == "sub_stripe_1":
             # The resubscription webhook rebinds the row while the old subscription is being fetched.
             platform.subscription().update({"stripe_subscription_id": "sub_stripe_2", "status": "active"})
+            platform.db.tables["payments"].append(
+                {"subscription_id": "sub_stripe_2", "amount": 20, "status": "succeeded"}
+            )
             return _stripe_subscription("canceled")
         return {**_stripe_subscription("active"), "id": stripe_subscription_id}
 
@@ -1199,7 +1332,7 @@ async def test_failed_secret_publication_never_leaves_stored_metadata_naming_an_
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
         suffix = next(minted)
         alive.add(f"hash_{suffix}")
-        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
@@ -1255,7 +1388,7 @@ async def test_concurrent_redeploys_keep_only_the_first_recorded_key() -> None:
         alive.update({"hash_other", "hash_ours"})
         db.row("instances", instance_id=7)["openrouter_key_hash"] = "hash_other"
         published["openrouter_key"] = "key_other"
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
@@ -1288,31 +1421,50 @@ async def test_concurrent_redeploys_keep_only_the_first_recorded_key() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("recorded_during_publication", "expected_hash"),
+    ("previous_created_at", "replaced_during_publication"),
     [
-        pytest.param(None, None, id="still-ours"),
-        pytest.param("hash_other", "hash_other", id="replaced-by-another-run"),
+        pytest.param(None, False, id="first-trial-retries"),
+        pytest.param("2026-10-01T00:00:00Z", False, id="earlier-grant"),
+        pytest.param("2026-10-01T00:00:00Z", True, id="replaced-by-another-run"),
     ],
 )
 async def test_a_recorded_key_whose_secret_publication_fails_is_deleted_and_forgotten(
-    recorded_during_publication: str | None, expected_hash: str | None
+    previous_created_at: str | None, replaced_during_publication: bool
 ) -> None:
-    db = FakeSupabase({"instances": [_instance("running", tier="byok", openrouter_key_hash=None)]})
+    db = FakeSupabase(
+        {
+            "instances": [
+                _instance("provisioning", openrouter_key_hash=None, openrouter_key_created_at=previous_created_at)
+            ],
+            "subscriptions": [_subscription("active" if previous_created_at else "trialing")],
+            "payments": [{"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}]
+            if previous_created_at
+            else [],
+        }
+    )
     alive: set[str] = set()
+    minted = iter(["ours", "retry"])
+    other_created_at = "2026-11-01T00:00:00Z"
+    published: dict[str, str] = {}
     recorded_at_publication: list[str | None] = []
 
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
-        alive.add("hash_ours")
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        suffix = next(minted)
+        alive.add(f"hash_{suffix}")
+        return CreatedOpenRouterKey(f"key_{suffix}", f"hash_{suffix}", plan.name, plan.limit_usd, plan.limit_reset)
 
     def delete_key(*, management_api_key: str, key_hash: str) -> None:  # noqa: ARG001
         alive.discard(key_hash)
 
-    async def apply_secret(_instance_id: str, _namespace: str, _secret_data: dict[str, str]) -> str:
-        recorded_at_publication.append(db.row("instances", instance_id=7)["openrouter_key_hash"])
-        if recorded_during_publication is not None:
+    async def apply_secret(_instance_id: str, _namespace: str, secret_data: dict[str, str]) -> str:
+        if recorded_at_publication:
+            published.update(secret_data)
+            return "hash"
+        row = db.row("instances", instance_id=7)
+        recorded_at_publication.append(row["openrouter_key_hash"])
+        if replaced_during_publication:
             # Another run revoked this key and recorded its own replacement.
-            db.row("instances", instance_id=7)["openrouter_key_hash"] = recorded_during_publication
+            row.update(openrouter_key_hash="hash_other", openrouter_key_created_at=other_created_at)
         msg = "Failed to apply instance Secret mindroom-api-keys-7"
         raise RuntimeError(msg)
 
@@ -1326,14 +1478,27 @@ async def test_a_recorded_key_whose_secret_publication_fails_is_deleted_and_forg
         patch(f"{SERVICE}._apply_instance_secret", apply_secret),
         patch(f"{SERVICE}.run_kubectl", AsyncMock(return_value=(0, "", ""))),
         patch(f"{SERVICE}.run_helm", helm),
-        pytest.raises(HTTPException),
+        patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
     ):
-        await provision_instance(db, data=data, background_tasks=None)
+        with pytest.raises(HTTPException, match="Failed to apply instance Secret"):
+            await provision_instance(db, data=data, background_tasks=None)
 
-    assert recorded_at_publication == ["hash_ours"]
-    assert alive == set()
-    assert db.row("instances", instance_id=7)["openrouter_key_hash"] == expected_hash
-    helm.assert_not_awaited()
+        assert recorded_at_publication == ["hash_ours"]
+        assert alive == set()
+        assert not published
+        helm.assert_not_awaited()
+        row = db.row("instances", instance_id=7)
+        assert row["openrouter_key_hash"] == ("hash_other" if replaced_during_publication else None)
+        restored_created_at = row["openrouter_key_created_at"]
+        if previous_created_at is None:
+            await provision_instance(db, data=data, background_tasks=None)
+            assert alive == {"hash_retry"}
+            assert published["openrouter_key"] == "key_retry"
+            assert row["openrouter_key_limit_usd"] == 5
+            assert row["openrouter_key_limit_reset"] == "none"
+            helm.assert_awaited_once()
+
+    assert restored_created_at == (other_created_at if replaced_during_publication else previous_created_at)
 
 
 @pytest.mark.asyncio
@@ -1364,7 +1529,7 @@ async def test_a_recorded_key_whose_secret_publication_fails_stays_recorded_unti
     db = FakeSupabase({"instances": [_instance("running", tier="byok", openrouter_key_hash=None)]})
 
     def create_key(*, management_api_key: str, plan: Any) -> CreatedOpenRouterKey:  # noqa: ARG001
-        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.monthly_limit_usd, "monthly")
+        return CreatedOpenRouterKey("key_ours", "hash_ours", plan.name, plan.limit_usd, plan.limit_reset)
 
     data = {"subscription_id": SUBSCRIPTION_ID, "account_id": ACCOUNT_ID, "tier": "hobby", "instance_id": 7}
     with (
@@ -1380,7 +1545,9 @@ async def test_a_recorded_key_whose_secret_publication_fails_stays_recorded_unti
         await provision_instance(db, data=data, background_tasks=None)
 
     # A key that may still be live keeps its record, so disabling or revoking the instance's key can reach it.
-    assert db.row("instances", instance_id=7)["openrouter_key_hash"] == expected_hash
+    row = db.row("instances", instance_id=7)
+    assert row["openrouter_key_hash"] == expected_hash
+    assert bool(row["openrouter_key_created_at"]) == (expected_hash is not None)
 
 
 def test_lifecycle_migration_is_idempotent_and_service_role_only() -> None:
@@ -1818,8 +1985,14 @@ def _pvc_listing(size: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limit() -> None:
-    db = FakeSupabase({"instances": [_instance("stopped", tier="pro", **_pro_key())]})
+@pytest.mark.parametrize(("tier", "limit", "reset"), [("byok", 0, "monthly"), ("hobby", 5, None)])
+async def test_reprovisioning_uses_the_claimed_instance_subscription(tier: str, limit: int, reset: str | None) -> None:
+    db = FakeSupabase(
+        {
+            "instances": [_instance("stopped", tier="pro", **_pro_key())],
+            "subscriptions": [_subscription("trialing", tier=tier), _subscription("active", id="different", tier=tier)],
+        }
+    )
     published: dict[str, str] = {}
     set_limit = Mock(return_value=None)
 
@@ -1830,7 +2003,7 @@ async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limi
     with (
         patch(f"{SERVICE}.OPENROUTER_PROVISIONING_API_KEY", "sk-or-v1-management"),
         patch(f"{SERVICE}.PROVISIONER_API_KEY", "test-root-secret"),
-        patch(f"{SERVICE}.create_openrouter_key", Mock(side_effect=AssertionError("byok has no budget"))),
+        patch(f"{SERVICE}.create_openrouter_key", Mock(side_effect=AssertionError("the instance already has a key"))),
         patch(f"{SERVICE}.set_openrouter_key_limit", set_limit),
         patch(f"{SERVICE}._existing_instance_secret_value", AsyncMock(return_value="same-key")),
         patch(f"{SERVICE}._apply_instance_secret", apply_secret),
@@ -1839,15 +2012,21 @@ async def test_reprovisioning_on_a_tier_without_budget_zeros_the_stored_key_limi
         patch(f"{SERVICE}.wait_for_deployment_ready", AsyncMock(return_value=True)),
     ):
         await provision_instance(
-            db, data={**_REPROVISION_7, "tier": "byok"}, background_tasks=None, resume_lifecycle_hold=True
+            db,
+            data={**_REPROVISION_7, "tier": tier, "subscription_id": "different"},
+            background_tasks=None,
+            resume_lifecycle_hold=True,
         )
 
-    set_limit.assert_called_once_with(management_api_key="sk-or-v1-management", key_hash="key_hash_pro", limit_usd=0)
+    set_limit.assert_called_once_with(
+        management_api_key="sk-or-v1-management", key_hash="key_hash_pro", limit_usd=limit, limit_reset=reset
+    )
     assert published["openrouter_key"] == "same-key"
     row = db.row("instances", instance_id=7)
     assert row["openrouter_key_hash"] == "key_hash_pro"
-    assert row["openrouter_key_limit_usd"] == 0
-    assert row["tier"] == "byok"
+    assert row["openrouter_key_limit_usd"] == limit
+    assert row["openrouter_key_limit_reset"] == (reset or "none")
+    assert row["tier"] == tier
 
 
 @pytest.mark.asyncio
@@ -2517,46 +2696,304 @@ async def test_a_missing_key_never_clears_the_replacement_another_run_recorded(p
     delete.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("status", "trial_ends_at", "now", "expected_multiple"),
-    [
-        pytest.param(
-            "active", "2026-11-04T00:00:00+00:00", datetime(2026, 11, 30, 23, tzinfo=UTC), 2, id="trial-month"
-        ),
-        pytest.param("active", "2026-11-04T00:00:00+00:00", datetime(2026, 12, 1, tzinfo=UTC), 1, id="next-month"),
-        pytest.param("active", None, datetime(2026, 11, 10, tzinfo=UTC), 1, id="no-trial"),
-        pytest.param("trialing", "2026-11-20T00:00:00+00:00", datetime(2026, 11, 10, tzinfo=UTC), 1, id="not-active"),
-    ],
-)
-def test_allowed_openrouter_limit_doubles_only_in_the_month_a_paid_trial_ended(
-    status: str, trial_ends_at: str | None, now: datetime, expected_multiple: int
-) -> None:
-    subscription = _subscription(status, trial_ends_at=trial_ends_at)
-    budget = get_plan_details("hobby").included_ai_budget_usd
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["alignment", "resume"])
+async def test_missing_trial_key_cannot_be_forgotten_and_replaced(platform: Platform, held: bool) -> None:
+    now = datetime(2026, 11, 1, tzinfo=UTC)
+    platform.db.tables["subscriptions"].append(_subscription("trialing", trial_ends_at="2026-11-03T00:00:00Z"))
+    hold = _held(now)
+    issued_at = "2026-10-30T00:00:00Z"
+    if held:
+        platform.db.tables["instances"].append(
+            _instance(
+                "stopped",
+                **hold,
+                openrouter_key_created_at=issued_at,
+                openrouter_key_limit_usd=5,
+                openrouter_key_limit_reset="none",
+            )
+        )
+        platform.set_key_disabled.side_effect = OpenRouterKeyNotFoundError("key gone")
+    else:
+        platform.db.tables["instances"].append(_instance("running"))
+        platform.limit_key.side_effect = OpenRouterKeyNotFoundError("key gone")
 
-    assert allowed_openrouter_limit_usd("hobby", subscription, now=now) == expected_multiple * budget
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+
+    assert summary.errors
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    platform.provision.assert_not_awaited()
+    if held:
+        # The Start stub marks the instance running before the attempt to enable its key.
+        platform.start.assert_awaited_once_with(7)
+        assert platform.scaled_down()
+        assert platform.instance()["status"] == "stopped"
+        assert platform.instance()["openrouter_key_created_at"] == issued_at
+        assert {field: platform.instance()[field] for field in hold} == hold
+
+
+_UTC_MONTH_START = datetime(2026, 11, 1, tzinfo=UTC)
+
+
+@pytest.fixture
+def key_requests() -> Iterator[Mock]:
+    """Run budget changes through the real reconciler and client, stopping at the provider transport."""
+    with (
+        patch(f"{LIFECYCLE}.set_instance_openrouter_key_limit", set_instance_openrouter_key_limit),
+        patch(f"{SERVICE}.OPENROUTER_PROVISIONING_API_KEY", "test-management"),
+        patch("backend.openrouter._send_http_request", return_value=(200, b"{}")) as requests,
+    ):
+        yield requests
 
 
 @pytest.mark.asyncio
-async def test_converted_trial_key_gets_the_doubled_limit_until_the_next_calendar_month(platform: Platform) -> None:
-    # A customer who used the trial budget converted to paid; OpenRouter still counts the trial's usage this month.
-    budget = get_plan_details("hobby").included_ai_budget_usd
-    trial_end = datetime(2026, 11, 4, tzinfo=UTC)
-    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at=trial_end.isoformat()))
-    platform.db.tables["instances"].append(_instance("running"))
+@pytest.mark.parametrize(
+    ("status", "deployed_tier", "tier", "stale_limit"),
+    [("running", "pro", "pro", 150), ("stopped", "hobby", "hobby", 15), ("stopped", "pro", "hobby", 5)],
+)
+async def test_live_trial_cap_converges_and_does_not_reset_at_month_boundary(
+    platform: Platform, key_requests: Mock, status: str, deployed_tier: str, tier: str, stale_limit: int
+) -> None:
+    platform.db.tables["subscriptions"].append(
+        _subscription("trialing", tier=tier, trial_ends_at="2026-11-02T00:00:00Z")
+    )
+    platform.db.tables["instances"].append(_instance(status, tier=deployed_tier, openrouter_key_limit_usd=stale_limit))
 
-    def record_limit(_sb: Any, instance: dict[str, Any], limit: int) -> None:  # noqa: ANN401
-        platform.db.row("instances", instance_id=instance["instance_id"])["openrouter_key_limit_usd"] = limit
+    for now in (_UTC_MONTH_START - timedelta(hours=1), _UTC_MONTH_START):
+        assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+        assert platform.instance()["openrouter_key_limit_usd"] == 5
+        assert platform.instance()["openrouter_key_limit_reset"] == "none"
 
-    platform.limit_key.side_effect = record_limit
-    with patch(f"{SERVICE}.datetime") as clock:
-        clock.now.return_value = trial_end + timedelta(days=6)
-        await reconcile_subscription_instances(SUBSCRIPTION_ID, now=trial_end + timedelta(days=6))
-        assert platform.instance()["openrouter_key_limit_usd"] == 2 * budget
-
-        clock.now.return_value = datetime(2026, 12, 1, 1, tzinfo=UTC)
-        await reconcile_subscription_instances(SUBSCRIPTION_ID)
-        assert platform.instance()["openrouter_key_limit_usd"] == budget
-
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 5, "limit_reset": None},
+    )
+    assert platform.instance()["status"] == status
     platform.provision.assert_not_awaited()
-    assert platform.limit_key.await_count == 2
+    platform.start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payment", [None, (0, "succeeded"), (10, "failed")], ids=["draft", "zero", "failed"])
+async def test_active_converted_trial_without_positive_payment_stays_running_at_trial_cap(
+    platform: Platform, key_requests: Mock, payment: tuple[int, str] | None
+) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at=_UTC_MONTH_START.isoformat()))
+    platform.db.tables["instances"].append(
+        _instance("running", openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+    )
+    platform.db.tables["payments"] = []
+    if payment is not None:
+        amount, status = payment
+        platform.db.tables["payments"].append({"subscription_id": "sub_stripe_1", "amount": amount, "status": status})
+
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("active") | {
+        "trial_end": int(_UTC_MONTH_START.timestamp())
+    }
+    platform.stripe.Invoice.list.return_value = Mock(data=[])
+    assert not (
+        await reconcile_subscription_instances(SUBSCRIPTION_ID, now=_UTC_MONTH_START, refresh_from_stripe=True)
+    ).errors
+    assert platform.subscription()["status"] == "active"
+
+    key_requests.assert_not_called()
+    assert platform.instance()["status"] == "running"
+    assert not platform.scaled_down()
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subscription(
+    platform: Platform, key_requests: Mock
+) -> None:
+    now = datetime(2026, 11, 2, tzinfo=UTC)
+    timestamp = int(now.timestamp())
+    stripe_id = "sub_recheckout"
+    platform.db.tables["subscriptions"].append(_subscription("cancelled", trial_ends_at=now.isoformat()))
+    # Recheckout arrives before the instance has been held; its key still has the non-resetting trial cap.
+    platform.db.tables["instances"].append(
+        _instance("running", openrouter_key_limit_usd=5, openrouter_key_limit_reset="none")
+    )
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 15, "status": "succeeded"}]
+    remote = _stripe_subscription("active") | {"id": stripe_id, "created": timestamp}
+    free_invoice = {
+        "id": "in_discounted",
+        "customer": "cus_1",
+        "currency": "usd",
+        "created": timestamp,
+        "amount_paid": 0,
+        "parent": {"subscription_details": {"subscription": stripe_id}},
+    }
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = remote
+    platform.stripe.Invoice.list.return_value = Mock(data=[free_invoice])
+    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": timestamp - 1}):
+        _send_webhook("customer.subscription.created", remote)
+    _send_webhook("invoice.payment_succeeded", free_invoice)
+
+    subscription = platform.subscription()
+    assert (subscription["stripe_subscription_id"], subscription["status"], subscription["trial_ends_at"]) == (
+        stripe_id,
+        "active",
+        None,
+    )
+    assert platform.db.row("payments", invoice_id="in_discounted")["amount"] == 0
+    key_requests.assert_not_called()
+    assert platform.instance()["openrouter_key_limit_usd"] == 5
+
+    # The next invoice charges the customer, but its payment webhook never arrives.
+    paid_at = now + timedelta(days=30)
+    paid_invoice = free_invoice | {"id": "in_paid", "amount_paid": 1500, "created": int(paid_at.timestamp())}
+    platform.stripe.Invoice.list.return_value = Mock(data=[paid_invoice])
+    assert not (await reconcile_all_subscriptions(now=paid_at)).errors
+    platform.stripe.Invoice.list.assert_called_once_with(subscription=stripe_id, status="paid", limit=10)
+    assert platform.db.row("payments", invoice_id="in_paid")["subscription_id"] == stripe_id
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 15, "limit_reset": "monthly"},
+    )
+    assert (platform.instance()["status"], platform.instance()["openrouter_key_limit_usd"]) == ("running", 15)
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tier", "trial_aligned", "usage", "usage_monthly", "expected_limit"),
+    [
+        pytest.param("hobby", True, 2.1, 2.1, 20, id="new-trial"),
+        pytest.param("hobby", True, 7.3, 7.3, 23, id="legacy-cap-before-conversion"),
+        pytest.param("hobby", False, 7.3, 7.3, 23, id="legacy-cap-after-conversion"),
+        pytest.param("pro", False, 42.1, 42.1, 193, id="stale-pro-metadata"),
+        pytest.param("hobby", False, 42.1, 42.1, 30, id="bounded-carryover"),
+        # A trial that began in October spent $11.20 then and $7.30 in November before the cap was applied.
+        pytest.param("hobby", False, 18.5, 7.3, 23, id="legacy-trial-crosses-month-boundary"),
+    ],
+)
+async def test_trial_conversion_preserves_key_and_bounds_carryover_until_next_month(
+    platform: Platform,
+    key_requests: Mock,
+    tier: str,
+    trial_aligned: bool,
+    usage: float,
+    usage_monthly: float,
+    expected_limit: int,
+) -> None:
+    budget = get_plan_details(tier).included_ai_budget_usd
+    platform.db.tables["subscriptions"].append(_subscription("active", tier=tier, trial_ends_at="2026-11-02T00:00:00Z"))
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
+    platform.db.tables["instances"].append(
+        _instance(
+            "running",
+            tier=tier,
+            openrouter_key_limit_usd=5 if trial_aligned else budget,
+            openrouter_key_limit_reset="none" if trial_aligned else "monthly",
+        )
+    )
+    # OpenRouter may already have a cap while the DB still reports the former trial limit.
+    key_requests.side_effect = [
+        (200, json.dumps({"data": {"limit": 5, "usage": usage, "usage_monthly": usage_monthly}}).encode()),
+        (200, b"{}"),
+        (200, b"{}"),
+    ]
+    url = "https://openrouter.ai/api/v1/keys/key_hash_7"
+    headers = {"Authorization": "Bearer test-management", "Content-Type": "application/json"}
+    now = datetime(2026, 11, 2, 1, tzinfo=UTC)
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    assert (platform.instance()["openrouter_key_limit_usd"], platform.instance()["openrouter_key_limit_reset"]) == (
+        expected_limit,
+        "monthly",
+    )
+    assert key_requests.call_args_list == [
+        call("GET", url, headers, None),
+        call("PATCH", url, headers, json.dumps({"limit": expected_limit, "limit_reset": "monthly"}).encode()),
+    ]
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=datetime(2026, 12, 1, tzinfo=UTC))).errors
+    assert key_requests.call_count == 3
+    assert json.loads(key_requests.call_args.args[3]) == {"limit": budget, "limit_reset": "monthly"}
+    assert platform.instance()["openrouter_key_limit_usd"] == budget
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    platform.provision.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trial_end", "stripe_id", "instance_status"),
+    [
+        pytest.param("2026-11-30T23:59:00Z", "sub_stripe_1", "running", id="payment-after-month-boundary"),
+        pytest.param(None, "sub_stripe_recheckout", "stopped", id="paid-recheckout"),
+        pytest.param(None, None, "running", id="non-stripe"),
+    ],
+)
+async def test_paid_subscription_restores_manually_capped_key_once(
+    platform: Platform, key_requests: Mock, trial_end: str | None, stripe_id: str | None, instance_status: str
+) -> None:
+    platform.db.tables["subscriptions"].append(
+        _subscription("active", trial_ends_at=trial_end, stripe_subscription_id=stripe_id)
+    )
+    platform.db.tables["payments"] = []
+    if stripe_id:
+        platform.db.tables["payments"].append({"subscription_id": stripe_id, "amount": 15, "status": "succeeded"})
+    # The live key is capped at $5 out of band, but the row still says $15/monthly.
+    platform.db.tables["instances"].append(_instance(instance_status))
+    with patch.object(invalidate_openrouter_key_limit, "ensure_supabase", return_value=platform.db):
+        invalidate_openrouter_key_limit.main(["7", "key_hash_7"])
+    key_requests.assert_not_called()
+    assert platform.instance()["openrouter_key_limit_usd"] is None
+    assert platform.instance()["openrouter_key_limit_reset"] is None
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    key_requests.assert_called_once()
+    method, url, _, body = key_requests.call_args.args
+    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
+        "PATCH",
+        "key_hash_7",
+        {"limit": 15, "limit_reset": "monthly"},
+    )
+    assert platform.instance()["openrouter_key_hash"] == "key_hash_7"
+    assert platform.instance()["openrouter_key_limit_usd"] == 15
+    assert platform.instance()["openrouter_key_limit_reset"] == "monthly"
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)).errors
+    key_requests.assert_called_once()
+    assert platform.instance()["status"] == instance_status
+    platform.provision.assert_not_awaited()
+    platform.start.assert_not_awaited()
+
+
+def test_cache_invalidation_cannot_touch_a_replacement_key(platform: Platform) -> None:
+    row = _instance("running", openrouter_key_hash="replacement_hash")
+    platform.db.tables["instances"].append(row.copy())
+
+    with (
+        patch.object(invalidate_openrouter_key_limit, "ensure_supabase", return_value=platform.db),
+        pytest.raises(SystemExit, match="nothing was changed"),
+    ):
+        invalidate_openrouter_key_limit.main(["7", "key_hash_7"])
+
+    assert platform.instance() == row
+
+
+@pytest.mark.asyncio
+async def test_conversion_month_downgrade_clamps_without_reading_usage(platform: Platform, key_requests: Mock) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at="2026-11-04T00:00:00Z"))
+    platform.db.tables["payments"] = [{"subscription_id": "sub_stripe_1", "amount": 20, "status": "succeeded"}]
+    platform.db.tables["instances"].append(_instance("stopped", tier="pro", **_pro_key()))
+
+    assert not (await reconcile_subscription_instances(SUBSCRIPTION_ID, now=datetime(2026, 11, 5, tzinfo=UTC))).errors
+
+    key_requests.assert_called_once()
+    assert key_requests.call_args.args[0] == "PATCH"
+    assert json.loads(key_requests.call_args.args[3]) == {"limit": 20, "limit_reset": "monthly"}
+    assert platform.instance()["status"] == "stopped"
+    platform.provision.assert_not_awaited()

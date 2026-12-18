@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from livekit.plugins.openai import TTS
 
     from mindroom.matrix_rtc.focus import SfuGrant
+    from mindroom.matrix_rtc.live_relay import LiveRelay
     from mindroom.matrix_rtc.realtime_tts import RealtimeTTS
 
 __all__ = [
@@ -103,19 +104,20 @@ _LIVE_OUTPUT_MAX_QUEUED_S = 0.5
 class _AudioFrameStream:
     """Convert LiveKit ``AudioFrameEvent`` items into mixer-ready frames."""
 
-    def __init__(self, stream: rtc.AudioStream, participant_identity: str) -> None:
+    def __init__(self, stream: rtc.AudioStream, participant_identity: str, track: rtc.RemoteTrack) -> None:
         self._stream = stream
+        self.track = track
         self._participant_identity = participant_identity
-        self._received_first_frame = False
+        self.last_received: float | None = None
 
     def __aiter__(self) -> _AudioFrameStream:
         return self
 
     async def __anext__(self) -> rtc.AudioFrame:
         frame = (await self._stream.__anext__()).frame
-        if not self._received_first_frame:
-            self._received_first_frame = True
+        if self.last_received is None:
             logger.info("call_audio_first_frame", participant=self._participant_identity)
+        self.last_received = time.monotonic()
         return frame
 
     async def aclose(self) -> None:
@@ -239,6 +241,30 @@ class _AuthorizedParticipantAudioInput:
         for participant in self._room.remote_participants.values():
             self._sync_participant(participant)
 
+    def sole_microphone(self, identity: str) -> rtc.RemoteTrackPublication | None:
+        """Return only the sole live microphone whose actual track supplied recent audio."""
+        if self._closed or self._participant_identities != {identity} or len(self._streams) != 1:
+            return None
+        sid, (speaker, stream) = next(iter(self._streams.items()))
+        if speaker != identity or stream.last_received is None or not 0 <= time.monotonic() - stream.last_received <= 5:
+            return None
+        pubs = self._room.remote_participants[identity].track_publications
+        pub = pubs.get(sid)
+        if (
+            pub is None
+            or pub.sid != sid
+            or not self._is_microphone(pub)
+            or any(other is not pub and self._is_microphone(other) for other in pubs.values())
+            or not pub.subscribed
+            or pub.muted
+            or pub.track is not stream.track
+            or stream.track.sid != sid
+            or stream.track.kind != pub.kind
+            or stream.track.muted
+        ):
+            return None
+        return pub
+
     def _is_microphone(self, publication: rtc.RemoteTrackPublication) -> bool:
         return (
             publication.kind == self._rtc.TrackKind.KIND_AUDIO
@@ -269,6 +295,7 @@ class _AuthorizedParticipantAudioInput:
                 capacity=_LIVE_INPUT_MAX_BUFFERED_MS // _AUDIO_FRAME_SIZE_MS if self._continuous_audio else 0,
             ),
             participant_identity,
+            track,
         )
         self._streams[publication_sid] = (participant_identity, stream)
         self._mixer.add_stream(stream)
@@ -317,6 +344,9 @@ class _AuthorizedParticipantAudioInput:
         publication: rtc.RemoteTrackPublication,
         participant: rtc.RemoteParticipant,
     ) -> None:
+        # The screen reader owns manual video subscriptions, never the audio mixer.
+        if self._continuous_audio and publication.kind == self._rtc.TrackKind.KIND_VIDEO:
+            return
         if participant.identity not in self._participant_identities or not self._is_microphone(publication):
             publication.set_subscribed(False)
             return
@@ -459,6 +489,9 @@ class RealtimeCallUsage:
     responses: tuple[_RealtimeResponseUsage, ...]
 
 
+type _Responder = Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]]
+
+
 @dataclass(frozen=True)
 class LiveVoiceAgentOptions:
     """GPT-Live speech with delegation to the normal MindRoom agent."""
@@ -467,7 +500,10 @@ class LiveVoiceAgentOptions:
     model: str
     api_key: str
     voice: str | dict[str, Any]
-    respond: Callable[[str, Callable[[list[str]], None] | None], Awaitable[CallAgentResponse]]
+    respond: _Responder
+    speech_responder: Callable[[], _Responder | None] | None = None
+    screen_available: Callable[[], bool | None] | None = None
+    on_screen_delegation: Callable[[str], None] | None = None
     speed: float | None = None
     record_usage: Callable[[LiveVoiceUsage], Awaitable[None]] | None = None
     close_responder: Callable[[], Awaitable[None]] | None = None
@@ -476,6 +512,7 @@ class LiveVoiceAgentOptions:
     on_tools_executed: Callable[[list[str]], None] | None = None
     on_session_terminated: Callable[[bool], None] | None = None
     on_session_error: Callable[[str], None] | None = None
+    desktop_relay: Callable[[], LiveRelay | None] | None = None
 
 
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions
@@ -798,10 +835,15 @@ class RealtimeVoiceBridge(VoiceSession):
         self._caller_absent_timer: asyncio.TimerHandle | None = None
         self._roster_vacated = False
         self._own_key_index: int | None = None
+        self._own_key: bytes | None = None
+        self._installed: set[str] = set()
+        self._decrypted: set[str] = set()
 
     def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
         """Restrict SFU subscriptions and published output to the Matrix roster."""
         self._participant_identities = participant_identities
+        self._installed.intersection_update(participant_identities)
+        self._decrypted.intersection_update(participant_identities)
         self._roster_vacated = False
         # A departed caller's timer must not report on, or block, a later rejoin.
         for identity in self._inbound_key_timers.keys() - participant_identities:
@@ -830,7 +872,7 @@ class RealtimeVoiceBridge(VoiceSession):
             options = rtc.RoomOptions(
                 auto_subscribe=False,
                 connect_timeout=_SFU_CONNECT_TIMEOUT_S,
-                e2ee=rtc.E2EEOptions(
+                encryption=rtc.E2EEOptions(
                     key_provider_options=rtc.KeyProviderOptions(
                         ratchet_window_size=_RATCHET_WINDOW_SIZE,
                         key_ring_size=_KEY_RING_SIZE,
@@ -891,7 +933,28 @@ class RealtimeVoiceBridge(VoiceSession):
         if own_key:
             # set_key only stores the key: our senders keep encrypting with their old index until told.
             self._own_key_index = key_index
+            self._own_key = key
             self._apply_own_key_index()
+        else:
+            self._installed.add(participant_identity)
+            # In LiveKit 1.2.0 even a remote key install changes the data sender's slot.
+            self._restore_data_key()
+
+    def _restore_data_key(self) -> None:
+        if self._own_key_index is not None and self._own_key is not None:
+            self._room.e2ee_manager.key_provider.set_key(self._local_identity, self._own_key, self._own_key_index)
+
+    def data_encryption_ready(self) -> bool:
+        """Reassert the *active* own slot immediately before sending encrypted data."""
+        if not self._e2ee_enabled or self._room is None or self._own_key is None or self._own_key_index is None:
+            return False
+        try:
+            if self._room.e2ee_manager.enabled is True:
+                self._restore_data_key()
+                return True
+        except Exception:
+            return False
+        return False
 
     def _apply_own_key_index(self, *_event_args: object) -> None:
         """Encrypt our outgoing tracks with the own key index the call session last activated."""
@@ -934,6 +997,7 @@ class RealtimeVoiceBridge(VoiceSession):
             room=self._room,
             room_options=room_io.RoomOptions(
                 audio_input=False,
+                video_input=False,
                 text_input=False,
                 text_output=False,
                 close_on_disconnect=False,
@@ -1053,6 +1117,10 @@ class RealtimeVoiceBridge(VoiceSession):
             identity = participant.identity
             if identity not in self._participant_identities:
                 return
+            if state == rtc_module.EncryptionState.OK:
+                self._decrypted.add(identity)
+            elif state != rtc_module.EncryptionState.KEY_RATCHETED:
+                self._decrypted.discard(identity)
             if state not in undecryptable:
                 timer = self._inbound_key_timers.pop(identity, None)
                 if timer is not None:
@@ -1091,6 +1159,7 @@ class RealtimeVoiceBridge(VoiceSession):
         self._stop_caller_presence_watch()
         audio_input, self._audio_input = self._audio_input, None
         connect_task, self._connect_task = self._connect_task, None
+        self._own_key = self._own_key_index = None
         room, self._room = self._room, None
         try:
             if connect_task is not None:

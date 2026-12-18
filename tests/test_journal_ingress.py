@@ -631,6 +631,8 @@ class TestAdmissionAdapter:
             ("m.reaction", {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$root", "key": "👍"}}, None),
             ("m.room.member", {"membership": "join"}, EventKind.ROOM_LIFECYCLE),
             (CALL_MEMBER_EVENT_TYPE, {}, EventKind.RTC),
+            ("io.mindroom.agent_call", {}, EventKind.RTC),
+            ("m.room.join_rules", {"join_rule": "public"}, EventKind.RTC),
         ],
     )
     async def test_timeline_only_kinds_reject_state_but_membership_does_not(
@@ -643,7 +645,7 @@ class TestAdmissionAdapter:
         source = {
             "event_id": "$state",
             "type": event_type,
-            "state_key": BOT,
+            "state_key": "" if event_type == "m.room.join_rules" else BOT,
             "sender": BOT,
             "content": content,
             "origin_server_ts": 1,
@@ -5259,11 +5261,12 @@ class TestAdmittedWorkReachesItsCallback:
         assert mismatches[0]["payload_type"] == "ReactionEvent"
         assert await alice.unsettled_event_ids() == frozenset()
 
-    async def test_live_call_event_reaches_its_durable_callback(self, alice: PrincipalStore) -> None:
+    @pytest.mark.parametrize("kind", [CALL_MEMBER_EVENT_TYPE, "m.room.join_rules"])
+    async def test_live_call_event_reaches_its_durable_callback(self, alice: PrincipalStore, kind: str) -> None:
         """A supported call event stays pending until its callback completes."""
-        handled: list[nio.UnknownEvent] = []
+        handled: list[nio.UnknownEvent | nio.RoomJoinRulesEvent] = []
 
-        async def on_call_event(_room: nio.MatrixRoom, event: nio.UnknownEvent) -> None:
+        async def on_call_event(_room: nio.MatrixRoom, event: nio.UnknownEvent | nio.RoomJoinRulesEvent) -> None:
             handled.append(event)
 
         dispatcher = self._dispatcher(alice, cast("Any", _noop_callback))
@@ -5275,9 +5278,9 @@ class TestAdmittedWorkReachesItsCallback:
             "event_id": "$call",
             "sender": ALICE,
             "origin_server_ts": 1,
-            "type": CALL_MEMBER_EVENT_TYPE,
-            "state_key": "_call",
-            "content": {},
+            "type": kind,
+            "state_key": "_call" if kind == CALL_MEMBER_EVENT_TYPE else "",
+            "content": {} if kind == CALL_MEMBER_EVENT_TYPE else {"join_rule": "public"},
         }
         views = ingestion_timeline_views(
             room_id=ROOM,

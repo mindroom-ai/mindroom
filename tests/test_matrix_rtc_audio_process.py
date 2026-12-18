@@ -12,13 +12,16 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from mindroom.llm.errors import ProviderError
+from mindroom.llm.live_vision import LiveVision
+from mindroom.llm.provider import ModelRequest
 from mindroom.matrix_rtc.audio_child import _AudioChild
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge, _spawn_audio_child, _WarmAudioProcess
 from mindroom.matrix_rtc.audio_protocol import (
@@ -30,7 +33,12 @@ from mindroom.matrix_rtc.audio_protocol import (
     read_frame,
 )
 from mindroom.matrix_rtc.focus import SfuGrant
+from mindroom.matrix_rtc.screen_share import ScreenShare, current_screen_image, current_screen_turn
+from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions, LiveVoiceUsage
+from mindroom.providers.openai.responses import ResponsesAdapter
+from tests.providers.bare_adapter import drain
+from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -134,6 +142,22 @@ class FakeLiveBridge:
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Record the frame key."""
         self.calls.append(("key", participant_identity, key, key_index))
+
+    latest: LatestScreenFrame | None = None
+    matched: Callable[[str, int], None] | None = None
+
+    def set_screen(self, identity: str, share: str, sid: str, callback: Callable[[str, int], None]) -> None:
+        """Keep the authorized subscription callback."""
+        self.calls.append(("screen", identity, share, sid))
+        self.matched = callback
+
+    def clear_screen(self) -> None:
+        """Invalidate this fake publication."""
+        self.latest = None
+
+    def speaking_screen(self) -> LatestScreenFrame | None:
+        """Supply the fake utterance sample."""
+        return self.latest
 
     def set_speaking_rate(self, rate: float) -> None:
         """Record a speaking-rate adjustment."""
@@ -512,6 +536,7 @@ def _main_side() -> MainSide:
 @asynccontextmanager
 async def proxy_bridge(
     *,
+    encrypted: bool = True,
     hang_on_close: bool = False,
 ) -> AsyncIterator[tuple[ProcessLiveVoiceBridge, list[FakeLiveBridge], list[InProcessChild]]]:
     """Build a ``ProcessLiveVoiceBridge`` whose child runs in-process with a fake media bridge."""
@@ -523,7 +548,7 @@ async def proxy_bridge(
         children.append(InProcessChild(child_socket, bridges, hang_on_close=hang_on_close))
         return main_socket, children[-1]
 
-    bridge = ProcessLiveVoiceBridge(local_identity="@bot:x:DEV", e2ee_enabled=True, start_child=start_child)
+    bridge = ProcessLiveVoiceBridge(local_identity="@bot:x:DEV", e2ee_enabled=encrypted, start_child=start_child)
     try:
         yield bridge, bridges, children
     finally:
@@ -939,3 +964,104 @@ async def test_proxy_forwards_speed_custom_voice_and_mid_call_set_speaking_rate(
 
         bridge.set_speaking_rate(0.85)
         await _until(lambda: ("speed", 0.85) in bridges[0].calls)
+
+
+@pytest.mark.asyncio
+async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_same_share() -> None:
+    """Exercise both IPC directions, including queued work after Stop and the independent voice path."""
+    share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared")
+    jpeg = b"\xff\xd8\xff" + b"X" * 262139 + b"\xff\xd9"
+    observed = []
+
+    async def respond(prompt: str, _tools: object) -> CallAgentResponse:
+        assert prompt == "what do you see?"
+        image = current_screen_image(share.room_id, share.user_id)
+        observed.append((current_screen_turn(), image.content if image else None))
+        return CallAgentResponse("reply")
+
+    async with proxy_bridge() as (bridge, media, _children):
+        await bridge.start_agent(replace(_main_side().options(), respond=respond, screen_available=lambda: True))
+        child = media[0]
+        options = child.options
+        assert options is not None
+        assert options.speech_responder is not None
+        assert options.speech_responder() is None
+        rosters = []
+        bridge.set_screen_listener(rosters.append)
+        bridge.set_participant_identities(frozenset({share.identity}))
+        bridge.update_screen(share, active=True, allowed=lambda: True)
+        await _until(lambda: child.matched is not None)
+        assert ("screen", share.identity, share.share_id, share.track_sid) in child.calls
+        assert bridge.current_screen_share() is None
+        stamp = time.monotonic_ns() // 1_000_000
+        child.latest = LatestScreenFrame(jpeg, 1280, 720, stamp, share.identity, 7, share.share_id, share.track_sid)
+        assert child.matched is not None
+        child.matched(share.share_id, stamp)
+        await _until(lambda: bool(rosters))
+        assert rosters == [share]
+        assert bridge.current_screen_share() == share
+        request = options.speech_responder()
+        assert request is not None
+        newer = options.speech_responder()
+        assert newer is not None
+        await request("what do you see?", None)  # Superseded while waiting in the delegation queue.
+        await newer("what do you see?", None)
+        await options.respond("what do you see?", None)
+        bridge.vacate_roster()
+        assert rosters == [share, None]
+        assert bridge.current_screen_share() is None
+        await request("what do you see?", None)
+        assert observed == [(None, None), (share, jpeg), (None, None), (None, None)]
+        assert child.latest is None
+
+
+@pytest.mark.asyncio
+async def test_new_speech_after_ipc_revokes_only_the_previous_in_flight_image(tmp_path: Path) -> None:
+    """Pause a real SDK request before first body read, then supersede the utterance over the socket."""
+    connecting, resume = asyncio.Event(), asyncio.Event()
+    share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared")
+    model = {"provider": "openai", "api": "responses", "id": "gpt-5.4", "api_key": "test"}
+    adapter = openai_family_adapter(model, tmp_path, lambda _: pytest.fail("stale body reached transport"))
+    assert isinstance(adapter, ResponsesAdapter)
+
+    async def stall(_request: object) -> None:
+        connecting.set()
+        await resume.wait()
+
+    client = await adapter.clients.client()
+    client._client.event_hooks["request"].append(stall)
+
+    async def respond(prompt: str, _tools: object) -> CallAgentResponse:
+        assert current_screen_turn() == share
+        if prompt == "new":
+            return CallAgentResponse("current")
+        vision = LiveVision("old", lambda: current_screen_image(share.room_id, share.user_id))
+        with pytest.raises(ProviderError):
+            await drain(adapter, ModelRequest(messages=[], live_vision=vision))
+        assert current_screen_turn() is None
+        return CallAgentResponse("voice survived")
+
+    async with proxy_bridge() as (bridge, media, _children):
+        await bridge.start_agent(replace(_main_side().options(), respond=respond, screen_available=lambda: True))
+        bridge.set_participant_identities(frozenset({share.identity}))
+        bridge.update_screen(share, active=True, allowed=lambda: True)
+        child = media[0]
+        await _until(lambda: child.matched is not None)
+        assert child.matched is not None
+        stamp = time.monotonic_ns() // 1_000_000
+        jpeg = b"\xff\xd8\xffx\xff\xd9"
+        child.latest = LatestScreenFrame(jpeg, 8, 8, stamp, share.identity, 7, share.share_id, share.track_sid)
+        child.matched(share.share_id, stamp)
+        assert child.options is not None
+        assert child.options.speech_responder is not None
+        first = child.options.speech_responder()
+        assert first is not None
+        task = asyncio.ensure_future(first("old", None))
+        await asyncio.wait_for(connecting.wait(), 5)
+        newer = child.options.speech_responder()
+        assert newer is not None
+        await bridge.connect(SfuGrant(url="wss://example.invalid", jwt="fake"))  # flush ordered IPC
+        resume.set()
+        assert (await asyncio.wait_for(task, 5)).text == "voice survived"
+        assert bridge.current_screen_share() == share
+        assert (await newer("new", None)).text == "current"

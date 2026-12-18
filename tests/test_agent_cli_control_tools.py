@@ -20,7 +20,8 @@ from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls
 from mindroom.agent_cli.events import stream_cli_events
 from mindroom.agent_cli.lifetime import cli_control_calls, response_cli_lifetime
 from mindroom.agent_cli.protocol import ContextReadOperation, ToolCallOperation, ToolDescribeOperation
-from mindroom.agent_cli.session import CliBashWindowRequiredError, CliTurnOwner, TurnToolRegistry
+from mindroom.agent_cli.response_owner import bind_response_owner
+from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, CliBashWindowRequiredError, CliTurnOwner, TurnToolRegistry
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
@@ -35,7 +36,7 @@ from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import DelegationState
 from mindroom.history.types import HistoryScope
 from mindroom.interactive import parse_and_format_interactive
-from mindroom.llm.events import ReportedCall, ToolCallOrigin
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
@@ -66,10 +67,17 @@ from tests.approval_continuation_helpers import answered_calls, approval_continu
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, registered_report_tool
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
-from tests.minimal_agent_fixtures import cli_window, run_bash_batch, settled_receipt
+from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a pytest fixture
+    agent_cli_api,
+    cli_window,
+    run_bash_batch,
+    settled_receipt,
+)
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.sessions import seed_session_row
 from tests.support.turn_inputs import live_turn_tools_for_test
+from tests.support.turn_mocks import make_turn_context
 from tests.test_agent_tool_calls import _catalog, _toolkit
 from tests.test_compact_context import _make_config
 from tests.turn_model_helpers import turn_model
@@ -861,6 +869,113 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
     assert child.parent_tool_call_id == str(call_id)
     assert child.status == ("cancelled" if mode == "cancel" else "paused" if mode == "recover_again" else "completed")
     await owner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("reload", [False, True], ids=["unchanged", "catalog_reloaded"])
+async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_path, monkeypatch, reload) -> None:
+    """The old Bash stops on reload only after its hidden child's approval wait is closed."""
+    paths = _runtime_paths(tmp_path)
+    config = with_responder_access(_delegation_config(tools=["shell"]), "helper", users=["@alice:example.org"])
+    config.agents["code"].tools = ["report"]
+    config.tool_approval.rules = [ApprovalRuleConfig(match="write_report", action="require_approval")]
+    current = config
+    code = ScriptedModel([calls(tool_call("write_report", "child-write")), answer("child done")])
+    ScriptedAgents({"code": code}).install(monkeypatch)
+    call_id = uuid4()
+
+    async def approve(paused):
+        nonlocal current
+        assert paused.approval_agent_name == "code"
+        if reload:
+            current = config.model_copy(deep=True)
+            current.agents["helper"].max_tool_calls_per_turn = 20
+        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
+        return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
+
+    async def run_shell_command(args: str, tail: int = 100) -> str:
+        await owner.operation(
+            window=cli_window(),
+            operation=ToolCallOperation(
+                operation="tools.call",
+                call_id=call_id,
+                toolkit="delegate",
+                function="run_subagent",
+                arguments={"agent_name": "code", "task": args},
+            ),
+        )
+        receipt = await settled_receipt(owner, str(call_id))
+        return str(receipt["outcome"])
+
+    with registered_report_tool() as report:
+        catalog, runtime, _identity = await _delegation_catalog(
+            tmp_path,
+            config,
+            paths,
+            [_toolkit("shell", run_shell_command), _flagged("delegate", run_subagent, gate=ToolGate.DELEGATION)],
+            approval_handler=approve,
+        )
+        catalog.authority = replace(
+            runtime,
+            orchestrator=ready_runtime(config, paths),
+            config_provider=lambda: current,
+            turn_id="$turn",
+        )
+        async with response_cli_lifetime() as lifetime:
+            owner = bind_response_owner(
+                catalog,
+                lifetime=lifetime,
+                response_context=make_turn_context(
+                    "helper",
+                    session_id="session",
+                    run_id="run",
+                    room_id=runtime.room_id,
+                    requester_id=runtime.requester_id,
+                ),
+                context_documents={},
+                output_file_policy=_output_policy(catalog),
+                delegation_depth=0,
+                refresh_scheduler=None,
+                reload_ends_run=True,
+                run_child=run_delegated_child_response,
+            )
+
+            async def batch():
+                yield await run_bash_batch(owner, "work")
+
+            events = [event async for event in stream_cli_events(batch())]
+            receipt = await owner.get_call(str(call_id))
+        assert report.written == ([] if reload else ["written"])
+    assert receipt["status"] == ("failed" if reload else "completed"), receipt
+    assert ("configuration was reloaded" if reload else "child done") in str(receipt["outcome"])
+    assert [call.tool_name for call in owner.control_calls] == ([CONFIG_RELOAD_CALL] if reload else [])
+    assert len(code.requests) == (1 if reload else 2)
+    record = events[-1]
+    assert isinstance(record, RunRecord)
+    assert record.content == (None if reload else "done")
+    assert catalog.store is not None
+    saved = catalog.store.get_run("run")
+    assert isinstance(saved, RunRecord)
+    state = DelegationState.from_metadata(saved.metadata)
+    assert state.pending_child_id is None
+    assert not state.pending_tools
+    assert not state.pending_tool_sources
+    [child] = state.children
+    retained = await load_retained_subagent_turn(child, paths)
+    assert retained is not None
+    assert child.status == retained.status == ("cancelled" if reload else "completed")
+    [hook] = state.hooks.values()
+    assert hook.after_called
+    handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
+    audit = json.loads((handle.child_workspace / handle.scoped_path / "run.json").read_text())
+    assert audit["status"] == retained.status
+    assert audit["finished_at"]
+    closed = [event.call for event in events if isinstance(event, ToolCompleted)]
+    assert [(call.tool_name, bool(call.is_error)) for call in closed] == [
+        ("write_report", reload),
+        ("run_subagent", reload),
+    ]
 
 
 @pytest.mark.asyncio

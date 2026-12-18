@@ -1,0 +1,372 @@
+"""One consent-bound, volatile screen subscription in the MatrixRTC audio child."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+from io import BytesIO
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from livekit import rtc
+    from livekit.rtc.room import EventTypes
+
+__all__ = ["LatestScreenFrame", "ScreenTrack", "media_mode_matches"]
+
+_PENDING_MS = 15_000
+_MAX_AGE_MS = 5000
+_MAX_JPEG_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class LatestScreenFrame:
+    """An in-memory snapshot, timestamped on receipt, never by the sender."""
+
+    jpeg_bytes: bytes = field(repr=False)
+    width: int
+    height: int
+    capture_ts_ms: int
+    participant_identity: str
+    dhash: int
+    share_id: str
+    track_sid: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Consent:
+    identity: str
+    share_id: str
+    track_sid: str
+
+
+def media_mode_matches(room: rtc.Room, *, media_e2ee: bool) -> bool:
+    """LiveKit supplies a manager even for plain rooms; a disabled encrypted manager is not plain."""
+    with suppress(Exception):
+        manager = room.e2ee_manager
+        if media_e2ee is True:
+            return manager.enabled is True
+        return media_e2ee is False and manager.enabled is False and manager.options is None
+    return False
+
+
+def _now_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def _encode(
+    frame: rtc.VideoFrame,
+    consent: _Consent,
+    received: int,
+    previous: tuple[int, int] | None,
+) -> LatestScreenFrame | None:
+    """Run entirely off the audio loop. None means deduplicated, not an encoding failure."""
+    from PIL import Image  # noqa: PLC0415
+
+    width, height = frame.width, frame.height
+    if not (0 < width <= 1600 and 0 < height <= 3200 and len(frame.data) == width * height * 4):
+        msg = "Invalid screen dimensions or pixel buffer"
+        raise ValueError(msg)
+    pixels = Image.frombuffer("RGBA", (width, height), frame.data, "raw", "RGBA", 0, 1)
+    # Bound the cost of hashing even on unchanged full-resolution frames.
+    sample = pixels.resize((90, 80), Image.Resampling.NEAREST)
+    gray = sample.convert("L").resize((9, 8), Image.Resampling.BOX).tobytes()
+    dhash = 0
+    for row in range(0, 72, 9):
+        for i in range(row, row + 8):
+            dhash = (dhash << 1) | (gray[i] > gray[i + 1])
+    if previous is not None:
+        timestamp, digest = previous
+        if received - timestamp < 1000 and (dhash ^ digest).bit_count() < 4:
+            return None
+
+    image = pixels.convert("RGB")
+    image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+    for quality in (75, 60):
+        with BytesIO() as output:
+            image.save(output, "JPEG", quality=quality)
+            if 0 < output.tell() <= _MAX_JPEG_BYTES:
+                return LatestScreenFrame(
+                    jpeg_bytes=output.getvalue(),
+                    width=image.width,
+                    height=image.height,
+                    capture_ts_ms=received,
+                    participant_identity=consent.identity,
+                    dhash=dhash,
+                    share_id=consent.share_id,
+                    track_sid=consent.track_sid,
+                )
+    msg = "Screen JPEG exceeds the media budget"
+    raise ValueError(msg)
+
+
+class ScreenTrack:
+    """Follow a single consent-bound publication in a manually subscribed LiveKit room.
+
+    The caller owns the authenticated Matrix roster, consent and key lifetime.
+    Every authorization is a distinct generation, including across a rapid Stop/Start.
+    All methods and LiveKit callbacks run on the room's event loop.
+    """
+
+    def __init__(self, room: rtc.Room, on_frame: Callable[[str, int], None], *, media_e2ee: bool) -> None:
+        from livekit import rtc  # noqa: PLC0415
+
+        self._rtc = rtc
+        self._room = room
+        self._media_e2ee = media_e2ee
+        self._on_frame = on_frame
+        self._consent: _Consent | None = None
+        self._publication: rtc.RemoteTrackPublication | None = None
+        self._track: rtc.RemoteTrack | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._readers: set[asyncio.Task[None]] = set()
+        self._latest: LatestScreenFrame | None = None
+        self._expiry: asyncio.TimerHandle | None = None
+        self._deadline = 0
+        self._closed = False
+        self._listeners: dict[EventTypes, Callable[..., None]] = {
+            "participant_connected": self._room_changed,
+            "participant_disconnected": self._room_changed,
+            "track_published": self._subscribe,
+            "track_subscribed": self._subscribed,
+            "track_subscription_failed": lambda _p, sid, _error: self._lost(sid),
+            "track_unpublished": lambda pub, _p: self._lost(pub.sid),
+            "track_unsubscribed": lambda _track, pub, _p: self._lost(pub.sid),
+            "track_muted": lambda _p, pub: self._lost(pub.sid),
+            "e2ee_state_changed": self._encryption_changed,
+            "participant_encryption_status_changed": self._participant_encryption_changed,
+            "connection_state_changed": self._connection_changed,
+            "reconnecting": self._room_changed,
+            "reconnected": self._room_changed,
+            "disconnected": self._room_changed,
+            "moved": self._room_changed,
+        }
+        for name, handler in self._listeners.items():
+            room.on(name, handler)
+
+    def authorize(self, identity: str, share_id: str, track_sid: str) -> None:
+        """Accept only a caller-validated Olm opt-in for the current call."""
+        if self._closed:
+            return
+        consent = _Consent(identity, share_id, track_sid)
+        if consent == self._consent:
+            return  # A duplicate must not extend the deadline.
+        self.clear()
+        self._consent = consent
+        try:
+            if not identity or not track_sid or str(UUID(share_id)) != share_id:
+                self.clear()
+                return
+            self._expire_at(_now_ms() + _PENDING_MS)
+            self._subscribe()
+        except Exception:
+            self.clear()
+
+    def _expire_at(self, deadline: int) -> None:
+        if self._expiry is not None:
+            self._expiry.cancel()
+        self._deadline = deadline
+        self._expiry = asyncio.get_running_loop().call_later((deadline - _now_ms()) / 1000, self.clear)
+
+    def _room_changed(self, *_event: object) -> None:
+        self.clear()
+
+    def _matches(self, pub: rtc.RemoteTrackPublication, consent: _Consent) -> bool:
+        return (
+            pub.sid == consent.track_sid
+            and pub.name == f"mindroom.screen.v1:{consent.share_id}"
+            and pub.kind == self._rtc.TrackKind.KIND_VIDEO
+            and pub.source == self._rtc.TrackSource.SOURCE_SCREENSHARE
+            and not pub.muted
+        )
+
+    def _subscribe(self, *_event: object) -> None:
+        consent = self._consent
+        if consent is None or not self._current(consent) or self._publication is not None:
+            return
+        try:
+            participant = self._room.remote_participants[consent.identity]
+            pub = participant.track_publications.get(consent.track_sid)
+            if pub is None:
+                return  # Olm arrived first. Wait for the exact SID, bounded by the deadline.
+            if not self._matches(pub, consent) or pub.subscribed or pub.track is not None:
+                self.clear()
+                return
+            self._publication = pub
+            pub.set_subscribed(True)
+        except Exception:
+            self.clear()
+
+    def _subscribed(
+        self,
+        track: rtc.RemoteTrack,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        consent = self._consent
+        if publication is not self._publication or consent is None:
+            if publication.kind == self._rtc.TrackKind.KIND_VIDEO:
+                # This can be an in-flight acknowledgement after a Stop.
+                with suppress(Exception):
+                    publication.set_subscribed(False)
+            return
+        try:
+            if self._track is not None or self._room.remote_participants.get(consent.identity) is not participant:
+                self.clear()
+                return
+            self._track = track
+            if not self._current(consent):
+                return
+            task = asyncio.create_task(self._read(consent, track), name="matrix_rtc_screen")
+            self._reader = task
+            self._readers.add(task)
+            task.add_done_callback(self._readers.discard)
+        except Exception:
+            self.clear()
+
+    def _current(self, consent: _Consent) -> bool:
+        """Check on admission, before and after encoding, and on every read of the slot."""
+        if self._consent is not consent:
+            return False
+        # Broken SDK state (including a missing cryptor API) means no screen.
+        with suppress(Exception):
+            if self._bound(consent) and _now_ms() < self._deadline:
+                return True
+        self.clear()
+        return False
+
+    def _bound(self, consent: _Consent) -> bool:
+        participants = self._room.remote_participants
+        participant = participants.get(consent.identity)
+        if (
+            self._room.connection_state != self._rtc.ConnectionState.CONN_CONNECTED
+            or not media_mode_matches(self._room, media_e2ee=self._media_e2ee)
+            or len(participants) != 1
+            or participant is None
+            or participant.identity != consent.identity
+        ):
+            return False
+        expected = self._rtc.EncryptionType.GCM if self._media_e2ee else self._rtc.EncryptionType.NONE
+        # NONE is the SDK integer zero, not a missing value or a boolean flag.
+        for publication in participant.track_publications.values():
+            kind = publication.encryption_type
+            if type(kind) is not int or kind != expected:
+                return False
+        pub = self._publication
+        if pub is None:
+            return True
+        if participant.track_publications.get(consent.track_sid) is not pub or not self._matches(pub, consent):
+            return False
+        track = self._track
+        if track is None:
+            return not pub.subscribed and pub.track is None
+        return (
+            pub.subscribed
+            and pub.track is track
+            and track.sid == pub.sid
+            and track.name == pub.name
+            and track.kind == pub.kind
+            and not track.muted
+            and self.receiver_enabled(consent.identity, pub.sid)
+        )
+
+    def receiver_enabled(self, identity: str, sid: str) -> bool:
+        """After checking the peer's publications, require each encrypted receiver's own cryptor."""
+        if not self._media_e2ee:
+            return True
+        # e2ee_state_changed identifies only the participant, not the track.
+        cryptors = [c for c in self._room.e2ee_manager.frame_cryptors() if c.track_sid == sid]
+        return len(cryptors) == 1 and cryptors[0].participant_identity == identity and cryptors[0].enabled
+
+    async def _read(self, consent: _Consent, track: rtc.RemoteTrack) -> None:
+        stream = None
+        try:
+            if not self._current(consent):
+                return
+            stream = self._rtc.VideoStream(track, capacity=1, format=self._rtc.VideoBufferType.RGBA)
+            async for event in stream:
+                received = _now_ms()
+                if not self._current(consent) or event.frame.type != self._rtc.VideoBufferType.RGBA:
+                    break
+                previous = None if self._latest is None else (self._latest.capture_ts_ms, self._latest.dhash)
+                frame = await asyncio.to_thread(_encode, event.frame, consent, received, previous)
+                del event
+                if not self._current(consent) or not 0 <= _now_ms() - received <= _MAX_AGE_MS:
+                    break
+                if frame is not None:
+                    self._latest = frame
+                    self._expire_at(received + _MAX_AGE_MS + 1)
+                    self._on_frame(consent.share_id, received)
+                    if self._consent is not consent:
+                        break
+        except Exception:
+            # Media, codec and IPC failures revoke vision without terminating voice.
+            # Never log exceptions that could include pixels or SDK event data.
+            return
+        finally:
+            if self._consent is consent:
+                self.clear()
+            if stream is not None:
+                with suppress(Exception):
+                    async with asyncio.timeout(2):
+                        await stream.aclose()
+
+    def _lost(self, sid: str) -> None:
+        if self._consent is not None and self._consent.track_sid == sid:
+            self.clear()
+
+    def _connection_changed(self, state: int) -> None:
+        if state != self._rtc.ConnectionState.CONN_CONNECTED:
+            self.clear()
+
+    def _participant_encryption_changed(self, _participant: rtc.Participant, encrypted: bool) -> None:
+        if encrypted is not self._media_e2ee:
+            self.clear()
+
+    def _encryption_changed(self, _participant: rtc.Participant | None, state: int) -> None:
+        states = self._rtc.EncryptionState
+        if not self._media_e2ee or (
+            state not in (states.OK, states.KEY_RATCHETED) and not (state == states.NEW and self._latest is None)
+        ):
+            self.clear()
+
+    def latest(self) -> LatestScreenFrame | None:
+        """Return only a current frame, dropping stale pixels even if timers were delayed."""
+        consent = self._consent
+        if consent is None or not self._current(consent):
+            return None
+        if self._latest is not None and not 0 <= _now_ms() - self._latest.capture_ts_ms <= _MAX_AGE_MS:
+            self.clear()
+        return self._latest
+
+    def clear(self) -> None:
+        """Invalidate synchronously, including during a pending subscription or codec job."""
+        consent, self._consent = self._consent, None
+        self._latest = self._track = None
+        publication, self._publication = self._publication, None
+        reader, self._reader = self._reader, None
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+        if reader is not None and reader is not asyncio.current_task():
+            reader.cancel()
+        if publication is not None:
+            with suppress(Exception):
+                publication.set_subscribed(False)
+        if consent is not None:
+            with suppress(Exception):
+                self._on_frame(consent.share_id, 0)
+
+    async def aclose(self) -> None:
+        """Detach listeners and wait for the native streams to close, including retired ones."""
+        self._closed = True
+        self.clear()
+        for name, handler in self._listeners.items():
+            with suppress(Exception):
+                self._room.off(name, handler)
+        self._listeners.clear()
+        await asyncio.gather(*self._readers, return_exceptions=True)

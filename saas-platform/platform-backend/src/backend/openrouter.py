@@ -8,12 +8,15 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 OPENROUTER_KEYS_URL = "https://openrouter.ai/api/v1/keys"
 
 HttpPost = Callable[[str, dict[str, str], bytes], tuple[int, bytes]]
 HttpDelete = Callable[[str, dict[str, str]], tuple[int, bytes]]
 HttpPatch = Callable[[str, dict[str, str], bytes], tuple[int, bytes]]
+HttpGet = Callable[[str, dict[str, str]], tuple[int, bytes]]
+OpenRouterLimitReset = Literal["monthly"] | None
 
 
 class OpenRouterError(RuntimeError):
@@ -30,10 +33,11 @@ class OpenRouterKeyNotFoundError(OpenRouterError):
 
 @dataclass(frozen=True)
 class OpenRouterKeyPlan:
-    """Inputs for a monthly-limited OpenRouter key."""
+    """Inputs for a spending-limited OpenRouter key."""
 
     name: str
-    monthly_limit_usd: int
+    limit_usd: int
+    limit_reset: OpenRouterLimitReset = "monthly"
 
 
 @dataclass(frozen=True)
@@ -44,10 +48,17 @@ class CreatedOpenRouterKey:
     hash: str
     label: str
     limit_usd: int
-    limit_reset: str
+    limit_reset: OpenRouterLimitReset
 
 
-def _send_http_request(method: str, url: str, headers: dict[str, str], body: bytes) -> tuple[int, bytes]:
+@dataclass(frozen=True)
+class OpenRouterKeyUsage:
+    """Calendar-month spend reported by OpenRouter, in USD."""
+
+    usage_monthly: float
+
+
+def _send_http_request(method: str, url: str, headers: dict[str, str], body: bytes | None) -> tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=20) as response:  # noqa: S310
@@ -71,19 +82,23 @@ def _default_http_patch(url: str, headers: dict[str, str], body: bytes) -> tuple
     return _send_http_request("PATCH", url, headers, body)
 
 
+def _default_http_get(url: str, headers: dict[str, str]) -> tuple[int, bytes]:
+    return _send_http_request("GET", url, headers, None)
+
+
 def create_openrouter_key(
     *, management_api_key: str, plan: OpenRouterKeyPlan, http_post: HttpPost = _default_http_post
 ) -> CreatedOpenRouterKey:
-    """Create a monthly spending-limited OpenRouter API key."""
+    """Create a spending-limited OpenRouter API key."""
     if not management_api_key.strip():
         msg = "OPENROUTER_PROVISIONING_API_KEY is required to create included-budget OpenRouter keys"
         raise OpenRouterConfigurationError(msg)
-    if plan.monthly_limit_usd <= 0:
-        msg = "OpenRouter monthly_limit_usd must be greater than 0"
+    if plan.limit_usd <= 0:
+        msg = "OpenRouter limit_usd must be greater than 0"
         raise OpenRouterError(msg)
 
     body = json.dumps(
-        {"name": plan.name, "limit": plan.monthly_limit_usd, "limit_reset": "monthly", "include_byok_in_limit": True}
+        {"name": plan.name, "limit": plan.limit_usd, "limit_reset": plan.limit_reset, "include_byok_in_limit": True}
     ).encode("utf-8")
     headers = {"Authorization": f"Bearer {management_api_key.strip()}", "Content-Type": "application/json"}
 
@@ -146,6 +161,21 @@ def _raise_for_key_status(status: int, response_body: bytes, action: str) -> Non
     raise OpenRouterError(msg)
 
 
+def get_openrouter_key(
+    *, management_api_key: str, key_hash: str, http_get: HttpGet = _default_http_get
+) -> OpenRouterKeyUsage:
+    """Read the key's current UTC month spend from the OpenRouter management API."""
+    url, headers = _key_request_target(management_api_key, key_hash, "read")
+    status, response_body = http_get(url, headers)
+    _raise_for_key_status(status, response_body, "read")
+    try:
+        data = json.loads(response_body)["data"]
+        return OpenRouterKeyUsage(usage_monthly=float(data["usage_monthly"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        msg = "OpenRouter key read response has invalid usage metadata"
+        raise OpenRouterError(msg) from exc
+
+
 def delete_openrouter_key(
     *, management_api_key: str, key_hash: str, http_delete: HttpDelete = _default_http_delete
 ) -> None:
@@ -178,14 +208,19 @@ def set_openrouter_key_disabled(
 
 
 def set_openrouter_key_limit(
-    *, management_api_key: str, key_hash: str, limit_usd: int, http_patch: HttpPatch = _default_http_patch
+    *,
+    management_api_key: str,
+    key_hash: str,
+    limit_usd: int,
+    limit_reset: OpenRouterLimitReset,
+    http_patch: HttpPatch = _default_http_patch,
 ) -> None:
     """Update a key's spending limit without resetting its accumulated usage.
 
-    OpenRouter's limit is a USD spending limit: null means unlimited, while 0 means a zero-dollar limit.
+    A zero limit allows no spend, and a null limit_reset makes the limit non-resetting.
     """
     url, headers = _key_request_target(management_api_key, key_hash, "update")
     status, response_body = http_patch(
-        url, headers, json.dumps({"limit": limit_usd, "limit_reset": "monthly"}).encode("utf-8")
+        url, headers, json.dumps({"limit": limit_usd, "limit_reset": limit_reset}).encode("utf-8")
     )
     _raise_for_key_status(status, response_body, "update")
