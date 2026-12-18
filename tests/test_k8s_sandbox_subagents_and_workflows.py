@@ -1392,11 +1392,13 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False, 
 
 
 @pytest.mark.asyncio
-async def test_workflow_delegate_gate_retains_scratch_on_automatic_retry(
+@pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "explicit"])
+async def test_workflow_delegate_gate_retains_scratch_on_retry(  # noqa: PLR0915 - full retry, replay, and edit flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    explicit: bool,
 ) -> None:
-    """A held delegate call still needs scratch-specific approval after its attempt is interrupted."""
+    """An unchanged delegate call still needs scratch approval on automatic retries and explicit reruns."""
     with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
         _enable_sandbox_on_stack(stack, scratch=True)
         stack.context.config.tool_approval = ToolApprovalConfig.model_validate(
@@ -1407,32 +1409,48 @@ async def test_workflow_delegate_gate_retains_scratch_on_automatic_retry(
         )
         await stack.open_jobs()
         stack.script_agents(monkeypatch)
-        model = stack.child_script(answer("child-ok"), answer("edited-ok"))
+        first_turns = [answer("first-ok")] if explicit else []
+        model = stack.child_script(*first_turns, answer("child-ok"), answer("edited-ok"))
         gate = stack.resolver.hold_approvals = asyncio.Event()
         args = {"task": "Check the draft.", "dedicated_worker": True}
         meta = {"name": "reviewer"}
         qualified = tool_args("delegate", "run_subagent", **args)
         bare = tool_args(None, "run_subagent", **args)
-        run = await stack.start()
+        run = await stack.start("def main(args): return None")
         try:
-            await stack.submit("@0", "tool", qualified, meta)
+            original = await stack.submit("@0", "tool", qualified, meta)
             await stack.until(lambda: len(stack.resolver.asks) == 1)
             [first] = stack.status(stack.run_id)[1]
 
-            await stack.scripts.end(
-                stack.attempt.run_id,
-                ScriptRunState.INTERRUPTED,
-                reason=WORKER_CONFIGURATION_CHANGED,
-            )
-            assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
-            _enable_sandbox_on_stack(stack)
-            assert await stack.maintain() == [stack.run_id]
+            if explicit:
+                gate.set()
+                assert (await stack.settled(original)).result == "first-ok"
+                assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
+                gate.clear()
+                await stack.finish_attempt(error="rerun for the test")
+                _enable_sandbox_on_stack(stack)
+                await stack.call("workflow_write", action="resume", run_id=stack.run_id, rerun=[f"n{first.seq}"])
+                await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+                [marked] = stack.status(stack.run_id)[1]
+                assert (marked.digest, marked.generation) == ("", first.generation)
+            else:
+                await stack.scripts.end(
+                    stack.attempt.run_id,
+                    ScriptRunState.INTERRUPTED,
+                    reason=WORKER_CONFIGURATION_CHANGED,
+                )
+                assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+                _enable_sandbox_on_stack(stack)
+                assert await stack.maintain() == [stack.run_id]
 
             retry = await stack.submit("@0", "tool", bare, meta)
-            await stack.until(lambda: len(stack.resolver.asks) == 2 or model.requests)
-            assert not model.requests, "automatic retry started an ordinary child without its scratch approval"
+            assert not retry.cached
+            prior_calls = len(first_turns)
+            await stack.until(lambda: len(stack.resolver.asks) == 2 or len(model.requests) > prior_calls)
+            assert len(model.requests) == prior_calls, "retry started an ordinary child without its scratch approval"
             [waiting] = stack.status(stack.run_id)[1]
-            assert (waiting.state, waiting.waiting_on, waiting.generation) == (WorkflowNodeState.WAITING, "approval", 2)
+            assert (waiting.state, waiting.waiting_on, waiting.handle) == (WorkflowNodeState.WAITING, "approval", None)
+            assert waiting.generation == first.generation + 1
             assert (waiting.request, waiting.digest, waiting.request["sandbox"]) == (first.request, first.digest, True)
             sender = NodeRef("script", 1, "script")
             with pytest.raises(PeerUnreachableError, match="'reviewer' is sandboxed"):
@@ -1445,11 +1463,11 @@ async def test_workflow_delegate_gate_retains_scratch_on_automatic_retry(
             await stack.finish_attempt(error="resume for the test")
             await stack.resume(stack.run_id)
             replay = await stack.submit("@0", "tool", bare, meta)
-            assert (replay.cached, replay.result, len(model.requests)) == (True, "child-ok", 1)
+            assert (replay.cached, replay.result, len(model.requests)) == (True, "child-ok", prior_calls + 1)
 
             await stack.finish_attempt(error="edit for the test")
-            await stack.resume(stack.run_id, source="# edited")
-            edited = tool_args("delegate", "run_subagent", **{**args, "task": "Check the edit.", "sandbox": False})
+            await stack.resume(stack.run_id, source="# edited", rerun=[f"n{first.seq}"])
+            edited = tool_args("delegate", "run_subagent", **{**args, "task": "Check the edit."})
             assert await stack.result("@0", "tool", edited, meta) == "edited-ok"
             [ordinary] = stack.status(stack.run_id)[1]
             assert ordinary.digest == node_digest("tool", edited)

@@ -241,9 +241,9 @@ def _matches_worker_request(
 ) -> bool:
     if saved.digest == node_digest(kind, effective):
         return True
-    if saved.digest != DIRTY_DIGEST:
+    if saved.digest not in ("", DIRTY_DIGEST):
         return False
-    # An earlier node can dirty this one during automatic replay without changing its saved request.
+    # Rerun and dirty markers replace the digest, not the saved request.
     if grant == _DELEGATE_RUN:
         return saved.kind == "agent" and result_digest(saved.request) == result_digest(delegated_request(placed))
     previous = saved.request
