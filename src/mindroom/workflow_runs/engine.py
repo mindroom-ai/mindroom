@@ -792,6 +792,16 @@ class WorkflowEngine:
                     return True
         return False
 
+    def attempt_is_live(self, run: WorkflowRun) -> bool:
+        """An attempt must still belong to this engine and not have stopped before recovery."""
+        script_run_id = run.script_run_id
+        if run.state not in SERVED_RUN_STATES or script_run_id is None or self.launched.get(script_run_id) != run.epoch:
+            return False
+        with suppress(ScriptRunNotFoundError):
+            attempt = self.scripts.store.get_run(script_run_id)
+            return attempt.state not in TERMINAL_SCRIPT_RUN_STATES
+        return False
+
     def _time_left(self, run: WorkflowRun, span: tuple[float, float]) -> float | None:
         """Return the working time *run* has left after what it used since the last charge, or None when unchanged.
 

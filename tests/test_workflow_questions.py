@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
@@ -140,6 +140,177 @@ async def test_free_text_question_takes_any_text_and_no_option(stack: WorkflowSt
     assert await _answer(stack, card, text="  ") == "not_an_option"
     assert await _answer(stack, card, text="after lunch") == "accepted"
     assert await stack.result("@0", "ask", _WHEN) == "after lunch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["before-recovery", "starting", "dropped-lane"])
+async def test_restart_does_not_post_a_question_without_a_caller(stack: WorkflowStack, stage: str) -> None:
+    """The same script now selects only B, but the saved question in lane A has not become stale yet."""
+    source, every_time = tool_args("counter", "answer"), {"cached": False}
+    stack.counting_tool.answers = [["A", "B"], ["B"]]
+    assert await stack.result("@0", "tool", source, every_time) == ["A", "B"]
+    key = "/1:A@0"
+    await stack.submit("@1", "group", {"op": "parallel"}, {"members": ["/1:A", "/1:B"]})
+    _room(stack).refuse_sends = True
+    with pytest.raises(Exception, match="could not be posted"):
+        await stack.submit(key, "ask", _DEPLOY)
+    _room(stack).refuse_sends = False
+    await stack.restart()
+    room = _room(stack)
+    room.client.room_messages = AsyncMock(return_value=nio.RoomMessagesResponse(room.room_id, [], "start", None))
+    release = asyncio.Event()
+    lane_b = None
+    try:
+        if stage == "starting":
+            run = stack.store.get_run(stack.run_id)
+            assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+        if stage == "dropped-lane":
+            assert await stack.recover() == [stack.run_id]
+            assert await stack.result("@0", "tool", source, every_time) == ["B"]
+            await stack.submit("@1", "group", {"op": "parallel"}, {"members": ["/1:B"]})
+            stack.counting_tool.after_effect = release.wait
+            lane_b = await stack.submit("/1:B@0", "tool", tool_args("counter", "append", line="B"))
+            await stack.until(lambda: stack.counting_tool.lines == ["B"])
+        saved = stack.store.get_node(stack.run_id, key)
+        assert saved is not None
+        assert (saved.stale, saved.state) == (False, WorkflowNodeState.WAITING)
+
+        await stack.views.show(stack.run_id)
+        await stack.views.show(stack.run_id)
+
+        room.client.room_messages.assert_awaited_once()
+        assert _posts(stack) == []
+        assert await answer_command(stack.engine, room_id=_ROOM, thread_id=_THREAD, sender=_ALICE, text="Yes") == (
+            "No open question for you in this thread."
+        )
+        if lane_b is not None:
+            release.set()
+            assert (await stack.settled(lane_b)).result == "appended"
+            await stack.finish_attempt("done")
+            dropped = stack.store.get_node(stack.run_id, key)
+            assert dropped is not None
+            assert (dropped.stale, dropped.state) == (True, WorkflowNodeState.CANCELLED)
+            assert _cards(stack) == []
+    finally:
+        release.set()
+
+
+def _visible_card_page(stack: WorkflowStack, **source_updates: object) -> nio.RoomMessagesResponse:
+    """Serve the original question as a real nio event decoded from room history."""
+    event_id, content = _posts(stack)[0]
+    room = _room(stack)
+    event = nio.Event.parse_event(
+        {
+            "event_id": event_id,
+            "room_id": room.room_id,
+            "sender": room.client.user_id,
+            "origin_server_ts": 1000,
+            "type": "m.room.message",
+            "content": content,
+            **source_updates,
+        },
+    )
+    assert isinstance(event, nio.Event)
+    return nio.RoomMessagesResponse(room.room_id, [event], "start", None)
+
+
+async def _restart_after_question_ack_loss(stack: WorkflowStack) -> dict[str, Any]:
+    card = await _ask(stack, request=_WHEN)
+    run = stack.store.get_run(stack.run_id)
+    stack.store.update_node(stack.run_id, "@0", 1, run.epoch, links={})
+    await stack.restart()
+    return card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaying", [False, True], ids=["before-replay", "during-replay-encrypted"])
+async def test_restart_adopts_a_visible_question_read_only(stack: WorkflowStack, *, replaying: bool) -> None:
+    """A lost ACK can leave a visible card that must still take answers before the script reattaches."""
+    if replaying:
+        stack.show(encrypted=True)
+    card = await _restart_after_question_ack_loss(stack)
+    room = _room(stack)
+    room.client.room_messages = AsyncMock(return_value=_visible_card_page(stack))
+    if replaying:
+        await stack.recover()
+        await stack.submit("@1", "sleep", {"seconds": 3600})
+
+    await stack.views.show(stack.run_id)
+
+    sent = [call.kwargs["content"] for call in room.client.room_send.await_args_list]
+    assert sum(WORKFLOW_QUESTION_CONTENT_KEY in content for content in sent) == 1
+    assert await _answer(stack, card, text="after lunch") == "accepted"
+    if not replaying:
+        await stack.recover()
+    assert (await stack.submit("@0", "ask", _WHEN)).result == "after lunch"
+    assert len(_posts(stack)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["sender", "room", "thread", "edit", "generation", "duplicate", "unreadable", "revoked"],
+)
+async def test_restart_requires_positive_proof_of_the_original_question(stack: WorkflowStack, change: str) -> None:
+    """No link is adopted from an unreadable, unauthorized, ambiguous or unrelated card."""
+    card = await _restart_after_question_ack_loss(stack)
+    _, content = _posts(stack)[0]
+    stale_card = {**content[WORKFLOW_QUESTION_CONTENT_KEY], "question_id": "not-the-original-id"}
+    changes = {
+        "sender": {"sender": "@mallory:example.test"},
+        "room": {"room_id": "!other:example.test"},
+        "thread": {"content": {**content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$other"}}},
+        "edit": {"content": {**content, "m.new_content": content}},
+        "generation": {"content": {**content, WORKFLOW_QUESTION_CONTENT_KEY: stale_card}},
+    }
+    page = _visible_card_page(stack, **changes.get(change, {}))
+    if change == "duplicate":
+        page.end = "next"
+    second = _visible_card_page(stack, event_id="$another")
+
+    async def read_history(
+        *_args: object,
+        start: str | None = None,
+        **_kwargs: object,
+    ) -> nio.RoomMessagesResponse | nio.RoomMessagesError:
+        if change == "revoked":
+            stack.access = "revoked"
+        if change == "unreadable":
+            return nio.RoomMessagesError("forbidden", "M_FORBIDDEN")
+        return page if start is None else second
+
+    _room(stack).client.room_messages = AsyncMock(side_effect=read_history)
+    await stack.views.show(stack.run_id)
+    stack.access = None
+
+    assert await _answer(stack, card, text="after lunch") == "no_longer_open"
+    assert _node_state(stack) == (WorkflowNodeState.WAITING, "user")
+
+
+@pytest.mark.asyncio
+async def test_stop_can_cancel_a_question_while_its_history_lookup_is_pending(stack: WorkflowStack) -> None:
+    """Matrix history doesn't hold the run lock, and an answerable link is not adopted after Stop."""
+    await _restart_after_question_ack_loss(stack)
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+        reading.set()
+        await release.wait()
+        return _visible_card_page(stack)
+
+    _room(stack).client.room_messages = AsyncMock(side_effect=read_history)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(stack.views.show(stack.run_id))
+        try:
+            async with asyncio.timeout(1):
+                await reading.wait()
+                await stack.engine.cancel(stack.run_id, reason="Stopped.")
+        finally:
+            release.set()
+
+    saved = stack.store.get_node(stack.run_id, "@0")
+    assert saved is not None
+    assert (saved.state, saved.links.get("event_id")) == (WorkflowNodeState.CANCELLED, None)
 
 
 @pytest.mark.asyncio
@@ -553,13 +724,24 @@ async def test_cancel_closes_open_cards(stack: WorkflowStack) -> None:
 
 
 @pytest.mark.asyncio
-async def test_question_that_cannot_be_posted_is_asked_again_by_the_script(stack: WorkflowStack) -> None:
-    """While the card cannot be sent the call is not saved as asked: the script's SDK asks again."""
+@pytest.mark.parametrize("retry", ["sdk", "view", "reattach"])
+async def test_owned_question_that_cannot_be_posted_is_retried(
+    stack: WorkflowStack,
+    retry: Literal["sdk", "view", "reattach"],
+) -> None:
+    """The active view, SDK retry, or genuinely reattached caller can still post its card."""
     _room(stack).refuse_sends = True
     with pytest.raises(Exception, match="could not be posted"):
         await stack.submit("@0", "ask", _DEPLOY)
     _room(stack).refuse_sends = False
 
+    if retry == "reattach":
+        await stack.restart()
+        await stack.recover()
+        assert _posts(stack) == []
+    if retry == "view":
+        await stack.views.show(stack.run_id)
+        assert len(_posts(stack)) == 1
     await _ask(stack)
 
     assert len(_posts(stack)) == 1

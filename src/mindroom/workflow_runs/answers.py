@@ -17,8 +17,9 @@ from mindroom.budgets.pricing import format_cost_usd
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result, send_message_result
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_REJECTED_EVENT_TYPE, WORKFLOW_QUESTION_CONTENT_KEY
 from mindroom.matrix.large_messages import fits_one_event
-from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.message_builder import build_message_content, build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
+from mindroom.matrix.room_history_reads import recent_sender_messages
 from mindroom.workflow_runs.models import WorkflowNodeState, validated_workflow_run_id
 from mindroom.workflow_runs.store import WorkflowRunNotFoundError
 
@@ -37,6 +38,7 @@ __all__ = [
     "answer_command",
     "answer_question",
     "clip",
+    "find_question_cards",
     "handle_workflow_answer",
     "notice",
     "notice_fits",
@@ -273,6 +275,40 @@ async def show_question(
             break
     txn_id = f"wfq-{run.run_id}-{node.seq}-{node.generation}"
     return await send_notice(client, run, message, event_id=event_id, transaction_id=txn_id, retries=retries)
+
+
+async def find_question_cards(
+    client: nio.AsyncClient,
+    run: WorkflowRun,
+    nodes: list[WorkflowNode],
+) -> dict[tuple[str, int], str]:
+    """Identify original open cards without using a PUT that might create them."""
+    if not client.user_id:
+        return {}
+    root = run.thread_root_event_id
+    relation = build_thread_relation(root, latest_thread_event_id=root) if root else None
+    by_id = {f"n{node.seq}": node for node in nodes}
+    matches: dict[tuple[str, int], set[str]] = {}
+    async for event in recent_sender_messages(
+        client,
+        run.room_id,
+        sender=client.user_id,
+        after_event_id=root,
+    ):
+        content = event.source.get("content")
+        if (
+            not isinstance(content, dict)
+            or content.get("msgtype") != "m.notice"
+            or content.get("m.relates_to") != relation
+            or "m.new_content" in content
+        ):
+            continue
+        card = content.get(WORKFLOW_QUESTION_CONTENT_KEY)
+        node_id = card.get("node") if isinstance(card, dict) else None
+        node = by_id.get(node_id) if isinstance(node_id, str) else None
+        if node is not None and any(card == _question_content(run, node, chars=chars) for chars, *_ in _OPEN_FITS):
+            matches.setdefault((node.key, node.generation), set()).add(event.event_id)
+    return {key: next(iter(ids)) for key, ids in matches.items() if len(ids) == 1}
 
 
 def _open(node: WorkflowNode | None) -> bool:

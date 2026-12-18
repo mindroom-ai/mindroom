@@ -8,11 +8,20 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 
+from aiohttp import ClientError
+from nio import ProtocolError
+
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
-from mindroom.workflow_runs.answers import MAX_OPTION_BYTES, MAX_OPTIONS, RETRY_SECONDS, show_question
+from mindroom.workflow_runs.answers import (
+    MAX_OPTION_BYTES,
+    MAX_OPTIONS,
+    RETRY_SECONDS,
+    find_question_cards,
+    show_question,
+)
 from mindroom.workflow_runs.graph import node_label
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNode, WorkflowNodeState, WorkflowRun
 from mindroom.workflow_runs.peers import NodeRef, read_call, valid_wait_seconds
@@ -80,8 +89,8 @@ async def close_card(
         await show_question(client, run, node, status, answer_text, retries)
 
 
-async def retry_question_cards(engine: WorkflowEngine, root: str) -> None:
-    """Post any unposted waiting question cards across *root* and its live descendants."""
+async def retry_question_cards(engine: WorkflowEngine, root: str, *, recover: bool) -> bool:
+    """Retry owned cards across the run tree and report whether orphan recovery queried Matrix."""
 
     def live_tree(run_id: str) -> list[str]:
         with suppress(WorkflowRunNotFoundError):
@@ -89,15 +98,57 @@ async def retry_question_cards(engine: WorkflowEngine, root: str) -> None:
                 return [run_id, *(cid for c in engine.store.child_runs(run_id) for cid in live_tree(c.run_id))]
         return []
 
+    queried = False
     for run_id in await asyncio.to_thread(live_tree, root):
-        async with engine.condition(run_id):
-            with suppress(WorkflowRunNotFoundError):
+        with suppress(WorkflowRunNotFoundError):
+            async with engine.condition(run_id):
                 run = await run_blocking_until_complete(engine.store.get_run, run_id)
-                if run.state in TERMINAL_RUN_STATES:
+                if run.state in TERMINAL_RUN_STATES or engine.is_stopping(run_id):
                     continue
-                for node in await asyncio.to_thread(engine.store.unposted_questions, run_id):
-                    with suppress(ScriptRuntimeUnavailableError, SupersededAttemptError):
-                        await asked(engine, run, node, run.epoch)
+                nodes = await asyncio.to_thread(engine.store.unposted_questions, run_id)
+                live = bool(nodes) and await asyncio.to_thread(engine.attempt_is_live, run)
+                orphaned = []
+                for node in nodes:
+                    if "?" in node.key.rpartition("@")[2] or (live and node.attempt == run.attempt):
+                        with suppress(ScriptRuntimeUnavailableError, SupersededAttemptError):
+                            await asked(engine, run, node, run.epoch)
+                    else:
+                        orphaned.append(node)
+            if recover and orphaned and (client := poster(engine, run)) is not None and client.user_id:
+                queried = True
+                await _recover_question_cards(engine, run, orphaned, client)
+    return queried
+
+
+async def _recover_question_cards(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    nodes: list[WorkflowNode],
+    client: nio.AsyncClient,
+) -> None:
+    """Read before taking the run lock; adopt only still-open cards from its current bot."""
+    sender = client.user_id
+    try:
+        async with asyncio.timeout(2):
+            found = await find_question_cards(client, run, nodes)
+    except (ClientError, ProtocolError, RuntimeError, TimeoutError):
+        return
+    if not found:
+        return
+    run_id = run.run_id
+    async with engine.condition(run_id):
+        current = await run_blocking_until_complete(engine.store.get_run, run_id)
+        unposted = await asyncio.to_thread(engine.store.unposted_questions, run_id)
+        if (
+            current.state in TERMINAL_RUN_STATES
+            or engine.is_stopping(run_id)
+            or poster(engine, current) is not client
+            or client.user_id != sender
+        ):
+            return
+        for node in unposted:
+            if event_id := found.get((node.key, node.generation)):
+                await engine.stamp(node, current.epoch, ignore=True, links={**node.links, "event_id": event_id})
 
 
 def validate_question_options(options: object) -> None:

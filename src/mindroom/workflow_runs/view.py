@@ -22,8 +22,6 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.redaction import redact_sensitive_text
 from mindroom.script_runs.faults import capture
-from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES
-from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.workflow_runs.answers import notice, notice_fits, send_notice
 from mindroom.workflow_runs.graph import (
     AGENT_KINDS,
@@ -38,7 +36,6 @@ from mindroom.workflow_runs.graph import (
 from mindroom.workflow_runs.interactions import retry_question_cards
 from mindroom.workflow_runs.limits import run_usage
 from mindroom.workflow_runs.models import (
-    SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
     UNSETTLED_NODE_STATES,
     WorkflowRunState,
@@ -149,6 +146,7 @@ class RunViews:
     # ended, and for the card of an ended one that could not be sent, each time after twice as long.
     _due: dict[str, float] = field(default_factory=dict)
     _unsent: dict[str, int] = field(default_factory=dict)
+    _question_recovery_due: dict[str, float] = field(default_factory=dict)
     _wake: asyncio.Event = field(default_factory=asyncio.Event)
     _task: asyncio.Task[None] | None = None
     _loop: asyncio.AbstractEventLoop | None = None
@@ -223,7 +221,9 @@ class RunViews:
             # Else the run may not act now, or nobody can post for it: its next view tries again.
             self._publish_frame(run, account, meta, graph)
             shown = await self._card(run, meta, graph, client)
-            await retry_question_cards(self.engine, run_id)
+            recover = time.monotonic() >= self._question_recovery_due.get(run_id, 0.0)
+            if await retry_question_cards(self.engine, run_id, recover=recover):
+                self._question_recovery_due[run_id] = time.monotonic() + _REFRESH_SECONDS
         else:
             self._stop_frame(run_id)
         if run.state not in TERMINAL_RUN_STATES:
@@ -265,7 +265,7 @@ class RunViews:
 
     def _forget(self, run_id: str) -> None:
         """Keep nothing of a run whose card says how it ended, or that is gone."""
-        for kept in (self._due, self._unsent, self._cards, self._streams):
+        for kept in (self._due, self._unsent, self._cards, self._streams, self._question_recovery_due):
             kept.pop(run_id, None)
 
     def _mark_large(self, run: WorkflowRun, text: str) -> None:
@@ -314,21 +314,7 @@ class RunViews:
             omitted_messages=omitted_messages,
             previews=store.node_previews(run_id),
         )
-        return run, nodes, usage, graph, run.status_text is not None and self._attempt_is_live(run)
-
-    def _attempt_is_live(self, run: WorkflowRun) -> bool:
-        """An attempt must still belong to this engine and not have stopped before recovery."""
-        script_run_id = run.script_run_id
-        if (
-            run.state not in SERVED_RUN_STATES
-            or script_run_id is None
-            or self.engine.launched.get(script_run_id) != run.epoch
-        ):
-            return False
-        with suppress(ScriptRunNotFoundError):
-            attempt = self.engine.scripts.store.get_run(script_run_id)
-            return attempt.state not in TERMINAL_SCRIPT_RUN_STATES
-        return False
+        return run, nodes, usage, graph, run.status_text is not None and self.engine.attempt_is_live(run)
 
     async def _card(self, run: WorkflowRun, meta: dict[str, Any], graph: Graph, client: nio.AsyncClient) -> bool:
         """Post the run's card, once, or edit it; return whether the card now says what there is to say.

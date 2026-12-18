@@ -4735,6 +4735,7 @@ depends_on = [
     "mindroom.matrix.large_messages",
     "mindroom.matrix.message_builder",
     "mindroom.matrix.provenance",
+    "mindroom.matrix.room_history_reads",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.store",
     "mindroom.budgets.pricing",
@@ -4749,6 +4750,7 @@ expose = [
     "answer_command",
     "answer_question",
     "clip",
+    "find_question_cards",
     "handle_workflow_answer",
     "notice",
     "notice_fits",
@@ -4785,8 +4787,6 @@ depends_on = [
     "mindroom.live_frames.workflow",
     "mindroom.matrix.event_types",
     "mindroom.script_runs.faults",
-    "mindroom.script_runs.models",
-    "mindroom.script_runs.store",
     "mindroom.workflow_runs.answers",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.interactions",
@@ -8925,6 +8925,7 @@ visibility = [
     "mindroom.commands.config_confirmation",
     "mindroom.delivery_gateway",
     "mindroom.visible_response_reconciliation",
+    "mindroom.workflow_runs.answers",
     "mindroom.router.relay",
 ]
 
@@ -13088,6 +13089,7 @@ expose = [
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
     "missing_outbox_delivery_copy_indices_via_room_messages",
+    "recent_sender_messages",
 ]
 from = ["mindroom.matrix.room_history_reads"]
 
