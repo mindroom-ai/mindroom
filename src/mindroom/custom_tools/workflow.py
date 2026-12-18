@@ -54,7 +54,7 @@ from mindroom.tool_system.runtime_context import (
     with_derived_turn_restrictions,
 )
 from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
-from mindroom.tool_system.worker_routing import durable_conversation_scope
+from mindroom.tool_system.worker_routing import durable_conversation_scope, parse_tool_execution_identity_payload
 from mindroom.tools.native_helpers import validate_action_params
 from mindroom.turn_origin import TurnIntent
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -781,6 +782,19 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         return reopened
 
 
+def _matches_live_owner(identity: ToolExecutionIdentity, run: WorkflowRun) -> bool:
+    try:
+        owner = parse_tool_execution_identity_payload(run.execution_identity)
+    except TypeError:
+        return False
+    # The resolved thread is stable across a thread's first turn and follow-ups; self transport can be implicit.
+    return owner.recipient == identity.recipient and identity == replace(
+        owner,
+        thread_id=identity.thread_id,
+        transport_agent_name=identity.transport_agent_name,
+    )
+
+
 def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
     identity = context.execution_identity
     call = current_tool_call()
@@ -789,6 +803,7 @@ def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
         or identity.room_id is None
         or identity.session_id in (None, DETACHED_SESSION_ID)
         or identity.recipient != context.agent_name
+        or not _matches_live_owner(identity, run)
         or (run.room_id, run.thread_root_event_id)
         != (durable_conversation_scope(identity), identity.resolved_thread_id)
         or run.parent_run_id is not None
@@ -807,6 +822,7 @@ def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
         or (context.correlation_id or "").startswith(("background-script:", "workflow:", "script-check:"))
         or get_detached_requester_context() is not None
         or call is None
+        or ((scope := call.context.history_scope) is not None and scope.kind == "team")
         or (call.function.registered_toolkit, call.function.name) != ("workflow", _WORKFLOW_WRITE)
         or call.context.session_id != identity.session_id
     ):

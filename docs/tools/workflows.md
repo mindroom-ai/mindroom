@@ -123,7 +123,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 
 ## Steer Or Amend A Live Run
 
-The agent and requester that own a root run can intervene from its exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
+The original requester can intervene in a root run through the owning agent's own Matrix bot in the exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
+Calls through a team, including an ad hoc team, cannot steer or amend, and a direct turn cannot control a run started through a team's bot or another agent's bot.
 An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.

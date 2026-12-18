@@ -17,19 +17,26 @@ import pytest_asyncio
 from psycopg.errors import SerializationFailure
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
+from mindroom.config.agent import TeamConfig
 from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools import workflow as workflow_module
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
+from mindroom.history.session_context import resolve_bound_team_scope
+from mindroom.message_target import MessageTarget
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
+from mindroom.tool_jobs.execution import with_job_admission
+from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
-from mindroom.tool_system.invocation import DETACHED_SESSION_ID
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, execute_tool_call
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs import engine as engine_module
@@ -39,7 +46,7 @@ from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowN
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.tool_job_helpers import wait_for_status
+from tests.tool_job_helpers import job_actor, toolkit_job_tools, wait_for_status
 from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -545,6 +552,7 @@ async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStac
         replace(ctx, turn_restrictions=TurnRestrictions(no_tools=True)),
         replace(ctx, tool_function_filter=lambda _: True),
         replace(ctx, target=replace(ctx.target, session_id=DETACHED_SESSION_ID)),
+        replace(ctx, target=replace(ctx.target, session_id="different-session")),
     ]
     for action, arguments in [("amend", {"source": SCRIPT, "reason": "edit"}), ("steer", {"message": "instruction"})]:
         for other in other_contexts:
@@ -673,6 +681,136 @@ async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
         await stack.start(SCRIPT)
         try:
             yield stack
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("transport", ["crew", "relay"])
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_live_control_cannot_cross_the_runs_saved_transport(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    transport: str,
+    action: str,
+) -> None:
+    """A direct turn cannot act for a root run that its agent started through a different bot."""
+    with workflow_stack(
+        tmp_path,
+        database=workflow_database,
+        extra_tools=("workflow",),
+        other_agents=("relay",),
+    ) as stack:
+        direct = stack.context
+        direct.config.teams["crew"] = TeamConfig(display_name="Crew", role="Review", agents=[direct.agent_name])
+        stack.context = replace(direct, transport_agent_name=transport)
+        run = await stack.start(SCRIPT)
+        try:
+            assert run.execution_identity == serialize_tool_execution_identity(stack.context.execution_identity)
+            assert stack.engine.live_control_refusal(run)() is None  # The saved transport has access.
+            path = direct.agent_workspace_root(create=True) / "candidate.py"
+            path.write_text(SCRIPT)
+            options = {"message": "once"} if action == "steer" else {"path": path.name, "reason": "review"}
+            for context in (stack.context, direct):
+                with pytest.raises(CallFailed, match="direct owner in the same conversation"):
+                    await stack.call("workflow_write", action=action, run_id=run.run_id, context=context, **options)
+            assert stack.store.amendments(run.run_id) == []
+            assert peers.all_messages(stack.store, run.run_id) == []
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_live_control_accepts_a_direct_followup_in_the_same_resolved_thread(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+) -> None:
+    """The initiating room event and a follow-up resolve to the same direct owner and session."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        followup = stack.context
+        root = followup.resolved_thread_id
+        start = MessageTarget.resolve(
+            room_id=followup.room_id,
+            thread_id=None,
+            reply_to_event_id=root,
+            thread_start_root_event_id=root,
+        )
+        assert start.source_thread_id != followup.thread_id
+        stack.context = replace(followup, target=start)
+        saved = serialize_tool_execution_identity(stack.context.execution_identity)
+        # The saved producer may express self transport implicitly and use the source thread field.
+        run = await stack.start(SCRIPT, execution_identity=saved | {"transport_agent_name": None, "thread_id": None})
+        try:
+            await stack.call("workflow_write", action="steer", run_id=run.run_id, context=followup, message="yes")
+            await stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run.run_id,
+                context=followup,
+                source=SCRIPT,
+                reason="review",
+            )
+            assert [mail["text"] for mail in peers.all_messages(stack.store, run.run_id)] == ["yes"]
+            assert [proposal.status for proposal in stack.store.amendments(run.run_id)] == ["queued"]
+        finally:
+            await stack.engine.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["steer", "amend"])
+async def test_ad_hoc_team_caller_cannot_use_the_elected_agents_live_control(
+    reload_stack: WorkflowStack,
+    action: str,
+) -> None:
+    """An approved member call inherits team scope even when its Matrix bot is the agent itself."""
+    stack = reload_stack
+    context = stack.context
+    scope = resolve_bound_team_scope(member_names=[context.agent_name, "other"], config=context.config, team_name=None)
+    toolkit = WorkflowTools(context.config)
+    tool = toolkit_job_tools(toolkit, authored_name="workflow")["workflow_write"]
+    actor = job_actor(tool, name=context.agent_name, team=True)
+    call = ToolCallContext(
+        run_id="team-member",
+        session_id=context.session_id,
+        call_id="control",
+        user_id=context.requester_id,
+        history_scope=scope,
+        human_approved=True,
+    )
+    options = {"message": "no"} if action == "steer" else {"source": SCRIPT, "reason": "no"}
+    assert context.execution_identity.recipient == context.agent_name
+    async with execution_resources():
+        with tool_runtime_context(context):
+            outcome = await execute_tool_call(
+                tool.function,
+                {"action": action, "run_id": stack.run_id, **options},
+                call,
+                middleware=with_job_admission(actor, ()),
+            )
+    assert outcome.is_error
+    assert "direct owner in the same conversation" in outcome.content
+    assert peers.all_messages(stack.store, stack.run_id) == []
+    assert stack.store.amendments(stack.run_id) == []
+
+
+@pytest.mark.asyncio
+async def test_unreadable_live_control_owner_is_refused_before_amendment_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing owner identity is not an authorization fallback or a way to query receipts or paths."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        run = await stack.start(SCRIPT, execution_identity={})
+        try:
+
+            def unexpected_lookup(*_args: object) -> None:
+                pytest.fail("A caller without a matching saved owner cannot look up an amendment receipt.")
+
+            monkeypatch.setattr(stack.store, "amendment", unexpected_lookup)
+            with pytest.raises(CallFailed, match="direct owner in the same conversation"):
+                await stack.call("workflow_write", action="amend", run_id=run.run_id, path="missing.py", reason="no")
         finally:
             await stack.engine.close()
 
