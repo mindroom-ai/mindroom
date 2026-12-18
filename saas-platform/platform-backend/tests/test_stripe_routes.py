@@ -266,6 +266,8 @@ class TestStripeRoutesEndpoints:
 
         assert response.status_code == 200
         params = mock_stripe.checkout.Session.create.call_args.kwargs
+        assert params["customer"] == "cus_1"
+        assert params["mode"] == "subscription"
         assert params["line_items"] == [{"price": get_stripe_price_id(tier, cycle), "quantity": 1}]
         assert "trial_period_days" not in params["subscription_data"]
         assert not params.get("allow_promotion_codes")

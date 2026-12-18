@@ -175,6 +175,7 @@ async def create_checkout_session(
         return {"url": portal_session.url}
 
     checkout_params: stripe.checkout.Session.CreateParams = {
+        # Use the same Customer so Stripe can match sessions to existing subscriptions (see cutover runbook).
         "customer": customer_id,
         "line_items": [{"price": price_id, "quantity": 1}],
         "mode": "subscription",

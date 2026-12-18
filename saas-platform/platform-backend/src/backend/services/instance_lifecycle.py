@@ -35,6 +35,7 @@ from backend.config import INSTANCE_TEARDOWN_GRACE_DAYS, logger, stripe
 from backend.deps import ensure_supabase
 from backend.entitlements import (
     ENDED_STRIPE_STATUSES,
+    PAYMENT_PENDING_STATUSES,
     SERVICE_STATUSES,
     is_expired_trial,
     is_subscription_service_active,
@@ -155,7 +156,7 @@ async def reconcile_subscription_instances(
         # A first payment can unlock the subscription before there is any instance to reconcile.
         if account_may_run and (
             refresh_from_stripe
-            or subscription["status"] in {"incomplete", "unpaid"}
+            or subscription["status"] in PAYMENT_PENDING_STATUSES
             or any(_needs_change(instance, subscription["tier"], policy) for instance in instances)
         ):
             refreshed = await _refresh_status_from_stripe(sb, subscription_id)
@@ -291,7 +292,7 @@ async def delete_auth_user(account_id: str) -> None:
 async def verified_subscription(sb: Client, subscription_id: str) -> dict[str, Any] | None:
     """Return a subscription row whose stored status was just confirmed with Stripe, or None when it is gone.
 
-    Callers that mint platform-paid resources use this, so a stale stored status never grants them.
+    Used by provisioning to avoid granting resources on stale status, and by the dashboard to catch up after payment.
     """
     async with _subscription_locks[str(subscription_id)]:
         return await _refresh_status_from_stripe(sb, subscription_id)

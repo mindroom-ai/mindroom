@@ -293,6 +293,10 @@ Verify every actually paid `active` or `past_due` subscription has a `payments` 
 Pause creation of new hosted Checkout Sessions before rolling out the change, without disabling the billing portal, webhook delivery, or existing renewals.
 Expire only old open hosted subscription Checkout Sessions, including any that could give a trial or accept promotion codes; do not expire unrelated sessions or alter subscriptions, including already-created trials.
 Check again for open sessions after the last old checkout worker has stopped and verify that stale checkout links cannot be completed.
+Enable Stripe Checkout's **Limit customers to one subscription** setting on the Stripe account serving hosted signup; the platform's subscription history check only runs when a session is created.
+In Stripe test mode with the same setting and payment methods, open two API-created hosted Checkout Sessions for the same Stripe Customer in separate tabs before completing either.
+Verify that the already-open second session cannot create another subscription or collect another payment after the first session completes, and repeat with the first payment still pending if delayed payment methods are enabled.
+Keep hosted checkout paused if the stale-session drain or single-subscription checks fail.
 Before reopening, verify that the backend and website have rolled out, `trial.enabled` is false, no hosted plan or billing interval offers a trial or promotion code, and any Stripe payment links for hosted signup use the new policy or are retired.
 Reconcile existing Stripe subscription statuses under the new policy, including subscriptions without instances, and confirm that paid accounts and unexpired trials retain access while a zero-charge first invoice does not grant it.
 Reopen hosted checkout only after these checks pass.
