@@ -1049,6 +1049,7 @@ class LiveTurnTools(TurnToolBridge):
                         approval_calls=approval_calls,
                         on_event=on_child_event,
                         run_child=self._run_child,
+                        settle_placement_refusal=True,
                     )
             if not isinstance(result, PausedAttempt):
                 yield AgentToolCallStep("completed", binding.key, result.call)

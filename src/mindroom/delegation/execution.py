@@ -1178,6 +1178,7 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
     approval_calls: Sequence[ApprovalCall] | None,
     on_event: ResumeEvents | None,
     tag_call_event: _CallEventTag = _untagged,
+    settle_placement_refusal: bool = False,
 ) -> str | None:
     """Advance one existing child operation; return the parent call's result, or None while it waits for approval.
 
@@ -1462,8 +1463,10 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     await persist(state)
                     return None
-            except ThreadWorkerPlacementChangedError:
-                # Refuse the approval rather than recording a failed child or answering the parent's call.
+            except ThreadWorkerPlacementChangedError as error:
+                # A live Bash call answers locally; persisted reply approvals settle at their response owner.
+                if settle_placement_refusal:
+                    return await refuse(str(error))
                 raise
             except asyncio.CancelledError:
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
@@ -1564,6 +1567,7 @@ async def advance_hidden_delegation_call(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
     on_event: ResumeEvents,
+    settle_placement_refusal: bool = False,
 ) -> str | None:
     """Advance a hidden call on its real parent run without adding it to provider history."""
     state, previous, _ = _prepare_delegation_state(
@@ -1591,6 +1595,7 @@ async def advance_hidden_delegation_call(
         refresh_scheduler=refresh_scheduler,
         approval_calls=approval_calls,
         on_event=on_event,
+        settle_placement_refusal=settle_placement_refusal,
     )
     await persist(state)
     return result

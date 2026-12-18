@@ -63,6 +63,7 @@ async def advance_cli_delegation(
     approval_calls: Sequence[ApprovalCall] | None,
     on_event: Callable[[object], None],
     run_child: ChildResponseRunner,
+    settle_placement_refusal: bool = False,
 ) -> PausedAttempt | ToolExecution:
     """Advance one child, persisting state on the real parent run without resuming it."""
     catalog = binding.catalog
@@ -97,6 +98,7 @@ async def advance_cli_delegation(
             refresh_scheduler=refresh_scheduler,
             approval_calls=approval_calls,
             on_event=on_event,
+            settle_placement_refusal=settle_placement_refusal,
         )
     if result is not None:
         return replace(tool, result=result, external_execution_required=False)

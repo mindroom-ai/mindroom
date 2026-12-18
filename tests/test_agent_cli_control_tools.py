@@ -24,11 +24,14 @@ from mindroom.agent_cli.session import CliBashWindowRequiredError, CliTurnOwner,
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.custom_tools.memory import MemoryTools
+from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
+from mindroom.delegation.sessions import load_retained_subagent_turn
 from mindroom.delegation.state import DelegationState
 from mindroom.history.types import HistoryScope
 from mindroom.interactive import parse_and_format_interactive
@@ -858,6 +861,83 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
     assert child.parent_tool_call_id == str(call_id)
     assert child.status == ("cancelled" if mode == "cancel" else "paused" if mode == "recover_again" else "completed")
     await owner.close()
+
+
+@pytest.mark.asyncio
+async def test_live_cli_refuses_and_settles_changed_child_placement(tmp_path, monkeypatch) -> None:
+    """A live Bash call must settle the child it cannot resume before answering."""
+    paths = replace(_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    config = _delegation_config()
+    config.agents["code"].tools = ["report"]
+    config.agents["code"].thread_workers = True
+    config.tool_approval.rules = [ApprovalRuleConfig(match="write_report", action="require_approval")]
+    current = config
+    code = ScriptedModel([calls(tool_call("write_report", "child-write")), answer("child done")])
+    ScriptedAgents({"helper": ScriptedModel([]), "code": code}).install(monkeypatch)
+
+    async def approve(paused):
+        nonlocal current
+        assert paused.approval_agent_name == "code"
+        current = config.model_copy(deep=True)
+        current.agents["code"].thread_workers = False
+        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
+        return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
+
+    async def checkpoint(parent):
+        assert parent == "bash-parent"
+
+    with registered_report_tool() as report:
+        catalog, runtime, _ = await _delegation_catalog(
+            tmp_path,
+            config,
+            paths,
+            [_flagged("delegate", run_subagent, gate=ToolGate.DELEGATION)],
+            approval_handler=approve,
+        )
+        catalog.authority = replace(
+            runtime,
+            target=replace(runtime.target, source_thread_id="$thread", resolved_thread_id="$thread"),
+            config_provider=lambda: current,
+        )
+        owner = _owner(catalog, run_child=run_delegated_child_response)
+        # The test window starts with the Bash checkpoint saved by _delegation_catalog.
+        monkeypatch.setattr(owner.checkpoint, "persist_approval", checkpoint)
+        call_id = uuid4()
+        try:
+            async with owner._window("bash-parent") as window:
+                await owner.operation(
+                    window=window,
+                    operation=ToolCallOperation(
+                        operation="tools.call",
+                        call_id=call_id,
+                        toolkit="delegate",
+                        function="run_subagent",
+                        arguments={"agent_name": "code", "task": "work"},
+                    ),
+                )
+            receipt = await owner.get_call(str(call_id))
+            assert receipt["status"] == "failed", receipt
+            assert "thread worker placement changed" in receipt["outcome"], receipt
+            assert "retry" in receipt["outcome"], receipt
+            assert not report.written
+            assert len(code.requests) == 1
+            assert catalog.store is not None
+            saved = catalog.store.get_run("run")
+            assert isinstance(saved, RunRecord)
+            state = DelegationState.from_metadata(saved.metadata)
+            assert state.pending_child_id is None
+            assert not state.pending_tools
+            [child] = state.children
+            retained = await load_retained_subagent_turn(child, paths)
+            assert retained is not None
+            assert retained.status == "cancelled"
+            locator = DelegationRecordLocator.from_dict(child.record_locator)
+            handle = await DelegationRecordOwner(config, paths).reopen(locator)
+            audit = json.loads((handle.child_workspace / handle.scoped_path / "run.json").read_text())
+            assert audit["status"] == "cancelled"
+            assert audit["finished_at"]
+        finally:
+            await owner.close()
 
 
 @pytest.mark.asyncio
