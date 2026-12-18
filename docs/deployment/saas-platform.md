@@ -292,6 +292,7 @@ Each subscription has at most one instance, so a concurrent second provision req
 Before deploying, reconcile payment evidence for existing paid Stripe subscribers: preview `python -m backend.scripts.backfill_payments`, then add `--apply` to write missing history.
 Verify every actually paid `active` or `past_due` subscription has a `payments` row with `status = 'succeeded'` and `amount > 0` on its current Stripe subscription ID.
 Pause creation of new hosted Checkout Sessions before rolling out the change, without disabling the billing portal, webhook delivery, or existing renewals.
+Deactivate independent Stripe Payment Links for hosted signup before draining old sessions, because those links bypass the platform's single-session guard even without trials or discounts.
 Expire only old open hosted subscription Checkout Sessions, including any that could give a trial or accept promotion codes; do not expire unrelated sessions or alter subscriptions, including already-created trials.
 Check again for open sessions after the last old checkout worker has stopped and verify that stale checkout links cannot be completed.
 Stripe Checkout's **Limit customers to one subscription** setting is a supplemental safeguard, not a substitute for the hosted checkout checks below.
@@ -300,8 +301,10 @@ Open the same hosted plan and billing interval for one customer in two tabs befo
 For another customer, open hosted checkout in one tab, request a different price in the second tab, and verify that the superseded tab cannot complete and only the replacement can collect payment.
 If delayed payment methods are enabled, repeat the price change with the first payment still pending and verify that checkout does not issue a second payable link for the existing subscription.
 Keep hosted checkout paused if the stale-session drain or single-subscription checks fail.
-Before reopening, verify that the backend and website have rolled out, `trial.enabled` is false, no hosted plan or billing interval offers a trial or promotion code, and any Stripe payment links for hosted signup use the new policy or are retired.
+Before reopening, verify that the backend and website have rolled out, `trial.enabled` is false, no hosted plan or billing interval offers a trial or promotion code, and no independent Stripe Payment Link for hosted signup is still active.
 Reconcile existing Stripe subscription statuses under the new policy, including subscriptions without instances, and confirm that paid accounts and unexpired trials retain access while a zero-charge first invoice does not grant it.
+If Stripe is unavailable while the platform processes `customer.subscription.created`, the webhook returns an error so Stripe can redeliver the event.
+If redelivery has not established a local subscription binding after Stripe recovers, replay the failed creation event, since dashboard and nightly payment recovery cannot discover an unbound subscription.
 Reopen hosted checkout only after these checks pass.
 
 ### Trial cap rollout

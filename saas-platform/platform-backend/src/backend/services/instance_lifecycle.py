@@ -304,16 +304,21 @@ async def reconcile_all_subscriptions(*, now: datetime | None = None) -> Lifecyc
     summary = LifecycleSummary()
     sb = ensure_supabase()
     subscription_ids = dict.fromkeys(row["subscription_id"] for row in list_instances(sb, "subscription_id"))
-    pending = select_all_pages(
-        lambda: (
-            sb.table("subscriptions")
-            .select("id")
-            .in_("status", sorted(PAYMENT_PENDING_STATUSES))
-            .not_.is_("stripe_subscription_id", "null")
-            .order("id")
+    try:
+        pending = select_all_pages(
+            lambda: (
+                sb.table("subscriptions")
+                .select("id")
+                .in_("status", sorted(PAYMENT_PENDING_STATUSES))
+                .not_.is_("stripe_subscription_id", "null")
+                .order("id")
+            )
         )
-    )
-    subscription_ids.update(dict.fromkeys(row["id"] for row in pending))
+    except Exception as exc:
+        logger.exception("Could not scan pending Stripe subscriptions; reconciling existing instance owners")
+        summary.errors.append(f"pending Stripe subscription scan: {exc}")
+    else:
+        subscription_ids.update(dict.fromkeys(row["id"] for row in pending))
     for subscription_id in subscription_ids:
         try:
             await reconcile_subscription_instances(subscription_id, now=now, summary=summary, refresh_from_stripe=True)
@@ -717,17 +722,35 @@ async def _teardown(
 ) -> None:
     """Uninstall an instance whose grace period ended, unless its subscription became entitled or its account is
     pending deletion meanwhile."""
-    fresh = sb.table("subscriptions").select("*").eq("id", subscription["id"]).limit(1).execute().data
-    if fresh and account_pending_deletion(sb, fresh[0]["account_id"]):
+    rows = sb.table("subscriptions").select("*").eq("id", subscription["id"]).limit(1).execute().data
+    if not rows:
+        return
+    current = rows[0]
+    deleting = account_pending_deletion(sb, current["account_id"])
+    if not deleting:
+        stripe_id = subscription.get("stripe_subscription_id")
+        if current.get("stripe_subscription_id") != stripe_id:
+            return
+        if stripe_id and current["status"] in PAYMENT_PENDING_STATUSES:
+            # A payment can commit during scale-down while its lifecycle reconcile waits for this lock.
+            if not stripe.api_key:
+                msg = "Stripe is not configured to verify payment before teardown"
+                raise RuntimeError(msg)
+            refreshed = await _refresh_status_from_stripe(sb, current["id"])
+            if refreshed is None or refreshed.get("stripe_subscription_id") != stripe_id:
+                return
+            current = refreshed
+            deleting = account_pending_deletion(sb, current["account_id"])
+    if deleting:
         # The account's own cleanup tears it down once its restore window ends, even when a short teardown grace
         # period would come first. Moving the date keeps the instance's full grace period for a restored account.
         logger.info("Skipping teardown of instance %s: its account is pending deletion", instance_id)
         teardown_after = now + timedelta(days=INSTANCE_TEARDOWN_GRACE_DAYS)
         update_instance(sb, instance_id, {"teardown_after": teardown_after.isoformat()})
         return
-    if fresh and is_subscription_service_active(fresh[0]):
+    if is_subscription_service_active(current):
         logger.warning(
-            "Skipping teardown of instance %s: subscription %s is entitled again", instance_id, fresh[0]["id"]
+            "Skipping teardown of instance %s: subscription %s is entitled again", instance_id, current["id"]
         )
         return
     await uninstall_instance(instance_id)

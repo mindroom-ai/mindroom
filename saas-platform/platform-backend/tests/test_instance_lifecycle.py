@@ -17,6 +17,7 @@ import stripe
 from backend.deps import verify_admin, verify_user, verify_user_allow_deleted
 from backend.openrouter import CreatedOpenRouterKey, OpenRouterError, OpenRouterKeyNotFoundError
 from backend.pricing import get_plan_details
+from backend.routes.webhooks import handle_payment_succeeded
 from backend.scripts import invalidate_openrouter_key_limit
 from backend.services.instance_lifecycle import (
     DELETION_BILLING_MARKER,
@@ -567,6 +568,32 @@ async def test_nightly_job_catches_missed_cancellation_and_records_run(platform:
 
 
 @pytest.mark.asyncio
+async def test_nightly_job_reports_a_pending_scan_failure_without_skipping_existing_instances(
+    platform: Platform,
+) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("unpaid"))
+    platform.db.tables["instances"].append(_instance("running"))
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("canceled")
+    execute = FakeQuery.execute
+
+    def fail_on_later_page(query: FakeQuery) -> FakeResult:
+        if query.table_name == "subscriptions" and query.row_range and query.row_range[0] > 0:
+            msg = "pending page unavailable"
+            raise RuntimeError(msg)
+        return execute(query)
+
+    with _cleanup_with_other_tasks_stubbed(), patch.object(FakeQuery, "execute", fail_on_later_page):
+        run = await run_cleanup_job()
+
+    assert platform.instance()["status"] == "stopped"
+    assert run["ok"] is False
+    assert run["summary"]["instance_lifecycle"]["errors"] == [
+        "pending Stripe subscription scan: pending page unavailable"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_past_due_subscription_keeps_instance_running(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("past_due"))
     platform.db.tables["instances"].append(_instance("running"))
@@ -635,6 +662,49 @@ async def test_teardown_skipped_when_subscription_became_entitled(platform: Plat
 
     platform.uninstall.assert_not_awaited()
     assert platform.instance()["status"] == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["active", "unpaid", "stripe-unavailable"])
+async def test_due_teardown_verifies_pending_payment_after_holding_instance(platform: Platform, outcome: str) -> None:
+    now = datetime.now(UTC)
+    platform.db.tables["payments"].clear()
+    platform.db.tables["subscriptions"].append(_subscription("incomplete"))
+    platform.db.tables["instances"].append(_instance("stopped", **_held(now - timedelta(days=30))))
+    platform.stripe.api_key = "test"
+    stripe_status = "unpaid" if outcome == "unpaid" else "active"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription(stripe_status)
+    platform.stripe.Invoice.list.return_value = Mock(data=[])
+
+    async def record_payment_while_holding(_instance: dict[str, Any], *, disabled: bool) -> None:
+        # The webhook's write needs no lifecycle lock, but its follow-up reconciliation does.
+        assert disabled and platform.subscription()["status"] in {"incomplete", "unpaid"}
+        handle_payment_succeeded(
+            {
+                "id": "in_paid",
+                "customer": "cus_1",
+                "currency": "usd",
+                "created": int(now.timestamp()),
+                "amount_paid": 1000,
+                "parent": {"subscription_details": {"subscription": "sub_stripe_1"}},
+            }
+        )
+        if outcome == "stripe-unavailable":
+            platform.stripe.Subscription.retrieve.side_effect = stripe.APIConnectionError("Stripe unavailable")
+
+    platform.set_key_disabled.side_effect = record_payment_while_holding
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+
+    if outcome == "unpaid":
+        platform.uninstall.assert_awaited_once_with(7)
+        assert summary.instances_torn_down == 1
+    else:
+        platform.uninstall.assert_not_awaited()
+    if outcome == "stripe-unavailable":
+        assert "Stripe unavailable" in platform.instance()["lifecycle_error"]
+    else:
+        assert platform.subscription()["status"] == outcome
+        assert summary.errors == []
 
 
 @pytest.mark.asyncio
@@ -868,7 +938,10 @@ async def test_stale_stored_status_is_corrected_from_stripe_instead_of_stopping(
 
 
 @pytest.mark.asyncio
-async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform: Platform) -> None:
+@pytest.mark.parametrize("during_teardown", [False, True], ids=["initial-refresh", "final-verification"])
+async def test_resubscription_during_stripe_refresh_is_not_overwritten(
+    platform: Platform, during_teardown: bool
+) -> None:
     now = datetime.now(UTC)
     # Stored as active, so the old subscription's "canceled" from Stripe would be written as a correction.
     platform.db.tables["subscriptions"].append(_subscription("active"))
@@ -883,6 +956,8 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
 
     def retrieve(stripe_subscription_id: str) -> dict[str, Any]:
         if stripe_subscription_id == "sub_stripe_1":
+            if during_teardown and not platform.set_key_disabled.await_count:
+                return _stripe_subscription("unpaid")  # The first refresh still sees the old, lapsed subscription.
             # The resubscription webhook rebinds the row while the old subscription is being fetched.
             platform.subscription().update({"stripe_subscription_id": "sub_stripe_2", "status": "active"})
             platform.db.tables["payments"].append(
@@ -898,7 +973,10 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
     assert platform.subscription()["status"] == "active"
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_2"
     platform.uninstall.assert_not_awaited()
-    platform.start.assert_awaited_once_with(7)
+    if during_teardown:
+        assert platform.instance()["status"] == "stopped"  # Leave the new binding to its own reconciliation.
+    else:
+        platform.start.assert_awaited_once_with(7)
 
 
 @pytest.mark.asyncio
