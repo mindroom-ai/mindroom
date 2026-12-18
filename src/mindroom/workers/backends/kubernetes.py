@@ -31,11 +31,11 @@ from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
+    idle_pinned_worker_expired,
     plan_scoped_workspace_mounts,
     resolve_state_scope_worker_key,
     retire_pinned_worker,
     stable_json_digest,
-    subagent_worker_expired,
     tailnet_ssh_marked,
 )
 from mindroom.workers.backends._lifecycle import (
@@ -816,7 +816,7 @@ class _KubernetesWorkerBackend:
 
         A pinned worker is stopped like any idle worker once it expires, and removed on a later pass, when it runs no
         pod: the removal then returns at once, and a failed one leaves the Deployment for the next pass. A subagent's
-        own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
+        or thread's own worker expires with the idle timeout. A named worker expires once no call has run in it for its own,
         shorter idle timeout, or once it reaches its maximum age whatever runs in it, and a stopped one is always
         removed, because its next start replaces it anyway. One an earlier process created is removed at once, pod
         and all: no reply can reach it, and until it is gone it counts against the limits of those that start.
@@ -835,7 +835,7 @@ class _KubernetesWorkerBackend:
             now - handle.last_used_at >= self.config.named_worker_idle_timeout_seconds
             or now - handle.created_at >= self.config.named_worker_max_age_seconds
             if named or sandboxed_subagent
-            else subagent_worker_expired(handle, self.idle_timeout_seconds, now=now)
+            else idle_pinned_worker_expired(handle, self.idle_timeout_seconds, now=now)
         )
         if int(deployment.spec.replicas or 0) == 0:
             return "retire" if expired or named else None
@@ -851,7 +851,7 @@ class _KubernetesWorkerBackend:
 
         Idle cleanup finds workers by their Deployments, so nothing else would retry that removal. A worker directory
         without a Deployment is eligible after the grace period if retirement began or its startup manifest names
-        a subagent's or a named worker's key. Keep it while any dependent might still use it.
+        a pinned worker's key. Keep it while any dependent might still use it.
         """
         prefix_parts = tuple(part for part in self.config.storage_subpath_prefix.strip().split("/") if part)
         directories = worker_state_directories(self.storage_root, prefix_parts)

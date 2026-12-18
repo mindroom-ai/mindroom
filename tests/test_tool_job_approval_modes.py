@@ -630,6 +630,50 @@ async def test_shell_job_returns_inline_after_async_auto_approval(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell", "paused_thread_workers", "live_thread_workers"),
+    [(True, False, True), (True, True, False), (True, True, True), (False, True, False)],
+    ids=["shell-enable", "shell-disable", "shell-unchanged", "tool-disable"],
+)
+async def test_managed_tool_approval_keeps_its_worker_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shell: bool,
+    paused_thread_workers: bool,
+    live_thread_workers: bool,
+) -> None:
+    """A human decision does not authorize the job to enter a stale worker route."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        run.paths = replace(run.paths, process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+        run.config.agents["leader"].thread_workers = paused_thread_workers
+        live = run.config
+        owner = replace(run.owner, thread_id="$thread", resolved_thread_id="$thread")
+        run.context = replace(
+            _delegate_runtime_context(run.config, run.paths, execution_identity=owner),
+            turn_id="job-turn",
+            config_provider=lambda: live,
+        )
+        body = AsyncMock(return_value="command output")
+        with tool_runtime_context(run.context):
+            async with execution_resources(), asyncio.TaskGroup() as tasks:
+                reply = tasks.create_task(_shell_turn(run, body, service=False) if shell else run.turn())
+                await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+                body.assert_not_awaited()
+                assert not run.effects
+                live = run.config.model_copy(deep=True)
+                live.agents["leader"].thread_workers = live_thread_workers
+                run.decide("approved")
+                result = _tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT))
+        if paused_thread_workers == live_thread_workers:
+            assert result == "command output"
+            body.assert_awaited_once_with(args="true")
+        else:
+            assert "thread worker placement changed" in result
+            body.assert_not_awaited()
+            assert not run.effects
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("approval_timeout", [0.2, None], ids=["times-out", "approved"])
 async def test_service_job_waits_for_approval_but_not_work(
     tmp_path: Path,

@@ -60,6 +60,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_key,
     resolve_worker_target,
     subagent_worker_key,
+    thread_worker_key,
     worker_dir_name,
     worker_id_for_key,
     worker_log_id,
@@ -4408,9 +4409,24 @@ def _expire(apps_api: _FakeAppsApi, worker_id: str, *, replicas: int) -> None:
     deployment.spec.replicas = replicas
 
 
+_PINNED_OWN_WORKERS = pytest.mark.parametrize(
+    "pin",
+    [
+        lambda key: subagent_worker_key(key, "d" * 32),
+        lambda key: thread_worker_key(key, "!room:example.test", "$thread"),
+    ],
+    ids=["subagent", "thread"],
+)
+
+
+@_PINNED_OWN_WORKERS
 @pytest.mark.parametrize("replicas", [1, 0], ids=["running", "scaled-down"])
-def test_kubernetes_cleanup_removes_an_expired_subagent_worker(tmp_path: Path, replicas: int) -> None:
-    """A subagent's own worker idle past the timeout is removed with its state, while normal and script workers stay."""
+def test_kubernetes_cleanup_removes_an_expired_subagent_worker(
+    tmp_path: Path,
+    replicas: int,
+    pin: Callable[[str], str],
+) -> None:
+    """An expired subagent's or thread's own worker is removed with its state; normal and script workers stay."""
     runtime_paths = resolve_primary_runtime_paths(
         config_path=Path("config.yaml"),
         storage_path=tmp_path / "mindroom-test-storage",
@@ -4418,7 +4434,7 @@ def test_kubernetes_cleanup_removes_an_expired_subagent_worker(tmp_path: Path, r
     backend, apps_api, core_api = _backend(runtime_paths=runtime_paths, idle_timeout_seconds=5.0)
     base_key = "v1:test:user_agent:@alice:example.test:watcher"
     script_key = script_worker_key_for_run(base_key, f"script-{'c' * 32}")
-    subagent_key = subagent_worker_key(base_key, "d" * 32)
+    subagent_key = pin(base_key)
     handles = {
         key: backend.ensure_worker(
             _spec(key, private_agent_names=frozenset(), state_scope_worker_key=None if key == base_key else base_key),
@@ -4563,14 +4579,18 @@ def test_kubernetes_cleanup_removes_a_subagent_worker_with_read_only_directories
     assert subagent_root.exists() is False
 
 
-def test_kubernetes_cleanup_keeps_a_subagent_worker_inside_the_idle_timeout(tmp_path: Path) -> None:
-    """A subagent's own worker used within the idle timeout keeps running."""
+@_PINNED_OWN_WORKERS
+def test_kubernetes_cleanup_keeps_a_subagent_worker_inside_the_idle_timeout(
+    tmp_path: Path,
+    pin: Callable[[str], str],
+) -> None:
+    """A subagent's or thread's own worker used within the idle timeout keeps running."""
     runtime_paths = resolve_primary_runtime_paths(
         config_path=Path("config.yaml"),
         storage_path=tmp_path / "mindroom-test-storage",
     )
     backend, apps_api, _core_api = _backend(runtime_paths=runtime_paths, idle_timeout_seconds=5.0)
-    subagent_key = subagent_worker_key(_TEST_SCOPED_WORKER_KEY_A, "d" * 32)
+    subagent_key = pin(_TEST_SCOPED_WORKER_KEY_A)
     handle = backend.ensure_worker(_spec(subagent_key, state_scope_worker_key=_TEST_SCOPED_WORKER_KEY_A), now=6.0)
 
     assert backend.cleanup_idle_workers(now=10.0) == []

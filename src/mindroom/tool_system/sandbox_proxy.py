@@ -73,8 +73,8 @@ from mindroom.tool_system.worker_proxy_client import (
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     normal_worker_key,
+    placement_worker_key,
     serialize_tool_execution_identity,
-    subagent_worker_key,
 )
 from mindroom.trafilatura_call_limit import trafilatura_request_budget_seconds
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
@@ -93,7 +93,12 @@ from mindroom.workers.named import (
     named_worker_call,
     sandbox_mount_relative_path,
 )
-from mindroom.workers.placements import DedicatedWorkerPlacement, bound_sandbox_placement, placement_for_session
+from mindroom.workers.placements import (
+    ThreadWorkerPlacement,
+    WorkerPlacement,
+    bound_sandbox_placement,
+    placement_for_session,
+)
 from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
     CallEnvironment,
@@ -104,7 +109,7 @@ from mindroom.workers.protocol import (
     ViewFileResponse,
     WorkerRoute,
 )
-from mindroom.workers.runtime import lease_primary_worker_manager, worker_config_snapshot
+from mindroom.workers.runtime import idle_worker_cleanup_runs, lease_primary_worker_manager, worker_config_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -257,7 +262,7 @@ def _worker_route_with_sandbox(
     worker_target: ResolvedWorkerTarget | None,
     worker_manager: WorkerBackend,
     base_dir: str | None,
-    placement: DedicatedWorkerPlacement | None,
+    placement: WorkerPlacement | None,
     progress_sink: ProgressSink | None = None,
     start: bool = True,
     named: NamedWorkerCall | None = None,
@@ -271,6 +276,13 @@ def _worker_route_with_sandbox(
             raise RuntimeError(msg)
         if worker_scope is None:
             msg = "Sandboxed subagent requires a worker-scoped tool route."
+            raise RuntimeError(msg)
+    if isinstance(placement, ThreadWorkerPlacement) and named is None:
+        if not worker_backend_kind(runtime_paths).dedicated:
+            msg = "Thread worker placement requires a dedicated worker backend."
+            raise RuntimeError(msg)
+        if start and not idle_worker_cleanup_runs(runtime_paths):
+            msg = "Thread workers require idle worker cleanup to be running (MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS)."
             raise RuntimeError(msg)
     spec = _resolve_base_worker_spec(
         worker_target,
@@ -331,7 +343,7 @@ def _worker_route_with_sandbox(
 
 
 def _assert_sandbox_spec(
-    placement: DedicatedWorkerPlacement | None,
+    placement: WorkerPlacement | None,
     spec: WorkerSpec | None,
 ) -> None:
     if placement is None or placement.sandbox is None:
@@ -344,7 +356,7 @@ def _assert_sandbox_spec(
         or spec.resource_profile != placement.resource_profile
         or spec.mirror_grantable_credentials
         or spec.state_scope_worker_key is None
-        or spec.worker_key != subagent_worker_key(spec.state_scope_worker_key, placement.subagent_id)
+        or spec.worker_key != placement_worker_key(spec.state_scope_worker_key, placement)
     ):
         msg = "Sandboxed subagent worker spec does not match its required sandbox placement."
         raise RuntimeError(msg)
@@ -457,7 +469,7 @@ def _resolve_call_placement(
     *,
     sandbox_required: bool = False,
     expected_sandbox: WorkerSandboxConfig | None = None,
-) -> DedicatedWorkerPlacement | None:
+) -> WorkerPlacement | None:
     """Resolve and verify the effective dedicated/sandbox worker placement for one call, failing closed on mismatch."""
     execution_identity = worker_target.execution_identity if worker_target is not None else None
     target_placement = worker_target.placement if worker_target is not None else None
@@ -474,7 +486,11 @@ def _resolve_call_placement(
     ):
         msg = "Sandboxed subagent worker placement does not match active session placement."
         raise RuntimeError(msg)
-    placement = target_placement or session_placement
+    placement = (
+        session_placement or target_placement
+        if isinstance(target_placement, ThreadWorkerPlacement)
+        else target_placement or session_placement
+    )
     if sandbox_required or expected_sandbox is not None:
         if placement is None or placement.sandbox is None:
             msg = "Sandboxed subagent tool call requires an active sandbox placement."
@@ -488,7 +504,7 @@ def _resolve_call_placement(
 def _placed_worker_spec(
     normal_spec: WorkerSpec,
     *,
-    placement: DedicatedWorkerPlacement | None,
+    placement: WorkerPlacement | None,
     named: NamedWorkerCall | None,
 ) -> WorkerSpec:
     """Pin the worker runtime to a placement or name, keeping its normal worker's state scope."""
@@ -502,7 +518,7 @@ def _placed_worker_spec(
         return normal_spec
     return replace(
         normal_spec,
-        worker_key=subagent_worker_key(normal_spec.worker_key, placement.subagent_id),
+        worker_key=placement_worker_key(normal_spec.worker_key, placement),
         state_scope_worker_key=normal_spec.worker_key,
         resource_profile=placement.resource_profile,
         sandbox=sandbox if sandbox is not None else normal_spec.sandbox,
@@ -855,7 +871,7 @@ def _build_execute_request(
     start: bool = True,
     include_execution_env: bool = True,
     named: NamedWorkerCall | None = None,
-    required_placement: DedicatedWorkerPlacement | None = None,
+    required_placement: WorkerPlacement | None = None,
 ) -> tuple[ExecuteRequest, WorkerHandle | None, WorkerSandboxConfig | None]:
     """Build one call that ``stand_ins`` sends, unsent, and return it with its worker handle and admitted sandbox.
 
@@ -990,7 +1006,7 @@ def _call_proxy_sync(  # noqa: C901
     kwargs: dict[str, object],
     cancellation: WorkerCallCancellation | None = None,
     named: NamedWorkerCall | None = None,
-    required_placement: DedicatedWorkerPlacement | None = None,
+    required_placement: WorkerPlacement | None = None,
 ) -> object:
     runtime_paths = stand_ins.runtime_paths
     tool_name = stand_ins.tool_name
@@ -1195,7 +1211,7 @@ class WorkerStandIns:
     def _requires_sandbox(self) -> bool:
         return self.sandbox_required or self.expected_sandbox is not None
 
-    def _resolve_placement(self) -> DedicatedWorkerPlacement | None:
+    def _resolve_placement(self) -> WorkerPlacement | None:
         return _resolve_call_placement(
             self.worker_target,
             sandbox_required=self.sandbox_required,

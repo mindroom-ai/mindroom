@@ -2194,6 +2194,8 @@ A plugin that uses the bridge states `"mindroom_plugin_api": "1.21"` in its mani
 
 A route reaches a worker service of its own plugin, or a server the agent runs in its worker, such as a web app it started from its shell, through `await worker_relay(connection, target)` from `mindroom.plugin_http`.
 `target` is the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` returned, so the caller's room and agent checks have run, or one a tool of the plugin recorded, also [across restarts](#keeping-a-target-across-restarts).
+An `AgentWorkspace` obtained by room and agent reaches the normal worker.
+To relay to a server started in a [thread worker](deployment/sandbox-proxy.md#thread-workers), use the target captured by a tool in that turn rather than rebuilding it from the room and agent.
 A tool with `requires_primary_runtime=True` passes its plugin's [context](#plugin-context) instead of `connection`, and only its own agent's `resolve_worker_target()`, since the relay checks no caller.
 It never starts the worker: it answers 503 with `The agent's worker is not running.` until the agent's first tool call there or an `ensure_worker_service` starts it, and after idle cleanup stops it, and 503 without a dedicated worker backend.
 

@@ -66,7 +66,14 @@ from mindroom.delegation.workers import validate_sandbox_target
 from mindroom.failure_text import failure_text
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
-from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
+from mindroom.llm.runs import (
+    RunRecord,
+    RunRequirement,
+    RunStatus,
+    TeamRunRecord,
+    ThreadWorkerPlacementChangedError,
+    ToolExecution,
+)
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import (
@@ -411,6 +418,8 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
         ):
             msg = "Sandboxed subagent placement does not match its retained child before approval resume"
             raise RuntimeError(msg)
+    child_context = child_tool_runtime_context(context, child, config=config)
+    persisted.check_thread_worker_key(child_context.worker_target().thread_worker_key)
     approved_calls = own_approved_calls(persisted, approval_calls)
     required_tool_names = await required_approval_tool_names(
         child.child_agent_name,
@@ -506,7 +515,7 @@ async def _execute_child(  # noqa: C901, PLR0911 - fresh and retained turns shar
     refused = await _stop_before_approved_tools(observation, persisted, config, runtime_paths, live_only=True)
     if refused is not None:
         return _ChildOutcome(refused, {})
-    with tool_runtime_context(child_tool_runtime_context(context, child, config=config)):
+    with tool_runtime_context(child_context):
         response = await _continue_child(
             runner,
             run_child,
@@ -1463,6 +1472,9 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
                     )
                     await persist(state)
                     return None
+            except ThreadWorkerPlacementChangedError:
+                # The response owner settles this refusal without dispatching the paused call.
+                raise
             except asyncio.CancelledError:
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
                 await after_delegation(

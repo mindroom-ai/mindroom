@@ -676,6 +676,19 @@ async def _stream_continuation_turn(
     )
 
 
+def _check_resume_thread_placement(
+    persisted: RunRecord,
+    tool_context: ToolRuntimeContext,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> None:
+    """Check both the dispatch context and the config used to rebuild tools before any resume effects."""
+    persisted.check_thread_worker_key(tool_context.resolve_worker_target().thread_worker_key)
+    if config is not tool_context.config:
+        live_context = replace(tool_context, config=config, runtime_paths=runtime_paths)
+        persisted.check_thread_worker_key(live_context.worker_target().thread_worker_key)
+
+
 @dataclass(frozen=True)
 class AgentApprovalExecution:
     """Rebuild and continue one persisted paused agent run."""
@@ -723,12 +736,6 @@ class AgentApprovalExecution:
         if continuation.entity_name not in config.agents:
             msg = f"Agent {continuation.entity_name!r} is no longer configured"
             raise RuntimeError(msg)
-        knowledge = (
-            await self.knowledge_access.resolve_for_agent_async(
-                continuation.entity_name,
-                execution_identity=execution_identity,
-            )
-        ).knowledge
         storage_factory = partial(
             create_session_storage,
             continuation.entity_name,
@@ -750,6 +757,13 @@ class AgentApprovalExecution:
         ):
             msg = f"Paused run {continuation.run_id!r} is no longer available"
             raise RuntimeError(msg)
+        _check_resume_thread_placement(persisted, tool_context, config, self.runtime_paths)
+        knowledge = (
+            await self.knowledge_access.resolve_for_agent_async(
+                continuation.entity_name,
+                execution_identity=execution_identity,
+            )
+        ).knowledge
         approved_calls = own_approved_calls(persisted, continuation.calls)
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
         minimal = cli_call is not None or (

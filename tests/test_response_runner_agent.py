@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import httpx
 import nio
 import pytest
 
@@ -21,7 +22,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ToolConfigEntry
@@ -98,10 +99,12 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import PausePresentationError, StreamCompletion, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.worker_routing import private_instance_scope_root_path, thread_worker_key
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_store import SourcePreparation
 from mindroom.workers.models import WorkerHandle, WorkerReadyProgress, WorkerSpec
 from mindroom.workers.progress import WorkerWarmupProgress
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.bot_helpers import (
     AgentBotTestBase,
     _hook_envelope,
@@ -141,7 +144,12 @@ from tests.support.turn_deps import install_runtime_journal_support, unwrap_extr
 from tests.support.turn_inputs import message_origin, request_envelope
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
 from tests.test_event_journal_store import admit
-from tests.test_sandbox_proxy import _FakeResponse, _static_worker_manager_lease, _StreamsFromPost
+from tests.test_sandbox_proxy import (
+    _FakeResponse,
+    _SpecRecordingWorkerManager,
+    _static_worker_manager_lease,
+    _StreamsFromPost,
+)
 from tests.threading_helpers import seed_thread_history
 
 if TYPE_CHECKING:
@@ -3655,6 +3663,100 @@ class TestAgentBot(AgentBotTestBase):
         assert notice_shown.is_set() is streaming
         [ready] = [event for event in reported if event.phase == "ready"]
         assert timing.metadata["worker_wait_ms"] == round(ready.elapsed_seconds * 1000, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_private_agent_routes_first_and_later_turns_to_their_thread_compute(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Run the actual shell toolkit from a first turn, follow-up, another thread, and another requester."""
+        config = self._config_for_storage(tmp_path)
+        config.memory.backend = "none"
+        agent = config.agents["calculator"]
+        agent.tools = ["shell"]
+        agent.private = AgentPrivateConfig(per="user", root="workspace")
+        agent.thread_workers = True
+        paths = replace(
+            runtime_paths_for(config),
+            process_env={
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
+            },
+        )
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=paths)
+        install_direct_response_admission(bot)
+        bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
+        _set_knowledge_for_agent(bot, MagicMock(return_value=None))
+        payloads: list[dict[str, Any]] = []
+
+        class _Client(_StreamsFromPost):
+            def __init__(self, *, timeout: float) -> None:
+                del timeout
+
+            def __enter__(self) -> _Client:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return
+
+            def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> _FakeResponse:
+                del url, headers
+                payloads.append(json)
+                return _FakeResponse()
+
+        workers = _SpecRecordingWorkerManager()
+        monkeypatch.setattr(
+            sandbox_proxy,
+            "lease_primary_worker_manager",
+            lambda *_a, **_k: _static_worker_manager_lease(workers),
+        )
+        monkeypatch.setattr(httpx, "Client", _Client)
+        exchanges = [
+            ("@alice:localhost", "$a", None),
+            ("@alice:localhost", "$follow", "$a"),
+            ("@alice:localhost", "$b", None),
+            ("@bob:localhost", "$other", "$a"),
+        ]
+        model = ScriptedModel(
+            [
+                step
+                for i in range(len(exchanges))
+                for step in (calls(tool_call("run_shell_command", f"call-{i}", args="pwd")), answer("Done"))
+            ],
+        )
+        install_model_providers(monkeypatch, {"default": model})
+        room = "!test:localhost"
+        with idle_worker_cleanup_owner():
+            for requester, event_id, thread in exchanges:
+                target = MessageTarget.resolve(room, thread, event_id, thread_start_root_event_id=event_id)
+                envelope = request_envelope(room_id=room, reply_to_event_id=event_id, user_id=requester, target=target)
+                await _respond(
+                    bot,
+                    _response_request(
+                        room_id=room,
+                        reply_to_event_id=event_id,
+                        thread_id=thread,
+                        user_id=requester,
+                        response_envelope=envelope,
+                    ),
+                )
+
+        first, follow, other, bob = workers.specs
+        assert first.state_scope_worker_key is not None
+        assert bob.state_scope_worker_key is not None
+        assert first.state_scope_worker_key == follow.state_scope_worker_key == other.state_scope_worker_key
+        assert bob.state_scope_worker_key != first.state_scope_worker_key
+        assert first.worker_key == follow.worker_key == thread_worker_key(first.state_scope_worker_key, room, "$a")
+        assert other.worker_key == thread_worker_key(first.state_scope_worker_key, room, "$b")
+        assert bob.worker_key == thread_worker_key(bob.state_scope_worker_key, room, "$a")
+        workspace = (
+            private_instance_scope_root_path(paths.storage_root, first.state_scope_worker_key) / "calculator/workspace"
+        )
+        assert [body["base_dir"] for body in payloads[:3]] == [str(workspace.relative_to(paths.storage_root))] * 3
+        assert payloads[3]["base_dir"] != payloads[0]["base_dir"]
 
 
 class TestAdaptiveResponse(AgentBotTestBase):

@@ -2868,6 +2868,8 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.requester_identity",
     "mindroom.workspaces",
+    "mindroom.workers.backend_kinds",
+    "mindroom.workers.placements",
 ]
 
 [[modules]]
@@ -7234,6 +7236,7 @@ depends_on = [
     "mindroom.providers.registry",
     "mindroom.runtime_env_policy",
     "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.computer_provider",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
@@ -10415,7 +10418,6 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.worker_routing",
-    "mindroom.workers.placements",
     "mindroom.attachments.ids",
     "mindroom.authorization",
     "mindroom.logging_config",
@@ -13350,6 +13352,7 @@ expose = [
     "shared_storage_root",
     "serialize_tool_execution_identity",
     "subagent_worker_key",
+    "thread_worker_key",
     "supports_tool_name_for_worker_scope",
     "unsupported_shared_only_integration_message",
     "unsupported_shared_only_integration_names",
@@ -13407,6 +13410,11 @@ visibility = [
     "mindroom.workers.backends.kubernetes",
     "mindroom.workers.progress",
 ]
+
+[[interfaces]]
+from = ["mindroom.tool_system.worker_routing"]
+expose = ["placement_worker_key"]
+visibility = ["mindroom.tool_system.sandbox_proxy", "mindroom.tools.approved_egress"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
@@ -15673,15 +15681,19 @@ depends_on = [
 visibility = ["mindroom.orchestrator"]
 
 [[modules]]
-path = "mindroom.worker_computer.provider"
+path = "mindroom.tool_system.computer_provider"
 depends_on = [
+    "mindroom.runtime_env_policy",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
-    "mindroom.worker_computer.sessions",
     "mindroom.workers.backend_kinds",
-    "mindroom.runtime_env_policy",
 ]
+visibility = ["mindroom.config.runtime", "mindroom.worker_computer.provider"]
+
+[[modules]]
+path = "mindroom.worker_computer.provider"
+depends_on = ["mindroom.tool_system.computer_provider", "mindroom.worker_computer.sessions"]
 visibility = [
     "mindroom.custom_tools.computer_announcement",
     "mindroom.orchestration.computer_runtime",
@@ -16545,8 +16557,6 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.runtime_resolution",
-    "mindroom.workers.placements",
     "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",
@@ -19023,7 +19033,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.tools.approved_egress"
 depends_on = [
-    "mindroom.config.resolution",
     "mindroom.egress",
     "mindroom.tool_system.approval_exemptions",
     "mindroom.tool_system.authoring",
