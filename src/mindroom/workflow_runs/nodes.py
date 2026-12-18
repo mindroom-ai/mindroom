@@ -86,6 +86,7 @@ from mindroom.workflow_runs.replay import (
     changed,
     decide,
     indeterminate,
+    mandatory_history,
     nested_key,
     node_digest,
     ordinary_digest,
@@ -295,7 +296,7 @@ def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
     if key is not None and split_key(key)[0]:
         if (group := prefix.closed_parent(key)) is not None:
             _recovery_mismatch(prefix, f"Recovered script added work to protected group n{group.seq}.")
-    elif (missing := prefix.omitted(key)) is not None:
+    elif (missing := prefix.omitted()) is not None:
         _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
 
 
@@ -440,6 +441,7 @@ async def _admit(
         else:
             prefix = candidate.prefix
         saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key)
+        prefix.refresh(saved)
         result = await _admit_call(engine, run, attempt, request, saved, prefix, candidate, continuation)
         if candidate is None:
             prefix.mark(key)
@@ -498,10 +500,11 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
             await amendments.cross(engine, run, candidate, cut=key if root else None)
         elif saved is None or saved.generation != entry.node.generation:
             await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
-    protected = saved is not None and bool(saved.protected)
+    protected = saved is not None and bool(saved.protected) and mandatory_history(saved)
     if saved is not None and (strict or protected) and prefix.out_of_order(saved, strict=strict):
         await _changed_replay(engine, run, saved, prefix, candidate)
     if not strict and not protected:
+        # Even adoption can attach to live work or expose an outcome outside the required history.
         _check_recovery_boundary(prefix, key)
     try:
         request, needs_source = await _request_with_source(engine, run, request, saved, exact=strict or protected)
@@ -541,10 +544,12 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
             await amendments.cross(engine, run)
             live, handle = await reconcile(engine, run, saved, run.epoch), saved.handle
             saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key)
+            prefix.refresh(saved)
             reconciled = True
         else:
             break
-    if saved is not None and (strict or protected) and action == "mismatch":
+    if action == "mismatch":
+        assert saved is not None
         await _changed_replay(engine, run, saved, prefix, candidate)
     if candidate is not None:
         assert saved is not None
@@ -556,7 +561,8 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
         if action == "current":
             return receipt(await asked(engine, run, saved, run.epoch))
         return await _reuse_saved(engine, run, saved, request, members, action)
-    if root and protected:
+    if protected:
+        # A matching reconciliation can retire this obligation, but cannot skip any other one.
         _check_recovery_boundary(prefix, key)
     await amendments.cross(engine, run, cut=key if root else None, compatible=continuation is not None)
     if live and saved is not None and saved.kind == "ask":
@@ -564,8 +570,6 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
     if live and handle is not None:
         await cast("AgentRuntime", engine.agents()).jobs.request_cancel(handle.ref)
         raise ScriptRuntimeUnavailableError(_STOPPING)
-    if protected:
-        prefix.mark(key)
     if needs_source is not None:
         _, sha256 = await _snapshot_saved_source(engine, run, needs_source)
         request = replace(request, args=request.args | {"source_sha256": sha256})
@@ -1234,7 +1238,7 @@ async def _dispatch_tool(
     return receipt(node)
 
 
-type _BrokerOutcome = tuple[Outcome, dict[str, str] | None, ScriptToolGrant | None]
+type _BrokerOutcome = tuple[Outcome, dict[str, str] | None, ScriptToolGrant | None, bool]
 
 
 def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome:
@@ -1245,7 +1249,8 @@ def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome
     wait = metadata.get("worker_wait_ms")
     if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 1000:
         links["worker_wait_ms"] = str(wait)
-    return call_outcome(node, call), links or None, call.grant
+    outcome, abandoned = call_outcome(node, call)
+    return outcome, links or None, call.grant, abandoned
 
 
 async def _broker_outcome(
@@ -1279,7 +1284,7 @@ async def _broker_outcome(
             except ScriptCallRateLimitError:
                 await asyncio.sleep(_RATE_WAIT_SECONDS)
             except (ScriptRunStoreError, ScriptRuntimeUnavailableError) as exc:
-                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None, None
+                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None, None, False
 
     if shell_plan is None or shell_plan.owner_id is None:
         return await _run()
@@ -1317,6 +1322,16 @@ async def _run_tool_node(
         raise
 
 
+def _binds_worker_before_broker(node: WorkflowNode) -> bool:
+    """A named shell worker may bind a durable run resource before the broker sees its call."""
+    arguments = node.request.get("arguments")
+    return (
+        node.request.get("function") == _SHELL_COMMAND.function_name
+        and isinstance(arguments, dict)
+        and arguments.get("worker") is not None
+    )
+
+
 def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -> WorkflowNodeState:
     """Settle a node an ended attempt left unsettled from the broker receipt its handle names; return its state.
 
@@ -1335,8 +1350,9 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
             started: bool | None = False
         except ScriptRunNotFoundError:
             started = None
-        resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None, None
-    return _settle_broker(engine, node, epoch, resolution)
+        outcome = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED))
+        resolution = outcome, None, None, started is False
+    return _settle_broker(engine, node, epoch, resolution, recovering=True)
 
 
 def _settle_broker(
@@ -1344,8 +1360,10 @@ def _settle_broker(
     node: WorkflowNode,
     epoch: int,
     resolution: _BrokerOutcome,
+    *,
+    recovering: bool = False,
 ) -> WorkflowNodeState:
-    outcome, links, grant = resolution
+    outcome, links, grant, abandoned = resolution
     if outcome[0] is WorkflowNodeState.COMPLETED and grant is not None and grant.toolkit_name == "workflow":
         outcome = _nested_interrupted(engine, node) or outcome
     state, result, error = outcome
@@ -1359,6 +1377,7 @@ def _settle_broker(
         error=error,
         links=links,
         dirty_after=changed(node, outcome),
+        abandoned=recovering and abandoned and not _binds_worker_before_broker(node),
     )
     return state
 
@@ -1428,7 +1447,21 @@ async def reconcile(  # noqa: C901
         # A queued call started nothing. A group only displays a child; `_stop_agents` stops runs by current owner.
         end = WorkflowNodeState.CANCELLED if stop else WorkflowNodeState.FAILED
         error = {"kind": "cancelled", "message": RUN_ENDED} if stop else INTERRUPTED
-        await engine.settle_node(node, epoch, state=end, error=error)
+        await engine.settle_node(
+            node,
+            epoch,
+            state=end,
+            error=error,
+            # A direct slot claim has not handed work over. A session turn can already drain mail, and an
+            # agent made through tool() can return to queued after broker approval; its digest is for a tool.
+            abandoned=not stop
+            and node.state is WorkflowNodeState.QUEUED
+            and node.handle is None
+            and (
+                (node.kind == "tool" and not _binds_worker_before_broker(node))
+                or (node.kind == "agent" and node.digest == node_digest("agent", node.request))
+            ),
+        )
         return False
     if node.handle.kind != "job":
         await asyncio.to_thread(settle_from_handle, engine, node, epoch)

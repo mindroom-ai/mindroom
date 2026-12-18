@@ -52,6 +52,7 @@ from mindroom.workflow_runs.postgres_backend import (
 from mindroom.workflow_runs.replay import (
     DIRTY_DIGEST,
     has_amendment_proof,
+    mandatory_history,
     owns_child_group,
     parent_group,
     result_digest,
@@ -906,12 +907,14 @@ class WorkflowRunStore:
         links: Mapping[str, str] | None = None,
         dirty_after: bool = False,
         waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
+        abandoned: bool = False,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
         Nonempty *links* augment the saved links, taking precedence on shared keys.
         A waiting result may consume local mail and must return None if there is nothing to settle yet.
+        A safe abandoned generation is historical position only, unless it already consumed mail.
         """
         if state not in _ENDED_NODE_STATES:
             msg = f"A node settles into an ended state, not {state}."
@@ -949,11 +952,30 @@ class WorkflowRunStore:
                 link_sql = "coalesce(json_patch(links_json, ?), links_json)"
                 extra = ()
                 links_json = _dumps(dict(links)) if links else None
+            disposable = (
+                abandoned
+                and connection.execute(
+                    "SELECT 1 FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ? AND seq > 0",
+                    (run_id, key, generation),
+                ).fetchone()
+                is None
+            )
             connection.execute(
                 "UPDATE workflow_nodes "  # noqa: S608 - fixed backend-specific SET clauses
                 "SET state = ?, result_json = ?, result_file = ?, error_json = ?, ended_at = ?, waiting_on = NULL, "
-                f"links_json = {link_sql}{projection} WHERE run_id = ? AND key = ?",
-                (state, _dumps(preview), result_file, _dumps(error), utc_timestamp(), links_json, *extra, run_id, key),
+                f"abandoned = ?, links_json = {link_sql}{projection} WHERE run_id = ? AND key = ?",
+                (
+                    state,
+                    _dumps(preview),
+                    result_file,
+                    _dumps(error),
+                    utc_timestamp(),
+                    int(disposable),
+                    links_json,
+                    *extra,
+                    run_id,
+                    key,
+                ),
             )
             _write_spill(connection, run_id, saved["seq"], generation, spill)
             _count_progress(connection, run_id, state, settled=bool(saved["counts_settlement"]))
@@ -1876,6 +1898,7 @@ def _node_from_row(row: WorkflowRow) -> WorkflowNode:
         stale=bool(values["stale"]),
         cached=bool(values["cached"]),
         protected=NodeProtection(values["protected"]),
+        abandoned=bool(values["abandoned"]),
     )
     if values["handle"] is not None:
         values["handle"] = DispatchHandle(**values["handle"])
@@ -2008,7 +2031,7 @@ def _offer_cut(
         for row in rows
     ):
         return None
-    cut = list(sdk_transcript(rows, run.attempt))
+    cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
         _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return None
@@ -2527,6 +2550,11 @@ def _add_amendments(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def _add_abandoned_generation(connection: sqlite3.Connection) -> None:
+    if not any(row["name"] == "abandoned" for row in connection.execute("PRAGMA table_info(workflow_nodes)")):
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN abandoned INTEGER NOT NULL DEFAULT 0")
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2538,5 +2566,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_run_budget_stop,
     _add_run_settlement_revision,
     _add_amendments,
+    _add_abandoned_generation,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

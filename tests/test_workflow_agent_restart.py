@@ -24,11 +24,15 @@ from mindroom.llm.messages import is_context_gauge_message
 from mindroom.llm.usage import Decoded
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
-from mindroom.workflow_runs import agent_nodes, peers
+from mindroom.tool_jobs.runtime import JobAccessError
+from mindroom.workflow_runs import agent_nodes, amendments, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.replay import Prefix
+from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -39,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.models import WorkflowNode
     from mindroom.workflow_runs.store import WorkflowRunStore
@@ -94,12 +99,12 @@ def _sent(stack: WorkflowStack, request: int = -1) -> str:
     return str([message.content for message in messages if message.role == "user"][-1])
 
 
-async def _working(stack: WorkflowStack, *, after_append: bool) -> None:
+async def _working(stack: WorkflowStack, *, after_append: bool, key: str = "@0") -> None:
     """Submit the agent call and leave its turn hanging in a model request, after one `append` or before any call."""
     hang = [Await(asyncio.Event().wait), *answer("never")]
     turns = [calls(tool_call("append", "c1", line="a"), metrics=usage(7, 2)), hang] if after_append else [hang]
     model = stack.child_script(*turns)
-    await stack.submit("@0", "agent", _PROMPT)
+    await stack.submit(key, "agent", _PROMPT)
     await stack.until(lambda: len(model.requests) == len(turns))
 
 
@@ -424,6 +429,295 @@ async def test_agent_that_cannot_be_continued_before_any_tool_call_runs_again(st
     assert await stack.result("@0", "agent", _PROMPT) == "second try"
     assert (_node(stack).generation, stack.node_job("@0").job_id != first) == (2, True)
     assert [job.status for job in _node_jobs(stack) if job.job_id == first] == ["interrupted"]
+
+
+@pytest_asyncio.fixture
+async def recovery_stack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+) -> AsyncIterator[WorkflowStack]:
+    """Exercise the same recovery job path using either real workflow database."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await _opened(stack, monkeypatch)
+        try:
+            yield stack
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_agent_proved_unstarted_retries_after_incompatible_amendment(recovery_stack: WorkflowStack) -> None:
+    """A queued edit must not make a proved-unstarted agent result mandatory history."""
+    stack = recovery_stack
+    await _working(stack, after_append=False)
+    first = stack.node_job("@0").job_id
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args):\n    return 'edited'\n",
+            reason="Review",
+        ),
+    )
+    assert proposal["status"] == "queued"
+    await _restarted(stack, answer("second try"), continued=False)
+    assert stack.store.get_run(stack.run_id).attempt == 2
+    assert [job.status for job in _node_jobs(stack) if job.job_id == first] == ["interrupted"]
+    assert stack.counting_tool.lines == []
+    assert await stack.result("@0", "agent", _PROMPT) == "second try"
+    assert (_node(stack).generation, stack.node_job("@0").job_id != first) == (2, True)
+    [decision] = stack.store.amendments(stack.run_id)
+    assert (decision.status, stack.store.get_run(stack.run_id).revision) == ("rejected", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("seam", ["late", "reopen", "cached"])
+async def test_amend_omits_proved_unstarted_agent_across_restart(  # noqa: PLR0915 - one journey through both durable seams
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    seam: str,
+) -> None:
+    """A durable no-call outcome loses its obligation, but its position still joins the preceding group."""
+    stack = recovery_stack
+    group = {"op": "parallel"}
+    members = {"members": ["/0:p0"], "max_concurrent": 1}
+    uncached = {"cached": False}
+
+    async def replay_group(continuation: str | None = None) -> None:
+        attempt = stack.attempt
+        await nodes_module.submit_node(
+            stack.engine,
+            attempt,
+            NodeRequest("@0", "group", group, members),
+            continuation=continuation,
+        )
+        appended = await nodes_module.submit_node(
+            stack.engine,
+            attempt,
+            NodeRequest("/0:p0@0", "tool", _APPEND, uncached),
+            continuation=continuation,
+        )
+        assert (await stack.settled(appended)).result == "appended"
+
+    await replay_group()
+    await _working(stack, after_append=False, key="@1")
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args):\n    return 'edited'\n",
+            reason="Remove the unstarted agent",
+        ),
+    )
+    revision = proposal["id"]
+    await _restarted(stack, continued=False)
+    await replay_group()
+    original = WORKFLOW_INITIAL_CONTINUATION
+    request = NodeRequest("@1", "agent", _PROMPT, {})
+    if seam == "reopen":
+        commit = stack.engine.settle_node
+
+        async def lose_receipt(node: WorkflowNode, epoch: int, **kwargs: object) -> bool:
+            written = await commit(node, epoch, **kwargs)
+            if written and kwargs.get("abandoned"):
+                msg = "Recovery receipt lost after commit."
+                raise OSError(msg)
+            return written
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stack.engine, "settle_node", lose_receipt)
+            with pytest.raises(OSError, match="Recovery receipt lost"):
+                await nodes_module.submit_node(stack.engine, stack.attempt, request, continuation=original)
+        assert _node(stack, "@1").abandoned
+        assert stack.store.amendments(stack.run_id)[0].status == "queued"
+        await stack.restart(kill=True)
+        assert await stack.recover() == [stack.run_id]
+        view = Prefix.load(stack.store.protected_nodes(stack.run_id))
+        joined = view.closed_parent("/0:p0@1")
+        assert joined is not None
+        assert (joined.key, joined.generation) == ("@0", _node(stack).generation)
+        await replay_group()
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes_module.submit_node(stack.engine, stack.attempt, request, continuation=original)
+    assert _node(stack, "@1").abandoned
+    assert len(_node_jobs(stack)) == 1
+    token = f"v:{revision}"
+    attempt = stack.attempt
+    await replay_group(token)
+    with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+        await nodes_module.finish(stack.engine, attempt, result="edited", error=None, continuation=token)
+    assert _node(stack).protected is NodeProtection.SEALED
+    assert _node(stack, "@1").protected is NodeProtection.RECOVERING
+    cached = NodeRequest("@1", "tool", tool_args("counter", "append", line="after acceptance"), {})
+    if seam == "cached":
+        await nodes_module.submit_node(stack.engine, attempt, cached, continuation=revision)
+        await stack.until(lambda: _node(stack, "@1").state is WorkflowNodeState.COMPLETED)
+        assert _node(stack, "@1").protected is NodeProtection.NONE
+    await stack.restart(kill=True)
+    assert await stack.recover() == [stack.run_id]
+    attempt = stack.attempt
+    if seam == "cached":
+        with pytest.raises(WorkflowRunStoreError, match="omitted protected call n1"):
+            await nodes_module.submit_node(stack.engine, attempt, cached, continuation=revision)
+        assert stack.counting_tool.lines == ["a", "after acceptance"]
+        return
+    await replay_group(revision)
+    await nodes_module.finish(stack.engine, attempt, result="edited", error=None, continuation=revision)
+    done = stack.store.get_run(stack.run_id)
+    assert (done.result, done.error, done.attempt) == ("edited", None, 4 if seam == "reopen" else 3)
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_amend_keeps_interrupted_agent_that_consumed_mail(recovery_stack: WorkflowStack) -> None:
+    """A committed automatic-delivery cursor is evidence even when the agent ran no tool."""
+    stack = recovery_stack
+    await stack.result("@0", "send", {"to": "reviewer", "text": "Read the review."})
+    model = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+    args, meta = _PROMPT | {"name": "reviewer"}, {"name": "reviewer"}
+    await stack.submit("@1", "agent", args, meta)
+    await stack.until(lambda: len(model.requests) == 1)
+    node = _node(stack, "@1")
+    reader = peers.NodeRef(node.key, node.generation, "reviewer")
+    with peers.peek_unread(stack.store, stack.run_id, reader, ("reviewer", "*")) as unread:
+        [(seq, delivered)] = unread
+        assert delivered["text"] == "Read the review."
+    await asyncio.to_thread(peers.ack_unread, stack.store, stack.run_id, reader, (seq,))
+    await stack.call(
+        "workflow_write",
+        action="amend",
+        run_id=stack.run_id,
+        source="def main(args):\n    return 'omit observed mail'\n",
+        reason="Review",
+    )
+    await _restarted(stack, continued=False)
+    await stack.result("@0", "send", {"to": "reviewer", "text": "Read the review."})
+    with pytest.raises(NodeFailed, match="before it started a tool call") as interrupted:
+        await stack.result("@1", "agent", args, meta)
+    assert interrupted.value.kind == "interrupted"
+    settled = _node(stack, "@1")
+    assert (settled.abandoned, settled.protected, settled.generation) == (False, NodeProtection.RECOVERING, 1)
+    with peers.peek_unread(stack.store, stack.run_id, reader, ("reviewer", "*")) as unread:
+        assert list(unread) == []
+
+
+async def _unavailable_job(*_args: object, **_kwargs: object) -> None:
+    msg = "The job runtime has not admitted this job."
+    raise ScriptRuntimeUnavailableError(msg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("queued", [False, True], ids=["never-admitted", "initial-queue"])
+async def test_pre_dispatch_agent_evidence_allows_retry(
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queued: bool,
+) -> None:
+    """Neither an initial slot claim nor a handle the job runtime never admitted is a completed call."""
+    stack = recovery_stack
+    target = "@1" if queued else "@0"
+    if queued:
+        run = stack.store.get_run(stack.run_id)
+        stack.store.update_run(run.run_id, run.epoch, max_concurrent=1)
+        await _working(stack, after_append=False)
+        assert (await stack.submit(target, "agent", _PROMPT)).state == "queued"
+        node = _node(stack, target)
+        assert node.handle is None
+    else:
+        entered = asyncio.Event()
+
+        async def hold_live(*_args: object, on_waiting: object) -> None:
+            assert on_waiting is not None  # Recovery uses the real reader after this patch is removed.
+            entered.set()
+            await asyncio.Event().wait()  # The old live waiter hangs until shutdown.
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stack.jobs, "start_spec", _unavailable_job)
+            patch.setattr(agent_nodes, "await_child", hold_live)
+            with pytest.raises(ScriptRuntimeUnavailableError, match="has not admitted"):
+                await stack.submit(target, "agent", _PROMPT)
+            await stack.until(entered.is_set)
+        node = _node(stack, target)
+        assert node.state is WorkflowNodeState.RUNNING
+        assert node.handle is not None
+        assert not node.handle.dispatched
+        assert stack.jobs.retained_job(node.handle.ref) is None
+    await stack.call(
+        "workflow_write",
+        action="amend",
+        run_id=stack.run_id,
+        source="def main(args):\n    return 'edited'\n",
+        reason="Review",
+    )
+    turns = [answer("unblocked predecessor"), answer("fresh job")] if queued else [answer("fresh job")]
+    await _restarted(stack, *turns, continued=False)
+    if queued:
+        assert _node(stack, target).abandoned
+        assert await stack.result("@0", "agent", _PROMPT) == "unblocked predecessor"
+    assert await stack.result(target, "agent", _PROMPT) == "fresh job"
+    assert _node(stack, target).generation == 2
+    assert stack.counting_tool.lines == []
+    assert stack.store.amendments(stack.run_id)[0].status == "rejected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("failure", ["interrupted", "refused"])
+async def test_offered_cut_keeps_live_caught_agent_failure(
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A live caller that caught the result must not lose its call from the offered cut."""
+    stack = recovery_stack
+
+    async def refused(*_args: object, **_kwargs: object) -> None:
+        msg = "The job runtime refused admission."
+        raise JobAccessError(msg)
+
+    if failure == "interrupted":
+        monkeypatch.setattr(stack.jobs, "start_spec", _unavailable_job)
+        with pytest.raises(ScriptRuntimeUnavailableError, match="has not admitted"):
+            await stack.submit("@0", "agent", _PROMPT)
+    else:
+        monkeypatch.setattr(stack.jobs, "start_spec", refused)
+    with pytest.raises(NodeFailed) as observed:
+        await stack.result("@0", "agent", _PROMPT)
+    assert observed.value.kind == failure
+    assert not _node(stack).abandoned
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args):\n    return 'skipped failure'\n",
+            reason="Review",
+        ),
+    )
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes_module.finish(stack.engine, attempt, result="caught", error=None, continuation=original)
+    assert _node(stack).protected is NodeProtection.SEALED
+    with pytest.raises(amendments.AmendmentControl, match=r"^rejected$"):
+        await nodes_module.finish(
+            stack.engine,
+            attempt,
+            result="skipped failure",
+            error=None,
+            continuation=f"v:{proposal['id']}",
+        )
+    await nodes_module.finish(stack.engine, attempt, result="caught", error=None, continuation=original)
+    assert stack.store.get_run(stack.run_id).result == "caught"
 
 
 @pytest.mark.asyncio

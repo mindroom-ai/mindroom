@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -42,6 +42,7 @@ __all__ = [
     "decide",
     "has_amendment_proof",
     "indeterminate",
+    "mandatory_history",
     "may_have_written",
     "nested_key",
     "node_digest",
@@ -143,11 +144,20 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
     return digest
 
 
+def _unstarted_wait(node: WorkflowNode) -> bool:
+    return node.state is WorkflowNodeState.QUEUED and node.kind in ATTEMPT_DURABLE_WAITS
+
+
+def mandatory_history(node: WorkflowNode) -> bool:
+    """Read the recovery obligation independently of this generation's position in its lane."""
+    return node.protected is NodeProtection.SEALED or not (
+        node.abandoned or (_unstarted_wait(node) and "event_id" not in node.links)
+    )
+
+
 def has_amendment_proof(node: WorkflowNode) -> bool:
     """A joined prefix needs an exact request and a settled, replayable result."""
-    return (
-        (node.wire_digest or "").startswith(_WIRE) and node.state not in LIVE_NODE_STATES and node.error != INTERRUPTED
-    )
+    return (node.wire_digest or "").startswith(_WIRE) and node.state not in LIVE_NODE_STATES
 
 
 def saved_workflow(node: WorkflowNode | None, name: str) -> str | None:
@@ -202,12 +212,23 @@ class Prefix:
             last[row.lane] = max(last.get(row.lane, -1), row.idx)
         return cls(dict(reversed(entries.items())))
 
+    def refresh(self, node: WorkflowNode | None) -> None:
+        """Retire matching obligations after late settlement without losing their structural position."""
+        entry = None if node is None else self.entries.get(node.key)
+        if node is not None and entry is not None and node.generation == entry.node.generation and node.abandoned:
+            entry.node = replace(entry.node, abandoned=True)
+
     def out_of_order(self, node: WorkflowNode, *, strict: bool) -> bool:
         """A retry may revisit a proved key, but a lane may not skip earlier recorded calls."""
         if node.idx == 0 or self.seen(node):
             return False
-        before = self.entries.get(f"{node.lane}@{node.idx - 1}")
-        return strict if before is None else not before.seen
+        for idx in range(node.idx - 1, -1, -1):
+            before = self.entries.get(f"{node.lane}@{idx}")
+            if before is None:
+                return strict
+            if mandatory_history(before.node):
+                return not before.seen
+        return False
 
     def mark(self, key: str) -> None:
         """Mark an admitted entry, not a source lookup or a speculative result read."""
@@ -224,12 +245,12 @@ class Prefix:
         assert self.seen(node)
         self.entries[node.key].delivered = True
 
-    def omitted(self, key: str | None = None, *, require_delivery: bool = False) -> WorkflowNode | None:
+    def omitted(self, *, require_delivery: bool = False) -> WorkflowNode | None:
         """Return the first call without sufficient coverage for this crossing."""
         for entry in self.entries.values():
             node = entry.node
             spilled = require_delivery and node.state is WorkflowNodeState.COMPLETED and node.result_file is not None
-            if node.key != key and (not entry.seen or (spilled and not entry.delivered)):
+            if mandatory_history(node) and (not entry.seen or (spilled and not entry.delivered)):
                 return node
         return None
 
@@ -301,8 +322,7 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
         return "run"
     live = saved.state in LIVE_NODE_STATES
     current = saved.attempt == attempt and not saved.stale
-    unstarted_wait = saved.state is WorkflowNodeState.QUEUED and saved.kind in ATTEMPT_DURABLE_WAITS
-    if not strict and saved.protected is NodeProtection.RECOVERING and (saved.error == INTERRUPTED or unstarted_wait):
+    if not strict and saved.protected is NodeProtection.RECOVERING and not mandatory_history(saved):
         # Work proved unstarted is outside the cut and can be replaced without relaxing proof of effects.
         return "run"
     if strict or saved.protected:
@@ -325,7 +345,7 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
             return "recorded"
     if current:
         return "current"
-    if unstarted_wait:
+    if _unstarted_wait(saved):
         return "run"
     if live and not reconciled:
         return "reconcile"
@@ -400,10 +420,10 @@ def _completed_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
     return WorkflowNodeState.COMPLETED, {"output": call.result, "exit_code": facts["exit_code"]}, None
 
 
-def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
-    """Map a broker receipt to its outcome; a started call without a result may have written."""
+def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> tuple[Outcome, bool]:
+    """Read an outcome and whether the broker found an unfinished call still before its effect."""
     if call.state is ScriptCallState.COMPLETED:
-        return _completed_outcome(node, call)
+        return _completed_outcome(node, call), False
     details = cast("dict[str, object]", call.error if isinstance(call.error, dict) else {})
     refusal = "denied" if details.get("kind") == "approval_denied" else "failed"
     # A failed receipt without the stamp is a refusal. Without either, the call was claimed and still waited for
@@ -414,7 +434,8 @@ def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> Outcome:
     # the call may have had its effect, unless the call's own word says it never left for its tool.
     started = call.effect_started_at is not None and not details.get("not_started")
     said = details.get("message") if failed else None
-    return unless_proven(node, started, (WorkflowNodeState.FAILED, None, safe), said)
+    abandoned = not failed and call.effect_started_at is None
+    return unless_proven(node, started, (WorkflowNodeState.FAILED, None, safe), said), abandoned
 
 
 def receipt(node: WorkflowNode) -> NodeReceipt:

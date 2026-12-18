@@ -47,6 +47,10 @@ During shutdown an earlier transaction admission may commit the transfer but can
 The current continuation can report its result or error until it is revoked, without reoffering a proposal during that drain.
 Automatic recovery must respect the protected prefix, whereas an explicit resume of a stopped run retains its separate rerun contract.
 
+An abandoned call is outside mandatory history only when fenced recovery proves that generation ran no observable operation.
+Its position still shows whether an earlier group joined, and it cannot relax an earlier seal or replace an unknown or previously observable outcome.
+The private generation bit is stored with settlement because acknowledgement loss or a second crash must not turn a proved-unstarted call back into an obligation.
+
 ## Authority and limits
 
 A change to live code or input can spend the original run’s authority, so knowing the run ID or sharing its agent name is insufficient.

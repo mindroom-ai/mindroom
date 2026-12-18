@@ -117,7 +117,8 @@ def test_started_broker_call_without_result_is_indeterminate(state: ScriptCallSt
         error={"message": "The call lost its connection."},
     )
     node = _running("@0", "d", attempt=1)
-    assert call_outcome(node, call)[0] is WorkflowNodeState.INDETERMINATE
+    outcome, abandoned = call_outcome(node, call)
+    assert (outcome[0], abandoned) == (WorkflowNodeState.INDETERMINATE, False)
 
 
 def test_keys_split_into_lane_and_index_and_lanes_name_their_group() -> None:

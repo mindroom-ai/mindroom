@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = ["AMENDMENT_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 4
+_PG_SCHEMA_VERSION = 5
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -223,12 +223,16 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
 
 
 def _upgrade(schema: str, version: int) -> Iterable[str] | None:
+    if version == 4:
+        return (_render(schema, _ADD_ABANDONED),)
     if version not in (1, 2, 3):
         return None
     # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
     v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
     v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
-    return (_render(schema, statement) for statement in (*v2, *v3, *_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA))
+    return (
+        _render(schema, statement) for statement in (*v2, *v3, *_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA, _ADD_ABANDONED)
+    )
 
 
 AMENDMENT_SCHEMA = (
@@ -247,6 +251,7 @@ _AMENDMENT_COLUMNS = (
     "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS wire_digest TEXT",
     "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS protected INTEGER NOT NULL DEFAULT 0",
 )
+_ADD_ABANDONED = "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS abandoned INTEGER NOT NULL DEFAULT 0"
 
 
 _ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
@@ -314,7 +319,7 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT COLLATE "C" NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
-        wire_digest TEXT, protected INTEGER NOT NULL DEFAULT 0,
+        wire_digest TEXT, protected INTEGER NOT NULL DEFAULT 0, abandoned INTEGER NOT NULL DEFAULT 0,
         key TEXT COLLATE "C" NOT NULL, seq BIGINT NOT NULL, kind TEXT COLLATE "C" NOT NULL,
         lane TEXT COLLATE "C" NOT NULL, idx BIGINT NOT NULL,
         digest TEXT NOT NULL, request_json TEXT NOT NULL, generation BIGINT NOT NULL, attempt BIGINT NOT NULL,

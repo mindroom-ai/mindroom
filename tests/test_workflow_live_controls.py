@@ -646,11 +646,16 @@ def main(args):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("remove", [False, True], ids=["replace", "omit"])
 async def test_amend_can_replace_a_root_call_proved_unstarted_after_restart(
-    local_stack: LocalWorkflowStack,
+    parity_stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    remove: bool,
 ) -> None:
     """An admitted key is not part of the recovered past if its tool was never invoked."""
+    local_stack = parity_stack
     unclaimed = asyncio.Event()
     execute = type(local_stack.broker)._execute_trusted_call
 
@@ -669,6 +674,8 @@ def main(args):
     tool("counter", "append", cached=False, line="old review")
     return "done"
 """
+    old = '    tool("counter", "append", cached=False, line="old review")\n'
+    amended = source.replace(old, "" if remove else old.replace("old review", "benchmark"))
     with monkeypatch.context() as patch:
         patch.setattr(type(local_stack.broker), "_execute_trusted_call", before_claim)
         handle = await _start_job(local_stack, source)
@@ -678,16 +685,16 @@ def main(args):
             "workflow_write",
             action="amend",
             run_id=run_id,
-            source=source.replace("old review", "benchmark"),
+            source=amended,
             reason="Review",
         )
         await local_stack.restart(kill=True)
     await local_stack.next_primary()
     done = await local_stack.engine.wait(run_id)
-    assert (done.result, done.error, done.attempt) == ("done", None, 2)
-    assert local_stack.counting_tool.lines == ["test", "benchmark"]
     [decision] = local_stack.store.amendments(run_id)
-    assert (decision.status, done.revision) == ("applied", decision.id)
+    assert (decision.status, done.revision, done.attempt) == ("applied", decision.id, 2)
+    assert local_stack.counting_tool.lines == (["test"] if remove else ["test", "benchmark"])
+    assert (done.result, done.error) == ("done", None)
     await wait_for_status(local_stack.jobs, handle["job_id"], "completed")
 
 

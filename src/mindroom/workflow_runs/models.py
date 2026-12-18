@@ -219,6 +219,8 @@ class WorkflowNode:
     request: dict[str, object]
     wire_digest: str | None = None
     protected: NodeProtection = NodeProtection.NONE
+    abandoned: bool = False
+    """Reconciliation proved this generation never made an observable call; keep its position, not its outcome."""
     generation: int = 1
     state: WorkflowNodeState = WorkflowNodeState.QUEUED
     waiting_on: str | None = None

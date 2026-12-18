@@ -73,6 +73,7 @@ from mindroom.usage.turn import (
     project_turn_usage,
     turn_metrics_by_run,
 )
+from mindroom.workflow_constants import WORKFLOW_PEER_ACK_SEQS
 from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded, run_usage
 from mindroom.workflow_runs.models import (
@@ -199,6 +200,7 @@ class _ChildOutcome:
     stop_reason: str | None = None
     budget_status: BudgetStatus | None = None
     workflow_budget_stop: bool = False
+    unstarted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,7 +805,7 @@ async def await_child(
                 _SettledUsage(unreadable_turn_usage(node)),
                 None,
             )
-        return _ChildOutcome("interrupted", _INTERRUPTED), _SettledUsage([]), None
+        return _ChildOutcome("interrupted", _INTERRUPTED, unstarted=True), _SettledUsage([]), None
     # What the turn has left of its working time, as the node's handle says: an earlier wait may have used some.
     handle, loop = node.handle, asyncio.get_running_loop()
     # The reason an earlier waiter showed, which this one must see change or end.
@@ -1075,7 +1077,15 @@ async def _job_outcome(  # noqa: C901 - one settlement across current and cut-sh
             budget_status=child.budget_status,
             workflow_budget_stop=record is not None and record.child_workflow_budget_stop,
         )
-    return outcome, _SettledUsage(usage, receipts)
+    return replace(
+        outcome,
+        unstarted=outcome.kind == "interrupted"
+        and not any(tool_evidence.values())
+        and all(
+            entry.complete and entry.value is not None and not (entry.value.metadata or {}).get(WORKFLOW_PEER_ACK_SEQS)
+            for entry in records
+        ),
+    ), _SettledUsage(usage, receipts)
 
 
 def _read_child_end(
@@ -1553,7 +1563,24 @@ async def _settle_turn(
                     or ("cost_limit" if child_outcome.budget_stopped else child_outcome.stop_reason)
                 )
                 links = {"stop_reason": stop} if stop is not None else None
-                settled = await engine.settle_node(node, epoch, state=state, result=result, error=error, links=links)
+                abandoned = (
+                    not block
+                    and node.attempt != run.attempt
+                    and node.kind == "agent"
+                    and turn == 1
+                    and not made
+                    and child_outcome.unstarted
+                    and state is WorkflowNodeState.FAILED
+                )
+                settled = await engine.settle_node(
+                    node,
+                    epoch,
+                    state=state,
+                    result=result,
+                    error=error,
+                    links=links,
+                    abandoned=abandoned,
+                )
             if claim is not None:
                 await runtime.jobs.acknowledge_wait(node.handle.ref, claim)
     finally:
