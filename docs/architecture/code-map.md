@@ -843,8 +843,7 @@ Matrix sync callback
 | `custom_tools/thread_links.py` | Agent tool for listing, adding, and removing thread links |
 | `custom_tools/thread_link_access.py` | Requester and audience authorization for link evidence |
 | `custom_tools/thread_link_delivery.py` | Best-effort links after fresh Matrix message sends |
-| `custom_tools/thread_link_markers.py` | Link marker verification, pairing, and writes |
-| `custom_tools/thread_link_reads.py` | Bounded discovery and pagination of visible thread links |
+| `custom_tools/thread_link_markers.py` | Direct-peer verification, listing, and marker writes |
 | `custom_tools/thread_move.py` | Copies a thread the requester can read into another room with mention-guarded attribution; tags stay in the source room, where the tool posts a move notice and resolves the original |
 | `custom_tools/computer_announcement.py` | Tool hook that shows a chat_ui agent's worker computer in MindRoom Chat on its first worker browser call in a conversation |
 | `tools/react.py` | Tool-catalog registration for the reaction-only tool |
@@ -886,12 +885,14 @@ Matrix sync callback
 ## Persistent State
 
 [Data Persistence](../deployment/storage.md#data-persistence) lists the main directories under the storage root (`mindroom_data/` by default, overridable via `MINDROOM_STORAGE_PATH`).
-An agent's conversation database is `agent_state/agents/<agent>/sessions/<agent>.db` by default. Private agents keep the same per-agent layout under `agent_state/private_instances/<scope>/<agent>/`.
+An agent's conversation database is `agent_state/agents/<agent>/sessions/<agent>.db` by default.
+Private agents keep the same per-agent layout under `agent_state/private_instances/<scope>/<agent>/`.
 Its tables are named after its sessions table `<agent>_sessions`: `_log_runs` holds a row per run, `_log_messages` a row per stored message, `_log_tools` a row per tool execution, `_log_summaries` the compaction summary rows, `_log_removed` the runs that edits and redactions removed, `_log_meta` the layout version, run counter, and owner, and `_usage` the usage ledger.
 A database converted from the Agno layout keeps its pre-conversion copy beside it as `<agent>.db.pre-storage-v2`, and one converted from layout version 2 or 3 as `<agent>.db.pre-storage-v4`.
 `tracking/personal_agents.json` is the roster of agents generated from `personal_agents` templates, read on every config load.
 `tracking/contacts.json` holds the contacts between personal agents and people, written only by the primary.
-`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index. Approval rows keep metadata and link to the Matrix card without copying its arguments.
+`tracking/agent_activity.sqlite` is the primary-written, retention-bounded native activity audit index.
+Approval rows keep metadata and link to the Matrix card without copying its arguments.
 `tracking/listening_markers.json` holds where each listening agent has heard each listened room up to.
 `tracking/tailnet_ssh.json` holds link IDs, hostnames, and host private keys by worker key; only the primary writes it, and no worker mounts it.
 `call_transcripts/calls.db` holds live and recently ended calls between people, each call's lines until its transcript message is posted, what each call's row was last edited to say, who paused each call and since when, and when each person's app last checked in to each call.
