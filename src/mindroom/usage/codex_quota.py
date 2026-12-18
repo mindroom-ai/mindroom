@@ -1,4 +1,4 @@
-"""Checkpoint private Codex observations without touching allowance state."""
+"""Read and update private Codex display observations without granting permission to send."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import os
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
 from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
 from mindroom.providers.openai.codex_auth import codex_login_owner, codex_login_status, user_codex_home
@@ -25,15 +27,18 @@ from mindroom.usage.limit_store import (
     get_passive_windows,
     normalize_codex_scope_key,
     parse_reset_timestamp,
+    record_codex_windows,
 )
+from mindroom.usage.provider_probes import probe_codex
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.credentials.manager import CredentialsManager
 
-__all__ = ["CodexQuota", "read_codex_quota"]
+__all__ = ["CodexQuota", "codex_quota_scope", "probe_codex_quota", "read_codex_quota"]
 
 _FILE = "quota-history.json"
 _MAX_BYTES = 256 * 1024
@@ -143,3 +148,67 @@ def _read_quota(paths: RuntimePaths, home: Path, now: datetime, *, checkpoint: b
         not reading.fresh_eligible or not timedelta(0) <= now - reading.observed_at < CODEX_PASSIVE_FRESHNESS
     )
     return CodexQuota(windows, format_utc_iso(reading.observed_at) if reading else None, stale, history)
+
+
+def _probe_login(
+    paths: RuntimePaths,
+    user_id: str,
+    connection: str | None,
+) -> tuple[Path, CredentialsManager, str] | None:
+    home = user_codex_home(paths.storage_root, user_id, connection)
+    manager = get_runtime_credentials_manager(paths)
+    generation = codex_login_owner(codex_home=home, credentials_manager=manager)
+    if not codex_login_status(codex_home=home, credentials_manager=manager).signed_in:
+        return None
+    return home, manager, generation
+
+
+def codex_quota_scope(paths: RuntimePaths, user_id: str, connection: str | None) -> str | None:
+    """Identify the login generation for probe deduplication without borrowing credentials."""
+    if (login := _probe_login(paths, user_id, connection)) is None:
+        return None
+    home, _, generation = login
+    return normalize_codex_scope_key(home, generation)
+
+
+async def probe_codex_quota(
+    paths: RuntimePaths,
+    user_id: str,
+    connection: str | None,
+    now: datetime,
+    *,
+    expected_scope: str | None = None,
+) -> bool:
+    """Fetch display windows only for the login that was admitted to the probe queue."""
+    login = await run_blocking_until_complete(partial(_probe_login, paths, user_id, connection))
+    if login is None:
+        return False
+    home, manager, generation = login
+    scope = normalize_codex_scope_key(home, generation)
+    if expected_scope is not None and expected_scope != scope:
+        return False
+    result = await probe_codex(
+        str(home),
+        now,
+        credentials_manager=manager,
+        expected_scope=scope,
+        expected_owner=generation,
+        user_scoped=True,
+    )
+    if not result.succeeded and result.unavailable_reason != "not_signed_in":
+        return False
+
+    def publish() -> bool:
+        if generation != codex_login_owner(codex_home=home, credentials_manager=manager):
+            return False
+        # A WHAM refusal clears display windows, but isn't a reason to retry the credential borrow.
+        record_codex_windows(
+            scope,
+            result.codex_windows or {},
+            plan=result.plan,
+            now=result.observed_at or now,
+            preserve_newer=True,
+        )
+        return result.succeeded
+
+    return await run_blocking_until_complete(publish)

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { Copy, ExternalLink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
 import { ConnectionUsage } from "./ConnectionUsage";
 import { ConnectionsExternalLink } from "./ConnectionsLink";
-import { errorText, type requestConnection } from "./request";
+import { errorText, HttpStatusError, type requestConnection } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
   ModelAccount,
@@ -19,11 +19,16 @@ import type {
 
 const expired = "Codex sign-in expired. Try again.";
 type Action = "connect" | "cancel" | "disconnect";
+type Refresh = false | "status" | "manual";
 export type Account = ModelAccount | SharedModelAccount;
 export type UpdateAccount = (
   connection: string | undefined,
   update: (account: Account) => Account | null,
 ) => void;
+
+function refreshUnavailable(cause: unknown) {
+  return cause instanceof HttpStatusError && [404, 405].includes(cause.status);
+}
 
 function DeviceCode({
   challenge,
@@ -108,20 +113,38 @@ export function ModelAccountRow({
   updateAccount: UpdateAccount;
   onInvalidateUsage: () => void;
 }) {
-  const { connection } = account;
+  const {
+    connection,
+    connected,
+    has_credentials,
+    plan_type,
+    display_name,
+    models,
+  } = account;
+  const configured = models.length > 0;
+  const codexPath = `${path}/codex${connection ? `/${encodeURIComponent(connection)}` : ""}`;
   const headingId = useId();
   const [busy, setBusy] = useState<Action | null>(null);
-  const [refresh, setRefresh] = useState(false);
+  const [refresh, setRefresh] = useState<Refresh>(false);
+  const [checkingAllowance, setCheckingAllowance] = useState(false);
+  const [completedLogin, setCompletedLogin] = useState<string>();
   const [error, setError] = useState<{
     retryStatus: boolean;
     message: string;
   } | null>(null);
   const [confirm, setConfirm] = useState(false);
   const request = useRef<AbortController | null>(null);
+  const allowanceRequest = useRef<AbortController | null>(null);
   const challenge = account.challenge;
   const pending = challenge?.status === "pending" ? challenge : null;
 
+  function stopAllowanceCheck() {
+    allowanceRequest.current?.abort();
+    setCheckingAllowance(false);
+  }
+
   async function run(action: Action) {
+    stopAllowanceCheck();
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -129,7 +152,7 @@ export function ModelAccountRow({
     setError(null);
     setBusy(action);
     try {
-      const endpoint = `${path}/codex/${connection ? `${encodeURIComponent(connection)}/` : ""}${action}`;
+      const endpoint = `${codexPath}/${action}`;
       if (action === "connect") {
         const next = await send<ModelAccountChallenge>(
           endpoint,
@@ -157,7 +180,7 @@ export function ModelAccountRow({
           }),
         }));
         if (!shared) onInvalidateUsage();
-        setRefresh(true);
+        setRefresh("status");
       }
     } catch (cause) {
       if (!signal.aborted)
@@ -172,28 +195,82 @@ export function ModelAccountRow({
 
   useEffect(() => () => request.current?.abort(), []);
 
+  const checkAllowanceOnEntry = useEffectEvent(() => {
+    if (pending) return;
+    const controller = new AbortController();
+    allowanceRequest.current = controller;
+    const { signal } = controller;
+    setCheckingAllowance(true);
+    void send<ModelAccount | undefined>(
+      `${codexPath}/refresh`,
+      signal,
+      "POST",
+      { force: false },
+    )
+      .then((next) => {
+        if (signal.aborted) return;
+        if (!next?.connected) onInvalidateUsage();
+        updateAccount(connection, () => next ?? null);
+      })
+      .catch((cause) => {
+        if (!signal.aborted && !refreshUnavailable(cause))
+          setError({
+            retryStatus: true,
+            message: errorText(cause, "Could not check the model account."),
+          });
+      })
+      .finally(() => {
+        if (!signal.aborted) setCheckingAllowance(false);
+      });
+    return () => controller.abort();
+  });
+
+  useEffect(() => {
+    if (!shared && connected && configured) return checkAllowanceOnEntry();
+  }, [shared, connected, configured, completedLogin, codexPath, send]);
+
   const retryStatus = error?.retryStatus ?? false;
   useEffect(() => {
     if (busy || (!refresh && !pending)) return;
     const controller = new AbortController();
     request.current = controller;
     const { signal } = controller;
+    async function fetchStatus() {
+      if (!shared && refresh === "manual") {
+        try {
+          return await send<ModelAccount | undefined>(
+            `${codexPath}/refresh`,
+            signal,
+            "POST",
+            { force: true },
+          );
+        } catch (cause) {
+          if (!refreshUnavailable(cause)) throw cause;
+        }
+      }
+      if (signal.aborted) return;
+      const { accounts } = await send<ModelAccountsResponse<Account>>(
+        path,
+        signal,
+      );
+      return accounts.find((row) => row.connection === connection);
+    }
     async function readStatus() {
       try {
-        const { accounts } = await send<ModelAccountsResponse<Account>>(
-          path,
-          signal,
-        );
+        const next = await fetchStatus();
         if (signal.aborted) return;
-        const next = accounts.find((row) => row.connection === connection);
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
         // A manual refresh can see a different login with identical status.
         if (
           !shared &&
-          (refresh || (pending && next?.challenge?.status !== "pending"))
-        )
+          (refresh === "manual" ||
+            (pending && next?.challenge?.status !== "pending"))
+        ) {
           onInvalidateUsage();
+          if (refresh !== "manual" && next?.challenge?.status === "completed")
+            setCompletedLogin(next.challenge.login_id);
+        }
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -215,6 +292,7 @@ export function ModelAccountRow({
     };
   }, [
     busy,
+    codexPath,
     connection,
     onInvalidateUsage,
     path,
@@ -227,8 +305,9 @@ export function ModelAccountRow({
   ]);
 
   const refreshStatus = () => {
+    stopAllowanceCheck();
     setError(null);
-    setRefresh(true);
+    setRefresh("manual");
   };
   const message =
     error?.message ??
@@ -241,7 +320,7 @@ export function ModelAccountRow({
     variant: "outline" as const,
     size: "sm" as const,
     className: "h-auto min-h-11 whitespace-normal",
-    disabled: busy !== null || refresh,
+    disabled: busy !== null || !!refresh,
   };
   const alert = message && (
     <Alert variant="destructive">
@@ -257,11 +336,8 @@ export function ModelAccountRow({
       )}
     </Alert>
   );
-  const { connected, has_credentials, plan_type, display_name, models } =
-    account;
   const displayName =
     named && !connection ? `${display_name} · default` : display_name;
-  const configured = models.length > 0;
   const allowance =
     connected && configured ? (account.allowance ?? usage) : undefined;
   const canDisconnect = connected || has_credentials;
@@ -322,11 +398,12 @@ export function ModelAccountRow({
             {status}
             {plan ? ` · ${plan}` : ""}
           </StatusLabel>
-          {!shared && (usage || allowance) && (
+          {!shared && (usage || allowance || checkingAllowance) && (
             <ConnectionUsage
               allowance={allowance}
               usage={usage}
               showMissing={account.allowance !== undefined}
+              checkingAllowance={checkingAllowance}
             />
           )}
           {alert}

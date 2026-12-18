@@ -1,20 +1,26 @@
-"""Read one human's configured Codex connections without borrowing their login."""
+"""Own reads and on-demand display probes for personal Codex connections."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from math import inf
 from time import monotonic
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
+from mindroom.ai_policy import is_model_allowed
 from mindroom.logging_config import get_logger
+from mindroom.model_defaults import CODEX_BASE_URL
+from mindroom.providers.key_checks import model_uses_probe_endpoint
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_usage_scope
 from mindroom.requester_identity import equivalent_requester_ids
-from mindroom.usage.codex_quota import CodexQuota, read_codex_quota
+from mindroom.usage.codex_quota import CodexQuota, codex_quota_scope, probe_codex_quota, read_codex_quota
 from mindroom.usage.codex_spend import CodexSlotSpend
+from mindroom.usage.limit_store import get_passive_windows
 from mindroom.usage.provider_usage_scan import (
     USAGE_SCAN_TTL_SECONDS,
     CodexUsageScan,
@@ -24,16 +30,25 @@ from mindroom.usage.provider_usage_scan import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["CodexConnectionUsage", "CodexReport", "CodexUsageReader", "configured_codex_connections"]
+__all__ = [
+    "CodexConnectionUsage",
+    "CodexReport",
+    "CodexUsageReader",
+    "configured_codex_connections",
+]
 
 logger = get_logger(__name__)
 _WAIT_SECONDS = 2.5
 _MAX_SCANS = 2
+_PROBE_TIMEOUT = 12.0
+_PROBE_TTL = 60.0
+_PROBE_BACKOFF = 25.0
+_FORCE_COOLDOWN = 10.0
 
 type _ScanKey = tuple[int, int, str, frozenset[str]]
 
@@ -46,6 +61,12 @@ class _CompletedScan:
     scan: CodexUsageScan | None  # None is a completed failure, not pending work.
     expires_at: float
     undelivered: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ProbeTiming:
+    last_success_at: float = -inf
+    last_attempt_at: float = -inf
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +97,32 @@ def configured_codex_connections(config: Config) -> dict[str | None, list[str]]:
     return grouped
 
 
+def _codex_connection_probe_eligible(config: Config, connection: str | None) -> bool:
+    """Only contact OpenAI for slots with a policy-approved model using the official Codex endpoint."""
+    return any(
+        is_user_scoped_codex_model(model)
+        and model.codex_connection == connection
+        and model_uses_probe_endpoint(model, CODEX_BASE_URL)
+        and (config.ai_policy is None or is_model_allowed(config.ai_policy, config.models, name, purpose="chat"))
+        for name, model in config.models.items()
+    )
+
+
+def _probe_due(scope: str, timing: _ProbeTiming, *, force: bool) -> bool:
+    clock = monotonic()
+    if force:
+        return clock - timing.last_success_at >= _FORCE_COOLDOWN
+    if clock - timing.last_success_at < _PROBE_TTL or clock - timing.last_attempt_at < _PROBE_BACKOFF:
+        return False
+    now = datetime.now(UTC)
+    reading = get_passive_windows("codex", scope, active_at=now)
+    return (
+        reading is None
+        or not reading.fresh_eligible
+        or not timedelta(0) <= now - reading.observed_at < timedelta(seconds=_PROBE_TTL)
+    )
+
+
 class CodexUsageReader:
     """Own the private accounting work and results of one serving runtime."""
 
@@ -84,22 +131,34 @@ class CodexUsageReader:
             WeakKeyDictionary()
         )
         self._cache: OrderedDict[_ScanKey, _CompletedScan] = OrderedDict()
-        self._quota_reads: set[asyncio.Task[dict[str | None, CodexQuota]]] = set()
+        self._quota_reads: set[asyncio.Task[object]] = set()
+        self._probes: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Task[None]]] = WeakKeyDictionary()
+        self._probe_timing: OrderedDict[str, _ProbeTiming] = OrderedDict()
+        self._probe_slots = asyncio.Semaphore(4)
         self._closed = False
 
     async def close(self) -> None:
-        """Fence new work, cancel scans, and join accepted quota reads before storage shuts down."""
+        """Fence new work and drain scans, probes, and quota reads before storage shuts down."""
         self._closed = True
         scans = tuple(self._in_flight.get(asyncio.get_running_loop(), {}).values())
-        for task in scans:
+        probes = tuple(self._probes.get(asyncio.get_running_loop(), {}).values())
+        for task in (*scans, *probes):
             task.cancel()
-        await asyncio.gather(*scans, *self._quota_reads, return_exceptions=True)
+        await asyncio.gather(*scans, *probes, *self._quota_reads, return_exceptions=True)
         self._cache.clear()
+        self._probe_timing.clear()
 
-    def _quota_finished(self, task: asyncio.Task[dict[str | None, CodexQuota]]) -> None:
+    def _quota_finished(self, task: asyncio.Task[object]) -> None:
         self._quota_reads.discard(task)
         if not task.cancelled():
             task.exception()
+
+    async def _read_quota_storage[T](self, operation: Callable[[], T]) -> T:
+        # HTTP cancellation cannot stop to_thread. Register each worker so close can join it.
+        task = asyncio.create_task(asyncio.to_thread(operation))
+        self._quota_reads.add(task)
+        task.add_done_callback(self._quota_finished)
+        return await asyncio.shield(task)
 
     async def read_quotas(
         self,
@@ -117,11 +176,56 @@ class CodexUsageReader:
             now = datetime.now(UTC)
             return {slot: read_codex_quota(paths, user_id, slot, now, checkpoint=checkpoint) for slot in slots}
 
-        # HTTP cancellation cannot stop to_thread. Status and reports register here so close can join their workers.
-        task = asyncio.create_task(asyncio.to_thread(read_all))
-        self._quota_reads.add(task)
-        task.add_done_callback(self._quota_finished)
-        return await asyncio.shield(task)
+        return await self._read_quota_storage(read_all)
+
+    async def probe_quota(
+        self,
+        config: Config,
+        paths: RuntimePaths,
+        user_id: str,
+        connection: str | None,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Check live allowance with per-generation freshness, deduplication, and backoff."""
+        if self._closed or not _codex_connection_probe_eligible(config, connection):
+            return
+        scope = await self._read_quota_storage(partial(codex_quota_scope, paths, user_id, connection))
+        if self._closed or scope is None:
+            return
+        flight = self._probes.get(asyncio.get_running_loop(), {}).get(scope)
+        if flight is None or flight.done():
+            timing = self._probe_timing.get(scope, _ProbeTiming())
+            if scope in self._probe_timing:
+                self._probe_timing.move_to_end(scope)
+            if not _probe_due(scope, timing, force=force):
+                return
+
+            async def run() -> None:
+                try:
+                    async with asyncio.timeout(_PROBE_TIMEOUT), self._probe_slots:
+                        ok = await probe_codex_quota(
+                            paths,
+                            user_id,
+                            connection,
+                            datetime.now(UTC),
+                            expected_scope=scope,
+                        )
+                except TimeoutError:
+                    ok = False
+                finished = monotonic()
+                put_bounded(
+                    self._probe_timing,
+                    scope,
+                    _ProbeTiming(finished if ok else timing.last_success_at, finished),
+                    max_entries=64,
+                )
+
+            flight = single_flight(self._probes, scope, run)
+        # Bound the request wait even if an accepted credential worker still needs to drain.
+        await asyncio.wait((flight,), timeout=_PROBE_TIMEOUT)
+        if flight.done() and not flight.cancelled():
+            flight.result()
 
     async def _resolve_scan(
         self,

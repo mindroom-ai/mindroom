@@ -13,12 +13,14 @@ import pytest
 from mindroom import orchestrator
 from mindroom.api import main
 from mindroom.api.app_state import app_state
+from mindroom.config.main import Config
+from mindroom.providers.openai.codex_auth import borrow_managed_codex_login
 from mindroom.runtime_state import get_api_server_address, set_api_server_address
-from mindroom.usage import codex_connections, codex_quota, provider_usage_scan
+from mindroom.usage import codex_connections, codex_quota, provider_probes, provider_usage_scan
 from mindroom.usage.codex_quota import CodexQuota
 from tests.api.conftest import publish_api_payload
 from tests.api.test_client_codex_usage import _bearer, _retain_usage, _sign_in
-from tests.api.test_connections_model_accounts import _ALICE, _CLIENT_PATH, _CODEX, _ORIGIN, _PATH
+from tests.api.test_connections_model_accounts import _ALICE, _CLIENT_PATH, _CODEX, _ORIGIN, _PATH, _named
 from tests.api.test_connections_model_accounts import portal as portal  # noqa: PLC0414 - pytest fixture
 from tests.test_orchestrator_runtime import _serving_runtime
 
@@ -29,6 +31,111 @@ if TYPE_CHECKING:
     from pydantic import TypeAdapter
 
     from mindroom.constants import RuntimePaths
+    from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.openai.codex_auth import BorrowedCodexLogin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["borrow", "http"])
+async def test_close_drains_quota_probe(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    blocked: str,
+) -> None:
+    """Shutdown cancels HTTP I/O but joins the credential worker before returning."""
+    paths, _ = portal
+    _sign_in(paths, None)
+    config = Config.model_validate({"models": {"personal": _CODEX}})
+    reader = codex_connections.CodexUsageReader()
+    started, http_cancelled = asyncio.Event(), asyncio.Event()
+    release, borrowed = Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def borrow_login(
+        home: str,
+        *,
+        credentials_manager: CredentialsManager | None,
+        user_scoped: bool,
+        expected_owner: str | None,
+    ) -> BorrowedCodexLogin:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        try:
+            return borrow_managed_codex_login(
+                home,
+                credentials_manager=credentials_manager,
+                user_scoped=user_scoped,
+                expected_owner=expected_owner,
+            )
+        finally:
+            borrowed.set()
+
+    async def fetch(_token: str, _account_id: str | None) -> str:
+        assert blocked == "http"
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            http_cancelled.set()
+        raise AssertionError  # pragma: no cover
+
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    if blocked == "borrow":
+        monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow_login)
+    flight = asyncio.create_task(reader.probe_quota(config, paths, _ALICE, None))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    flight.cancel()  # A tab closing does not make the runtime lose track of accepted work.
+    await asyncio.gather(flight, return_exceptions=True)
+    closing = asyncio.create_task(reader.close())
+    try:
+        if blocked == "borrow":
+            await asyncio.wait((closing,), timeout=0.02)
+            assert not closing.done()
+            assert not borrowed.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(closing, timeout=5)
+    assert borrowed.is_set() if blocked == "borrow" else http_cancelled.is_set()
+    await reader.probe_quota(config, paths, _ALICE, None, force=True)
+
+
+@pytest.mark.asyncio
+async def test_probes_join_the_same_flight_and_bound_concurrent_upstream_calls(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cached and forced callers share work, and a fifth slot waits for capacity."""
+    paths, _ = portal
+    slots = [f"slot-{i}" for i in range(5)]
+    config = Config.model_validate({"models": {slot: _named(slot) for slot in slots}})
+    for slot in slots:
+        _sign_in(paths, slot)
+    reader = codex_connections.CodexUsageReader()
+    four_started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def fetch(_token: str, _account_id: str | None) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            four_started.set()
+        await release.wait()
+        return {"plan_type": "pro"}
+
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    tasks = [asyncio.create_task(reader.probe_quota(config, paths, _ALICE, slot)) for slot in slots]
+    duplicate = asyncio.create_task(reader.probe_quota(config, paths, _ALICE, slots[0], force=True))
+    try:
+        await asyncio.wait_for(four_started.wait(), timeout=5)
+        # Neither an extra slot nor the forced duplicate can finish while the first batch is held.
+        done, _ = await asyncio.wait([*tasks, duplicate], timeout=0.05)
+        assert not done
+        assert calls == 4
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, duplicate), timeout=5)
+        await reader.close()
+    assert calls == 5
 
 
 @pytest.mark.asyncio
