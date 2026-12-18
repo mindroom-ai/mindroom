@@ -4258,6 +4258,7 @@ Graph learns from new human statements in the background, not requests to save o
 Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
 Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
 In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
+On model routes that require signed reasoning to continue tool calls, such as Claude with manual thinking, use the `memory` tool directly instead of automatic Graph recall.
 If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
 If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
 

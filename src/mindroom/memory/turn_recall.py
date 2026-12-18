@@ -8,6 +8,7 @@ from mindroom.ai_policy import agent_ai_policy_scope, allowed_tags, retained_des
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.resolution import uses_graph_memory
 from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
+from mindroom.providers.registry import requires_intact_tool_reasoning
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -34,6 +35,9 @@ def authorized_turn_memory(  # noqa: PLR0911 - independent fail-closed authority
     """Return a turn-local scope token, or refuse without calling a provider or AI destination."""
     agent = build.spec.id
     if not uses_graph_memory(config, agent):
+        return None
+    # This context and the reasoning it informs must be disposable, even across an approval pause.
+    if build.model_name is None or requires_intact_tool_reasoning(config, build.model_name):
         return None
     context = get_tool_runtime_context()
     authority = context or get_detached_requester_context()

@@ -8,6 +8,7 @@ limit, the media fallback prompt, and the request log, then through its fallback
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from enum import Enum
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
@@ -28,7 +29,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
-from mindroom.providers.anthropic.settings import ClaudeRouteKind
+from mindroom.providers.anthropic.settings import ClaudeRouteKind, ClaudeSettings
 from mindroom.providers.claude_code.settings import ClaudeCodeSettings
 from mindroom.providers.credentials import (
     api_key_env_reference,
@@ -93,6 +94,7 @@ __all__ = [
     "configured_model",
     "fallback_eligibility",
     "model_token_counter",
+    "requires_intact_tool_reasoning",
     "supports_tool_free_requests",
 ]
 
@@ -131,6 +133,22 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
     """
     model_config = model_with_dashboard_key(model_name, _model_config(config, model_name), runtime_paths)
     return resolve_api_key_reference(apply_reasoning_level(model_config), runtime_paths)
+
+
+def requires_intact_tool_reasoning(config: Config, model_name: str) -> bool:
+    """Check whether a configured route needs its signed reasoning to continue a tool exchange."""
+    for reference in (model_name, *fallback_references(config.models, model_name)):
+        model = config.models[reference]
+        if provider_route(model.provider) not in _CLAUDE_PROVIDERS:
+            continue
+        options = apply_reasoning_level(model).extra_kwargs or {}
+        thinking = ClaudeSettings(
+            thinking=options.get("thinking"),
+            request_params=options.get("request_params"),
+        ).effective_thinking()
+        if isinstance(thinking, Mapping) and thinking.get("type") == "enabled":
+            return True
+    return False
 
 
 def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool:

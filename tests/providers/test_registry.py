@@ -71,6 +71,7 @@ from mindroom.providers.registry import (
     _stream_idle_timeout_seconds,
     build_model_provider,
     check_extra_kwargs,
+    requires_intact_tool_reasoning,
     supports_tool_free_requests,
 )
 from mindroom.providers.synthetic_adapter import SyntheticProvider
@@ -195,6 +196,30 @@ async def test_async_model_builder_forwards_only_supplied_arguments(
         call(config, runtime_paths, purpose="summary"),
         call(config, runtime_paths, "default", execution_identity=None, purpose="chat"),
     ]
+
+
+@pytest.mark.parametrize("route", ["anthropic", "vertexai_claude", "bedrock_claude"])
+@pytest.mark.parametrize("override", ["enabled", "adaptive", "disabled"])
+def test_tool_turn_reasoning_requirement_follows_effective_fallback_settings(route: str, override: str) -> None:
+    """A raw thinking override on any Claude fallback determines whether Graph recall is safe."""
+    manual = {"type": "enabled", "budget_tokens": 1024}
+    effective = manual if override == "enabled" else {"type": override}
+    config = Config(
+        agents={},
+        models={
+            "default": ModelConfig(provider="openai", id="primary", fallbacks=["middle"]),
+            "middle": ModelConfig(provider="openai", id="middle", fallbacks=["last"]),
+            "last": ModelConfig(
+                provider=route,
+                id="claude-sonnet-4-6",
+                extra_kwargs={
+                    "thinking": manual,
+                    "request_params": {"extra_body": {"thinking": effective}},
+                },
+            ),
+        },
+    )
+    assert requires_intact_tool_reasoning(config, "default") is (override == "enabled")
 
 
 def test_async_builder_keeps_loop_responsive_during_cold_anthropic_import(tmp_path: Path) -> None:

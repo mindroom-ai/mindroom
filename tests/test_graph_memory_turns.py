@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
-from mindroom.config.models import ToolConfigEntry
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
@@ -39,9 +40,12 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
+from tests.providers.anthropic_family_support import isolated_provider_environment, route_provider, sse_reply
+from tests.providers.golden_support import Wire
 from tests.response_runner_helpers import _target
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.turn_inputs import drain_coalescing
+from tests.support.turn_mocks import install_model_providers
 from tests.test_graph_memory_provider import _extraction_result
 from tests.test_knowledge_graph_ingestion import _FakeStore, _no_redactions, _pass, _worker
 from tests.test_knowledge_graph_store import _HashEmbedder
@@ -490,3 +494,73 @@ async def test_approval_after_restart_does_not_replay_deleted_graph_note(
     [result] = [message for message in resumed.messages if message.role == "tool"]
     assert result.tool_call_id == call.tool_call_id
     assert "6" in result.get_content_string()
+
+
+@pytest.mark.asyncio
+async def test_manual_thinking_keeps_signed_claude_tool_call_on_approval_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude's approved tool result stays in the same signed tool turn, without automatic Graph recall."""
+    thinking = {"type": "enabled", "budget_tokens": 1024}
+    block = {"type": "thinking", "thinking": "Use the calculator.", "signature": "test-signature"}
+    call = {
+        "type": "tool_use",
+        "id": "toolu_calc",
+        "name": "calculate",
+        "input": {"action": "multiply", "a": 2, "b": 3},
+    }
+    wire = Wire(sse_reply([block, call], stop_reason="tool_use"), sse_reply([{"type": "text", "text": "Done"}]))
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        show_tool_calls=False,
+        tools=["memory", "calculator"],
+        scripts={},
+    )
+    _enable_matrix_graph(turn)
+    config = turn.bot.config
+    with_responder_access(config, "general", users=(_REQUESTER,))
+    options = {"max_tokens": 4096, "request_params": {"extra_body": {"thinking": thinking}}}
+    model_id = "claude-sonnet-4-6"
+    config.models["default"] = ModelConfig(provider="anthropic", id=model_id, extra_kwargs=options)
+    note = "Orchard opens at dawn"
+    await add_agent_memory(note, "general", config, turn.bot.runtime_paths)
+    _require_echo_approval(turn, tool_name="calculate")
+    try:
+        with isolated_provider_environment():
+            provider = route_provider("anthropic", tmp_path / "claude", wire, id=model_id, extra_kwargs=options)
+            install_model_providers(monkeypatch, {"default": provider})
+            prompt = "When does Orchard open, and what is 2 times 3?"
+            await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, prompt))
+            await drain_coalescing(turn.bot)
+            approvals = turn.bot.journal_principal().approvals
+            waiting = await approvals.approval_continuation_for_source(_SOURCE)
+            assert waiting is not None
+            await approvals.resolve_approval_call(
+                CallKey(waiting.approval_id, waiting.generation, "toolu_calc"),
+                requested_status="approved",
+                reason=None,
+                metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
+            )
+            ready = await approvals.approval_continuation(waiting.approval_id)
+            assert ready is not None
+            await dispatch_approval(turn.runner.approvals, ready, target=_target(thread_id=ready.thread_id))
+    finally:
+        await shutdown_approval_runtime()
+        await wire.client.aclose()
+
+    assert len(wire.requests) == 2
+    resumed = wire.body(1)
+    assert resumed["thinking"] == thinking
+    assistant, user = resumed["messages"][-2:]
+    assert assistant == {"role": "assistant", "content": [block, call]}
+    assert user["role"] == "user"
+    [result] = [item for item in user["content"] if item["type"] == "tool_result"]
+    assert result["tool_use_id"] == "toolu_calc"
+    assert "6" in json.dumps(result["content"])
+    assert note not in json.dumps(wire.body(0))
+    assert note not in json.dumps(resumed)
+    assert "memory" in {tool["name"] for tool in wire.body(0)["tools"]}
