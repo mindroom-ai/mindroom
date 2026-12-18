@@ -45,6 +45,22 @@ def test_default_mcp_fields_preserve_existing_grant_binding() -> None:
     assert approval_binding(config) != old_binding
 
 
+def test_disabled_thread_workers_preserve_existing_grant_binding() -> None:
+    """A pre-upgrade timed grant still matches unless thread workers are enabled."""
+    agent: dict[str, str | bool] = {"display_name": "Helper"}
+    data = {"agents": {"helper": agent}}
+    config = Config.model_validate(data)
+    legacy = json.loads(config.model_dump_json())
+    legacy["agents"]["helper"].pop("thread_workers", None)
+    old_binding = hashlib.sha256(json.dumps(legacy, separators=(",", ":")).encode()).hexdigest()
+    assert approval_binding(config) == old_binding
+
+    agent["thread_workers"] = False
+    assert approval_binding(Config.model_validate(data)) == old_binding
+    agent["thread_workers"] = True
+    assert approval_binding(Config.model_validate(data)) != old_binding
+
+
 def test_read_only_wildcard_does_not_mask_retired_builtin_rule(tmp_path: Path) -> None:
     """A predicate that cannot match built-ins must not hide a later retired-name rule."""
     with pytest.raises(ConfigRuntimeValidationError, match="shared_directories_write"):

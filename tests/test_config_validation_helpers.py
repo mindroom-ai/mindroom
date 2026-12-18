@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,7 +17,7 @@ from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, LiveCustomVoice, RealtimeCallProfile
 from mindroom.config.judgment import OpenAIDecisionsJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.main import Config, config_validation_issues
+from mindroom.config.main import Config, ConfigRuntimeValidationError, config_validation_issues
 from mindroom.config.models import DefaultsConfig, EmbedderConfig, ToolConfigEntry, ToolTracePreviewConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.triggers import TriggersConfig
@@ -29,6 +30,52 @@ from tests.runtime_fixture_helpers import test_runtime_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+@pytest.mark.parametrize(
+    ("tools", "private_per", "paired"),
+    [
+        (["browser"], "user_agent", True),
+        (["browser_mcp", "shell"], "user_agent", True),
+        (["browser", "shell"], "user", False),
+        (["shell"], "user_agent", False),
+    ],
+    ids=["browser-only", "mixed-computer", "private-user", "no-browser"],
+)
+def test_thread_workers_exclude_only_agents_providing_computer(
+    tmp_path: Path,
+    tools: list[str],
+    private_per: str,
+    paired: bool,
+) -> None:
+    """Validate the actual Computer provider, not a deployment flag or the browser toolkit alone."""
+    paths = test_runtime_paths(tmp_path)
+    paths = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_COMPUTER_ENABLED": "true",
+        },
+    )
+    data = {
+        "models": {"default": {"provider": "openai", "id": "default-model"}},
+        "agents": {
+            "code": {
+                "display_name": "Code",
+                "include_default_tools": False,
+                "tools": tools,
+                "worker_tools": tools,
+                "private": {"per": private_per},
+                "thread_workers": True,
+            },
+        },
+    }
+    if paired:
+        with pytest.raises(ConfigRuntimeValidationError, match=r"agents\.code\.thread_workers.*Computer.*disable"):
+            validate_config_with_runtime(data, paths)
+    else:
+        assert validate_config_with_runtime(data, paths).agents["code"].thread_workers
 
 
 def test_tool_trace_preview_config_defaults_and_independent_overrides() -> None:

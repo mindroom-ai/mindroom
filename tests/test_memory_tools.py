@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, patch
 
@@ -11,6 +12,7 @@ import pytest
 from openai import AuthenticationError
 
 import mindroom.tools  # noqa: F401
+from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -22,8 +24,10 @@ from mindroom.memory.functions import build_memory_prompt_parts, search_agent_me
 from mindroom.memory.shared import MemoryNotFoundError, MemorySearchOutcome
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
-from tests.memory_plugin_support import memory_provider, memory_turn, note_state
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.memory_plugin_support import SYNTHETIC_PLUGIN, memory_provider, memory_turn, note_state
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -990,8 +994,8 @@ async def test_scope_uses_the_dispatch_config_after_a_backend_change(tmp_path: P
 @pytest.mark.asyncio
 async def test_plugin_scope_rechecks_live_state_and_does_not_infer_credential_repairs(tmp_path: Path) -> None:
     """Recall and explicit search read the same room independently."""
-    async with memory_turn(tmp_path, supports_scope_hint=True) as turn:
-        backend = memory_provider(turn.plugins)
+    async with memory_turn(tmp_path, name=SYNTHETIC_PLUGIN, supports_scope_hint=True) as turn:
+        backend = memory_provider(turn.plugins, SYNTHETIC_PLUGIN)
         backend.read_state = True
         tools = MemoryTools("general", turn.config, turn.runtime_paths, turn.execution_identity)
         with patch.object(turn.client, "room_get_state", side_effect=[note_state("old"), note_state("fresh")]):
@@ -1010,6 +1014,35 @@ async def test_plugin_scope_rechecks_live_state_and_does_not_infer_credential_re
         ]
         assert backend.calls[1][3:] == (2, False)
         assert backend.calls[2][2] == 50
+
+
+@pytest.mark.asyncio
+async def test_plugin_tool_refusal_after_successful_recall_is_operation_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model can finish its reply after a tool search is denied by the same provider that supplied recall."""
+    model = ScriptedModel([calls(tool_call("memory", "search", action="search", query="Atlas")), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with memory_turn(tmp_path, name=SYNTHETIC_PLUGIN) as turn:
+        turn.config.agents["general"].tools = ["memory"]
+        backend = memory_provider(turn.plugins, SYNTHETIC_PLUGIN)
+        backend.failures["search"] = [MemoryPolicyError()]
+        tools = MemoryTools("general", turn.config, turn.runtime_paths)
+        assert await tools.memory("add", content="Atlas ships Friday.") == "Memorized: Atlas ships Friday."
+        # The provider's add ran without spending the queued explicit-search refusal on a pre-add lookup.
+        assert [op for op, *_ in backend.calls] == ["add"]
+
+        ctx = replace(make_turn_context("general"), prompt="Atlas", inline_tools=True, show_tool_calls=False)
+        result = await ai_response(ctx, turn.runtime_paths, turn.config)
+
+        assert result.text == "Done."
+        assert result.failed is None
+        first, second = model.requests
+        assert any(m.is_turn_context and "Atlas ships Friday." in str(m.content) for m in first.messages)
+        [tool_reply] = [m.content for m in second.messages if m.role == "tool"]
+        assert tool_reply == "Failed to search memories: Memory access denied."
+        assert [op for op, *_ in backend.calls] == ["add", "recall", "search"]
 
 
 @pytest.mark.asyncio

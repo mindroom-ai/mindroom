@@ -19,6 +19,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
+from mindroom.delegation.personas import _inline_persona
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
@@ -30,9 +31,17 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.response_shutdown_diagnostics import (
+    ResponseShutdownPhase,
+    ResponseShutdownPhaseTrace,
+    context_with_response_shutdown_trace,
+)
 from mindroom.timing import DispatchPipelineTiming
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import replay_settings
+from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import SYNTHETIC_PLUGIN
 from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers, make_turn_context
@@ -458,13 +467,69 @@ async def test_prepare_agent_and_prompt_keeps_cold_default_workspace_serial(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "skip"),
+    [
+        ("none", None),
+        (f"plugin:{SYNTHETIC_PLUGIN}", None),
+        ("file", "persona"),
+        ("file", "sandbox"),
+        ("file", "minimal"),
+        ("mem0", "persona"),
+        ("mem0", "sandbox"),
+        ("mem0", "minimal"),
+    ],
+)
+async def test_prompt_preparation_does_not_probe_workspace_or_resolve_a_provider_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    skip: str | None,
+) -> None:
+    """Disabled, skipped and independently named plugin turns need no overlap-specific I/O."""
+    probe = MagicMock(side_effect=AssertionError("unexpected workspace readiness probe"))
+    resolve = MagicMock(side_effect=AssertionError("unexpected early provider resolution"))
+    memory = AsyncMock(return_value=MemoryPromptParts())
+    build = MagicMock(return_value=_build())
+    monkeypatch.setattr(ai_module, "agent_build_can_overlap_file_memory", probe)
+    monkeypatch.setattr("mindroom.memory.functions.resolve_memory_backend", resolve)
+    monkeypatch.setattr(ai_module, "build_memory_prompt_parts", memory)
+    monkeypatch.setattr(ai_module, "create_agent", build)
+    timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+    config, paths = _prompt_preparation_config(backend), test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    await prepare_agent_and_prompt_for_test(
+        make_turn_context("general"),
+        prompt="hello",
+        runtime_paths=paths,
+        config=config,
+        pipeline_timing=timing,
+        persona=_inline_persona("You are a reviewer.", None, None, None) if skip == "persona" else None,
+        worker_sandbox=WorkerSandboxConfig() if skip == "sandbox" else None,
+        agent_mode="minimal" if skip == "minimal" else None,
+    )
+    assert memory.await_count == (0 if skip else 1)
+    probe.assert_not_called()
+    resolve.assert_not_called()
+    build.assert_called_once()
+    parallel = backend == "mem0"
+    assert timing.metadata["prompt_branches_parallel"] is parallel
+    assert timing.metadata["prompt_branches_memory_backend"] == backend
+    assert "prompt_branches_serial_reason" not in timing.metadata
+    assert ("prompt_branches_start" in timing.marks) is parallel
+    assert ("prompt_branches_ready" in timing.marks) is parallel
+
+
+@pytest.mark.asyncio
 async def test_serial_agent_build_cancellation_drains_the_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation must wait for a serial build before it propagates."""
+    """A skipped File turn drains its serial build under agent-preparation diagnostics."""
     build_started = threading.Event()
     release_build = threading.Event()
+    timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+    trace = ResponseShutdownPhaseTrace()
 
     def blocked_create_agent(*_args: object, **_kwargs: object) -> AgentBuild:
         build_started.set()
@@ -480,13 +545,19 @@ async def test_serial_agent_build_cancellation_drains_the_build(
             prompt="hello",
             runtime_paths=test_runtime_paths(tmp_path),
             config=_prompt_preparation_config("file"),
+            agent_mode="minimal",
+            pipeline_timing=timing,
         ),
+        context=context_with_response_shutdown_trace(trace),
     )
     try:
         assert await asyncio.to_thread(build_started.wait, 5)
+        assert timing.metadata["prompt_branches_parallel"] is False
+        assert timing.marks["memory_prepare_ready"] <= timing.marks["agent_build_start"]
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()
+        assert trace.phase == ResponseShutdownPhase.AGENT_PREPARATION
 
         release_build.set()
         with pytest.raises(asyncio.CancelledError):
@@ -494,6 +565,7 @@ async def test_serial_agent_build_cancellation_drains_the_build(
     finally:
         release_build.set()
         await asyncio.gather(task, return_exceptions=True)
+    assert trace.phase == ResponseShutdownPhase.RESPONSE_EXECUTION
 
 
 @pytest.mark.asyncio
@@ -528,6 +600,8 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
         ),
     )
     monkeypatch.setattr(ai_module, "create_agent", create_agent_mock)
+    probe = MagicMock(side_effect=AssertionError("reusable build must not probe workspace readiness"))
+    monkeypatch.setattr(ai_module, "agent_build_can_overlap_file_memory", probe)
     monkeypatch.setattr(ai_module, "prepare_agent_execution_context", prepare_history)
 
     prepared = await prepare_agent_and_prompt_for_test(
@@ -545,6 +619,7 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
     assert prepared.unseen_event_ids == ["$memory"]
     assert prepared.prepared_history.prepared_context_tokens == 42
     create_agent_mock.assert_not_called()
+    probe.assert_not_called()
 
 
 @pytest.mark.asyncio

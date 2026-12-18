@@ -643,6 +643,17 @@ async def _call_job(
             runtime_paths=context.runtime_paths,
             response_event_id=response_event_id,
         )
+        # The function was built under the reply's placement, not the config that accepted this approval.
+        if (
+            decision.approved
+            and decision.human_approved
+            and (live := context.current_config) is not context.config
+            and context.agent_name in live.agents
+            and context.worker_target().thread_worker_key
+            != replace(context, config=live).worker_target().thread_worker_key
+        ):
+            msg = "The thread worker placement changed while this tool job was awaiting approval; retry the request."
+            raise PermissionError(msg)
         if decision.approved:
             runtime.finish_pre_execution_approval(job_id)
         return decision

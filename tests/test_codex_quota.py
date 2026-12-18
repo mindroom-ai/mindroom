@@ -6,13 +6,21 @@ import errno
 import stat
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from mindroom.credentials.manager import get_runtime_credentials_manager
-from mindroom.providers.openai.codex_auth import codex_login_owner, delete_codex_auth, user_codex_home, write_codex_auth
-from mindroom.usage import codex_quota, limit_store
-from mindroom.usage.codex_quota import read_codex_quota
+from mindroom.providers.openai import codex_usage
+from mindroom.providers.openai.codex_auth import (
+    borrow_managed_codex_login,
+    codex_login_owner,
+    delete_codex_auth,
+    user_codex_home,
+    write_codex_auth,
+)
+from mindroom.usage import codex_quota, limit_store, provider_probes
+from mindroom.usage.codex_quota import probe_codex_quota, read_codex_quota
 from mindroom.usage.limit_store import format_utc_iso, normalize_codex_scope_key
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fixture_helpers import test_runtime_paths
@@ -21,6 +29,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.openai.codex_auth import BorrowedCodexLogin
 
 _USER = "@fictional:example.org"
 _NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
@@ -35,11 +45,100 @@ def signed_in_quota(tmp_path: Path) -> tuple[RuntimePaths, Path, str]:
     manager = get_runtime_credentials_manager(paths)
     write_codex_auth(
         home,
-        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        {
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "account_id": "workspace-a"},
+        },
         credentials_manager=manager,
     )
     scope = normalize_codex_scope_key(home, codex_login_owner(codex_home=home, credentials_manager=manager))
     return paths, home, scope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["ok", "mismatch", "not_signed_in", "probe_failed", "newer", "reconnected"])
+async def test_live_probe_only_updates_current_display_windows(
+    signed_in_quota: tuple[RuntimePaths, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+    result: str,
+) -> None:
+    """Verify account identity, write ordering, rejection behavior, and separation from send grants."""
+    paths, home, scope = signed_in_quota
+    prior = {"x-codex-primary-used-percent": 20, "x-codex-primary-reset-after-seconds": 600}
+    limit_store.record_codex_headers(scope, prior, now=_NOW - timedelta(seconds=1))
+    grants = codex_usage._SCOPES.copy()
+    borrow = Mock(wraps=borrow_managed_codex_login)
+    monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", borrow)
+
+    async def fetch(_token: str, account_id: str | None) -> dict | str:
+        assert account_id == "workspace-a"
+        if result in {"not_signed_in", "probe_failed"}:
+            return result
+        if result == "newer":
+            limit_store.record_codex_headers(
+                scope,
+                {"x-codex-secondary-used-percent": 45, "x-codex-secondary-reset-after-seconds": 600},
+                now=_NOW + timedelta(seconds=1),
+            )
+        if result == "reconnected":
+            write_codex_auth(
+                home,
+                {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+                credentials_manager=get_runtime_credentials_manager(paths),
+            )
+        return {
+            "account_id": "workspace-b" if result == "mismatch" else account_id,
+            "rate_limit": {"primary_window": {"used_percent": 30, "reset_after_seconds": 600}},
+        }
+
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    assert await probe_codex_quota(paths, _USER, "work", _NOW) == (result in {"ok", "newer"})
+    reading = limit_store.get_passive_windows("codex", scope)
+    percentages = [window.used_percent for window in reading.windows] if reading else []
+    assert percentages == {"ok": [30], "not_signed_in": [], "newer": [20, 45]}.get(result, [20])
+    assert (home / "auth.json").exists()
+    borrow.assert_called_once()
+    assert borrow.call_args.kwargs["user_scoped"] is True
+    assert "rejected_access_token" not in borrow.call_args.kwargs
+    assert grants == codex_usage._SCOPES
+
+
+@pytest.mark.asyncio
+async def test_stale_borrow_cannot_refresh_replacement_login(
+    signed_in_quota: tuple[RuntimePaths, Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reconnect between probe preparation and the locked borrow cannot refresh the replacement."""
+    paths, home, scope = signed_in_quota
+    manager = get_runtime_credentials_manager(paths)
+
+    def replace_then_borrow(
+        codex_home: str,
+        *,
+        credentials_manager: CredentialsManager | None,
+        expected_owner: str | None,
+        user_scoped: bool,
+    ) -> BorrowedCodexLogin:
+        write_codex_auth(
+            home,
+            {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "invented"}},
+            credentials_manager=manager,
+        )
+        return borrow_managed_codex_login(
+            codex_home,
+            credentials_manager=credentials_manager,
+            expected_owner=expected_owner,
+            user_scoped=user_scoped,
+        )
+
+    refresh, fetch = Mock(), AsyncMock()
+    monkeypatch.setattr("mindroom.providers.openai.codex_auth._refresh_codex_tokens", refresh)
+    monkeypatch.setattr(provider_probes, "borrow_managed_codex_login", replace_then_borrow)
+    monkeypatch.setattr(provider_probes, "fetch_codex_usage", fetch)
+    assert not await probe_codex_quota(paths, _USER, "work", _NOW, expected_scope=scope)
+    refresh.assert_not_called()
+    fetch.assert_not_awaited()
+    assert (home / "auth.json").exists()
 
 
 def test_private_quota_history_preserves_window_times_and_bounds_checkpoint(

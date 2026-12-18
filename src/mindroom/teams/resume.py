@@ -317,10 +317,11 @@ async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
     The resume checks each member's decisions against the member's tools before anything runs; every other member
     builds on its first delegation, as in a turn.
     """
-    paused_members = {member.agent_id for member in paused.member_responses}
-    for member in team.members:
-        if member.id in paused_members:
-            await member.ensure_built()
+    for record in paused.member_responses:
+        member = next((item for item in team.members if item.id == record.agent_id), None)
+        if member is not None:
+            build = await member.ensure_built()
+            record.check_thread_worker_key(build.spec.thread_worker_key)
 
 
 def hydrate_team_member_runs(

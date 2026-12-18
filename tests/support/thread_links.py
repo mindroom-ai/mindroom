@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast
 from unittest.mock import AsyncMock, Mock
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import nio
 import pytest
@@ -32,17 +32,16 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-THREAD_LINK_FIXTURE = Path(__file__).resolve().parents[2] / "docs/dev/thread-links-v1.json"
+THREAD_LINK_FIXTURE = Path(__file__).resolve().parents[2] / "docs/dev/thread-links-v2.json"
 
 
 class _LinkArguments(TypedDict, total=False):
     room_id: str
     thread_id: str
-    result_page: int
 
 
 class ThreadLinksMatrix:
-    """Serve Matrix point reads, relations, and scoped room history over one event stream."""
+    """Serve Matrix point reads and relations over one event stream."""
 
     def __init__(self, context: ToolRuntimeContext, journal_store: EventJournalStore) -> None:
         self.fixture = json.loads(THREAD_LINK_FIXTURE.read_text())
@@ -52,7 +51,6 @@ class ThreadLinksMatrix:
         self.fail_room: str | None = None
         self.fail_type: str | None = None
         self.lost_type: str | None = None
-        self.hidden_history_events: set[str] = set()
         self.attempts: list[tuple[str, str, dict[str, Any]]] = []
         self.context = context
         self.state_overrides: dict[str, nio.RoomGetStateResponse] = {}
@@ -71,6 +69,7 @@ class ThreadLinksMatrix:
         )
         cast("AsyncMock", client.room_get_event).side_effect = self.get_event
         client.room_get_event_relations = Mock(side_effect=self.relations)
+        client.room_messages = AsyncMock(side_effect=AssertionError("Unexpected room history request"))
         client._send = AsyncMock(side_effect=self.send_http)
         client.room_send = AsyncMock(side_effect=self.send_event)
         client.upload = AsyncMock(return_value=(nio.UploadResponse("mxc://example.org/uploaded"), None))
@@ -126,32 +125,16 @@ class ThreadLinksMatrix:
                 yield parsed
 
     async def send_http(self, response_class: type, _method: str, path: str, *, response_data: tuple[str]) -> object:
-        """Serve original wire events and bounded room history separately from the journal."""
+        """Serve original wire events separately from the journal."""
         url = urlsplit(path)
+        assert response_class is RawRoomEventResponse, f"Unexpected Matrix request: {url.path}"
         (room,) = response_data
-        if response_class is RawRoomEventResponse:
-            event_id = unquote(url.path.rsplit("/", 1)[-1])
-            source = self.events.get((room, event_id))
-            return (
-                RawRoomEventResponse.from_dict(source, room)
-                if source is not None
-                else nio.RoomGetEventError("Missing", "M_NOT_FOUND")
-            )
-        assert url.path.endswith("/messages")
-        filter_types = json.loads(parse_qs(url.query)["filter"][0])["types"]
-        assert filter_types == ["io.mindroom.thread.link"]
-        return response_class.from_dict(
-            {
-                "chunk": [
-                    event
-                    for (room_id, _), event in reversed(tuple(self.events.items()))
-                    if room_id == room
-                    and event["type"] in filter_types
-                    and event["event_id"] not in self.hidden_history_events
-                ][:100],
-                "start": "recent",
-            },
-            room,
+        event_id = unquote(url.path.rsplit("/", 1)[-1])
+        source = self.events.get((room, event_id))
+        return (
+            RawRoomEventResponse.from_dict(source, room)
+            if source is not None
+            else nio.RoomGetEventError("Missing", "M_NOT_FOUND")
         )
 
     async def send_event(self, *, room_id: str, message_type: str, content: dict[str, Any], **kwargs: Any) -> object:  # noqa: ANN401

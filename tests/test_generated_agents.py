@@ -208,6 +208,7 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
         contacts={},
         matrix_username="jarvis",
         named_workers=2,
+        thread_workers=True,
         worker_scope="user_agent",
     )
     config = validate_config_with_runtime(raw, test_runtime_paths(tmp_path))
@@ -223,6 +224,7 @@ def test_a_created_agent_replaces_identity_fields(tmp_path: Path) -> None:
     assert data["contacts"] is None
     assert data["delegate_to"] == [created.agent_name]
     assert data["named_workers"] == 0
+    assert data["thread_workers"] is False
     assert data["allow_self_config"] is False
     assert data["created_agents_per_owner"] == 0
     assert data["matrix_username"] is None

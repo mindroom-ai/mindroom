@@ -33,7 +33,6 @@ from mindroom.tool_system.worker_routing import (
     detached_execution_identity,
 )
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
@@ -206,10 +205,12 @@ class ToolRuntimeContext:
     tool_calls_shown: bool = False
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
+    # Reply turn identity, and in a delegated child the turn that delegated it. Voice dispatches need no reply turn ID.
     turn_id: str | None = None
     parent_turn_id: str | None = None
     _delegated_child: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
+    # Background gateways keep the normal worker even when their durable owner belongs to a thread.
+    _background_worker: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Vetted fork parent ``(room_id, thread_id)`` scopes loaded into this turn's history.
     fork_parent_scopes: frozenset[tuple[str, str]] = frozenset()
     automation_origin: str | None = None
@@ -385,17 +386,7 @@ class ToolRuntimeContext:
                 "Team and router dispatches have no single agent execution scope."
             )
             raise ValueError(msg)
-        # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        target = resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        ).worker_target
-        # A subagent turn's own worker stays with the target, so a plugin that keeps it reaches that worker later.
-        return replace(target, placement=placement_for_session(self.session_id))
+        return _tool_worker_target(self)
 
     # Preserve the established ToolRuntimeContext API for plugins.
     resolve_worker_target = worker_target
@@ -467,14 +458,7 @@ class DetachedToolRuntime:
 
     def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the live tool routing target independently of a durable row."""
-        from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
-
-        return resolve_agent_execution(
-            self.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=self.execution_identity,
-        ).worker_target
+        return _tool_worker_target(self)
 
 
 type ToolExecutionContext = ToolRuntimeContext | DetachedToolRuntime
@@ -498,6 +482,21 @@ def tool_execution_scope(context: ToolExecutionContext) -> AbstractContextManage
     if isinstance(context, DetachedToolRuntime):
         return detached_authority_scope(context.authority, context.execution_identity)
     return tool_runtime_context(context)
+
+
+def _tool_worker_target(context: ToolExecutionContext) -> ResolvedWorkerTarget:
+    # why-lazy: runtime resolution loads the config and credential modules, which slim tool authoring must not.
+    from mindroom.runtime_resolution import resolve_agent_execution  # noqa: PLC0415
+
+    execution = resolve_agent_execution(
+        context.agent_name,
+        context.config,
+        context.runtime_paths,
+        execution_identity=context.execution_identity,
+    )
+    if isinstance(context, ToolRuntimeContext) and context._background_worker:
+        return execution.worker_target
+    return execution.tool_worker_target(context.config, context.runtime_paths)
 
 
 def _agent_workspace_root(context: ToolExecutionContext, *, create: bool) -> Path:
@@ -614,7 +613,7 @@ class ToolRuntimeSupport:
         *,
         correlation_id: str | None = None,
     ) -> ToolRuntimeContext | None:
-        """Rebuild live context without inferring missing durable owner authority."""
+        """Rebuild context for a background operation without inferring missing durable owner authority."""
         if not identity.room_id or not identity.session_id or not identity.requester_id:
             msg = "Tool execution identity requires a room, session, and requester."
             raise ValueError(msg)
@@ -625,12 +624,13 @@ class ToolRuntimeSupport:
             reply_to_event_id=None,
             session_id=identity.session_id,
         )
-        return self.build_context(
+        context = self.build_context(
             target,
             user_id=identity.requester_id,
             agent_name=identity.agent_name,
             correlation_id=correlation_id,
         )
+        return replace(context, _background_worker=True) if context is not None else None
 
     def build_turn_context(
         self,
