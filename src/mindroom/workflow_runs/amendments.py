@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Never
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, SERVED_RUN_STATES
-from mindroom.workflow_runs.replay import node_digest, parent_group, receipt, split_key
+from mindroom.workflow_runs.models import LIVE_NODE_STATES, SERVED_RUN_STATES, NodeProtection, WorkflowNodeState
+from mindroom.workflow_runs.replay import INTERRUPTED, is_sdk_submission, node_digest, parent_group, receipt, split_key
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -142,11 +142,15 @@ async def boundary(
     if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
         await run_blocking_until_complete(decide, "rejected", "The workflow owner's access is unavailable.")
         return
-    rows = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, light=True))
-    prefix = {row.key: row for row in rows if row.attempt == run.attempt and "child_run_id" not in row.links}
-    if any(row.state in LIVE_NODE_STATES for row in rows):
-        # A root SDK boundary normally joins all work; older, still-reconciling calls must not cross a cut.
+    rows = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, include_stale=True, light=True))
+    if any(
+        row.state in LIVE_NODE_STATES
+        and not (row.attempt != run.attempt and row.kind == "ask" and row.state is WorkflowNodeState.WAITING)
+        for row in rows
+    ):
+        # Orphan question cards have no effect in flight; live child work is still fenced by its parent call.
         return
+    prefix = {row.key: row for row in rows if row.attempt == run.attempt and not row.stale and is_sdk_submission(row)}
     if (missing := next((row for row in prefix.values() if row.wire_digest is None), None)) is not None:
         await run_blocking_until_complete(decide, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return
@@ -213,32 +217,45 @@ async def replay(
 async def recover_call(
     engine: WorkflowEngine,
     run: WorkflowRun,
-    saved: WorkflowNode | None,
+    saved: WorkflowNode,
     request: NodeRequest,
 ) -> NodeReceipt | None:
-    """Replay a protected call even if uncached or failed, and prohibit divergence on recovery."""
-    if saved is not None and saved.protected:
-        if saved.wire_digest != wire_digest(request) or saved.state in LIVE_NODE_STATES:
-            fail_recovery(engine, run, f"Recovered script changed protected call n{saved.seq}.")
-        if saved.attempt != run.attempt:
-            await run_blocking_until_complete(engine.store.reuse_protected, run, saved)
-        return replace(receipt(saved), cached=True)
-    await require_new_call(engine, run, request.key)
-    return None
+    """Replay settled work even if uncached or failed, leaving unfinished work to ordinary reconciliation."""
+    live = saved.state in LIVE_NODE_STATES
+    if (
+        saved.wire_digest is None
+        or saved.wire_digest != wire_digest(request)
+        or (live and saved.protected is NodeProtection.SEALED)
+    ):
+        fail_recovery(engine, run, f"Cannot verify recovered call n{saved.seq}.")
+    if saved.protected is NodeProtection.RECOVERING and saved.error == INTERRUPTED:
+        # There is nothing to preserve at this key; a queued amendment may replace it before it starts.
+        await engine.stamp(saved, run.epoch, protected=NodeProtection.NONE)
+        return None
+    if live:
+        return None
+    if saved.attempt != run.attempt:
+        await run_blocking_until_complete(engine.store.reuse_protected, run, saved)
+    return replace(receipt(saved), cached=True)
 
 
 async def require_new_call(engine: WorkflowEngine, run: WorkflowRun, key: str | None) -> None:
-    """Do not let a new call or source snapshot change the inside of a protected group."""
+    """Keep sealed groups closed; interrupted groups can still reach unstarted calls in their lanes."""
+    if run.attempt == 1 and run.revision is None:
+        return
     if key is not None and (parent := parent_group(split_key(key)[0])) is not None:
         group = await run_blocking_until_complete(engine.store.get_node, run.run_id, parent)
-        if group is not None and group.protected:
+        if group is not None and group.protected is NodeProtection.SEALED:
             fail_recovery(engine, run, f"Recovered script added work to protected group n{group.seq}.")
-    await require_recovered(engine, run)
+    else:
+        await require_recovered(engine, run, except_key=key or "")
 
 
-async def require_recovered(engine: WorkflowEngine, run: WorkflowRun) -> None:
-    """Only the full protected prefix can authorize new work or a successful report after restart."""
-    if run.revision is not None and (missing := await run_blocking_until_complete(engine.store.next_protected, run)):
+async def require_recovered(engine: WorkflowEngine, run: WorkflowRun, *, except_key: str = "") -> None:
+    """Require the protected prefix before crossing a root boundary or reporting success."""
+    if run.attempt > 1 and (
+        missing := await run_blocking_until_complete(partial(engine.store.next_protected, run, except_key=except_key))
+    ):
         fail_recovery(engine, run, f"Recovered script omitted protected call n{missing}.")
 
 

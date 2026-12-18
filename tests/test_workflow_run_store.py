@@ -31,7 +31,9 @@ from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
+    Amendment,
     DispatchHandle,
+    NodeProtection,
     WorkflowNode,
     WorkflowNodeState,
     WorkflowRun,
@@ -1261,6 +1263,31 @@ def test_log_returns_the_last_lines_in_order(open_backend_store: OpenStore, tmp_
     store.append_log(_RUN_B, 0, "other run")
     assert store.log(_RUN_A) == ["line 0", "line 1", "line 2", "line 3"]
     assert store.log(_RUN_A, limit=2) == ["line 2", "line 3"]
+
+
+def test_queued_amendment_protects_sdk_calls_without_a_revision(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Both database backends keep SDK evidence without promoting display rows or applying the source."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=1))
+    sdk = store.put_node(_node(kind="ask", state=WorkflowNodeState.COMPLETED), run.epoch)
+    child = replace(sdk, key="@0?1:ad78da5bce35")
+    store.put_node(child, run.epoch)
+    proposal = Amendment(
+        id="replacement",
+        author=run.owner_user_id,
+        reason="benchmark",
+        from_digest=run.source_digest,
+        to_digest="candidate-digest",
+        epoch=run.epoch,
+        status="queued",
+    )
+    store.propose_amendment(run.run_id, proposal, "replacement source", available=True)
+    recovering = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    assert (recovering.revision, recovering.source, store.amendments(run.run_id)) == (None, run.source, [proposal])
+    assert [(row.key, row.protected) for row in store.nodes(run.run_id)] == [
+        (sdk.key, NodeProtection.RECOVERING),
+        (child.key, NodeProtection.NONE),
+    ]
 
 
 def _schema_version(path: Path) -> int:

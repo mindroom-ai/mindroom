@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ __all__ = [
     "UNSETTLED_NODE_STATES",
     "Amendment",
     "DispatchHandle",
+    "NodeProtection",
     "NodeReceipt",
     "NodeRequest",
     "WorkflowNode",
@@ -86,6 +87,14 @@ class WorkflowNodeState(StrEnum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     INDETERMINATE = "indeterminate"
+
+
+class NodeProtection(IntEnum):
+    """Replay without redispatch; only a joined cut seals a group's membership of calls."""
+
+    NONE = 0
+    SEALED = 1
+    RECOVERING = 2
 
 
 UNSETTLED_NODE_STATES = frozenset({WorkflowNodeState.QUEUED, WorkflowNodeState.RUNNING})
@@ -209,7 +218,7 @@ class WorkflowNode:
     digest: str
     request: dict[str, object]
     wire_digest: str | None = None
-    protected: bool = False
+    protected: NodeProtection = NodeProtection.NONE
     generation: int = 1
     state: WorkflowNodeState = WorkflowNodeState.QUEUED
     waiting_on: str | None = None

@@ -25,6 +25,7 @@ __all__ = [
     "changed",
     "decide",
     "indeterminate",
+    "is_sdk_submission",
     "may_have_written",
     "nested_key",
     "node_digest",
@@ -68,6 +69,17 @@ def split_key(key: str) -> tuple[str, int]:
     """Split a node key `lane@index` (or child key `lane@index?<hash>`) into its lane and index."""
     lane, _, index = key.rpartition("@")
     return lane, int(index.partition("?")[0])
+
+
+def is_sdk_submission(node: WorkflowNode) -> bool:
+    """Exclude only rows the engine adds inside another call, not SDK calls lacking replay evidence."""
+    return not (
+        node.wire_digest is None
+        and (
+            (node.kind == "ask" and "?" in node.key.rpartition("@")[2])
+            or (node.kind == "group" and "child_run_id" in node.links)
+        )
+    )
 
 
 def parent_group(lane: str) -> str | None:

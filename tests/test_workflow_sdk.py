@@ -640,6 +640,18 @@ def test_missing_main_reports_what_to_do(gateway: FakeWorkflowGateway, run_sourc
     assert "Define def main(args): and return the report. MindRoom calls it." in gateway.finished["error"]
 
 
+def test_missing_workflow_source_reports_the_error(
+    gateway: FakeWorkflowGateway,
+    sdk: ModuleType,
+    tmp_path: Path,
+) -> None:
+    """A missing attempt source should appear in the run's report, not only in stderr."""
+    with pytest.raises(SystemExit) as raised:
+        sdk.run_workflow(str(tmp_path / "missing.py"))
+    assert raised.value.code == 1
+    assert "FileNotFoundError" in gateway.finished["error"]
+
+
 def test_traceback_keeps_the_users_line_numbers(
     gateway: FakeWorkflowGateway,
     run_source: Callable[[str], None],

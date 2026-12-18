@@ -1442,12 +1442,12 @@ def run(name: str, args: object = None) -> object:
         sys.modules.pop(module_name, None)
 
 
-def _execute_main(gateway: _Gateway, source: bytes, script: _Continuation) -> None:
+def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _Continuation) -> None:
     """Load pristine arguments and a root lane bound to this continuation, including during cleanup."""
     previous, _local.continuation = _local.continuation, script
     module_name = "__workflow__" if script.decision is None else f"__workflow_amend_{script.revision}__"
     try:
-        main = _load_main(source, script.filename, module_name)
+        main = _load_main(read_source(), script.filename, module_name)
         _local.lane = _Lane("")
         try:
             result = main(deepcopy(script.args))
@@ -1477,7 +1477,7 @@ def _validate_amendment(gateway: _Gateway, original: _Continuation, revision: st
 
     def candidate() -> None:
         try:
-            _execute_main(gateway, source.encode(), script)
+            _execute_main(gateway, source.encode, script)
         except _Rejected:
             decision.set_result(False)
         except BaseException as error:
@@ -1504,7 +1504,7 @@ def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
     revision = info.get("revision")
     script = _Continuation(revision if isinstance(revision, str) else None, source_path, info["args"])
     try:
-        _execute_main(gateway, Path(source_path).read_bytes(), script)
+        _execute_main(gateway, Path(source_path).read_bytes, script)
     except BaseException:
         if script.successor is None:
             raise

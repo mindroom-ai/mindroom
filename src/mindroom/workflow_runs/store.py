@@ -34,6 +34,7 @@ from mindroom.workflow_runs.models import (
     TERMINAL_RUN_STATES,
     Amendment,
     DispatchHandle,
+    NodeProtection,
     WorkflowNode,
     WorkflowNodeState,
     WorkflowRun,
@@ -47,7 +48,7 @@ from mindroom.workflow_runs.postgres_backend import (
     PostgresConnection,
     PostgresSchemaError,
 )
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
+from mindroom.workflow_runs.replay import DIRTY_DIGEST, is_sdk_submission, parent_group, result_digest, split_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -125,7 +126,7 @@ _NOT_FAN_OUT = "members_json = 'null'"
 # What a stamp may change on a node: never its identity, its generation, or its outcome.
 _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
-    | {"session_key", "cached", "started_at", "links", "wire_digest"},
+    | {"session_key", "cached", "started_at", "links", "wire_digest", "protected"},
 )
 _HEADLESS_ROOMS = "headless:%"
 _TERMINAL_STATE_VALUES = tuple(sorted(TERMINAL_RUN_STATES))
@@ -549,11 +550,7 @@ class WorkflowRunStore:
                         "previous_source_digest": run.source_digest,
                     },
                 )
-                connection.execute(
-                    "UPDATE workflow_nodes SET protected = 1 WHERE run_id = ? AND attempt = ? AND stale = 0 "
-                    "AND wire_digest IS NOT NULL",
-                    (run.run_id, run.attempt),
-                )
+                _protect_transcript(connection, run, NodeProtection.SEALED)
             connection.execute(
                 "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND id = ?",
                 (status, detail, run.run_id, proposal_id),
@@ -563,7 +560,7 @@ class WorkflowRunStore:
         self.write(decide, run_id=run.run_id, changed=run.run_id)
 
     def reuse_protected(self, run: WorkflowRun, node: WorkflowNode) -> None:
-        """Restamp an accepted prefix node and its display-only nested run groups, without changing outcomes."""
+        """Restamp a protected SDK node and its display-only nested run groups, without changing outcomes."""
 
         def reuse(connection: WorkflowConnection) -> None:
             _fenced(connection, run.run_id, run.epoch)
@@ -575,12 +572,13 @@ class WorkflowRunStore:
 
         self.write(reuse, run_id=run.run_id, changed=run.run_id)
 
-    def next_protected(self, run: WorkflowRun) -> int | None:
+    def next_protected(self, run: WorkflowRun, *, except_key: str = "") -> int | None:
         """Name a protected call not yet replayed by this attempt, without reading its payload."""
         with self.read_connection() as connection:
             row = connection.execute(
-                "SELECT seq FROM workflow_nodes WHERE run_id = ? AND protected = 1 AND attempt != ? LIMIT 1",
-                (run.run_id, run.attempt),
+                "SELECT seq FROM workflow_nodes WHERE run_id = ? AND protected != 0 AND attempt != ? AND key != ? "
+                "ORDER BY seq LIMIT 1",
+                (run.run_id, run.attempt, except_key),
             ).fetchone()
         return None if row is None else int(row["seq"])
 
@@ -1849,7 +1847,7 @@ def _node_from_row(row: WorkflowRow) -> WorkflowNode:
         state=WorkflowNodeState(values["state"]),
         stale=bool(values["stale"]),
         cached=bool(values["cached"]),
-        protected=bool(values["protected"]),
+        protected=NodeProtection(values["protected"]),
     )
     if values["handle"] is not None:
         values["handle"] = DispatchHandle(**values["handle"])
@@ -1926,13 +1924,38 @@ def _update_amendments(
     *,
     clear_prefix: bool,
 ) -> None:
-    if clear_prefix and run.revision is not None:
-        connection.execute("UPDATE workflow_nodes SET protected = 0 WHERE run_id = ? AND protected = 1", (run.run_id,))
+    if clear_prefix:
+        connection.execute("UPDATE workflow_nodes SET protected = 0 WHERE run_id = ? AND protected != 0", (run.run_id,))
         edits["revision"] = None
     if edits.get("finished_at") is not None or edits.get("state") in TERMINAL_RUN_STATES:
         _close_amendments(connection, run.run_id)
-    elif edits.get("state") is WorkflowRunState.STARTING:
-        _close_amendments(connection, run.run_id, retry=True)
+    elif edits.get("state") is WorkflowRunState.STARTING and not clear_prefix:
+        pending = connection.execute(
+            "SELECT status FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL",
+            (run.run_id,),
+        ).fetchone()
+        if pending is not None:
+            validating = pending["status"] == "validating"
+            _protect_transcript(connection, run, NodeProtection.SEALED if validating else NodeProtection.RECOVERING)
+            if validating:
+                _close_amendments(connection, run.run_id, retry=True)
+
+
+def _protect_transcript(connection: WorkflowConnection, run: WorkflowRun, protection: NodeProtection) -> None:
+    """Protect recorded SDK work in the same transaction as the decision or attempt change."""
+    columns = _PG_LIGHT_COLUMNS if isinstance(connection, PostgresConnection) else _LIGHT_COLUMNS
+    rows = _select_node_rows(connection, "run_id = ? AND attempt = ? AND stale = 0", (run.run_id, run.attempt), columns)
+    seqs = [row["seq"] for row in rows if is_sdk_submission(_node_from_row(row))]
+    if seqs:
+        if isinstance(connection, PostgresConnection):
+            selection, ids = "SELECT unnest(?::bigint[])", seqs
+        else:
+            selection, ids = "SELECT value FROM json_each(?)", _dumps(seqs)
+        connection.execute(
+            "UPDATE workflow_nodes SET protected = ? WHERE run_id = ? AND protected != ? "  # noqa: S608 - Fixed selectors.
+            f"AND seq IN ({selection})",
+            (int(protection), run.run_id, int(NodeProtection.SEALED), ids),
+        )
 
 
 def _close_amendments(connection: WorkflowConnection, run_id: str, *, retry: bool = False) -> None:

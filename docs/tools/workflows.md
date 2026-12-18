@@ -140,7 +140,10 @@ An outstanding peer or human wait can delay that boundary indefinitely.
 The same worker runs the replacement against the saved outcomes, including failures and uncached calls, without dispatching those calls again.
 An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
 On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
-An automatic restart keeps the accepted prefix; an interrupted validation may reject the proposal and ask you to resubmit.
+An automatic restart does not repeat settled calls while an amendment is pending or in its accepted prefix.
+An interrupted validation may reject the proposal and ask you to resubmit.
+The replacement cannot take over if past calls cannot be verified, for example on older runs or with opaque Python inputs.
+The replacement runs on a separate thread, so avoid Python features that require the main thread, such as installing signal handlers.
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
 These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
 

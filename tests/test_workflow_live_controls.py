@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi.responses import JSONResponse
 
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs import nodes
+from mindroom.workflow_runs.interactions import ask_child_question
+from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
@@ -21,6 +24,8 @@ if TYPE_CHECKING:
 
     from starlette.types import Receive, Scope, Send
 
+    from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
+    from mindroom.script_runs.models import ScriptCallRecord
     from tests.test_workflow_local_integration import LocalWorkflowStack
 
 pytestmark = pytest.mark.skipif(
@@ -91,6 +96,77 @@ def main(args):
     assert decision["status"] == ("applied" if matches else "rejected")
     assert decision["id"] == receipt["id"]
     assert "source" not in decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "old-wait", "sdk-ask"])
+async def test_amendment_transcript_distinguishes_sdk_and_agent_questions(
+    local_stack: LocalWorkflowStack,
+    change: str,
+) -> None:
+    """Replay the real SDK question, not questions asked inside its completed tool/agent work."""
+    source = """\
+from mindroom.workflow import ask_user, tool
+
+
+def main(args):
+    tool("counter", "append", cached=False, line="test")
+    answer = ask_user("Review now?")
+    return ["original", answer]
+"""
+    got_child_answer: list[str] = []
+
+    async def ask_during_tool() -> None:
+        parent = local_stack.store.get_node(local_stack.run_id, "@0")
+        assert parent is not None
+        got_child_answer.append(await ask_child_question(local_stack.engine, parent.run_id, parent, "Child?", None))
+
+    async def question(key: str | None) -> WorkflowNode:
+        def posted() -> WorkflowNode | None:
+            return next(
+                (
+                    node
+                    for node in local_stack.store.nodes(run.run_id)
+                    if node.kind == "ask"
+                    and node.state is WorkflowNodeState.WAITING
+                    and (node.key == key if key is not None else "?" in node.key)
+                    and "event_id" in node.links
+                ),
+                None,
+            )
+
+        await local_stack.until(posted)
+        node = posted()
+        assert node is not None
+        return node
+
+    local_stack.counting_tool.after_effect = ask_during_tool
+    local_stack.show()
+    run = await local_stack.start(source)
+    child = await question(None)
+    candidate = source.replace('"original"', '"amended"')
+    if change == "sdk-ask":
+        candidate = candidate.replace("Review now?", "Different question?")
+    assert child.wire_digest is None
+    assert await local_stack.engine.answer(run.run_id, child.key, child.generation, "Proceed")
+    sdk = await question("@1")
+    assert sdk.wire_digest is not None
+    if change == "old-wait":
+        # A question abandoned by an earlier attempt has no live caller or effect to join.
+        local_stack.store.put_node(replace(child, key="@0?1:000000000000", attempt=0), run.epoch)
+    await local_stack.call("workflow_write", action="amend", run_id=run.run_id, source=candidate, reason="Review")
+    assert [item.status for item in local_stack.store.amendments(run.run_id)] == ["queued"]
+    assert await local_stack.engine.answer(run.run_id, sdk.key, sdk.generation, "Yes")
+
+    done = await local_stack.engine.wait(run.run_id)
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert (done.result, decision.status) == (
+        (["original", "Yes"], "rejected") if change == "sdk-ask" else (["amended", "Yes"], "applied")
+    )
+    if change == "sdk-ask":
+        assert "changed original call" in (decision.detail or "")
+    assert local_stack.counting_tool.lines == ["test"]
+    assert got_child_answer == ["Proceed"]
 
 
 _FAN_OUT_PREFIX = """\
@@ -211,7 +287,7 @@ def main(args):
         candidate = "from pathlib import Path\nimport time\n" + original.replace(
             '    return "original"',
             """\
-    tool("counter", "count")
+    tool("counter", "append", cached=False, line="unprotected")
     marker = Path(args["marker"])
     if not marker.exists():
         marker.touch()
@@ -232,7 +308,8 @@ def main(args):
     finally:
         release.set()
     await local_stack.until(marker.exists)
-    assert local_stack.store.get_run(run_id).revision == receipt["id"]
+    accepted = local_stack.store.get_run(run_id)
+    assert (accepted.revision, accepted.source, accepted.finished_at) == (receipt["id"], candidate, None)
 
     await local_stack.restart(kill=True)
     await local_stack.next_primary()
@@ -244,7 +321,7 @@ def main(args):
         original_run.job_id,
         "review",
     )
-    assert local_stack.counting_tool.lines == ["write", "benchmark"]
+    assert local_stack.counting_tool.lines == ["write", "unprotected", "unprotected", "benchmark"]
     assert nodes[0].protected
     assert (nodes[0].generation, nodes[0].attempt) == (1, 2)
 
@@ -252,7 +329,7 @@ def main(args):
         await local_stack.call("workflow_write", action="resume", run_id=run_id, rerun=[f"n{nodes[0].seq}"]),
     )
     await wait_for_status(local_stack.jobs, resume["job_id"], "completed")
-    assert local_stack.counting_tool.lines == ["write", "benchmark", "write", "benchmark"]
+    assert local_stack.counting_tool.lines[-3:] == ["write", "unprotected", "benchmark"]
     assert local_stack.store.get_run(run_id).revision is None
 
 
@@ -391,7 +468,7 @@ async def test_interrupted_validation_cannot_wake_the_candidate(
 
     marker = tmp_path / "validating"
     local_stack.counting_tool.after_effect = hold
-    source = 'from mindroom.workflow import tool\n\ndef main(args):\n    tool("counter", "append", line="test")\n    return "original"\n'
+    source = 'from mindroom.workflow import tool\n\ndef main(args):\n    tool("counter", "append", cached=False, line="test")\n    return "original"\n'
     handle = await _start_job(local_stack, source, args={"marker": str(marker)})
     run_id = local_stack.run_id
     try:
@@ -418,8 +495,130 @@ async def test_interrupted_validation_cannot_wake_the_candidate(
     if crash:
         assert (run.result, decision.status) == ("original", "rejected")
         assert "resubmit" in (decision.detail or "")
+        resume = json.loads(await local_stack.call("workflow_write", action="resume", run_id=run_id))
+        await wait_for_status(local_stack.jobs, resume["job_id"], "completed")
+        assert local_stack.counting_tool.lines == ["test", "test"]
     else:
         assert (run.state, decision.status) == (WorkflowRunState.CANCELLED, "overtaken")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_at", ["in-flight", "settling", "ordinary"])
+async def test_restart_during_partial_group(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    restart_at: str,
+) -> None:
+    """Keep settled and just-completed effects, leave ambiguous work ambiguous, and allow unstarted work."""
+    second_paused = asyncio.Event()
+
+    async def pause_second() -> None:
+        if local_stack.counting_tool.lines == ["first", "second"]:
+            second_paused.set()
+            await asyncio.Future[None]()
+
+    async def before_settle(point: str) -> None:
+        if point == "before_settle":
+            await pause_second()
+
+    source = """\
+from mindroom.workflow import ToolError, parallel, tool
+
+
+def checks():
+    tool("counter", "append", cached=False, line="first")
+    try:
+        tool("counter", "append", cached=False, line="second")
+    except ToolError as error:
+        if error.kind != "indeterminate":
+            raise
+    tool("counter", "append", cached=False, line="third")
+
+
+def main(args):
+    parallel([checks, lambda: None])
+    return "original"
+"""
+    with monkeypatch.context() as patch:
+        if restart_at == "in-flight":
+            patch.setattr(local_stack.counting_tool, "after_effect", pause_second)
+        else:
+            patch.setattr(nodes, "hold", before_settle)
+        handle = await _start_job(local_stack, source)
+        run_id = local_stack.run_id
+        await local_stack.until(second_paused.is_set)
+        group, first, second = local_stack.store.nodes(run_id)
+        assert group.kind == "group"
+        assert (first.state, second.state) == (WorkflowNodeState.COMPLETED, WorkflowNodeState.RUNNING)
+        if restart_at != "ordinary":
+            candidate = source.replace(
+                '    return "original"',
+                '    tool("counter", "append", cached=False, line="benchmark")\n    return "amended"',
+            )
+            await local_stack.call("workflow_write", action="amend", run_id=run_id, source=candidate, reason="Review")
+            assert [item.status for item in local_stack.store.amendments(run_id)] == ["queued"]
+        await local_stack.restart(kill=True)
+    await local_stack.next_primary()
+    await wait_for_status(local_stack.jobs, handle["job_id"], "completed")
+    done = local_stack.store.get_run(run_id)
+    assert done.attempt == 2
+    if restart_at != "ordinary":
+        assert done.result == "amended"
+        assert local_stack.counting_tool.lines == ["first", "second", "third", "benchmark"]
+        assert [item.status for item in local_stack.store.amendments(run_id)] == ["applied"]
+        saved = local_stack.store.get_node(run_id, second.key)
+        assert saved is not None
+        state = WorkflowNodeState.INDETERMINATE if restart_at == "in-flight" else WorkflowNodeState.COMPLETED
+        assert (saved.state, saved.generation) == (state, 1)
+    else:
+        assert done.result == "original"
+        assert local_stack.counting_tool.lines == ["first", "second", "first", "second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_amend_can_replace_a_root_call_proved_unstarted_after_restart(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An admitted key is not part of the recovered past if its tool was never invoked."""
+    unclaimed = asyncio.Event()
+    execute = type(local_stack.broker)._execute_trusted_call
+
+    async def before_claim(broker: ScriptToolBroker, request: ScriptToolCallRequest) -> ScriptCallRecord:
+        if request.arguments.get("line") == "old review":
+            unclaimed.set()
+            await asyncio.Future[None]()
+        return await execute(broker, request)
+
+    source = """\
+from mindroom.workflow import tool
+
+
+def main(args):
+    tool("counter", "append", cached=False, line="test")
+    tool("counter", "append", cached=False, line="old review")
+    return "done"
+"""
+    with monkeypatch.context() as patch:
+        patch.setattr(type(local_stack.broker), "_execute_trusted_call", before_claim)
+        handle = await _start_job(local_stack, source)
+        run_id = local_stack.run_id
+        await local_stack.until(unclaimed.is_set)
+        await local_stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=run_id,
+            source=source.replace("old review", "benchmark"),
+            reason="Review",
+        )
+        await local_stack.restart(kill=True)
+    await local_stack.next_primary()
+    done = await local_stack.engine.wait(run_id)
+    assert (done.result, done.error, done.attempt) == ("done", None, 2)
+    assert local_stack.counting_tool.lines == ["test", "benchmark"]
+    [decision] = local_stack.store.amendments(run_id)
+    assert (decision.status, done.revision) == ("applied", decision.id)
+    await wait_for_status(local_stack.jobs, handle["job_id"], "completed")
 
 
 @pytest.mark.asyncio

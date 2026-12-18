@@ -374,12 +374,11 @@ async def _saved_source(
         amendments.require_unparked(engine, run, "source", key)
         if detail := engine.failed_replays.get(run_id):
             raise WorkflowRunStoreError(detail)
-        if run.revision is not None:
-            if saved is not None and saved.protected:
-                if (pinned := await _exact_source(engine, run, saved, name)) is not None:
-                    return pinned
-                amendments.fail_recovery(engine, run, f"Cannot read protected saved workflow n{saved.seq}.")
-            await amendments.require_new_call(engine, run, key)
+        if saved is not None and saved.protected:
+            if (pinned := await _exact_source(engine, run, saved, name)) is not None:
+                return pinned
+            amendments.fail_recovery(engine, run, f"Cannot read protected saved workflow n{saved.seq}.")
+        await amendments.require_new_call(engine, run, key)
         pinned = await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, saved)
         if key is not None and not split_key(key)[0] and not _reuse_saved_source(run, saved, name, pinned):
             await amendments.boundary(engine, run, "source", key, compatible=continuation is not None)
@@ -487,11 +486,11 @@ async def admit(
         if detail := engine.failed_replays.get(current.run_id):
             raise WorkflowRunStoreError(detail)
         saved = await run_blocking_until_complete(engine.store.get_node, current.run_id, request.key)
-        if (
-            current.revision is not None
-            and (replayed := await amendments.recover_call(engine, current, saved, request)) is not None
-        ):
-            return replayed
+        if saved is not None and saved.protected:
+            if (replayed := await amendments.recover_call(engine, current, saved, request)) is not None:
+                return replayed
+        else:
+            await amendments.require_new_call(engine, current, request.key)
         result = await _admit_gated(engine, current, attempt, request, saved, continuation=continuation)
         if result.state not in LIVE_NODE_STATES and current.state is WorkflowRunState.WAITING:
             await engine.restate(asked_run.run_id)
@@ -522,6 +521,9 @@ async def _admit_gated(
     if reused is not None:
         return reused
     if not split_key(request.key)[0]:
+        # A protected call proved to have never started may dispatch, but not jump over other saved work.
+        if saved is not None and saved.protected:
+            await amendments.require_new_call(engine, run, request.key)
         await amendments.boundary(engine, run, "node", request.key, compatible=continuation is not None)
     lineage_reran = turn_ctx is not None and any(not turn.cached for turn in turn_ctx.earlier)
     # A completed, cacheable row that did not hit here has a changed digest.
@@ -540,7 +542,7 @@ async def _admit_gated(
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
 
 
-async def _resolve_saved(  # noqa: C901 - replay decisions share the saved node and digest
+async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the saved node and digest
     engine: WorkflowEngine,
     run: WorkflowRun,
     epoch: int,
@@ -572,7 +574,11 @@ async def _resolve_saved(  # noqa: C901 - replay decisions share the saved node 
             saved = replace(saved, label=_attempt_label(saved, request.meta))
         live, handle = await reconcile(engine, run, saved, epoch), saved.handle
         saved = cast("WorkflowNode", await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key))
-    action = decide(saved, digest, cached=request.meta.get("cached") is not False)
+        if saved.protected and (replayed := await amendments.recover_call(engine, run, saved, request)) is not None:
+            return saved, None, replayed
+    action = (
+        "attach" if live and saved.protected else decide(saved, digest, cached=request.meta.get("cached") is not False)
+    )
     if action != "run":
         return saved, None, await _reuse_saved(engine, run, epoch, saved, request, members, action)
     if live and saved.kind == "ask":
