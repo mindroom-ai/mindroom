@@ -50,7 +50,7 @@ const enterprisePricing = {
 
 const noPlanPricing = {
   ...enterprisePricing,
-  trial: { enabled: true, days: 3, applicable_plans: ['byok', 'hobby', 'pro'] },
+  trial: { enabled: false, days: 3, applicable_plans: ['byok', 'hobby', 'pro'] },
   plans: {
     free: {
       name: 'No plan',
@@ -140,7 +140,26 @@ describe('BillingPage', () => {
     expect(screen.queryByText('Active')).not.toBeInTheDocument()
     expect(screen.queryByText('Plan Includes:')).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute('href', '/dashboard/billing/upgrade')
-    expect(screen.getByText(/Choose a plan to run a hosted MindRoom instance; your first plan starts with a 3-day free trial\./)).toBeInTheDocument()
+    expect(screen.getByText(/Choose a plan to run a hosted MindRoom instance\./)).toBeInTheDocument()
+    expect(screen.queryByText(/free trial/i)).not.toBeInTheDocument()
+  })
+
+  it('shows an existing trial countdown even when new trials are disabled', async () => {
+    ;(useSubscription as jest.Mock).mockReturnValue({
+      subscription: {
+        tier: 'hobby', status: 'trialing', can_run_instances: true,
+        stripe_subscription_ended: false, stripe_subscription_id: 'sub_existing_trial',
+        trial_ends_at: new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString(),
+      },
+      loading: false,
+      refresh: jest.fn(),
+    })
+    ;(getPricingConfig as jest.Mock).mockResolvedValue(noPlanPricing)
+
+    render(<BillingPage />)
+
+    expect(await screen.findByText(/Free trial until:/)).toBeInTheDocument()
+    expect(screen.getByText(/2 days remaining/)).toBeInTheDocument()
   })
 
   it('lets a lapsed plan holder choose their old plan again', async () => {
@@ -201,9 +220,12 @@ describe('BillingPage', () => {
     expect(screen.queryByRole('button', { name: /Update Payment Method/ })).not.toBeInTheDocument()
   })
 
-  it('keeps an unpaid plan current and points to fixing billing instead of a new checkout', async () => {
+  it.each([
+    ['unpaid', /stopped until billing is fixed/],
+    ['incomplete', /A successful payment is required/],
+  ])('keeps a plan with status %s current and points to billing instead of a new checkout', async (status, message) => {
     ;(useSubscription as jest.Mock).mockReturnValue({
-      subscription: { tier: 'hobby', status: 'unpaid', can_run_instances: false, stripe_subscription_ended: false, stripe_subscription_id: 'sub_123' },
+      subscription: { tier: 'hobby', status, can_run_instances: false, stripe_subscription_ended: false, stripe_subscription_id: 'sub_123' },
       loading: false,
       refresh: jest.fn(),
     })
@@ -217,7 +239,7 @@ describe('BillingPage', () => {
 
     render(<BillingPage />)
 
-    expect(await screen.findByText(/stopped until billing is fixed/)).toBeInTheDocument()
+    expect(await screen.findByText(message)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Choose Hobby' })).not.toBeInTheDocument()
     expect(screen.getByText('Contact support to downgrade')).toBeInTheDocument()
   })

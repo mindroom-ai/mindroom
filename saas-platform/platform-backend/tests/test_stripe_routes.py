@@ -236,13 +236,40 @@ class TestStripeRoutesEndpoints:
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = history
         mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
-        with patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"):
+        with (
+            patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
+            patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=True),
+        ):
             response = client.post("/stripe/checkout", json={"tier": "pro", "billing_cycle": "monthly"})
 
         assert response.status_code == 200
         mock_stripe.Subscription.list.assert_called_once_with(customer="cus_test_123", status="all", limit=100)
         params = mock_stripe.checkout.Session.create.call_args.kwargs
         assert ("trial_period_days" in params["subscription_data"]) is expects_trial
+
+    @pytest.mark.parametrize("tier", ["byok", "hobby", "pro"])
+    @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
+    def test_hosted_checkout_offers_no_trial_or_promotion_code(
+        self,
+        client: TestClient,
+        mock_supabase: MagicMock,
+        mock_stripe: Mock,
+        mock_verify_user: Mock,
+        tier: str,
+        cycle: str,
+    ) -> None:
+        mock_supabase.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": "cus_1"})
+        mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
+        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
+
+        response = client.post("/stripe/checkout", json={"tier": tier, "billing_cycle": cycle})
+
+        assert response.status_code == 200
+        params = mock_stripe.checkout.Session.create.call_args.kwargs
+        assert params["line_items"] == [{"price": get_stripe_price_id(tier, cycle), "quantity": 1}]
+        assert "trial_period_days" not in params["subscription_data"]
+        assert not params.get("allow_promotion_codes")
+        assert not params.get("discounts")
 
     @pytest.mark.parametrize(
         ("status", "opens_portal"),

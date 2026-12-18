@@ -147,6 +147,7 @@ async def test_refresh_logs_the_fields_it_corrected():
 @pytest.mark.asyncio
 async def test_refresh_of_an_unchanged_subscription_writes_nothing():
     db = database()
+    db.tables["payments"] = [{"subscription_id": "sub_1", "amount": 200, "status": "succeeded"}]
     db.row("subscriptions", id="local_1").update(
         stripe_price_id="price_pro",
         billing_cycle="monthly",
@@ -157,15 +158,7 @@ async def test_refresh_of_an_unchanged_subscription_writes_nothing():
     remote["items"]["data"][0]["price"]["unit_amount"] = 20000
     retrieve = Mock(return_value=remote)
     with (
-        patch.object(
-            instance_lifecycle,
-            "stripe",
-            Mock(
-                api_key="test",
-                Subscription=Mock(retrieve=retrieve),
-                Invoice=Mock(list=Mock(return_value=Mock(data=[]))),
-            ),
-        ),
+        patch.object(instance_lifecycle, "stripe", Mock(api_key="test", Subscription=Mock(retrieve=retrieve))),
         patch.object(instance_lifecycle, "logger") as logger,
     ):
         await instance_lifecycle._refresh_status_from_stripe(db, "local_1")

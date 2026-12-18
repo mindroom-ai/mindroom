@@ -61,12 +61,11 @@ def _without_repeated_trial(subscription: dict) -> dict | None:
     earlier = [other for other in history if other.trial_start is not None and (other.created, other.id) < order]
     if not earlier:
         return subscription
-    current = stripe.Subscription.retrieve(subscription["id"])
-    if current["status"] in ENDED_STRIPE_STATUSES:
+    if subscription["status"] in ENDED_STRIPE_STATUSES:
         # A redelivered event for a duplicate this handler already cancelled; the account keeps its binding.
         return None
-    if current["status"] != "trialing":
-        return current
+    if subscription["status"] != "trialing":
+        return subscription
     if any(other.status not in ENDED_STRIPE_STATUSES for other in earlier):
         logger.warning("Cancelling Stripe subscription %s: it duplicates an earlier trial", subscription["id"])
         stripe.Subscription.cancel(subscription["id"])
@@ -111,7 +110,8 @@ def handle_subscription_created(subscription: dict) -> tuple[bool, str | None]:
             )
             return True, account_id
 
-    stored = _without_repeated_trial(subscription)
+    # Creation may be delivered after the first invoice settles or an existing trial has ended.
+    stored = _without_repeated_trial(stripe.Subscription.retrieve(subscription["id"]))
     if stored is None:
         return True, account_id
     subscription_data = subscription_fields(sb, stored)
@@ -157,13 +157,13 @@ def handle_subscription_updated(subscription: dict) -> tuple[bool, str | None]:
     if current_stripe_id and current_stripe_id != subscription["id"]:
         logger.info("Ignoring update for superseded Stripe subscription %s", subscription["id"])
         return True, account_id
+    live = stripe.Subscription.retrieve(subscription["id"])
     # An update can arrive before the creation event, so it must not bind a duplicate trial either.
-    if not current_stripe_id and _without_repeated_trial(subscription) is None:
+    stored = live if current_stripe_id else _without_repeated_trial(live)
+    if stored is None:
         return True, account_id
-
-    subscription = stripe.Subscription.retrieve(subscription["id"])
-    subscription_data = subscription_fields(sb, subscription)
-    subscription_data["cancelled_at"] = maybe_timestamp_to_iso(subscription.get("canceled_at"))
+    subscription_data = subscription_fields(sb, stored)
+    subscription_data["cancelled_at"] = maybe_timestamp_to_iso(stored.get("canceled_at"))
 
     # Update subscription with tenant validation
     query = sb.table("subscriptions").update(subscription_data).eq("account_id", account_id)

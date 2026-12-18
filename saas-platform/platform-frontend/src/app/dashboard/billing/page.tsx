@@ -185,7 +185,9 @@ export default function BillingPage() {
 
             {state === 'needs_billing' && (
               <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-                Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.
+                {subscription?.status === 'incomplete'
+                  ? 'A successful payment is required to run your hosted instance. Manage your subscription in the billing portal.'
+                  : 'Your hosted instance is stopped until billing is fixed. Update your payment method in the billing portal.'}
               </p>
             )}
 

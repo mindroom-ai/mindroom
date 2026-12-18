@@ -174,12 +174,12 @@ async def create_checkout_session(
         )
         return {"url": portal_session.url}
 
-    checkout_params = {
+    checkout_params: stripe.checkout.Session.CreateParams = {
+        "customer": customer_id,
         "line_items": [{"price": price_id, "quantity": 1}],
         "mode": "subscription",
         "success_url": f"https://app.{PLATFORM_DOMAIN}/dashboard?success=true&session_id={{CHECKOUT_SESSION_ID}}",
         "cancel_url": f"https://app.{PLATFORM_DOMAIN}/dashboard/billing/upgrade?cancelled=true",
-        "allow_promotion_codes": True,
         "billing_address_collection": "required",
         "subscription_data": {
             "metadata": {
@@ -193,8 +193,6 @@ async def create_checkout_session(
     # Add trial period if enabled for this plan; each customer gets one trial, since cancelling keeps it in Stripe
     if is_trial_enabled_for_plan(payload.tier) and not history.had_trial:
         checkout_params["subscription_data"]["trial_period_days"] = get_trial_days()
-
-    checkout_params["customer"] = customer_id
 
     try:
         session = stripe.checkout.Session.create(**checkout_params)

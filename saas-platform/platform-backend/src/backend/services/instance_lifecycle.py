@@ -152,8 +152,11 @@ async def reconcile_subscription_instances(
         # Looking for legacy soft-deleted deployments costs a Kubernetes call per torn-down instance, so only the
         # nightly run and accounts pending deletion, which a legacy soft delete left running, look for them.
         find_legacy = refresh_from_stripe or not account_may_run
+        # A first payment can unlock the subscription before there is any instance to reconcile.
         if account_may_run and (
-            refresh_from_stripe or any(_needs_change(instance, subscription["tier"], policy) for instance in instances)
+            refresh_from_stripe
+            or subscription["status"] in {"incomplete", "unpaid"}
+            or any(_needs_change(instance, subscription["tier"], policy) for instance in instances)
         ):
             refreshed = await _refresh_status_from_stripe(sb, subscription_id)
             if refreshed is None:
