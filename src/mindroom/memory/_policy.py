@@ -81,12 +81,17 @@ def team_scope(scope_user_id: str, runtime_paths: RuntimePaths) -> MemoryScope:
     return MemoryScope(scope_user_id, team_memory_root(runtime_paths) / _scope_dir_name(scope_user_id))
 
 
-def caller_memory_backend(config: Config, caller: str | Sequence[str]) -> MemoryBackend:
+def caller_memory_backend(
+    config: Config,
+    caller: str | Sequence[str],
+    *,
+    team_name: str | None = None,
+) -> MemoryBackend:
     """Resolve an agent or team's selector; only a mixture of built-ins defaults to Mem0."""
     if isinstance(caller, str):
         return memory_backend(config, caller)
-    config.assert_team_agents_supported(list(caller))
-    return team_memory_backend(config, caller)
+    config.assert_team_agents_supported(list(caller), team_name=team_name)
+    return team_memory_backend(config, caller, team_name=team_name)
 
 
 def team_user_ids(agent_name: str, config: Config) -> list[str]:

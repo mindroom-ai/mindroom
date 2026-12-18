@@ -20,6 +20,7 @@ from mindroom.tool_system.plugins import ConfigPlugins, prepare_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
+from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.test_plugin_check import _write_plugin
 
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import AfterResponseContext, BeforeResponseContext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+
+SYNTHETIC_PLUGIN = "paper_index"
 
 _MEMORY_SOURCE = """\
 from pathlib import Path
@@ -124,12 +127,16 @@ class Backend:
         self.calls = []
         self.states = []
         self.notes = {}
+        self.failures = {}
 
     def record(self, action, ctx, *data):
         assert not self.closed
         self.calls.append((action, ctx, *data))
         if self.failure:
             raise self.failure
+        # A queued None lets this call succeed.
+        if (failures := self.failures.get(action)) and (failure := failures.pop(0)):
+            raise failure
         if action in ('recall', 'entrypoint', 'search', 'list', 'get'):
             ctx.expose(action)
         if action == 'add' and self.result is not None and self.result.status == 'similar':
@@ -262,7 +269,12 @@ async def bound_memory_plugins(config: Config, paths: RuntimePaths) -> AsyncIter
 
 
 @asynccontextmanager
-async def memory_turn(tmp_path: Path, **capabilities: bool) -> AsyncIterator[ToolRuntimeContext]:
+async def memory_turn(
+    tmp_path: Path,
+    *,
+    name: str = "notes",
+    **capabilities: bool,
+) -> AsyncIterator[ToolRuntimeContext]:
     """Serve a private plugin view inside an ordinary Matrix turn."""
     paths = test_runtime_paths(tmp_path)
     config = Config.model_validate(
@@ -275,14 +287,15 @@ async def memory_turn(tmp_path: Path, **capabilities: bool) -> AsyncIterator[Too
             },
             "plugins": [
                 {
-                    "path": str(write_memory_plugin(tmp_path / name, PROVIDER_SOURCE)),
+                    "path": str(write_memory_plugin(tmp_path / plugin_name, PROVIDER_SOURCE)),
                     "settings": {"capabilities": capabilities},
                 }
-                for name in ("notes", "other")
+                for plugin_name in (name, "other")
             ],
-            "memory": {"backend": "plugin:notes"},
+            "memory": {"backend": f"plugin:{name}"},
         },
     )
+    persist_entity_accounts(config, paths)
     async with bound_memory_plugins(config, paths) as plugins:
         client = AsyncMock(spec=nio.AsyncClient)
         turn = make_test_tool_runtime_context(

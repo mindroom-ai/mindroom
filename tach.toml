@@ -1002,7 +1002,6 @@ depends_on = [
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.turn_model",
-    "mindroom.config.resolution",
     "mindroom.delegation.cost",
     "mindroom.error_handling",
     "mindroom.logging_config",
@@ -2892,7 +2891,6 @@ path = "mindroom.custom_tools.memory"
 depends_on = [
     "mindroom.memory.contracts",
     "mindroom.ai_policy",
-    "mindroom.config.resolution",
     "mindroom.embeddings.errors",
     "mindroom.failure_text",
     "mindroom.tool_system.authoring",
@@ -6702,7 +6700,6 @@ depends_on = [
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
     "mindroom.config.judgment_resolution",
-    "mindroom.config.resolution",
     "mindroom.run_metadata_keys",
     "mindroom.contacts.turns",
     "mindroom.conversation_state_writer",
@@ -12590,7 +12587,7 @@ depends_on = [
 ]
 
 [[interfaces]]
-expose = ["resolve_memory_backend"]
+expose = ["PromptMemoryOverlap", "memory_provider_behavior", "resolve_memory_backend"]
 from = ["mindroom.memory._backend"]
 
 # Public seam for compaction summary calls, completion errors, and retry policy.
