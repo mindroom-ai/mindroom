@@ -144,22 +144,17 @@ def test_digest_covers_name_and_ignores_key_order() -> None:
 
 def test_read_only_policy_replays_the_recorded_failure_not_a_new_effect() -> None:
     """An exact failed outcome remains a failure, while ordinary resume may deliberately rerun it."""
-    node = replace(_done("@0", "d", attempt=1), state=WorkflowNodeState.FAILED, wire_digest="exact")
-    assert decide(node, "d", cached=False, strict=True, wire="exact") == "recorded"
-    assert decide(node, "d", cached=False, strict=True, wire="changed") == "mismatch"
-    assert decide(replace(node, wire_digest=None), "d", cached=False, strict=True, wire="exact") == "mismatch"
+    node = replace(_done("@0", "d", attempt=1), state=WorkflowNodeState.FAILED, wire_digest="wire-v1:exact")
+    assert decide(node, "d", cached=False, strict=True, wire="wire-v1:exact") == "recorded"
+    assert decide(node, "d", cached=False, strict=True, wire="wire-v1:changed") == "mismatch"
+    assert decide(replace(node, wire_digest=None), "d", cached=False, strict=True, wire="wire-v1:exact") == "mismatch"
     assert decide(node, "d", cached=False, attempt=2) == "run"
     assert decide(node, "changed", cached=False, attempt=1) == "current"
 
 
-def test_legacy_group_evidence_recovers_but_cannot_prove_a_new_edit() -> None:
-    """Do not mistake a legacy sorted-JSON group signature for ordered Python proof."""
-    row = replace(
-        _done("@0", "d", attempt=1),
-        kind="group",
-        request={"op": "run"},
-        wire_digest="legacy",
-        protected=NodeProtection.SEALED,
-    )
-    assert decide(row, "d", cached=True, strict=True, wire="legacy") == "mismatch"
-    assert decide(row, "d", cached=True, wire="ordered:current") == "recorded"
+def test_missing_wire_recovers_but_cannot_prove_an_edit() -> None:
+    """Pre-feature rows can recover from released ordinary identity, not supply amendment proof."""
+    row = replace(_done("@0", "d", attempt=1), protected=NodeProtection.RECOVERING)
+    assert decide(row, "d", cached=True, strict=True, wire="wire-v1:current") == "mismatch"
+    assert decide(row, "d", cached=True, wire="wire-v1:current") == "recorded"
+    assert decide(row, "changed", cached=True, wire="wire-v1:current") == "mismatch"

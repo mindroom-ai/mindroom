@@ -1118,6 +1118,36 @@ async def test_ordinary_group_cache_hit_cannot_supply_missing_amendment_proof(st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True], ids=["ordinary", "protected"])
+async def test_state_reorder_only_matches_ordinary_cache(stack: WorkflowStack, protected: bool) -> None:
+    """Recovery needs the recorded order; ordinary cache hits cannot turn a reorder into proof."""
+    stack.context.config.agents[stack.context.agent_name].tools.append(ToolConfigEntry(name="workflow"))
+    original = {"op": "set", "key": "checks", "value": {"build": 1, "test": 2}}
+    reordered = original | {"value": {"test": 2, "build": 1}}
+    await stack.result("@0", "state", original)
+    if protected:
+        _queue_amendment(stack)
+        await _replayed(stack)
+        with pytest.raises(WorkflowRunStoreError, match="Cannot verify recovered call n1"):
+            await stack.submit("@0", "state", reordered)
+        return
+
+    await _resume(stack)
+    assert (await stack.submit("@0", "state", reordered)).cached
+    _queue_amendment(stack)
+    await nodes_module.finish(
+        stack.engine,
+        stack.attempt,
+        result="original",
+        error=None,
+        continuation=WORKFLOW_INITIAL_CONTINUATION,
+    )
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "rejected"
+    assert "Cannot verify the original request" in (decision.detail or "")
+
+
+@pytest.mark.asyncio
 async def test_recovered_opaque_group_still_requires_the_same_recorded_lanes(stack: WorkflowStack) -> None:
     """Opaque values permit positional recovery, not a different group that starts new effects."""
     meta = {"members": ["/0:p0"], "opaque_inputs": True}

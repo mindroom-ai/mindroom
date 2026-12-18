@@ -49,9 +49,9 @@ class Validation:
     prefix: Prefix
 
 
-def require_running(engine: WorkflowEngine, run: WorkflowRun) -> None:
-    """Fence new wire writes after report, stop, shutdown or epoch loss."""
-    if engine.shutting_down:
+def require_running(engine: WorkflowEngine, run: WorkflowRun, *, reporting: bool = False) -> None:
+    """Fence new work but let an unstopped continuation report during the gateway drain."""
+    if engine.closed or (engine.shutting_down and not reporting):
         msg = "The workflow gateway is shutting down."
         raise ScriptRuntimeUnavailableError(msg)
     if (
@@ -81,7 +81,8 @@ def verify_continuation(
         raise AmendmentControl("rejected")  # noqa: EM101 - Protocol action, not an error message.
     if (None if token == WORKFLOW_INITIAL_CONTINUATION else token) != run.revision:
         raise SupersededAttemptError(run.run_id)
-    if write is not None and (active := engine.validations.get(run.run_id)) is not None:
+    if write is not None and not engine.shutting_down and (active := engine.validations.get(run.run_id)) is not None:
+        require_running(engine, run)
         if active.cut == write:
             raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
         msg = "The original continuation is parked while its amendment is validated."
@@ -98,7 +99,7 @@ async def boundary(
 ) -> None:
     """Offer one queued proposal at a quiescent root cut of an unparked continuation."""
     pending = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id)
-    if pending is None:
+    if pending is None or engine.shutting_down:
         return
     proposal, source = pending
     decide = partial(engine.store.decide_amendment, run, proposal.id)
@@ -112,7 +113,7 @@ async def boundary(
         await run_blocking_until_complete(decide, "rejected", _OWNER_UNAVAILABLE)
         return
     rows = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, include_stale=True, light=True))
-    if any(
+    if engine.shutting_down or any(
         row.state in LIVE_NODE_STATES
         and not (row.attempt != run.attempt and row.kind == "ask" and row.state is WorkflowNodeState.WAITING)
         for row in rows
@@ -125,8 +126,9 @@ async def boundary(
         return
     # Publish the offer on the shielded admission task, so a disconnected HTTP request cannot lose the cut.
     await run_blocking_until_complete(decide, "validating")
-    engine.validations[run.run_id] = Validation(proposal.id, source, cut, Prefix.load(prefix))
-    raise AmendmentControl("offer", revision=proposal.id, source=source)  # noqa: EM101 - Protocol action, not an error message.
+    if not engine.shutting_down:
+        engine.validations[run.run_id] = Validation(proposal.id, source, cut, Prefix.load(prefix))
+        raise AmendmentControl("offer", revision=proposal.id, source=source)  # noqa: EM101 - Protocol action, not an error message.
 
 
 async def reject(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str) -> Never:
@@ -140,6 +142,7 @@ async def reject(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation
 
 async def complete(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation) -> Never:
     """Commit the revision before its first new operation, never as a second invocation."""
+    require_running(engine, run)
     if (missing := candidate.prefix.omitted()) is not None:
         await reject(engine, run, candidate, f"Candidate omitted original call n{missing.seq}.")
     if not engine.has_live_control_access(run):

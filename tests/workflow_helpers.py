@@ -341,7 +341,7 @@ class CountingTool:
 
         class CounterTools(Toolkit):
             def __init__(self) -> None:
-                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer]
+                tools = [self.append, self.fail, self.fail_once, self.text, self.count, self.answer, self.keys]
                 super().__init__(name="counter", tools=tools)
 
             async def append(self, line: str) -> str:
@@ -363,6 +363,10 @@ class CountingTool:
                     msg = "The counter failed once."
                     raise RuntimeError(msg)
                 return "ok"
+
+            def keys(self, values: dict[str, int]) -> list[str]:
+                """Return mapping keys in the order the tool received them."""
+                return list(values)
 
             def count(self) -> int:
                 """Return how many calls the toolkit has had, which differs on every call."""

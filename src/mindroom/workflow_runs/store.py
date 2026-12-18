@@ -703,6 +703,7 @@ class WorkflowRunStore:
         *,
         dirty_after: bool = False,
         prepare: PrepareNode | None = None,
+        withdraw_old_mail: bool = True,
     ) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
@@ -730,12 +731,10 @@ class WorkflowRunStore:
                     msg = f"Node {node.key} is at generation {saved['generation']}; generation {node.generation} cannot replace it."
                     raise WorkflowRunConflictError(msg)
                 seq = saved["seq"]
-            prepared = node if prepare is None else prepare(connection, node)
-            if saved is not None and (
-                (node.kind in ("agent", "turn") and prepared.state in LIVE_NODE_STATES)
-                or (node.kind == "send" and prepared.state is WorkflowNodeState.COMPLETED)
-            ):
+            if saved is not None and withdraw_old_mail and node.kind in ("agent", "turn", "send"):
+                # An admitted replacement supersedes unread mail even if dispatch later refuses it.
                 withdraw_unread(connection, node.run_id, node.key, saved["generation"])
+            prepared = node if prepare is None else prepare(connection, node)
             preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, prepared.result)
             stored = replace(
                 prepared,

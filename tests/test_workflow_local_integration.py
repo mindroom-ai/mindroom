@@ -20,16 +20,18 @@ from mindroom.api.script_gateway import router as script_router
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
-from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME
+from mindroom.script_runs.launch_contract import FRESH_ATTEMPT_FILE_NAME, WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.manager import ScriptRunManager, ScriptRunManagerError
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunState
 from mindroom.script_runs.reasons import MAX_RUNTIME_EXCEEDED, RUNTIME_RESTARTED
 from mindroom.script_runs.supervised import launch_supervised_script
 from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
+from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.store import SupersededAttemptError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import bound_worker_launch_config
 from tests.tool_job_helpers import wait_for_status
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
+    from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
 
@@ -505,3 +508,112 @@ async def test_attempt_that_hits_its_process_limit_is_resumed_while_working_time
     assert local_stack.counting_tool.lines == ["a"]
     assert run.runtime_seconds_left is not None
     assert 0 < run.runtime_seconds_left <= 1000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["original", "accepted", "error"])
+async def test_report_during_orderly_drain_survives_restart(  # noqa: PLR0915 - ordered worker, drain and restart checkpoints
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    """Drain before the worker's report, and do not start a new attempt or offer another edit."""
+    reached, release, finishing, drain = (asyncio.Event() for _ in range(4))
+    reported: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    finish = nodes.finish
+
+    local_stack.counting_tool.before_effect = reached.set
+    local_stack.counting_tool.after_effect = release.wait
+
+    async def held_finish(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        *,
+        result: object,
+        error: str | None,
+        continuation: str | None = None,
+    ) -> None:
+        finishing.set()
+        await drain.wait()
+        try:
+            await finish(engine, attempt, result=result, error=error, continuation=continuation)
+        except Exception as exc:
+            if not reported.done():
+                reported.set_exception(exc)
+            raise
+        if not reported.done():
+            reported.set_result(None)
+
+    monkeypatch.setattr(nodes, "finish", held_finish)
+    tail = {
+        "original": 'return "original"',
+        "accepted": 'tool("counter", "append", line="old review")\n    return "original"',
+        "error": 'raise ValueError("worker failure")',
+    }[variant]
+    source = f"""\
+from mindroom.workflow import tool
+
+def main(args):
+    tool("counter", "append", line="test", cached=False)
+    {tail}
+"""
+    handle = await _start_job(local_stack, source)
+    run_id = handle["run_id"]
+    try:
+        await local_stack.until(reached.is_set)
+        if variant == "accepted":
+            source = source.replace('line="old review"', 'line="review", cached=False').replace(
+                '"original"',
+                '"amended"',
+            )
+            await local_stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run_id,
+                source=source,
+                reason="Insert Review",
+            )
+        release.set()
+        await local_stack.until(finishing.is_set)
+        before = local_stack.store.get_run(run_id)
+        assert (before.revision is not None) == (variant == "accepted")
+        queued = json.loads(
+            await local_stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run_id,
+                source=source + "\n# Next edit.\n",
+                reason="Next edit",
+            ),
+        )
+        local_stack.engine.begin_shutdown()
+        if variant == "accepted":
+            with pytest.raises(SupersededAttemptError):
+                await finish(
+                    local_stack.engine,
+                    local_stack.attempt,
+                    result="stale",
+                    error=None,
+                    continuation=WORKFLOW_INITIAL_CONTINUATION,
+                )
+        drain.set()
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            await reported
+    finally:
+        release.set()
+        drain.set()
+    assert local_stack.store.get_run(run_id).finished_at is not None
+    await local_stack.restart()
+    await local_stack.next_primary()
+    done = local_stack.store.get_run(run_id)
+    assert (done.attempt, done.script_run_id, done.job_id, done.revision) == (
+        1,
+        before.script_run_id,
+        handle["job_id"],
+        before.revision,
+    )
+    assert local_stack.counting_tool.lines == (["test", "review"] if variant == "accepted" else ["test"])
+    assert done.state is (WorkflowRunState.FAILED if variant == "error" else WorkflowRunState.COMPLETED)
+    assert done.result == ("amended" if variant == "accepted" else None if variant == "error" else "original")
+    latest, *_ = local_stack.store.amendments(run_id)
+    assert (latest.id, latest.status) == (queued["id"], "overtaken")

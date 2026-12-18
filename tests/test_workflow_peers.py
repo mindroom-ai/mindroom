@@ -2352,6 +2352,50 @@ async def test_resume_edited_send_resolves_reachability_against_current_attempt(
 
 
 @pytest.mark.asyncio
+async def test_refused_replacement_send_withdraws_held_mail_only_on_commit(
+    tmp_path: Path,
+    workflow_database: ResolvedStoreDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rolling back a refused generation keeps the original mail; committing it retires unread mail."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        run = await stack.start()
+        model = _route_agents(stack, lambda _request: answer("done"))
+        await stack.result("@1", "send", {"to": "reviewer", "text": "old instruction"})
+        await stack.finish_attempt(result="done")
+        await stack.resume(run.run_id)
+        await stack.result("@0", "agent", {"prompt": "Finish", "name": "finished"}, meta={"name": "finished"})
+        replacement = {"to": "finished", "text": "new instruction"}
+        reader = NodeRef("@2", 1, "reviewer")
+
+        def crash(*_args: object) -> None:
+            msg = "crash before replacement commit"
+            raise RuntimeError(msg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow_store, "_write_spill", crash)
+            with pytest.raises(RuntimeError, match="crash before replacement commit"):
+                await stack.submit("@1", "send", replacement)
+        with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
+            original = read.get_node(run.run_id, "@1")
+            assert original is not None
+            assert original.generation == 1
+            with peers.peek_unread(read, run.run_id, reader, ("reviewer",)) as rows:
+                assert [mail["text"] for _, mail in rows] == ["old instruction"]
+
+        with pytest.raises(NodeFailed, match="has finished and will not read this"):
+            await stack.result("@1", "send", replacement)
+        refused = stack.store.get_node(run.run_id, "@1")
+        assert refused is not None
+        assert (refused.generation, refused.state) == (2, WorkflowNodeState.FAILED)
+        await stack.result("@2", "agent", {"prompt": "Review", "name": "reviewer"}, meta={"name": "reviewer"})
+        assert _delivered_mail(model.requests[-1]) == []
+        await stack.close()
+
+
+@pytest.mark.asyncio
 async def test_rerunning_first_session_turn_delivers_its_mail_again(stack: WorkflowStack) -> None:
     """A follow-up inherits the cursor of the previous turn, but a rerun of turn 1 starts fresh."""
     model = stack.child_script(answer("t1-ok"), answer("t2-ok"), answer("t1-ok"))

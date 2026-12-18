@@ -20,6 +20,7 @@ from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
@@ -30,12 +31,12 @@ from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import amendments, nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
-from tests.workflow_helpers import CallFailed, WorkflowStack, set_run, tool_args, workflow_stack
+from tests.workflow_helpers import CallFailed, HeldWrite, WorkflowStack, set_run, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.replay import Outcome
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _A = tool_args("counter", "append", line="a")
@@ -616,6 +618,24 @@ async def test_stop_intent_refuses_new_controls_while_revocation_waits(
         await original_revoke(run_id, reason=reason)
 
     monkeypatch.setattr(stack.scripts, "revoke", revoke)
+    run = _run(stack)
+    gated = stack.store.put_node(
+        WorkflowNode(
+            run_id=run.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="agent",
+            request={},
+            attempt=run.attempt,
+        ),
+        run.epoch,
+    )
+
+    async def allowed() -> Outcome:
+        return WorkflowNodeState.COMPLETED, None, None
+
     control = {"run_id": handle["run_id"], "action": "steer", "message": "next"}
     committed = await stack.call("workflow_write", **control, call_id="first")
     attempt = stack.attempt
@@ -629,6 +649,10 @@ async def test_stop_intent_refuses_new_controls_while_revocation_waits(
             await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review")
         with pytest.raises(SupersededAttemptError):
             await nodes.submit_node(stack.engine, attempt, NodeRequest("@0", "value", {"op": "now"}, {}))
+        with pytest.raises(SupersededAttemptError):
+            await nodes.finish(stack.engine, attempt, result="too late", error=None)
+        await nodes.start_gated(stack.engine, run, gated, allowed)
+        assert stack.engine._runs[run.run_id].places is None
     finally:
         release.set()
         await stopping
@@ -661,3 +685,42 @@ async def test_amendment_requires_direct_workflow_after_reload(stack: WorkflowSt
     assert _run(stack).revision is None
     [decision] = stack.store.amendments(stack.run_id)
     assert decision.status == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_parked_original_without_accepting_candidate(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A validation revision cannot take over during drain, and a retry of the original report does not reoffer."""
+    await _started(stack)
+    attempt = stack.attempt
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    original = WORKFLOW_INITIAL_CONTINUATION
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    candidate = f"v:{proposal['id']}"
+    held = HeldWrite(stack.store, "get_node", monkeypatch)
+    admission = asyncio.create_task(
+        nodes.submit_node(
+            stack.engine,
+            attempt,
+            NodeRequest("@0", "value", {"op": "now"}, {}),
+            continuation=candidate,
+        ),
+    )
+    try:
+        await held.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await held.release()
+    with pytest.raises(ScriptRuntimeUnavailableError):
+        await admission
+    with pytest.raises(ScriptRuntimeUnavailableError):
+        await nodes.finish(stack.engine, attempt, result="candidate", error=None, continuation=candidate)
+    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    run = _run(stack)
+    [decision] = stack.store.amendments(run.run_id)
+    assert (run.result, run.revision, decision.status) == ("original", None, "overtaken")

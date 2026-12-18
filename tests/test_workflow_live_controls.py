@@ -813,3 +813,39 @@ def main(args):
     assert (done.result, done.revision) == ("original", None)
     [decision] = local_stack.store.amendments(run.run_id)
     assert decision.status == "rejected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["state", "tool"])
+async def test_amendment_rejects_reordered_json_arguments(local_stack: LocalWorkflowStack, call: str) -> None:
+    """A real state write or tool call that observes order cannot be replaced by its old outcome."""
+    reached, release = _hold_tool(local_stack, line="test")
+    operation = (
+        'state.set("checks", values)\n    keys = list(state.get("checks"))'
+        if call == "state"
+        else 'keys = tool("counter", "keys", values=values)'
+    )
+    source = f"""\
+from mindroom.workflow import state, tool
+
+def main(args):
+    values = {{"build": 1, "test": 2}}
+    {operation}
+    tool("counter", "append", line="test", cached=False)
+    return ["original", keys]
+"""
+    run = await local_stack.start(source)
+    try:
+        await local_stack.until(reached.is_set)
+        changed = source.replace('{"build": 1, "test": 2}', '{"test": 2, "build": 1}').replace(
+            '"original"',
+            '"amended"',
+        )
+        await _amend(local_stack, run.run_id, source=changed, reason="Review")
+    finally:
+        release.set()
+    done = await local_stack.engine.wait(run.run_id)
+    assert done.result == ["original", ["build", "test"]]
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert (decision.status, done.revision) == ("rejected", None)
+    assert local_stack.counting_tool.lines == ["test"]

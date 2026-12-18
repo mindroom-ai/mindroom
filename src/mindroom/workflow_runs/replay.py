@@ -74,7 +74,7 @@ type Outcome = tuple[WorkflowNodeState, object, dict[str, object] | None]
 # Written onto earlier-attempt rows after a node that ran, so they rerun without colliding with explicit reruns ('').
 DIRTY_DIGEST = "dirty"
 _UNPROVEN = "unproven:"
-_ORDERED = "ordered:"
+_WIRE = "wire-v1:"
 INTERRUPTED: dict[str, object] = {"kind": "interrupted", "message": "The call was interrupted before its tool ran."}
 # How the engine's wait for an agent with a timeout is named, before its job's ID.
 TIMED_PREFIX = "timed:"
@@ -129,30 +129,24 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
     opaque = request.meta.get("opaque_inputs") is True
     if opaque:
         identity["opaque_inputs"] = True
-    digest = node_digest(request.kind, {"args": request.args, "meta": identity})
-    if isinstance(inputs := identity.get("inputs"), str) and inputs.startswith(_ORDERED):
-        digest = _ORDERED + digest
-    if opaque or (reused is not None and reused.wire_digest != digest):
+    # Unlike ordinary cache identity, tool arguments and JSON state values can observe object order.
+    raw = json.dumps([request.kind, request.args, identity], separators=(",", ":"), ensure_ascii=False)
+    digest = _WIRE + hashlib.sha256(raw.encode("utf-8", errors="surrogatepass")).hexdigest()
+    inputs = identity.get("inputs")
+    missing_inputs = (
+        request.kind == "group"
+        and request.args.get("op") in ("run", "foreach")
+        and not (isinstance(inputs, str) and inputs.startswith("ordered:"))
+    )
+    if opaque or missing_inputs or (reused is not None and reused.wire_digest != digest):
         return _UNPROVEN + digest
     return digest
-
-
-def _legacy_group_wire(node: WorkflowNode) -> bool:
-    return (
-        node.kind == "group"
-        and node.request.get("op") in ("run", "foreach")
-        and not (node.wire_digest or "").removeprefix(_UNPROVEN).startswith(_ORDERED)
-    )
 
 
 def has_amendment_proof(node: WorkflowNode) -> bool:
     """A joined prefix needs an exact request and a settled, replayable result."""
     return (
-        node.wire_digest is not None
-        and not node.wire_digest.startswith(_UNPROVEN)
-        and not _legacy_group_wire(node)
-        and node.state not in LIVE_NODE_STATES
-        and node.error != INTERRUPTED
+        (node.wire_digest or "").startswith(_WIRE) and node.state not in LIVE_NODE_STATES and node.error != INTERRUPTED
     )
 
 
@@ -298,22 +292,20 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
     current = saved.attempt == attempt and not saved.stale
     if strict or saved.protected:
         proof = saved.wire_digest
-        exact = proof == wire or proof == _UNPROVEN + (wire or "")
-        legacy = proof is None or _legacy_group_wire(saved)
-        if strict or (saved.protected is NodeProtection.SEALED and not legacy):
+        if strict or saved.protected is NodeProtection.SEALED:
             if not has_amendment_proof(saved) or proof != wire:
                 return "mismatch"
-        elif not exact or proof is None:
-            # LEGACY_COMPAT: Older SDK rows have ordinary identity or unordered group evidence.
-            # Last legacy release: v2026.12.552 (no wire evidence); unreleased prototype (unordered group evidence).
+        elif proof is None:
+            # LEGACY_COMPAT: Older SDK rows have ordinary identity but no wire digest.
+            # Last legacy release: v2026.12.552 (no wire evidence).
             # Handling: Same-source recovery can use ordinary identity, without granting amendment proof.
-            # Coverage: tests/test_workflow_replay.py::test_legacy_group_evidence_recovers_but_cannot_prove_a_new_edit.
-            if not legacy:
-                return "mismatch"
+            # Coverage: tests/test_workflow_replay.py::test_missing_wire_recovers_but_cannot_prove_an_edit.
             if digest is None:
                 return "identity"
             if (digest, members) != (saved.digest, saved.members):
                 return "mismatch"
+        elif wire is None or proof not in (wire, _UNPROVEN + wire):
+            return "mismatch"
         if saved.error == INTERRUPTED or (
             saved.state is WorkflowNodeState.QUEUED and saved.kind in ATTEMPT_DURABLE_WAITS
         ):

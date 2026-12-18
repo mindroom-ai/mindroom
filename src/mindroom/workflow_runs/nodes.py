@@ -897,7 +897,15 @@ async def _dispatch_new(  # noqa: C901 - dispatch by node kind
     )
     if (error := await _new_call_error(engine, run, attempt, node, grant, arguments, turn_ctx)) is not None:
         failed = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=node.started_at)
-        return receipt(await asyncio.to_thread(engine.store.put_node, failed, run.epoch, dirty_after=True))
+        return receipt(
+            await asyncio.to_thread(
+                engine.store.put_node,
+                failed,
+                run.epoch,
+                dirty_after=True,
+                withdraw_old_mail=False,
+            ),
+        )
     if shown in ("agent", "turn"):
         if grant is not None:
             return await _ask_gate(engine, run, attempt, node, (grant, arguments), bare=bare)
@@ -1150,8 +1158,8 @@ async def start_gated(
     outcome = await gate()
     async with (cond := engine.condition(run.run_id)):
         now = await asyncio.to_thread(engine.store.get_run, run.run_id)
-        if now.epoch != run.epoch or engine.is_stopping(run.run_id):
-            # The run ended while the gate was open: its end settled the call, and nothing of it starts now.
+        if now.epoch != run.epoch or engine.is_stopping(run.run_id, epoch=run.epoch):
+            # The run stopped while the gate was open: its end settled the call, and nothing of it starts now.
             return
         if outcome[0] is WorkflowNodeState.COMPLETED:
             if await engine.check_budget(now):
@@ -1621,12 +1629,13 @@ async def _finish(
             await amendments.complete(engine, run, candidate)
         if run.finished_at is not None:
             return  # An acknowledgement can be lost even though the report committed.
-        amendments.require_running(engine, run)
+        amendments.require_running(engine, run, reporting=True)
         reason = await engine.budget_stop_for_report(run)
         if reason is None:
             if error is None:
                 _check_recovery_boundary(await _recovery_prefix(engine, run), None)
-                await amendments.boundary(engine, run, "finish", compatible=continuation is not None)
+                if not engine.shutting_down:
+                    await amendments.boundary(engine, run, "finish", compatible=continuation is not None)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
             engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))
