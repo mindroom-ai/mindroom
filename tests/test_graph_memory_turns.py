@@ -10,13 +10,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.automations.threads import record_automation_thread
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, VOICE_PREFIX
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
@@ -31,7 +32,7 @@ from mindroom.memory.functions import (
     list_all_agent_memories,
     search_agent_memories,
 )
-from mindroom.response_sources import Owned
+from mindroom.response_sources import Owned, ResponseSources
 from mindroom.router.route_event import build_route_content
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -47,6 +48,7 @@ from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _auditable_schedule,
     _dispatch_room_message,
     _restart_reply_runtime,
     _shut_down_after_showing,
@@ -116,50 +118,84 @@ async def test_new_private_instance_learns_turn_completed_before_first_poll(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prior", ["file", "old-graph", "same-graph"])
-async def test_graph_replay_keeps_only_the_original_admission(
+@pytest.mark.parametrize("prior", ["file", "old-graph", "same-graph", "moved-session"])
+async def test_split_graph_retries_keep_each_sources_original_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     prior: str,
 ) -> None:
-    """Restarting a reply cannot make a different backend or generation learn the earlier input."""
+    """Split retries only learn their answered originals, under the first claim's graph and session."""
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Earlier work.", running), answer("Finished")]},
+        scripts={"default": [_streams_then_blocks("Earlier work.", running), answer("First"), answer("Second")]},
     )
     _enable_matrix_graph(turn)
     config = turn.bot.config
     if prior == "file":
         config.agents["general"].memory_backend = "file"
-    text = "I work at Orchard"
-    request = replace(
-        _plain_request(_target()),
-        prompt=text,
-        original_human_prompts=((_SOURCE, text),),
-        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    sibling = "$sibling"
+    await turn.bot.journal_principal().admit(
+        InboundEvent(sibling, _ROOM, None, EventKind.MESSAGE, EventClass.ACTIONABLE, _REQUESTER, 2, {}),
     )
-    await _shut_down_after_showing(turn, running, "Earlier work.", request=request)
-    [interrupted] = turn.agent_runs()
-    original_stamp = (interrupted.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
-    assert (original_stamp is None) is (prior == "file")
+    originals = ((_SOURCE, "I work at Orchard"), (sibling, "I play the flute"))
+    batch = replace(
+        _plain_request(_target(reply_to_event_id=sibling), source_event_id=sibling),
+        prompt="\n".join(text for _, text in originals),
+        sources=ResponseSources((sibling, _SOURCE), (_SOURCE, sibling)),
+        original_human_prompts=originals,
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE, sibling]},
+    )
+    await _shut_down_after_showing(turn, running, "Earlier work.", request=batch)
     config.agents["general"].memory_backend = "graph"
     if prior == "old-graph":
         config.knowledge_graph.generation += 1
     await _restart_reply_runtime(turn)
-    assert await turn.runner.generate_response(request) == Owned()
-    assert turn.agent_runs()[-1].content == "Finished"
-    assert (turn.agent_runs()[-1].metadata or {}).get(GRAPH_MEMORY_INPUT_KEY) == original_stamp
     store = _FakeStore()
     worker = _worker(config, turn.bot.runtime_paths, store)
-    now = time.time() + 5
-    assert await _pass(worker, config, now=now)
-    assert [episode.name for _, episode, _ in store.episodes] == (
-        [f"memory_human {_SOURCE}"] if prior == "same-graph" else []
-    )
-    assert not await _pass(worker, config, now=now + 5)
+    now = time.time()
+    monkeypatch.setattr("mindroom.session_storage.store.time", lambda: now)
+    expected = []
+    for event_id, text in originals:
+        now += 2  # Give each answer its own session update timestamp.
+        target = _target(thread_id="$other-thread" if prior == "moved-session" else None, reply_to_event_id=event_id)
+        request = replace(
+            _plain_request(target, source_event_id=event_id),
+            prompt=text,
+            original_human_prompts=((event_id, text),),
+            matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [event_id]},
+        )
+        assert await turn.runner.generate_response(request) == Owned()
+        assert not await turn.bot.journal_principal().is_pending(event_id)
+        await _pass(worker, config, now=now + 5)
+        if prior == "same-graph":
+            expected.append(f"memory_human {event_id}")
+        assert [episode.name for _, episode, _ in store.episodes] == expected
+    assert not await _pass(worker, config, now=now + 10)
+
+
+@pytest.mark.asyncio
+async def test_graph_learns_a_persons_reply_to_visible_automation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An automated root does not make the whole conversation ineligible evidence."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Report"), answer("OK")]})
+    _enable_matrix_graph(turn)
+    request = _auditable_schedule(_plain_request(_target(thread_id=_SOURCE)), visible=True)
+    record_automation_thread(turn.bot.runtime_paths, _SOURCE)
+    assert await turn.runner.generate_response(replace(request, prompt="Check the inventory")) == Owned()
+    assert turn.homeserver.bodies[-1] == "Report"
+    await _dispatch_room_message(turn, "$human", 2, _text(turn, "I manage the inventory", thread=_SOURCE))
+    await drain_coalescing(turn.bot)
+    assert turn.homeserver.bodies[-1] == "OK"
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    store = _FakeStore()
+    assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
+    [(_, episode, _)] = store.episodes
+    assert episode.name == "memory_human $human"
+    assert episode.body.endswith("I manage the inventory")
 
 
 @pytest.mark.asyncio
@@ -203,7 +239,8 @@ async def test_graph_mutation_excludes_the_source_across_replay(
     assert await turn.runner.generate_response(request) == Owned()
     original, replay = turn.agent_runs()
     assert original.status is replay.status is RunStatus.completed
-    assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY] == (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]
+    assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["admitted"] == [_SOURCE]
+    assert (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]["admitted"] == []
     mutated, other = (original, replay) if mutation_first else (replay, original)
     [mutation] = mutated.tools or ()
     assert mutation.tool_name == "memory"

@@ -31,6 +31,7 @@ from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.session_storage.codec import source_event_ids
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -270,6 +271,7 @@ def render_episodes(
 def human_input_record(
     sources: Sequence[tuple[str, str]],
     *,
+    previously_claimed: AbstractSet[str],
     source_count: int,
     agent: str,
     requester: str,
@@ -283,6 +285,7 @@ def human_input_record(
         "graph": graph_scope(agent, config, runtime_paths, identity).graph_name,
         "sender": requester,
         "source_count": source_count,
+        "admitted": [event_id for event_id, _ in sources if event_id not in previously_claimed],
         "sources": [
             [event_id, redact_memory_text(strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text)))[:cap]]
             for event_id, text in sources
@@ -290,21 +293,34 @@ def human_input_record(
     }
 
 
-def _graph_admission(run: AnyRunRecord, graph_name: str) -> dict[str, object] | None:
+def _graph_admission(run: RunRecord, graph_name: str, requester: str | None) -> dict[str, object] | None:
     proof = (run.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
-    if isinstance(proof, dict) and proof.get("graph") == graph_name and proof.get("sender") == run_requester(run):
+    if isinstance(proof, dict) and proof.get("graph") == graph_name and proof.get("sender") == requester:
         return proof
     return None
 
 
-def _mutation_sources(attempts: Sequence[LoggedRun], graph_name: str) -> set[str]:
-    """Collect source IDs, not text, even from paused, interrupted and failed attempts."""
+def _graph_source_policies(
+    attempts: Sequence[LoggedRun],
+    graph_name: str,
+) -> tuple[set[tuple[str, str]], set[str]]:
+    """Collect affirmative admissions and singleton mutation vetoes from this session only."""
+    admitted: set[tuple[str, str]] = set()
     excluded: set[str] = set()
     for _, run in attempts:
         if not isinstance(run, RunRecord):
             continue
-        proof = _graph_admission(run, graph_name)
-        if proof is None or proof.get("source_count") != 1:
+        requester = run_requester(run)
+        proof = _graph_admission(run, graph_name, requester)
+        if proof is None or requester is None:
+            continue
+        actual = source_event_ids(run.metadata)
+        first = proof.get("admitted")
+        if isinstance(first, list):
+            admitted.update(
+                (event_id, requester) for event_id in first if isinstance(event_id, str) and event_id in actual
+            )
+        if proof.get("source_count") != 1:
             continue  # A batch cannot attribute a mutation to any one sibling.
         if not any(
             call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
@@ -314,9 +330,9 @@ def _mutation_sources(attempts: Sequence[LoggedRun], graph_name: str) -> set[str
         sources = proof.get("sources")
         if isinstance(sources, list) and len(sources) == 1:
             source = sources[0]
-            if isinstance(source, list) and len(source) == 2 and isinstance(source[0], str):
+            if isinstance(source, list) and len(source) == 2 and isinstance(source[0], str) and source[0] in actual:
                 excluded.add(source[0])
-    return excluded
+    return admitted, excluded
 
 
 def render_human_episodes(
@@ -334,23 +350,24 @@ def render_human_episodes(
     """Project eligible input from the redaction-checked turns, with vetoes from the same snapshot's whole log.
 
     The first eligible occurrence owns the event's position, even if the cursor is already past it.
-    Unfinished attempts can supply a veto, never episode text.
+    Unfinished attempts can prove the original admission or a veto, never supply episode text.
     """
     episodes: list[RenderedEpisode] = []
-    seen = _mutation_sources(attempts, graph_name)
+    admitted, seen = _graph_source_policies(attempts, graph_name)
     for seq, run in completed:
         if not isinstance(run, RunRecord) or is_recovered_run(run) or is_interrupted_replay_run(run):
             continue
         requester = run_requester(run)
         if requester is None or requester in bot_ids or is_draft_run(run):
             continue
-        proof = _graph_admission(run, graph_name)
+        proof = _graph_admission(run, graph_name, requester)
         # A Steer can leave a completed run for tool replay without a terminal model answer.
         if proof is None or run.terminal_answer() is None:
             continue
         sources = proof.get("sources")
         if not isinstance(sources, list):
             continue
+        answered = source_event_ids(run.metadata)
         by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
         known = names.known_entities(agent_name, [by])
         # Keep the original indices even when a source is skipped, so retries resume at the same place.
@@ -358,7 +375,12 @@ def render_human_episodes(
             if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
                 continue
             event_id, text = source
-            if event_id in seen or not event_id.startswith("$"):
+            if (
+                event_id in seen
+                or event_id not in answered
+                or (event_id, requester) not in admitted
+                or not event_id.startswith("$")
+            ):
                 continue
             seen.add(event_id)
             progress = (seq, index)

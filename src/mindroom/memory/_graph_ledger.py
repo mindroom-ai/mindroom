@@ -66,7 +66,11 @@ class GraphLedger:
                 )
             else:
                 return []
-            return [_result(*row) for row in rows]
+            results = [_result(*row) for row in rows]
+            if query is not None:
+                for result in results:
+                    result["metadata"] = {"search_mode": "keyword"}
+            return results
 
     def get(self, memory_id: str) -> MemoryResult | None:
         """Return the exact note, including any replacement at a learned fact's ID."""

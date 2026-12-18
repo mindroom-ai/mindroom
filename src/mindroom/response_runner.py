@@ -1558,10 +1558,6 @@ class ResponseRunner:
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
                 received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
                 carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
-                # The first attempt owns admission. No stamp means it admitted no Graph evidence.
-                original = (turn.ran[turn.attempts[0]] or {}).get(GRAPH_MEMORY_INPUT_KEY)
-                if original is not None and handle.span.kind is rl.SpanKind.REPLAY:
-                    carried[GRAPH_MEMORY_INPUT_KEY] = original
                 request = replace(
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
@@ -2039,6 +2035,7 @@ class ResponseRunner:
                 reply_entity_names=member_names,
                 suppression=suppression,
             )
+        admission_config = self.deps.runtime.config
         admitted = await self._admit_locked_turn(
             request,
             history_scope=history_scope,
@@ -2165,6 +2162,7 @@ class ResponseRunner:
                         history_scope=history_scope,
                         execution_identity=execution_identity,
                         participation=participation,
+                        admission_config=admission_config,
                     )
                 assert team_models is not None
                 return await self._prepare_team_turn(
@@ -3035,6 +3033,7 @@ class ResponseRunner:
         history_scope: HistoryScope,
         execution_identity: ToolExecutionIdentity,
         participation: ParticipationGate | None,
+        admission_config: Config,
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
@@ -3042,7 +3041,7 @@ class ResponseRunner:
         assert handle is not None
         replay = handle.span.kind is rl.SpanKind.REPLAY
         if (
-            not replay
+            config is admission_config
             and request.original_human_prompts
             and request.contact is None
             and request.interactive_span_id is None
@@ -3051,12 +3050,18 @@ class ResponseRunner:
             and uses_graph_memory(config, self.deps.agent_name)
             and _requested_by_a_person(request.response_envelope.origin, config, self.deps.runtime_paths)
         ):
+            # A split retry can open a new reply, but only a source's first claim can admit it to Graph.
+            previously_claimed = await handle.runtime.store.replies.previously_claimed_sources(
+                handle.span_id,
+                tuple(event_id for event_id, _ in request.original_human_prompts),
+            )
             request = replace(
                 request,
                 matrix_run_metadata={
                     **(request.matrix_run_metadata or {}),
                     GRAPH_MEMORY_INPUT_KEY: human_input_record(
                         request.original_human_prompts,
+                        previously_claimed=previously_claimed,
                         source_count=len(request.prompt_source_event_ids or request.sources.logical_source_event_ids),
                         agent=self.deps.agent_name,
                         requester=request.response_envelope.origin.requester_id,

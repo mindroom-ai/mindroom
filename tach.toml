@@ -18157,6 +18157,7 @@ depends_on = [
     "mindroom.knowledge_graph.scope",
     "mindroom.matrix.visible_body",
     "mindroom.memory.prompting",
+    "mindroom.session_storage.codec",
 ]
 
 [[modules]]

@@ -86,10 +86,12 @@ If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: f
 The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
 
 Graph learns from new human statements in the background, not old chat history, recalled memories, agent replies, or tool output.
+An answered message can only teach the Graph provider in use when the agent first took it up, even when a restart splits a batched reply.
 MindRoom skips recognizable requests to save, edit, or forget memories, but indirect wording or a request mixed into one message with an assertion may not be recognized.
 Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
 Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
 In standard mode, Graph can recall matches automatically for a requester whose agent offers `memory` search without approval or intervening tool hooks and whose AI policy permits the search.
+As with File and Mem0 memory, deleting a memory or restricting future recall does not scrub ordinary conversation history, summaries, or the context of a paused or interrupted reply.
 If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
 If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
 

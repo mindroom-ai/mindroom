@@ -279,7 +279,9 @@ class KnowledgeGraphIngestionWorker:
         # A pass that fails holds its graph's health failing and leaves its pass loop running.
         try:
             # These read files, so they stay off the event loop.
-            automation_thread_ids = await asyncio.to_thread(automation_threads, self.runtime_paths)
+            automation_thread_ids = (
+                set() if scope.memory else await asyncio.to_thread(automation_threads, self.runtime_paths)
+            )
             agent_keys = await asyncio.to_thread(prepared_entity_names_by_user_id, config, self.runtime_paths)
             names = entity_names(config, agent_keys)
             budget = config.knowledge_graph.ingest.max_sessions_per_cycle
@@ -421,7 +423,7 @@ class KnowledgeGraphIngestionWorker:
             cutoff=0 if scope.memory else state["started_at"] - settings.backfill_days * _DAY_SECONDS,
             kinds=kinds,
         )
-        thread_kind = classify_thread(session.turns, automation_thread_ids)
+        thread_kind = "conversation" if scope.memory else classify_thread(session.turns, automation_thread_ids)
         # From every finished turn, not only the new ones, so a person keeps their name in a turn stored without it.
         display_names = await asyncio.to_thread(newest_display_names, kept)
         clean = True
@@ -432,21 +434,17 @@ class KnowledgeGraphIngestionWorker:
             # Rendering redacts every tool result of the backlog, which must not stall the event loop.
             if scope.memory:
                 bot_ids = await asyncio.to_thread(persisted_bot_user_ids, self.runtime_paths)
-                episodes = (
-                    await asyncio.to_thread(
-                        render_human_episodes,
-                        kept,
-                        session.logged,
-                        after=marker,
-                        graph_name=scope.graph_name,
-                        agent_name=scope.agent_name,
-                        settings=settings,
-                        names=names,
-                        display_names=display_names,
-                        bot_ids=bot_ids,
-                    )
-                    if thread_kind == "conversation"
-                    else []
+                episodes = await asyncio.to_thread(
+                    render_human_episodes,
+                    kept,
+                    session.logged,
+                    after=marker,
+                    graph_name=scope.graph_name,
+                    agent_name=scope.agent_name,
+                    settings=settings,
+                    names=names,
+                    display_names=display_names,
+                    bot_ids=bot_ids,
                 )
             else:
                 episodes = await asyncio.to_thread(

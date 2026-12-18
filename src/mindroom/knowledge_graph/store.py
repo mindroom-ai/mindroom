@@ -483,14 +483,15 @@ class GraphitiStore:
 
     def _require_scope(self, scope: GraphScope, config: Config) -> None:
         """Refuse stale graph scopes before a request can touch their database or embedder."""
-        if scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
+        if scope.memory:
+            if (
+                not uses_graph_memory(config, scope.agent_name)
+                or graph_scope(scope.agent_name, config, self._runtime_paths, scope.execution_identity) != scope
+            ):
+                msg = "Graph memory no longer has the requested scope"
+                raise StaleGraphScopeError(msg)
+        elif scope.embedder_signature and scope.embedder_signature != graph_embedder_signature(config):
             msg = f"Knowledge graph scope {scope.graph_name!r} no longer matches the configured embedder"
-            raise StaleGraphScopeError(msg)
-        if scope.memory and (
-            not uses_graph_memory(config, scope.agent_name)
-            or graph_scope(scope.agent_name, config, self._runtime_paths, scope.execution_identity) != scope
-        ):
-            msg = "Graph memory no longer has the requested scope"
             raise StaleGraphScopeError(msg)
 
     async def _evict(self, name: str) -> None:

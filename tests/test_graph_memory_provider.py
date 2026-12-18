@@ -32,7 +32,11 @@ from mindroom.memory.functions import (
     search_agent_memories,
     update_agent_memory,
 )
-from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY
+from mindroom.run_metadata_keys import (
+    GRAPH_MEMORY_INPUT_KEY,
+    MATRIX_SEEN_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.test_knowledge_graph_ingestion import T0, _FakeStore, _no_redactions, _pass, _seed, _worker
@@ -92,11 +96,14 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
     def stamp(runs: list[RunRecord]) -> None:
         run = runs[-1]
         assert run.metadata is not None
+        run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = ["$human"]
+        run.metadata[MATRIX_SEEN_EVENT_IDS_METADATA_KEY] = ["$seen"]
         run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
             "graph": scope.graph_name,
             "sender": "@alice:x",
             "source_count": 1,
-            "sources": [["$human", "; ".join(graph_facts)]],
+            "admitted": ["$human", "$seen"],
+            "sources": [["$human", "; ".join(graph_facts)], ["$seen", "Observed context, not answered input"]],
         }
 
     def extract(messages: list, kind: type) -> dict:
@@ -104,6 +111,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
         assert "answer " not in text
         assert "Issue for" not in text
         assert "historical" not in text
+        assert "Observed context" not in text
         return _extraction_result(kind, graph_facts)
 
     extract_mock = AsyncMock(side_effect=extract)
@@ -130,7 +138,8 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
             notes = await search_agent_memories("checklist", *caller)
             note = notes.results[0]
             assert note["id"].startswith("gn_")
-            assert await get_agent_memory(note["id"], *caller) == note
+            assert note["metadata"] == {"search_mode": "keyword"}
+            assert await get_agent_memory(note["id"], *caller) == {k: v for k, v in note.items() if k != "metadata"}
             await update_agent_memory(note["id"], "Orbit checklist\n- Pack at dusk!", *caller)
             await update_agent_memory(work["id"], "Alice works remotely", *caller)
             replacement = await get_agent_memory(work["id"], *caller)
@@ -201,10 +210,12 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
                 else ("$save", "Put this in your notes: Alice mentors at Orchard")
             )
             assert run.metadata is not None
+            run.metadata[MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = [event_id]
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
                 "graph": scope.graph_name,
                 "sender": "@alice:x",
                 "source_count": 1,
+                "admitted": [event_id] if run.run_id in ("original", "save") else [],
                 "sources": [[event_id, text]],
             }
         runs[1].tools = [

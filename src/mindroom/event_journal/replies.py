@@ -1008,6 +1008,10 @@ class ReplyStore(PrincipalRows):
         """Return every span of one reply, oldest first."""
         return await self._read(reply_spans.for_reply, reply_id)
 
+    async def previously_claimed_sources(self, span_id: str, event_ids: tuple[str, ...]) -> set[str]:
+        """Return the originals already claimed by other spans of this principal."""
+        return await self._read(reply_spans.previously_claimed_sources, span_id, event_ids)
+
     async def start_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> bool:
         """Record a tool call before the tool runs, when its span may still start one; return whether it may run."""
         return await self._write(
