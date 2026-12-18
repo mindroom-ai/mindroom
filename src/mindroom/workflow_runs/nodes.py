@@ -1490,12 +1490,16 @@ async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the
             epoch,
             state=end,
             error=error,
-            # A direct slot claim has not handed work over. A session turn can already drain mail, and an
-            # agent made through tool() can return to queued after broker approval; its digest is for a tool.
+            # A direct slot claim has not handed work over; settlement checks any committed peer effects.
+            # An agent made through tool() can return to queued after broker approval; its digest is for a tool.
             abandoned=not stop
             and node.state is WorkflowNodeState.QUEUED
             and node.handle is None
-            and ((node.kind == "tool" and not _binds_worker_before_broker(node)) or is_direct_agent(node)),
+            and (
+                node.kind == "turn"
+                or is_direct_agent(node)
+                or (node.kind == "tool" and not _binds_worker_before_broker(node))
+            ),
         )
         return False
     if node.handle.kind != "job":

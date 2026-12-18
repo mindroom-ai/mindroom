@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, _Entry
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
-    from mindroom.workflow_runs.store import WorkflowRunStore
+    from mindroom.workflow_runs.store import WorkflowConnection, WorkflowRunStore
 
 _PROMPT: dict[str, object] = {"prompt": "Do the long task"}
 _APPEND = tool_args("counter", "append", line="a")
@@ -617,49 +617,159 @@ async def test_amend_keeps_interrupted_agent_that_consumed_mail(recovery_stack: 
         assert list(unread) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("evidence", ["inherited", "drained", "unknown"])
+async def test_queued_session_turn_distinguishes_inherited_cursor_from_drain(
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+) -> None:
+    """Only a complete claim that consumed no new mail can be abandoned on recovery."""
+    stack = recovery_stack
+    run = stack.store.get_run(stack.run_id)
+    stack.store.update_run(run.run_id, run.epoch, max_concurrent=1)
+    meta = {"name": "reviewer"}
+    await stack.result("@0", "session", meta, meta)
+    await stack.result("@1", "send", {"to": "reviewer", "text": "inherited mail"})
+    stack.child_script(calls(tool_call("read_peer_messages", "read")), answer("first turn"))
+    assert await stack.result("@2", "turn", {"session": "@0", "turn": 1, "message": "first"}, meta) == "first turn"
+    await _working(stack, after_append=True, key="@3")
+    if evidence == "drained":
+        await stack.result("@4", "send", {"to": "reviewer", "text": "new mail"})
+    if evidence == "unknown":
+        prepare = peers.session_turn_message
+
+        def without_evidence(
+            conn: WorkflowConnection,
+            node: WorkflowNode,
+            *,
+            session: WorkflowNode,
+            prev_turn: WorkflowNode | None,
+            prefix: str,
+        ) -> WorkflowNode:
+            claimed = prepare(conn, node, session=session, prev_turn=prev_turn, prefix=prefix)
+            request = dict(claimed.request)
+            del request["effective_message"]
+            return replace(claimed, request=request)
+
+        monkeypatch.setattr(nodes_module, "session_turn_message", without_evidence)
+    args = {"session": "@0", "turn": 2, "message": "second"}
+    assert (await stack.submit("@5", "turn", args, meta)).state == "queued"
+    claimed = _node(stack, "@5")
+    with stack.store.read_connection() as connection:
+        cursor = connection.execute(
+            "SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?",
+            (stack.run_id, claimed.key, claimed.generation),
+        ).fetchone()
+    assert cursor is not None
+    assert cursor["seq"] == (2 if evidence == "drained" else 1)
+    await stack.call(
+        "workflow_write",
+        action="amend",
+        run_id=stack.run_id,
+        source="def main(args): return 'edit'",
+        reason="Review",
+    )
+    await _restarted(stack, answer("fresh turn"), continued=False)
+    await stack.result("@0", "session", meta, meta)
+    await stack.result("@1", "send", {"to": "reviewer", "text": "inherited mail"})
+    assert await stack.result("@2", "turn", {"session": "@0", "turn": 1, "message": "first"}, meta) == "first turn"
+    with pytest.raises(NodeFailed) as stopped:
+        await stack.result("@3", "agent", _PROMPT)
+    assert stopped.value.kind == "indeterminate"
+    if evidence == "drained":
+        await stack.result("@4", "send", {"to": "reviewer", "text": "new mail"})
+    settled = _node(stack, claimed.key)
+    assert settled.abandoned == (evidence == "inherited")
+    if evidence == "inherited":
+        assert await stack.result(claimed.key, "turn", args, meta) == "fresh turn"
+    else:
+        with pytest.raises(NodeFailed) as interrupted:
+            await stack.result(claimed.key, "turn", args, meta)
+        assert interrupted.value.kind == "interrupted"
+
+
 async def _unavailable_job(*_args: object, **_kwargs: object) -> None:
     msg = "The job runtime has not admitted this job."
     raise ScriptRuntimeUnavailableError(msg)
 
 
+async def _resume_with_unread_agent_mail(stack: WorkflowStack, target: str) -> None:
+    """Leave a real sender generation and its unacknowledged mail for the next claim."""
+    stack.child_script(answer("previous generation"))
+    await stack.result(target, "agent", _PROMPT)
+    old = _node(stack, target)
+    await asyncio.to_thread(
+        peers.send,
+        stack.store,
+        stack.run_id,
+        op_id="prior-generation-mail",
+        sender=peers.NodeRef(target, old.generation, "agent"),
+        to="script",
+        text="unread prior output",
+    )
+    [mail] = peers.all_messages(stack.store, stack.run_id)
+    assert not mail["withdrawn"]
+    await stack.finish_attempt(result="previous")
+    await stack.resume(stack.run_id, rerun=[f"n{old.seq}"])
+
+
+async def _claim_without_job_admission(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> WorkflowNode:
+    """Claim the handle without running it, leaving the old waiter until shutdown."""
+    entered = asyncio.Event()
+
+    async def hold_live(*_args: object, on_waiting: object) -> None:
+        assert on_waiting is not None  # Recovery uses the real reader after this patch is removed.
+        entered.set()
+        await asyncio.Event().wait()  # The old live waiter hangs until shutdown.
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.jobs, "start_spec", _unavailable_job)
+        patch.setattr(agent_nodes, "await_child", hold_live)
+        with pytest.raises(ScriptRuntimeUnavailableError, match="has not admitted"):
+            await stack.submit(target, "agent", _PROMPT)
+        await stack.until(entered.is_set)
+    node = _node(stack, target)
+    assert node.state is WorkflowNodeState.RUNNING
+    assert node.handle is not None
+    assert not node.handle.dispatched
+    assert stack.jobs.retained_job(node.handle.ref) is None
+    return node
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
 @pytest.mark.parametrize("queued", [False, True], ids=["never-admitted", "initial-queue"])
+@pytest.mark.parametrize("withdraws_mail", [False, True], ids=["no-withdrawal", "supersedes-mail"])
 async def test_pre_dispatch_agent_evidence_allows_retry(
     recovery_stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     *,
     queued: bool,
+    withdraws_mail: bool,
 ) -> None:
-    """Neither an initial slot claim nor a handle the job runtime never admitted is a completed call."""
+    """A non-admitted job can retry unless replacing its predecessor was already observable."""
     stack = recovery_stack
     target = "@1" if queued else "@0"
+    if withdraws_mail:
+        await _resume_with_unread_agent_mail(stack, target)
     if queued:
         run = stack.store.get_run(stack.run_id)
         stack.store.update_run(run.run_id, run.epoch, max_concurrent=1)
-        await _working(stack, after_append=False)
+        await _working(stack, after_append=withdraws_mail)
         assert (await stack.submit(target, "agent", _PROMPT)).state == "queued"
         node = _node(stack, target)
         assert node.handle is None
     else:
-        entered = asyncio.Event()
-
-        async def hold_live(*_args: object, on_waiting: object) -> None:
-            assert on_waiting is not None  # Recovery uses the real reader after this patch is removed.
-            entered.set()
-            await asyncio.Event().wait()  # The old live waiter hangs until shutdown.
-
-        with monkeypatch.context() as patch:
-            patch.setattr(stack.jobs, "start_spec", _unavailable_job)
-            patch.setattr(agent_nodes, "await_child", hold_live)
-            with pytest.raises(ScriptRuntimeUnavailableError, match="has not admitted"):
-                await stack.submit(target, "agent", _PROMPT)
-            await stack.until(entered.is_set)
-        node = _node(stack, target)
-        assert node.state is WorkflowNodeState.RUNNING
-        assert node.handle is not None
-        assert not node.handle.dispatched
-        assert stack.jobs.retained_job(node.handle.ref) is None
+        node = await _claim_without_job_admission(stack, monkeypatch, target)
+    if withdraws_mail:
+        [mail] = peers.all_messages(stack.store, stack.run_id)
+        assert mail["withdrawn"]
     await stack.call(
         "workflow_write",
         action="amend",
@@ -667,8 +777,23 @@ async def test_pre_dispatch_agent_evidence_allows_retry(
         source="def main(args):\n    return 'edited'\n",
         reason="Review",
     )
-    turns = [answer("unblocked predecessor"), answer("fresh job")] if queued else [answer("fresh job")]
+    turns = (
+        [answer("unblocked predecessor"), answer("fresh job")]
+        if queued and not withdraws_mail
+        else [answer("fresh job")]
+    )
     await _restarted(stack, *turns, continued=False)
+    if withdraws_mail:
+        if queued:
+            with pytest.raises(NodeFailed) as stopped:
+                await stack.result("@0", "agent", _PROMPT)
+            assert stopped.value.kind == "indeterminate"
+        with pytest.raises(NodeFailed) as interrupted:
+            await stack.result(target, "agent", _PROMPT)
+        assert interrupted.value.kind == "interrupted"
+        saved = _node(stack, target)
+        assert (saved.abandoned, saved.generation) == (False, node.generation)
+        return
     if queued:
         assert _node(stack, target).abandoned
         assert await stack.result("@0", "agent", _PROMPT) == "unblocked predecessor"

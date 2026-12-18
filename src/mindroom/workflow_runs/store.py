@@ -132,6 +132,7 @@ _RUN_UPDATE_FIELDS = frozenset(field.name for field in fields(WorkflowRun)) - {
     *_OWNER_COLUMNS,
 }
 _ENDED_NODE_STATES = frozenset(WorkflowNodeState) - LIVE_NODE_STATES
+_WITHDRAWS_MAIL = frozenset({"agent", "turn", "send"})
 type _SettlementListener = Callable[[], object]
 
 _NOT_FAN_OUT = "members_json = 'null'"
@@ -746,7 +747,7 @@ class WorkflowRunStore:
                     msg = f"Node {node.key} is at generation {saved['generation']}; generation {node.generation} cannot replace it."
                     raise WorkflowRunConflictError(msg)
                 seq = saved["seq"]
-                if withdraw_old_mail and node.kind in ("agent", "turn", "send"):
+                if withdraw_old_mail and node.kind in _WITHDRAWS_MAIL:
                     # An admitted replacement supersedes unread mail even if dispatch later refuses it.
                     withdraw_unread(connection, node.run_id, node.key, saved["generation"])
             prepared = node if prepare is None else prepare(connection, node)
@@ -892,13 +893,14 @@ class WorkflowRunStore:
         """Return every `turn` node of *session_key* in *run_id* (stale included), in submission order."""
         return self._select_nodes("run_id = ? AND kind = 'turn' AND session_key = ?", (run_id, session_key))
 
-    def node_states(self, run_id: str) -> frozenset[WorkflowNodeState]:
-        """Return the states the run's current nodes are in, excluding peer waits (which do not pause for a person)."""
+    def node_states(self, run_id: str, attempt: int) -> frozenset[WorkflowNodeState]:
+        """Return states for the work clock, excluding peer waits and passive orphans."""
         with self.read_connection() as connection:
             rows = connection.execute(
-                "SELECT DISTINCT state FROM workflow_nodes "
-                "WHERE run_id = ? AND stale = 0 AND NOT (state = 'waiting' AND COALESCE(waiting_on, '') = 'peer')",
-                (run_id,),
+                "SELECT DISTINCT state FROM workflow_nodes "  # noqa: S608 - fixed orphan predicate
+                "WHERE run_id = ? AND stale = 0 AND NOT (state = 'waiting' AND COALESCE(waiting_on, '') = 'peer') "
+                f"AND NOT ({_passive_orphan(connection)})",
+                (run_id, attempt),
             ).fetchall()
         return frozenset(WorkflowNodeState(row["state"]) for row in rows)
 
@@ -922,7 +924,7 @@ class WorkflowRunStore:
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
         Nonempty *links* augment the saved links, taking precedence on shared keys.
         A waiting result may consume local mail and must return None if there is nothing to settle yet.
-        A safe abandoned generation is historical position only, unless it already consumed mail.
+        A safe abandoned generation is historical position only, unless its claim or job already affected the mailbox.
         """
         if state not in _ENDED_NODE_STATES:
             msg = f"A node settles into an ended state, not {state}."
@@ -931,8 +933,11 @@ class WorkflowRunStore:
         def settle(connection: WorkflowConnection) -> tuple[bool, _SettlementListener | None]:
             _fenced(connection, run_id, epoch)
             pg = isinstance(connection, PostgresConnection)
+            claim = (
+                "kind, protected, CASE WHEN kind = 'turn' THEN request_json END AS request_json, " if abandoned else ""
+            )
             saved = connection.execute(
-                f"SELECT seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
+                f"SELECT {claim}seq, state, result_file, attempt, links_json, {_NOT_FAN_OUT} AS counts_settlement "  # noqa: S608
                 "FROM workflow_nodes WHERE run_id = ? AND key = ? AND generation = ?",
                 (run_id, key, generation),
             ).fetchone()
@@ -960,14 +965,7 @@ class WorkflowRunStore:
                 link_sql = "coalesce(json_patch(links_json, ?), links_json)"
                 extra = ()
                 links_json = _dumps(dict(links)) if links else None
-            disposable = (
-                abandoned
-                and connection.execute(
-                    "SELECT 1 FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ? AND seq > 0",
-                    (run_id, key, generation),
-                ).fetchone()
-                is None
-            )
+            disposable = abandoned and _may_abandon_claim(connection, run_id, key, generation, saved)
             connection.execute(
                 "UPDATE workflow_nodes "  # noqa: S608 - fixed backend-specific SET clauses
                 "SET state = ?, result_json = ?, result_file = ?, error_json = ?, ended_at = ?, waiting_on = NULL, "
@@ -2026,23 +2024,32 @@ def _adopt_display_groups(connection: WorkflowConnection, node: WorkflowNode, at
             )
 
 
+def _passive_orphan(connection: WorkflowConnection) -> str:
+    """A prior unprotected passive wait has no live caller; a queued question must also be unposted."""
+    unposted = (
+        "NOT has_event_link"
+        if isinstance(connection, PostgresConnection)
+        else "json_type(links_json, '$.event_id') IS NULL"
+    )
+    return (
+        "attempt < ? AND protected = 0 AND handle_json = 'null' AND kind IN ('ask', 'sleep', 'inbox') "
+        f"AND (state = 'waiting' OR (state = 'queued' AND kind != 'inbox' AND {unposted}))"
+    )
+
+
 def _offer_cut(
     connection: WorkflowConnection,
     run: WorkflowRun,
     pending: WorkflowRow,
 ) -> tuple[str, list[WorkflowNode]] | None:
-    rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
-    # An orphan wait from an earlier attempt has no live caller; protected inboxes still have to join.
-    if any(
-        row.state in LIVE_NODE_STATES
-        and not (
-            row.attempt != run.attempt
-            and row.state is WorkflowNodeState.WAITING
-            and (row.kind == "ask" or (row.kind == "inbox" and not row.protected))
-        )
-        for row in rows
-    ):
+    blocker = connection.execute(
+        "SELECT 1 FROM workflow_nodes WHERE run_id = ? AND state IN ('queued', 'running', 'waiting') "  # noqa: S608
+        f"AND NOT ({_passive_orphan(connection)}) LIMIT 1",
+        (run.run_id, run.attempt),
+    ).fetchone()
+    if blocker is not None:
         return None
+    rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
     cut = [row for row in sdk_transcript(rows, run.attempt) if mandatory_history(row)]
     if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
         _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
@@ -2081,6 +2088,44 @@ def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, 
     )
     if changed.rowcount:
         _append_log(connection, run_id, f"Workflow amendment {status}.")
+
+
+def _may_abandon_claim(
+    connection: WorkflowConnection,
+    run_id: str,
+    key: str,
+    generation: int,
+    saved: WorkflowRow,
+) -> bool:
+    """Do not abandon a prior seal or a claim that already affected the mailbox."""
+    if saved["protected"] == NodeProtection.SEALED:
+        return False
+    kind = saved["kind"]
+    if kind == "turn":
+        # A queued turn may inherit a positive cursor; only a drain changes its effective message.
+        request = json.loads(saved["request_json"])
+        message = request.get("message")
+        if not isinstance(message, str) or request.get("effective_message") != message:
+            return False
+    elif (
+        connection.execute(
+            "SELECT 1 FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ? AND seq > 0",
+            (run_id, key, generation),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    # Only admission of this successor could have withdrawn its immediate predecessor's unread mail.
+    return (
+        generation == 1
+        or kind not in _WITHDRAWS_MAIL
+        or connection.execute(
+            "SELECT 1 FROM workflow_messages WHERE run_id = ? AND sender_key = ? AND sender_generation = ? "
+            "AND withdrawn = 1 LIMIT 1",
+            (run_id, key, generation - 1),
+        ).fetchone()
+        is None
+    )
 
 
 def withdraw_unread(connection: WorkflowConnection, run_id: str, sender_key: str, generation: int) -> int:

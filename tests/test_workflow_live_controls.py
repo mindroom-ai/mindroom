@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,6 +17,7 @@ from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs.interactions import ask_child_question
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
+from tests.fakes.scripted_model import Await, answer
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
@@ -201,12 +203,17 @@ def main(args):
     first = [message["text"] for message in inbox(60)["messages"]]
     return ["original", first]
 """
+    if restart == "unamended":
+        save_source(stack.context.agent_workspace_root(create=True), "read_mail", source)
+        source = 'from mindroom.workflow import run\n\ndef main(args): return run("read_mail", args)\n'
     handle = await _start_job(stack, source)
     run_id = stack.run_id
 
     def waiting(attempt: int) -> bool:
-        node = stack.store.get_node(run_id, "@0")
-        return node is not None and node.attempt == attempt and node.state is WorkflowNodeState.WAITING
+        return any(
+            node.kind == "inbox" and node.attempt == attempt and node.state is WorkflowNodeState.WAITING
+            for node in stack.store.nodes(run_id)
+        )
 
     await stack.until(lambda: waiting(1))
     if restart != "unamended":
@@ -255,6 +262,121 @@ def main(args):
         [decision] = stack.store.amendments(run_id)
         assert (done.result, decision.status) == (["edited", ["steered"], ["next"]], "applied")
         assert [node.generation for node in stack.store.nodes(run_id)] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_queued_first_session_turn_runs_after_restart(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session claim without a read or a job does not force a synthetic failure into the recovered group."""
+    stack = parity_stack
+    stack.engine.agents = stack._agents
+    stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+    stack.script_agents(monkeypatch)
+    source = """\
+from mindroom.workflow import parallel, spawn
+
+
+def main(args):
+    left, right = spawn("left"), spawn("right")
+    return ["original", parallel([lambda: left.ask("left"), lambda: right.ask("right")])]
+"""
+    handle = await _start_job(stack, source, max_concurrent=1)
+    run_id = stack.run_id
+
+    def queued_turn() -> WorkflowNode | None:
+        return next(
+            (n for n in stack.store.nodes(run_id) if n.kind == "turn" and n.state is WorkflowNodeState.QUEUED),
+            None,
+        )
+
+    await stack.until(lambda: queued_turn() and len(stack.models["watcher"].requests) == 1)
+    queued = queued_turn()
+    assert queued is not None
+    assert queued.handle is None
+    assert queued.request["effective_message"] == queued.request["message"]
+    receipt = await _amend(stack, run_id, source=source.replace('"original"', '"edited"'), reason="Review")
+    assert receipt["status"] == "queued"
+    await stack.restart(kill=True)
+    stack.engine.agents = stack._agents
+    model = stack.child_script(answer("first available reply"), answer("second available reply"))
+    await stack.next_primary()
+    done = await stack.engine.wait(run_id)
+    [decision] = stack.store.amendments(run_id)
+    assert (done.error, decision.status, done.attempt) == (None, "applied", 2)
+    assert done.result[0] == "edited"
+    assert sorted(done.result[1]) == ["first available reply", "second available reply"]
+    saved = stack.store.get_node(run_id, queued.key)
+    assert saved is not None
+    assert (saved.generation, saved.state) == (2, WorkflowNodeState.COMPLETED)
+    assert len(model.requests) == 2
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+async def test_orphan_sleep_does_not_block_amendment_before_review(
+    parity_stack: LocalWorkflowStack,
+    tmp_path: Path,
+) -> None:
+    """An uncached list can lose its sleeping branch on ordinary recovery; edit the rest, not the orphan."""
+    stack = parity_stack
+    stack.show()
+    stack.counting_tool.answers[:] = [["one"], []]
+    at_cut, release = tmp_path / "at-cut", tmp_path / "release"
+    source = """\
+from pathlib import Path
+import time
+from mindroom.workflow import ask_user, foreach, sleep, tool
+
+
+def main(args):
+    foreach(tool("counter", "answer", cached=False), lambda item: sleep(3))
+    Path(args["at_cut"]).touch()
+    while not Path(args["release"]).exists():
+        time.sleep(0.01)
+    return ask_user("Old review?")
+"""
+    await _start_job(stack, source, args={"at_cut": str(at_cut), "release": str(release)})
+    run_id = stack.run_id
+
+    def waiting(kind: str) -> WorkflowNode | None:
+        return next(
+            (n for n in stack.store.nodes(run_id) if n.kind == kind and n.state is WorkflowNodeState.WAITING),
+            None,
+        )
+
+    await stack.until(lambda: waiting("sleep"))
+    orphan = waiting("sleep")
+    assert orphan is not None
+    assert not orphan.protected
+    await stack.restart(kill=True)
+    await stack.next_primary()
+    await stack.until(at_cut.exists)
+    assert stack.counting_tool.calls == 2
+    assert stack.store.get_run(run_id).attempt == 2
+    deadline = datetime.fromisoformat(orphan.links["wake_at"])
+    await stack.until(lambda: datetime.now(UTC) >= deadline)
+    saved = waiting("sleep")
+    assert saved is not None
+    assert (saved.key, saved.attempt, saved.generation, saved.links) == (
+        orphan.key,
+        orphan.attempt,
+        orphan.generation,
+        orphan.links,
+    )
+    receipt = await _amend(stack, run_id, source=source.replace("Old review?", "New review?"), reason="Review")
+    assert receipt["status"] == "queued"
+    release.touch()
+    await stack.until(lambda: waiting("ask"))
+    review = waiting("ask")
+    assert review is not None
+    [decision] = stack.store.amendments(run_id)
+    assert (decision.status, review.request["question"], waiting("sleep")) == ("applied", "New review?", saved)
+    assert await stack.engine.answer(run_id, review.key, review.generation, "approved")
+    assert (await stack.engine.wait(run_id)).result == "approved"
 
 
 _FAN_OUT_PREFIX = """\

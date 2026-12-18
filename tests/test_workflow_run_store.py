@@ -2322,32 +2322,48 @@ def test_concurrent_peer_receipts_and_node_updates_are_serialized(
 
 
 @pytest.mark.parametrize(
-    ("attempt", "protected", "can_offer"),
-    [(2, NodeProtection.NONE, False), (1, NodeProtection.RECOVERING, False), (1, NodeProtection.NONE, True)],
-    ids=["current", "protected-before-reattach", "orphan"],
+    ("kind", "state", "attempt", "protected", "links", "can_offer"),
+    [
+        ("inbox", "waiting", 2, NodeProtection.NONE, {}, False),
+        ("inbox", "waiting", 1, NodeProtection.RECOVERING, {}, False),
+        ("inbox", "waiting", 1, NodeProtection.NONE, {}, True),
+        ("inbox", "queued", 1, NodeProtection.NONE, {}, False),
+        ("ask", "waiting", 1, NodeProtection.RECOVERING, {}, False),
+        ("ask", "waiting", 1, NodeProtection.NONE, {"event_id": "$posted"}, True),
+        ("ask", "queued", 1, NodeProtection.NONE, {"event_id": "$posted"}, False),
+        ("ask", "queued", 1, NodeProtection.NONE, {}, True),
+        ("sleep", "waiting", 2, NodeProtection.NONE, {}, False),
+        ("sleep", "waiting", 1, NodeProtection.SEALED, {}, False),
+        ("sleep", "waiting", 1, NodeProtection.NONE, {}, True),
+        ("sleep", "queued", 1, NodeProtection.NONE, {"wake_at": "2000-01-01T00:00:00Z"}, True),
+        ("tool", "running", 1, NodeProtection.NONE, {}, False),
+    ],
 )
 def test_offer_waits_for_inbox_that_still_has_to_join(
     open_backend_store: OpenStore,
     tmp_path: Path,
+    kind: str,
+    state: str,
     attempt: int,
     protected: NodeProtection,
+    links: dict[str, str],
     *,
     can_offer: bool,
 ) -> None:
-    """A retained unprotected orphan has no caller and must not block a later cut."""
+    """A prior passive orphan without a recovery obligation has no caller and cannot block a cut or the clock."""
     store = open_backend_store(tmp_path / "workflow-runs.sqlite3")
     store.reserve_run(_run())
     run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=2)
-    inbox = _node(
-        kind="inbox",
-        request={"wait_seconds": 60},
+    wait = _node(
+        kind=kind,
         attempt=attempt,
         protected=protected,
-        state=WorkflowNodeState.WAITING,
-        waiting_on="peer",
-        wire_digest="wire-v1:inbox",
+        state=WorkflowNodeState(state),
+        links=links,
+        waiting_on="peer" if kind == "inbox" else None,
+        wire_digest="wire-v1:node",
     )
-    store.put_node(inbox, run.epoch)
+    store.put_node(wait, run.epoch)
     proposal = store.propose_amendment(
         run.run_id,
         Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
@@ -2356,8 +2372,10 @@ def test_offer_waits_for_inbox_that_still_has_to_join(
     )
     offered = store.decide_amendment(run, proposal.id, "validating", lambda: None)
     assert offered == (None if not can_offer else ("def main(args): return None", []))
-    [waiting] = store.nodes(run.run_id)
-    assert (waiting.state, waiting.protected) == (WorkflowNodeState.WAITING, protected)
+    counted_by_clock = not can_offer and (kind, state) != ("inbox", "waiting")
+    assert store.node_states(run.run_id, run.attempt) == ({wait.state} if counted_by_clock else frozenset())
+    [saved] = store.nodes(run.run_id)
+    assert (saved.state, saved.protected, saved.links) == (wait.state, protected, links)
 
 
 @pytest.mark.parametrize("status", ["rejected", "interrupted", "applied"])

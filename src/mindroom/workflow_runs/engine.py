@@ -470,8 +470,8 @@ class WorkflowEngine:
     ) -> NodeReceipt:
         """Start a call that works, an agent's or a tool's, if its run has a place for it, or save it as queued.
 
-        A queued call has started nothing and names nothing that could have: it starts when a place is free, in the
-        order the calls came. The caller holds the run's lock.
+        A queued call has not handed work over, but its claim may already change the local mailbox.
+        It starts when a place is free, in the order the calls came. The caller holds the run's lock.
         """
         over, places = await self.check_budget(run), self.places_for(run)
         ready = not over and not places.waking and len(places.working) < places.limit
@@ -805,7 +805,7 @@ class WorkflowEngine:
         with suppress(SupersededAttemptError, WorkflowRunStoreError):
             run = self.store.get_run(run_id)
             if run.state in SERVED_RUN_STATES:
-                states = self.store.node_states(run_id)
+                states = self.store.node_states(run_id, run.attempt)
                 st = self._runs.get(run_id)
                 places = None if st is None else st.places
                 blocked = places is not None and len(places.working) >= places.limit

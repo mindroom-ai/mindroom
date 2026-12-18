@@ -11184,6 +11184,7 @@ These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 
 - `steer` delivers `message` to the script's ordinary `inbox()` with `origin="owner"` without interrupting the script or changing earlier reads.
+  Only the script inbox receives this owner mail, including saved code called inline with `run()`, not an agent or session named `script`.
   The delivery receipt does not mean that the script read or acted on the instruction.
 - `amend` queues a complete replacement script (`source` or workspace `path`) and a short `reason`, without editing the original file.
   There can be one pending proposal per run; poll `workflow_read(action="get", run_id=...)` for `applied`, `rejected`, or `overtaken` rather than treating `queued` as acceptance.

@@ -86,6 +86,10 @@ class NodeRef:
     session_key: str | None = None
 
 
+_OWNER_SENDER = NodeRef("!owner", 1, "owner")
+_SCRIPT_READER = NodeRef("script", 1, "script")
+
+
 def peer_op_id(node_key: str, gen: int, model_run_id: str, call_id: str, op: str, args: object) -> str:
     """Return the deterministic op_id for one agent peer tool call (idempotent across retries)."""
     parts = [node_key, gen, model_run_id, call_id, op, args]
@@ -142,7 +146,7 @@ def _unread_query(
         "WHERE run_id = ? AND withdrawn = 0 AND seq > COALESCE(("
         "  SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
         f"), 0) AND recipient_name {in_names} "
-        "AND sender_key != ? AND sender_key != ? "
+        "AND (? = 1 OR sender_key != ?) AND sender_key != ? AND sender_key != ? "
         "AND NOT EXISTS (SELECT 1 FROM workflow_nodes n WHERE n.run_id = m.run_id "
         "  AND n.session_key = ? AND n.key = m.sender_key) "
         "AND (recipient_name != '*' OR recipient_keys_json IS NULL "
@@ -156,6 +160,8 @@ def _unread_query(
         reader.key,
         reader.generation,
         list(names) if pg else json.dumps(list(names)),
+        int(reader == _SCRIPT_READER),
+        _OWNER_SENDER.key,
         reader.key,
         reader.key if reader.session_key is None else reader.session_key,
         reader.session_key,
@@ -181,9 +187,6 @@ def peek_unread(
 def _all_state_rows(conn: WorkflowConnection, run_id: str) -> dict[str, object]:
     q = "SELECT key, value_json FROM workflow_state WHERE run_id = ? ORDER BY key ASC"
     return {r["key"]: json.loads(r["value_json"]) for r in conn.execute(q, (run_id,)).fetchall()}
-
-
-_OWNER_SENDER = NodeRef("!owner", 1, "owner")
 
 
 def steer(
@@ -452,9 +455,6 @@ def valid_wait_seconds(value: object) -> float:
         msg = "wait_seconds must be a finite non-negative number."
         raise WorkflowRunStoreError(msg)
     return wait
-
-
-_SCRIPT_READER = NodeRef("script", 1, "script")
 
 
 def _script_effect(conn: WorkflowConnection, node: WorkflowNode) -> object:

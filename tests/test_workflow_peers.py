@@ -1603,6 +1603,81 @@ async def test_session_gets_queued_messages_in_front_of_its_next_turn(stack: Wor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("delivery", ["automatic", "explicit", "between-turns"])
+async def test_owner_steering_uses_script_inbox_not_peer_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow_database: ResolvedStoreDatabase,
+    delivery: str,
+) -> None:
+    """Peers named script advance only over ordinary mail; the real script still sees owner steering."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",), require_approval=()) as stack:
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        try:
+            await _read_with_script_name(stack, delivery)
+        finally:
+            await stack.close()
+
+
+async def _read_with_script_name(stack: WorkflowStack, delivery: str) -> None:
+    generating, continue_read = asyncio.Event(), asyncio.Event()
+    model = stack.child_script(answer("done"))
+    named = {"name": "script"}
+    if delivery == "explicit":
+
+        async def hold() -> None:
+            generating.set()
+            await continue_read.wait()
+
+        model = stack.child_script([Await(hold), *calls(tool_call("read_peer_messages", "read"))], answer("done"))
+        await stack.submit("@0", "agent", {"prompt": "Read your inbox", **named}, named)
+        await asyncio.wait_for(generating.wait(), SETTLE_TIMEOUT_SECONDS)
+    elif delivery == "between-turns":
+        model = stack.child_script(answer("first"), answer("done"))
+        await stack.result("@0", "session", named, named)
+        await stack.result("@1", "turn", {"session": "@0", "turn": 1, "message": "First turn"}, named)
+
+    await stack.call("workflow_write", action="steer", run_id=stack.run_id, message="owner steering")
+    await asyncio.to_thread(
+        peers.send,
+        stack.store,
+        stack.run_id,
+        op_id="peer-to-script",
+        sender=NodeRef("!peer", 1, "peer"),
+        to="script",
+        text="ordinary mail",
+    )
+    if delivery == "between-turns":
+        key = "@2"
+        await stack.result(key, "turn", {"session": "@0", "turn": 2, "message": "Read your inbox"}, named)
+        received = _user_texts(model.requests[-1])[-1]
+    else:
+        key = "@0"
+        continue_read.set()
+        await stack.result(key, "agent", {"prompt": "Read your inbox", **named}, named)
+        received = (
+            str(_tool_outputs(model.requests[-1]))
+            if delivery == "explicit"
+            else str(_delivered_mail(model.requests[0]))
+        )
+    assert "ordinary mail" in received
+    assert "owner steering" not in received
+    assert not any(
+        "owner steering" in str(message.content) for request in model.requests for message in request.messages
+    )
+    assert _unread_texts(stack, key, "script") == []
+    inbox = await stack.result("@3", "inbox", {"wait_seconds": 0})
+    assert [(m["text"], m.get("origin")) for m in inbox["messages"]] == [
+        ("owner steering", "owner"),
+        ("ordinary mail", None),
+    ]
+    assert await stack.result("@4", "inbox", {"wait_seconds": 0}) == {"messages": []}
+
+
+@pytest.mark.asyncio
 async def test_peer_tools_reach_only_the_childs_own_run(stack: WorkflowStack) -> None:
     """A child of another workflow run resolves only its own run and cannot read this run state or messages."""
     await stack.result("@0", "state", {"op": "set", "key": "secret", "value": "run1-only"})
