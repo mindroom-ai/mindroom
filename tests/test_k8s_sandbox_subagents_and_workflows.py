@@ -112,7 +112,7 @@ from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import NodeReceipt, WorkflowNode, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
+from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, list_peers, send
 from mindroom.workflow_runs.replay import node_digest, result_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
@@ -1504,6 +1504,21 @@ async def test_workflow_refuses_sandbox_dispatch_with_dedicated_worker_false(tmp
             await stack.close()
 
 
+async def _assert_failed_session_is_unregistered(stack: WorkflowStack) -> None:
+    refused = stack.store.get_node(stack.run_id, "@1")
+    assert refused is not None
+    assert refused.state is WorkflowNodeState.FAILED
+    turn = {"session": "@1", "turn": 1, "message": "Check again"}
+    with pytest.raises(WorkflowRunStoreError, match="did not register"):
+        await stack.submit("@2", "turn", turn)
+    sender = NodeRef("script", 1, "script")
+    with pytest.raises(PeerUnreachableError, match="will not read this"):
+        send(stack.store, stack.run_id, op_id="direct", sender=sender, to="reviewer", text="hi")
+    assert send(stack.store, stack.run_id, op_id="all", sender=sender, to="*", text="hi")["delivered"] == 0
+    assert list_peers(stack.store, stack.run_id)[1]["status"] == "failed"
+    assert stack.store.get_node(stack.run_id, refused.key) == refused
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scratch", [False, True], ids=["ordinary-replay", "scratch-refusal"])
 async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
@@ -1525,6 +1540,7 @@ async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
                 for key, kind, args in (("@0", "agent", agent_args), ("@1", "session", session_args)):
                     with pytest.raises(NodeFailed, match="Off-cluster workers require empty scratch"):
                         await stack.result(key, kind, {**args, "sandbox": False})
+                await _assert_failed_session_is_unregistered(stack)
                 assert not stack.jobs.retained_jobs()
                 await stack.result("@2", "session", session_args)
                 session = stack.store.get_node(stack.run_id, "@2")

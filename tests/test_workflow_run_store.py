@@ -2147,7 +2147,7 @@ def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, 
     store, other = (open_backend_store(tmp_path / "workflow.sqlite3") for _ in range(2))
     run, _ = store.reserve_run(_run(attempt=1))
     source = store.put_node(_node("@0", kind="agent", name="alice"), 0)
-    session = store.put_node(_node("@1", kind="session", name="bob"), 0)
+    session = store.put_node(_node("@1", kind="session", name="bob", state=WorkflowNodeState.COMPLETED), 0)
     prior = store.put_node(_node("@2", kind="turn", session_key=session.key), 0)
     store.put_node(_node("@3", kind="agent", name="sealed", request={"mount_dir": "scope"}), 0)
     alice = peers.NodeRef(source.key, source.generation, "alice")
@@ -2200,6 +2200,26 @@ def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, 
     store.put_node(replace(source, kind="group", generation=2), 0)
     assert send(op_id="renamed", sender=bob, to="alice", text="held now")["held"] is True
     assert peers.message_edges(other, run.run_id, other.nodes(run.run_id)) == []
+
+
+@pytest.mark.parametrize("to", ["refused", "*", "idle"])
+def test_failed_session_is_not_a_peer_recipient(open_backend_store: OpenStore, tmp_path: Path, to: str) -> None:
+    """A failed spawn stays visible as failed but never receives a message, unlike a registered idle session."""
+    store = open_backend_store(tmp_path / "workflow.sqlite3")
+    run, _ = store.reserve_run(_run(attempt=1))
+    refused = store.put_node(_node("@0", kind="session", name="refused", state=WorkflowNodeState.FAILED), 0)
+    store.put_node(_node("@1", kind="session", name="idle", state=WorkflowNodeState.COMPLETED), 0)
+    send = partial(peers.send, store, run.run_id, op_id="send", sender=peers.NodeRef("script", 1, "script"))
+    if to == "refused":
+        with pytest.raises(peers.PeerUnreachableError, match="will not read this"):
+            send(to=to, text="hello")
+    else:
+        assert send(to=to, text="hello") == {"delivered": 1, "held": False}
+    assert [(peer["name"], peer["status"]) for peer in peers.list_peers(store, run.run_id)] == [
+        ("refused", "failed"),
+        ("idle", "idle"),
+    ]
+    assert store.get_node(run.run_id, refused.key) == refused
 
 
 def test_peer_messages_and_state_respect_exact_utf8_limits(open_backend_store: OpenStore, tmp_path: Path) -> None:

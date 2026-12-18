@@ -920,6 +920,9 @@ def _turn_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
     if session is None or session.kind != "session":
         msg = f"Unknown session '{session_key}'."
         raise WorkflowRunStoreError(msg)
+    if session.state is not WorkflowNodeState.COMPLETED:
+        msg = f"Session '{session_key}' did not register ({session.state.value})."
+        raise WorkflowRunStoreError(msg)
     if type(turn_num) is not int or turn_num < 1:
         msg = "Session turn number must be a whole number of at least 1."
         raise WorkflowRunStoreError(msg)
