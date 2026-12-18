@@ -48,6 +48,7 @@ from mindroom.tool_system.runtime_context import (
     get_call_output_stream,
     get_call_progress_sink,
     get_worker_progress_pump,
+    live_runtime_config,
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
@@ -1147,15 +1148,21 @@ def _named_worker_call(
         return None
     worker_target = stand_ins.worker_target
     context = get_tool_runtime_context()
+    runtime_paths = stand_ins.runtime_paths
+    config = stand_ins.runtime_config
+    name = arguments.get("worker")
+    if name is not None and scratch_workers_enabled(runtime_paths):
+        # A retained toolkit can outlive its agent's scratch placement grant.
+        config = live_runtime_config() or config
     return named_worker_call(
-        arguments.get("worker"),
+        name,
         arguments.get("resource_profile"),
         sandbox=arguments.get("sandbox"),
         mount_dir=arguments.get("mount_dir"),
         mount_read_only=arguments.get("mount_read_only"),
         agent_name=worker_target.routing_agent_name if worker_target is not None else None,
-        config=stand_ins.runtime_config,
-        runtime_paths=stand_ins.runtime_paths,
+        config=config,
+        runtime_paths=runtime_paths,
         turn_id=context.turn_id if context is not None else None,
     )
 

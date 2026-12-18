@@ -2288,13 +2288,15 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     backend: _FakeBackend,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One trusted toolkit runs pwd here and sends only explicit named calls to sandbox scratch."""
+    """One toolkit runs local and named calls until live config revokes scratch placement."""
     shell, config = _scratch_shell(scratch_paths)
+    live_config = config
     target = resolve_worker_target("user_agent", "code", _identity(), private_agent_names=frozenset())
     run = _offered_entrypoint(shell, "run_shell_command")
     runner = replace(scratch_paths, storage_root=tmp_path / "remote-storage", process_env={})
     posts = _route_through(monkeypatch, backend, _runner_routes_responder(runner))
-    with tool_runtime_context(_tool_context(scratch_paths, config=config)):
+    context = replace(_tool_context(scratch_paths, config=config), config_provider=lambda: live_config)
+    with tool_runtime_context(context):
         async with execution_resources(response=True):
             local = await run(args="pwd")
             assert str(local).startswith("/")
@@ -2332,6 +2334,11 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
                 patch.setattr(backend, "ensure_worker", unavailable)
                 with pytest.raises(WorkerBackendError, match="provisioning failure"):
                     await run(args="pwd", worker="build")
+
+            live_config = config.model_copy(deep=True)
+            live_config.agents["code"].worker_tools = ["shell"]
+            with pytest.raises(NamedWorkerError, match="require explicit local placement"):
+                await run(args="cat mark", worker="build")
     assert len(posts) == 3
     assert posts[0][0] == posts[1][0] != posts[2][0]
     assert all(request["sandbox"] and not request["execution_env"] for _, request in posts)
