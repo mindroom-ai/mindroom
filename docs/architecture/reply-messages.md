@@ -74,7 +74,8 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 - A scheduled or trigger run that reports nothing after its reply's approval ends the same message without the no-report token, including when approved in place; any other answer a resume withholds fails its approval.
   Redacting an approval or a reply that already showed a finding could cut history at a run that wrote or read the message.
   A wake's provisional progress is removed on a no-report finish and is not linked as the run's response.
-  Silent narration remains provisional even through replay.
+  A silent turn streams an ordinary draft without hiding no-report tokens, and its narration remains provisional even through replay.
+  The completed run or approval pause decides which control lines to omit from the retained display, without modifying the model's saved input or output.
 
 ### Lifetime
 

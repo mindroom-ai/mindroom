@@ -743,8 +743,8 @@ class _TeamTurn:
             configured_team_name=self.configured_team_name,
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
-            allow_standalone_no_report=self.spec.allow_standalone_no_report,
-            quiet=self.ctx.allow_no_report_response,
+            hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
+            silent=self.ctx.allow_no_report_response,
         )
         metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
         if live_ai_run is not None:
@@ -846,8 +846,7 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
-        quiet = attempt.quiet
-        checks_no_report = quiet or attempt.hold_no_reply
+        quiet = attempt.silent
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -887,11 +886,11 @@ class _TeamTurn:
         attempt.presentation = attempt.presentation.document(progress=False)
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
-            if checks_no_report
+            if quiet or attempt.hold_no_reply
             else None
         )
-        # Checks hand off the terminal document separately; a marker must not become a progress snapshot.
-        if not checks_no_report:
+        # Visible checks hand off withheld prose separately, and a silent no-report has no final document.
+        if not attempt.hold_no_reply and silent_answer is None:
             chunk = attempt.chunk(finished=True)
             if chunk.content and chunk.content != shown:
                 shown = chunk.content
@@ -934,7 +933,7 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.pause_document(record), paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(attempt.pause_document(record), paused),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )
@@ -964,9 +963,9 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = None
-        if attempt.hold_no_reply or attempt.quiet:
-            terminal = silent_answer if silent_answer is not None else attempt.presentation.render_body(finished=True)
+        terminal = silent_answer
+        if terminal is None and attempt.hold_no_reply:
+            terminal = attempt.presentation.render_body(finished=True)
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer

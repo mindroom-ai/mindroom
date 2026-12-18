@@ -117,6 +117,7 @@ scheduler(
 A silent schedule does not show its trigger in the room or send a typing indicator.
 Outside contact rooms, the reply starts collapsed in MindRoom Chat while the agent works.
 Open it to see ordinary progress, including tool calls when enabled, or to use Stop.
+The provisional draft can show `NO_REPLY` while the agent is still working; only a finished result can suppress the reply.
 On supporting homeservers, collapsed progress does not send push notifications.
 Collapsed progress is not confidential; other Matrix clients may show the ordinary reply.
 A successful run whose final response is empty, whitespace, or has `NO_REPLY` (any case) alone on its last non-blank line removes its provisional reply if it has shown no finding or approval.
@@ -124,7 +125,7 @@ A final `NO_REPLY` line means do not notify, so a report must not end with it.
 Findings and failures keep the same reply event ID.
 Tools can still send messages explicitly.
 A `message:before_response` hook can keep the draft from streaming before it decides what to show.
-When a silent run pauses for a [tool approval](tool-approval.md), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and any configured visible tool calls, without the terminal `NO_REPLY` line, or `Done.` when nothing else is left, and no new message is posted.
+When a silent run pauses for a [tool approval](tool-approval.md), the reply shows the approval; when the run continues after the decision with nothing to report, the same reply ends with the run's text and any configured visible tool calls, without confirmed `NO_REPLY` control lines, or `Done.` when nothing else is left.
 A team's silent run reports nothing only when its leader and every member do, so a member's finding stays visible even when the leader answers `NO_REPLY`.
 After an approval, a team's run that reports nothing ends its waiting message with the leader's own text, or `Done.` when the leader wrote none, instead of the team's document.
 With `new_thread=True`, the silent schedule starts its reply on the room timeline rather than creating a thread from the hidden trigger.

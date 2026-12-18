@@ -132,8 +132,9 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    project_reply_text,
     tool_markers_in_text,
+    tool_markers_match_trace,
+    without_terminal_no_report,
 )
 
 if TYPE_CHECKING:
@@ -2209,7 +2210,8 @@ class DeliveryGateway:
         )
         terminal = stream.answer() if stream is not None else None
         text = request.response_text if terminal is None else terminal.text or ""
-        streamed_answer = (request.progress is not None and request.identity.response_envelope.origin.silent) or (
+        silent = request.identity.response_envelope.origin.silent
+        streamed_answer = (silent and (stream is not None or request.progress is not None)) or (
             terminal is not None and terminal.transforms_stream(handle.can_retire_progress)
         )
         if not (
@@ -2410,8 +2412,15 @@ class DeliveryGateway:
             and handle.reply.event_id is not None
             and not handle.can_retire_progress()
         ):
-            # End an approval or prior finding in place without removing literal examples earlier in the draft.
-            shown, _ = project_reply_text(draft.response_text, draft.tool_trace or (), hold_no_reply="line-marker")
+            # An exposed approval or finding keeps its event even when the latest result is a control line.
+            shown = (
+                without_terminal_no_report(
+                    draft.response_text,
+                    verified_tool_markers=tool_markers_match_trace(draft.response_text, draft.tool_trace or ()),
+                )
+                if request.identity.response_envelope.origin.silent
+                else content_keys.without_no_report_lines(draft.response_text)
+            )
             draft.response_text = shown if shown.strip() else note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
             return await self._suppress_final(
@@ -2819,10 +2828,7 @@ class DeliveryGateway:
             request.response_stream,
             replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
-            hold_no_reply=content_keys.no_report_hold(
-                silent=silent,
-                visible_check=request.identity.silent_schedule is not None,
-            ),
+            hold_no_reply=request.identity.silent_schedule is not None and not silent,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
             # A live view, because the caller keeps adding run metadata to its dict while the stream runs.
@@ -2892,18 +2898,14 @@ class DeliveryGateway:
         provenance = TurnOutput(handle.base.turn_restrictions)
         write_ahead, progress_delivered = self._stream_progress_hooks(handle)
         silent = identity.response_envelope.origin.silent
-        hold_no_reply = (
-            content_keys.no_report_hold(silent=silent, visible_check=identity.silent_schedule is not None)
-            if identity.response_kind != "team"
-            else None
-        )
+        hold_no_reply = not silent and identity.silent_schedule is not None and identity.response_kind != "team"
         return stream_progress_edits(
             self._ready_client(),
             target,
             self.deps.runtime.config,
             self.deps.runtime_paths,
             event_id=event_id,
-            base_presentation=project_active_answer(handle.base, handle.span_id, hold_no_reply=hold_no_reply),
+            base_presentation=project_active_answer(handle.base, handle.span_id) if hold_no_reply else handle.base,
             span_id=handle.span_id,
             show_tool_calls=show_tool_calls,
             hold_no_reply=hold_no_reply,

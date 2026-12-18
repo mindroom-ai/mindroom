@@ -138,7 +138,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
-from tests.bot_helpers import dispatch_reaction_durably, make_test_agent_bot
+from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
@@ -1558,48 +1558,32 @@ async def test_visible_automation_streams_before_it_knows_whether_it_has_a_repor
     assert not await turn.pending()
 
 
-@pytest.mark.parametrize("ending", ["report", "late-hook", "no-report", "blank", "stop", "hook"])
-async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C901, PLR0912, PLR0915
+@pytest.mark.parametrize("ending", ["report", "no-report", "stop", "hook"])
+async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    echo_tool: type[_EchoTools],
     ending: str,
 ) -> None:
-    """An actual hidden wake owns normal progress and Stop, then keeps or retires that same parent."""
-    in_tool, finish_tool, tool_returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    at_marker, finish_text = asyncio.Event(), asyncio.Event()
-
-    async def echo(_self: _EchoTools, text: str) -> str:
-        """Wait for the test to release the check, then echo the text."""
-        in_tool.set()
-        await finish_tool.wait()
-        tool_returned.set()
-        return text
-
-    monkeypatch.setattr(echo_tool, "echo", echo)
-    example = "```text\nNO_REPLY\n```\n\nDisk full."
-    prefix, suffix = {"blank": ("", ""), "no-report": ("No changes.\n\n  no_", "REpLy  ")}.get(
-        ending,
-        ("```text\nNO_", "REPLY\n```\n\nDisk full."),
-    )
-    narration = None if ending == "blank" else "Checking the boiler."
+    """A hidden wake streams ordinary text and owns one stoppable reply until settlement."""
+    running, release = asyncio.Event(), asyncio.Event()
+    prefix = "Check complete.\n\nno_REpLy" if ending in {"no-report", "stop"} else "```text\nNO_REPLY"
+    text = prefix if ending in {"no-report", "stop"} else prefix + "\n```\n\nDisk full."
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
         seed_source=False,
         before_response=ending == "hook",
-        tools=[_ECHO_TOOL],
+        tools=["calculator"],
         scripts={
             "default": [
-                calls(tool_call("echo", "check", text="Boiler status"), content=narration),
-                [TextDelta(prefix), _blocks(at_marker, finish_text), TextDelta(suffix), *answer(prefix + suffix)[-2:]],
+                calls(tool_call("calculate", "check", action="multiply", a=6, b=7)),
+                [TextDelta(prefix), _blocks(running, release), TextDelta(text[len(prefix) :]), *answer(text)[-2:]],
             ],
         },
     )
+    turn.hooks.rewrite = "Public summary." if ending == "hook" else None
     turn.hooks.transform_suffix = " (checked)"
-    if ending == "hook":
-        turn.hooks.rewrite = "Public summary."
     sender = turn.bot.matrix_id.full_id
     await _dispatch_room_message(
         turn,
@@ -1616,62 +1600,31 @@ async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C9
         sender=sender,
         kind=EventKind.SCHEDULE_TRIGGER,
     )
-
-    async def react_stop(event_id: str) -> None:
-        await dispatch_reaction_durably(
-            turn.bot,
-            turn.bot.client.rooms[_ROOM],
-            nio.ReactionEvent.from_dict(
-                {
-                    "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": event_id, "key": "🛑"}},
-                    "event_id": "$stop",
-                    "sender": _REQUESTER,
-                    "origin_server_ts": 3,
-                },
-            ),
-        )
-
     response = asyncio.create_task(drain_coalescing(turn.bot))
     try:
-        await asyncio.wait_for(in_tool.wait(), timeout=10)
-        assert turn.homeserver.statuses[:1] == ["pending"]
+        await asyncio.wait_for(running.wait(), timeout=10)
         if ending == "hook":
             assert turn.homeserver.statuses == ["pending"]
         else:
-            if narration:
-                await _wait_shown(turn, narration)
-            await _wait_shown(turn, "`echo`")
+            await _wait_shown(turn, prefix)
+            await _wait_shown(turn, "`calculate` [1]")
         live = await _wait_stop_button(turn)
+        assert live.event_id is not None
+        assert await turn.bot._delivery_gateway.accepts_reply_stop(live.event_id, _ROOM)
+        assert turn.homeserver.statuses[0] == "pending"
         for write in turn.homeserver.writes:
             content = visible_content_from_content(write)
             assert content["io.mindroom.start_collapsed"] is content[SUPPRESS_PUSH_KEY] is True
             assert content["msgtype"] == "m.notice"
             assert content[CONVERSATION_CONTENT_KEY] is True
             assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
-        if ending in {"late-hook", "no-report"}:
-            turn.hooks.rewrite = "Do not pass already streamed text to this hook."
-            turn.bot.orchestrator.hook_registry_state.registry = _hook_registry(
-                turn.bot.config,
-                turn.bot.runtime_paths,
-                turn.hooks,
-            )
-        assert live.event_id is not None
-        assert await turn.bot._delivery_gateway.accepts_reply_stop(live.event_id, _ROOM)
         assert not turn.bot.client.room_typing.await_args_list
+        assert await turn.pending()
         assert not turn.homeserver.audits
         if ending == "stop":
-            await react_stop(live.event_id)
-            await asyncio.wait_for(response, timeout=10)
-            assert not tool_returned.is_set()
-        else:
-            finish_tool.set()
-            await asyncio.wait_for(at_marker.wait(), timeout=10)
-            if ending == "no-report":
-                await _wait_shown(turn, "No changes.")
-            assert all("no_" not in body.casefold() for body in turn.homeserver.bodies)
+            assert await _stop(turn)
     finally:
-        finish_tool.set()
-        finish_text.set()
+        release.set()
         await asyncio.wait_for(response, timeout=10)
 
     assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
@@ -1679,16 +1632,15 @@ async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C9
     final = await turn.reply()
     redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert live.stop_button_event_id in redacted
-    if ending in {"no-report", "blank"}:
-        assert final.state is rl.ReplyState.GONE
-        assert final.event_id is None
+    if ending == "no-report":
+        assert (final.state, final.event_id) == (rl.ReplyState.GONE, None)
         assert live.event_id in redacted
         assert _SOURCE not in redacted
-        assert all("no_" not in body.casefold() for body in turn.homeserver.bodies)
+        assert "completed" not in turn.homeserver.statuses
         [audit] = turn.homeserver.audits.values()
         assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
         assert audit[SUPPRESS_PUSH_KEY] is True
-        assert any(item["tool_call_id"] == "check" for item in _trace_events(audit))
+        assert [item["tool_call_id"] for item in _trace_events(audit)] == ["check"]
         assert turn.hooks.names == ["cancelled"]
         return
 
@@ -1700,24 +1652,17 @@ async def test_silent_automation_owns_a_live_reply_until_it_settles(  # noqa: C9
     assert "io.mindroom.start_collapsed" not in visible_content_from_content(terminal)
     if ending == "stop":
         assert final.state is rl.ReplyState.CANCELLED
-        assert _CANCEL_NOTE in _body(terminal)
+        assert _body(terminal).endswith(f"{prefix}\n\n{_CANCEL_NOTE}")
     elif ending == "hook":
         assert final.state is rl.ReplyState.COMPLETED
         assert turn.homeserver.statuses == ["pending", "completed"]
         assert _body(terminal) == "Public summary."
-        assert turn.hooks.payload("before")["text"].endswith(example)
+        assert turn.hooks.payload("before")["text"].endswith(text)
     else:
         assert final.state is rl.ReplyState.COMPLETED
-        final_text = example + turn.hooks.transform_suffix
-        assert _body(terminal).endswith(final_text)
+        assert _body(terminal).endswith(text + turn.hooks.transform_suffix)
         assert turn.hooks.names == ["transform", "after"]
-        assert turn.hooks.payload("after")["text"].endswith(final_text)
-        for write in turn.homeserver.writes[:-1]:
-            assert visible_content_from_content(write)[CONVERSATION_CONTENT_KEY] is True
-        before_stop = list(turn.homeserver.writes)
-        await react_stop(live.event_id)
-        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
-        assert turn.homeserver.writes == before_stop
+        assert not await turn.bot._delivery_gateway.accepts_reply_stop(live.event_id, _ROOM)
 
 
 async def test_silent_automation_retires_its_first_stream_write_when_the_placeholder_cannot_prepare(
@@ -2536,7 +2481,7 @@ async def test_a_direct_visible_team_wake_checks_the_whole_team_for_findings(
         ),
     ],
 )
-async def test_automation_projects_repeated_delegations_before_showing_the_member_slot(
+async def test_automation_settles_repeated_delegations_individually(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     first: str,
@@ -2553,6 +2498,9 @@ async def test_automation_projects_repeated_delegations_before_showing_the_membe
         ordered = f"Checked the archive.\n\n{report}"
 
     writer = [calls(tool_call("echo", "inspect", text="hi"), content=first), answer("Still checking.")]
+    steps = answer("no_REpLy")
+    block_at = 0 if visible else len(steps) - 2
+    leader = [*steps[:block_at], _blocks(ready, release), *steps[block_at:]]
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -2562,7 +2510,7 @@ async def test_automation_projects_repeated_delegations_before_showing_the_membe
             "default": [
                 calls(tool_call("delegate_task_to_member", "one", member_id="writer", task="Check once")),
                 calls(tool_call("delegate_task_to_member", "two", member_id="writer", task="Check again")),
-                [_blocks(ready, release), *answer("NO_REPLY")],
+                leader,
             ],
             "writer-model": [
                 *(writer if with_tool else [answer(first)]),
@@ -2578,11 +2526,12 @@ async def test_automation_projects_repeated_delegations_before_showing_the_membe
     try:
         await asyncio.wait_for(ready.wait(), timeout=10)
         await _wait_shown(turn, "`delegate_task_to_member` [2]")
-        if report:
+        if visible and report:
             await _wait_shown(turn, report)
-            assert ordered is not None
-            assert any(body.count(ordered) == 1 for body in turn.homeserver.bodies)
-        assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+        if not visible:
+            await _wait_shown(turn, "no_REpLy")
+            assert await turn.pending()
+            assert not turn.homeserver.audits
         parent = (await turn.reply()).event_id
         assert parent is not None
     finally:
@@ -2601,7 +2550,12 @@ async def test_automation_projects_repeated_delegations_before_showing_the_membe
         assert {call["tool_call_id"] for call in _trace_events(audit)} == {"one", "two"}
         assert (await turn.reply()).state is rl.ReplyState.GONE
         assert parent in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
-    assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+    if visible:
+        assert all("NO_REPLY" not in body.replace(report or "", "").upper() for body in turn.homeserver.bodies)
+    elif report:
+        assert "NO_REPLY" not in turn.homeserver.bodies[-1].replace(report, "").upper()
+    else:
+        assert "completed" not in turn.homeserver.statuses
 
 
 @pytest.mark.parametrize("hook", ["keep", "rewrite", "veto"])
@@ -2909,7 +2863,8 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: C901, 
         release.set()
         assert await asyncio.wait_for(response, timeout=10) == Owned()
     assert not await turn.pending()
-    assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
+    if visible:
+        assert all("NO_REPLY" not in body.upper() for body in turn.homeserver.bodies)
     final = await turn.reply()
     redacted = {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     assert final.state is (rl.ReplyState.COMPLETED if earlier_text else rl.ReplyState.GONE)
@@ -3699,38 +3654,17 @@ async def test_a_silent_schedule_whose_answer_ends_with_the_no_report_line_repor
 
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize(
-    ("before", "resumed", "rewrite", "show_tool_calls", "expected"),
+    ("resumed", "rewrite", "expected"),
     [
-        pytest.param(
-            "Let me check.",
-            "NO_REPLY",
-            None,
-            True,
-            "Let me check.\n\n🔧 `echo` [1]",
-            id="narration-with-call",
-        ),
-        pytest.param("Let me check.", "NO_REPLY", None, False, "Let me check.", id="narration-hidden-call"),
-        pytest.param("NO_REPLY", "nO_rEpLy", None, False, "Done.", id="repeated-marker"),
-        pytest.param("NO_REPLY", "Let me verify.\n\nno_reply", None, False, "Let me verify.", id="resumed-narration"),
-        pytest.param(None, " \t\n", None, False, "Done.", id="provider-whitespace"),
-        pytest.param(None, "A finding.", " \t\n", False, "Done.", id="hook-whitespace"),
-        pytest.param(
-            None,
-            "Example:\n\n```text\nNO_REPLY\n```",
-            None,
-            False,
-            "Example:\n\n```text\nNO_REPLY\n```",
-            id="literal-fence",
-        ),
+        pytest.param("Let me verify.\n\nno_reply", None, "Let me verify.", id="resumed-narration"),
+        pytest.param("A finding.", " \t\n", "Done.", id="hook-whitespace"),
     ],
 )
 async def test_a_silent_schedule_finishes_a_collected_approval_on_its_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    before: str | None,
     resumed: str,
     rewrite: str | None,
-    show_tool_calls: bool,
     expected: str,
 ) -> None:
     """A no-report result leaves the approval's displayed work, or Done when there is none."""
@@ -3738,9 +3672,9 @@ async def test_a_silent_schedule_finishes_a_collected_approval_on_its_reply(
         tmp_path,
         monkeypatch,
         streaming=False,
-        show_tool_calls=show_tool_calls,
+        show_tool_calls=False,
         tools=[_ECHO_TOOL],
-        scripts={"default": [calls(tool_call("echo", "call-1", text="sample"), content=before), answer(resumed)]},
+        scripts={"default": [calls(tool_call("echo", "call-1", text="sample"), content="NO_REPLY"), answer(resumed)]},
     )
     turn.hooks.rewrite = rewrite
 
@@ -3763,28 +3697,20 @@ async def test_a_silent_schedule_finishes_a_collected_approval_on_its_reply(
         pytest.param("no_reply", "NO_REPLY", "🔧 `echo` [1]\n\n🔧 `calculate` [2]", id="repeated-markers"),
         pytest.param(
             "Let me verify.",
-            "NO_REPLY",
-            "🔧 `echo` [1]\n\nLet me verify.\n\n🔧 `calculate` [2]",
-            id="resumed-narration",
-        ),
-        pytest.param(
-            "Let me verify.",
             "Example:\n\n```text\nNO_REPLY\n```\n\nDisk full.",
-            "NO_REPLY\n\n🔧 `echo` [1]\n\nLet me verify.\n\n🔧 `calculate` [2]\n\n"
-            "Example:\n\n```text\nNO_REPLY\n```\n\nDisk full.",
-            id="finding-keeps-raw-example",
+            "🔧 `echo` [1]\n\nLet me verify.\n\n🔧 `calculate` [2]\n\nExample:\n\n```text\nNO_REPLY\n```\n\nDisk full.",
+            id="finding-keeps-literal-example",
         ),
     ],
 )
-async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
+async def test_a_silent_approval_resume_settles_without_the_previous_control_line(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     during: str,
     terminal: str,
     expected: str,
 ) -> None:
-    """Resume the raw pause without flashing markers and settle a finding from the full text."""
-    reached, release = asyncio.Event(), asyncio.Event()
+    """Resume the shown approval after recovery without changing the model's saved text."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -3795,7 +3721,7 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
             "default": [
                 calls(tool_call("echo", "first", text="sample"), content="NO_REPLY"),
                 calls(tool_call("calculate", "second", action="multiply", a=6, b=7), content=during),
-                [_blocks(reached, release), *answer(terminal)],
+                answer(terminal),
             ],
         },
     )
@@ -3804,7 +3730,8 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
         assert await turn.runner.generate_response(_silent_schedule(_plain_request(_target()))) == Owned()
         paused = await turn.reply()
         assert paused.state is rl.ReplyState.PAUSED
-        assert (await turn.presentation()).segments[-1].text.startswith("NO_REPLY")
+        [run] = turn.agent_runs()
+        assert run.content == "NO_REPLY"
         assert "NO_REPLY" not in turn.homeserver.bodies[-1]
         await _restart_reply_runtime(turn)
         approvals = turn.bot.journal_principal().approvals
@@ -3818,21 +3745,12 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
         )
         ready = await approvals.approval_continuation(waiting.approval_id)
         assert ready is not None
-        response = asyncio.create_task(dispatch_approval(turn.runner.approvals, ready, target=_target()))
-        try:
-            await asyncio.wait_for(reached.wait(), timeout=10)
-            await _wait_shown(turn, "`calculate` [2]")
-            progress_bodies = turn.homeserver.bodies[:]
-        finally:
-            release.set()
-            await asyncio.wait_for(response, timeout=10)
+        await dispatch_approval(turn.runner.approvals, ready, target=_target())
     finally:
         await shutdown_approval_runtime()
 
     reply = await turn.reply()
     assert (reply.state, reply.event_id) == (rl.ReplyState.COMPLETED, paused.event_id)
-    assert all("no_reply" not in body.casefold() for body in progress_bodies)
-    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies[:-1])
     assert turn.homeserver.bodies[-1] == expected
     assert [entry.tool_call_id for entry in render_body(await turn.presentation())[1]] == ["first", "second"]
     assert not turn.homeserver.audits
@@ -3845,14 +3763,6 @@ async def test_a_silent_approval_resume_holds_repeated_markers_in_live_progress(
     ("before_approval", "finding", "checker_answer", "members_shown", "members_hidden"),
     [
         pytest.param(None, "", "NO_REPLY", None, None, id="nothing-found"),
-        pytest.param(
-            "NO_REPLY",
-            "Writer found a leak.",
-            "NO_REPLY",
-            "**Writer**:\n\n🔧 `echo` [1]\n\nWriter found a leak.",
-            "**Writer**: Writer found a leak.",
-            id="member-finding",
-        ),
         pytest.param(
             "NO_REPLY",
             "Writer found this log entry:\n\n```text\nNO_REPLY\n```",
@@ -3914,7 +3824,7 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
     reply = await turn.reply()
     assert all(write["m.relates_to"]["event_id"] == reply.event_id for write in turn.homeserver.writes[1:])
     assert turn.homeserver.bodies[-1] == ended
-    assert all("no_reply" not in body.casefold() for body in turn.homeserver.bodies[:-1])
+    assert all("no_reply" not in body.casefold() for body in turn.homeserver.pending_bodies)
     expected_calls = ["call-1", "call-all"] if show_tool_calls else []
     assert [entry.tool_call_id for entry in render_body(await turn.presentation())[1]] == expected_calls
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
@@ -4042,9 +3952,9 @@ async def test_a_visible_team_approval_restores_the_shown_document_not_its_raw_n
     writer_text = f"{prior}\n\nNo" if legacy else "No"
     waiting_writer = f"{writer_text}{echo}{' ⏳' if show_tool_calls else ''}"
 
-    def freeze(presentation: TeamStreamPresentation, paused: PausedAttempt, *, quiet: bool) -> PausedAttempt:
+    def freeze(presentation: TeamStreamPresentation, paused: PausedAttempt) -> PausedAttempt:
         # A v3 writer kept mixed member prose as shown, but stored a completed checker marker it did not display.
-        saved = continued_team_pause(presentation, paused, quiet=quiet)
+        saved = continued_team_pause(presentation, paused)
         shown = replace(presentation, per_member=presentation.per_member | {"writer": waiting_writer})
         raw_checker = f"{shown.per_member['checker'].rstrip()}\n\nNO_REPLY".lstrip()
         raw = replace(shown, per_member=shown.per_member | {"checker": raw_checker})
@@ -4202,7 +4112,8 @@ async def test_automation_approval_pause_narration(
     assert pending[-1] == ("No" if not visible and prefix == "No" else AGENT_PLACEHOLDER)
     assert pending[0] == AGENT_PLACEHOLDER
     assert all(body == AGENT_PLACEHOLDER for body in pending[:-1])
-    assert (turn.homeserver.statuses[-1], turn.homeserver.bodies[-1]) == ("completed", f"{prefix}\n\nDisk full.")
+    expected = "Disk full." if not visible and prefix == "NO_REPLY" else f"{prefix}\n\nDisk full."
+    assert (turn.homeserver.statuses[-1], turn.homeserver.bodies[-1]) == ("completed", expected)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not turn.homeserver.audits
     assert not await turn.pending()

@@ -25,10 +25,8 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
-    NoReportHold,
     is_no_reply_prefix,
-    without_no_report_lines,
-    without_no_report_tail,
+    is_standalone_no_reply,
 )
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
 from mindroom.tool_jobs.wait_note import strip_work_job_wait_note
@@ -78,6 +76,7 @@ __all__ = [
     "tool_trace_identity",
     "tool_traces_match",
     "with_stored_calls",
+    "without_terminal_no_report",
 ]
 
 logger = get_logger(__name__)
@@ -1399,11 +1398,28 @@ def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTrac
     return strip_visible_tool_markers(text) if tool_trace and tool_markers_match_trace(text, tool_trace) else text
 
 
+def without_terminal_no_report(text: str, *, verified_tool_markers: bool) -> str:
+    """Remove terminal control lines without removing genuine examples or displayed tool markers."""
+    lines = text.splitlines(keepends=True)
+    dropped = False
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if not line.strip() or (verified_tool_markers and is_visible_tool_marker_line(line.rstrip("\r\n"))):
+            continue
+        if not is_standalone_no_reply(line):
+            break
+        lines[index] = ""
+        if index + 1 < len(lines) and not lines[index + 1].strip():
+            lines[index + 1] = ""
+        dropped = True
+    return "".join(lines).lstrip("\r\n").rstrip() if dropped else text
+
+
 def project_reply_text(
     text: str,
     tool_trace: Sequence[ToolTraceEntry],
     *,
-    hold_no_reply: NoReportHold = None,
+    hold_no_reply: Literal["prefix"] | None = None,
 ) -> tuple[str, Literal["answer", "held", "progress"]]:
     """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
     if not text.strip():
@@ -1411,17 +1427,10 @@ def project_reply_text(
     prose = strip_matching_visible_tool_markers(text, tool_trace) if _TOOL_REF_ICON in text else text
     if not prose.strip():
         return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
-    if hold_no_reply in {"line-prefix", "line-marker"}:
-        shown = without_no_report_tail(text, partial=True, prose=prose) if hold_no_reply == "line-prefix" else text
-        shown = without_no_report_lines(shown)
-        if shown == text:
-            return text, "answer"
-        if strip_matching_visible_tool_markers(shown, tool_trace).strip():
-            return shown, "held"
-    elif hold_no_reply != "prefix" or not is_no_reply_prefix(prose):
-        return text, "answer"
-    markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
-    return markers, "held"
+    if hold_no_reply and is_no_reply_prefix(prose):
+        markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
+        return markers, "held"
+    return text, "answer"
 
 
 def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str | None:

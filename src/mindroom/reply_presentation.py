@@ -22,7 +22,6 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
-from mindroom.matrix_content_keys import NoReportHold, without_no_report_tail
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.tool_system.events import (
     ToolTraceEntry,
@@ -31,7 +30,6 @@ from mindroom.tool_system.events import (
     project_reply_text,
     remap_visible_tool_marker_indices,
     serialize_tool_trace,
-    strip_matching_visible_tool_markers,
 )
 from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_turn_restrictions
 
@@ -165,7 +163,7 @@ _FIXED_NOTE_TEXTS = {
 
 @dataclass(frozen=True, slots=True)
 class Segment:
-    """A retained answer, provisional progress, or a lifecycle note."""
+    """An answer, its visible progress without prose, or a lifecycle note."""
 
     kind: Literal["answer", "progress", "note"]
     text: str
@@ -467,16 +465,8 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
     return None
 
 
-def project_answer(
-    answer: Segment,
-    *,
-    hold_no_reply: NoReportHold = None,
-) -> Segment:
+def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix"] | None = None) -> Segment:
     """Give a visible segment its kind before delivery or checkpointing."""
-    if answer.team_state is not None and hold_no_reply == "line-marker":
-        prose = strip_matching_visible_tool_markers(answer.text, answer.tool_trace)
-        shown = without_no_report_tail(answer.text, prose=prose)
-        return replace(answer, text=shown, kind="answer" if shown == answer.text and shown.strip() else "progress")
     text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
     return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
 
@@ -485,10 +475,10 @@ def project_active_answer(
     presentation: Presentation,
     span_id: str,
     *,
-    hold_no_reply: NoReportHold,
+    hold_no_reply: Literal["prefix"] | None = "prefix",
 ) -> Presentation:
-    """Hold no-report text only in the current answer, leaving earlier segments intact."""
-    answer = current_answer(presentation, span_id) if hold_no_reply is not None else None
+    """Project the current answer, leaving earlier segments intact."""
+    answer = current_answer(presentation, span_id)
     if answer is None or (shown := project_answer(answer, hold_no_reply=hold_no_reply)) == answer:
         return presentation
     return replace(presentation, segments=(*presentation.segments[:-1], shown))

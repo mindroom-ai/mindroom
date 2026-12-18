@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 
@@ -69,15 +69,12 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
-    "NoReportHold",
     "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
     "is_standalone_no_reply",
-    "no_report_hold",
     "without_no_report_lines",
-    "without_no_report_tail",
 ]
 
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
@@ -143,30 +140,8 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 
 
 def without_no_report_lines(text: str) -> str:
-    """Omit standalone control lines from a display without changing unfiltered text."""
-    shown = "".join(line for line in text.splitlines(keepends=True) if not is_standalone_no_reply(line))
-    return shown.lstrip("\r\n").rstrip() if shown != text else text
-
-
-type NoReportHold = Literal["prefix", "line-prefix", "line-marker"] | None
-
-
-def no_report_hold(*, silent: bool, visible_check: bool, pause: bool = False) -> NoReportHold:
-    """Hold a possible final line live, only a complete marker at a pause, or a visible whole-answer prefix."""
-    if silent:
-        return "line-marker" if pause else "line-prefix"
-    return "prefix" if visible_check else None
-
-
-def without_no_report_tail(text: str, *, partial: bool = False, prose: str | None) -> str:
-    """Remove only an ambiguous final prose line, leaving literal examples and tool markers in place."""
-    model_text = (text if prose is None else prose).rstrip()
-    matches = is_no_reply_prefix if partial else is_standalone_no_reply
-    if not model_text or not matches(model_text.splitlines()[-1]):
-        return text
-    lines = text.splitlines(keepends=True)
-    index = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip() and matches(lines[i]))
-    return "".join((*lines[:index], *lines[index + 1 :])).rstrip()
+    """Return ``text`` without lines holding only the no-report token."""
+    return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
 
 
 def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:

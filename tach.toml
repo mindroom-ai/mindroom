@@ -717,7 +717,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.reply_presentation"
-depends_on = ["mindroom.legacy_streaming", "mindroom.matrix_content_keys", "mindroom.reply_lifecycle", "mindroom.tool_system.events", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.legacy_streaming", "mindroom.reply_lifecycle", "mindroom.tool_system.events", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.reply_scope"
@@ -13518,12 +13518,17 @@ from = ["mindroom.tool_system.events"]
 [[interfaces]]
 expose = ["strip_matching_visible_tool_markers"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.reply_presentation", "mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
+visibility = ["mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
+
+[[interfaces]]
+expose = ["without_terminal_no_report"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.approval.continuation_runner", "mindroom.delivery_gateway", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["project_reply_text"]
 from = ["mindroom.tool_system.events"]
-visibility = ["mindroom.delivery_gateway", "mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
+visibility = ["mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]
 
 [[interfaces]]
 expose = ["StreamInputChunk"]

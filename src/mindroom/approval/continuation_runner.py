@@ -106,9 +106,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
-    NoReportHold,
     collapsed_reply_content,
-    no_report_hold,
 )
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
@@ -146,7 +144,7 @@ from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
-from mindroom.tool_system.events import body_without_tool_markers
+from mindroom.tool_system.events import body_without_tool_markers, tool_markers_match_trace, without_terminal_no_report
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.usage.turn_storage import prior_approval_provider_calls
@@ -256,19 +254,30 @@ def _pause_display(
     paused: PausedAttempt,
     *,
     waiting_text: str | None,
-    hold_no_reply: NoReportHold,
+    hold_no_reply: Literal["prefix"] | None,
+    silent: bool,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
-    # The resume restores this answer and trace even when the pause's Matrix payload hides them.
+    text = paused.response_text or ""
+    shown_text = text
+    if silent and not paused.response_presentation_state:
+        shown_text = without_terminal_no_report(
+            text,
+            verified_tool_markers=tool_markers_match_trace(text, paused.tool_trace),
+        )
     canonical = handle.presentation(
-        paused.response_text or "",
+        shown_text,
         tuple(paused.tool_trace),
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
-    shown = project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
+    shown = (
+        project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
+        if silent or hold_no_reply is not None
+        else canonical
+    )
     raw_body, trace = render_body(shown)
-    body = paused.acknowledged_response_text
+    body = paused.acknowledged_response_text if shown_text == text else None
     if body is None:
         text = "" if raw_body == shown.placeholder else raw_body
         formatted = interactive.parse_and_format_interactive(text, warn_unparsed=False).formatted_text
@@ -475,11 +484,9 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
-                hold_no_reply=no_report_hold(
-                    silent=request.response_envelope.origin.silent,
-                    visible_check=request.silent_schedule is not None,
-                    pause=True,
-                ),
+                hold_no_reply="prefix"
+                if request.silent_schedule is not None and not request.response_envelope.origin.silent
+                else None,
                 target=target,
                 stream_status=stream_status,
                 silent=request.response_envelope.origin.silent,
@@ -615,7 +622,7 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
-        hold_no_reply: NoReportHold,
+        hold_no_reply: Literal["prefix"] | None,
         target: MessageTarget,
         stream_status: str,
         silent: bool,
@@ -625,7 +632,7 @@ class ApprovalContinuationRunner:
         assert handle is not None, "a pause runs in its reply's span"
         shows_text = waiting_text is not None or bool(paused.response_text)
         # The reply's records show the pause; its row is written with the continuation.
-        display = _pause_display(handle, paused, waiting_text=waiting_text, hold_no_reply=hold_no_reply)
+        display = _pause_display(handle, paused, waiting_text=waiting_text, hold_no_reply=hold_no_reply, silent=silent)
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None, "a span's reply exists while it pauses"
         if reply.event_id is None:
@@ -870,11 +877,8 @@ class ApprovalContinuationRunner:
             handle,
             paused,
             waiting_text=plan.waiting_text,
-            hold_no_reply=no_report_hold(
-                silent=current.origin.silent,
-                visible_check=current.silent_schedule is not None,
-                pause=True,
-            ),
+            hold_no_reply="prefix" if current.silent_schedule is not None and not current.origin.silent else None,
+            silent=current.origin.silent,
         )
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
