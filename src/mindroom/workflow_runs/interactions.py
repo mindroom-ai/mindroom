@@ -115,10 +115,12 @@ async def retry_question_cards(
                 if run.state in TERMINAL_RUN_STATES or engine.is_stopping(run_id):
                     continue
                 nodes = await asyncio.to_thread(engine.store.unposted_questions, run_id)
-                live = bool(nodes) and await asyncio.to_thread(engine.attempt_is_live, run)
                 orphaned = []
                 for node in nodes:
-                    if "?" in node.key.rpartition("@")[2] or (live and node.attempt == run.attempt):
+                    # Reload can revoke the script while a previous question's Matrix send is in flight.
+                    if "?" in node.key.rpartition("@")[2] or (
+                        node.attempt == run.attempt and await asyncio.to_thread(engine.attempt_is_live, run)
+                    ):
                         with suppress(ScriptRuntimeUnavailableError, SupersededAttemptError):
                             await asked(engine, run, node, run.epoch)
                     else:

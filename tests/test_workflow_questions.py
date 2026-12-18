@@ -288,6 +288,38 @@ async def test_revoked_attempt_only_recovers_already_visible_questions(stack: Wo
 
 
 @pytest.mark.asyncio
+async def test_question_retry_rechecks_revocation_after_each_send(stack: WorkflowStack) -> None:
+    """A reload during one question's PUT stops the view from first-posting the next question."""
+    room = _room(stack)
+    room.refuse_sends = True
+    for key, request in (("@0", _WHEN), ("@1", _DEPLOY)):
+        with pytest.raises(ScriptRuntimeUnavailableError, match="could not be posted"):
+            await stack.submit(key, "ask", request)
+    room.refuse_sends = False
+    room.client.room_messages = AsyncMock(return_value=nio.RoomMessagesResponse(room.room_id, [], "start", None))
+
+    sending, release = asyncio.Event(), asyncio.Event()
+    send = room.client.room_send
+
+    async def blocked_send(*, content: dict[str, Any], **kwargs: object) -> nio.RoomSendResponse | nio.RoomSendError:
+        if content.get(WORKFLOW_QUESTION_CONTENT_KEY, {}).get("node") == "n1":
+            sending.set()
+            await release.wait()
+        return await send(content=content, **kwargs)
+
+    room.client.room_send = AsyncMock(side_effect=blocked_send)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(stack.views.show(stack.run_id))
+        await stack.until(sending.is_set)
+        revoked = stack.script_store.request_cancel(stack.attempt.run_id, reason=PLUGIN_TOOLS_CHANGED)
+        assert not revoked.accepts_calls
+        release.set()
+
+    assert [card["node"] for card in _cards(stack)] == ["n1"]
+    room.client.room_messages.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
     ["sender", "room", "thread", "edit", "generation", "duplicate", "unreadable", "revoked"],
