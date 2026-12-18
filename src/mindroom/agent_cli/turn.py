@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import secrets
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -55,6 +55,7 @@ from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.runs import ThreadWorkerPlacementChangedError
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 from mindroom.tool_system.agent_tool_calls import (
@@ -1034,39 +1035,38 @@ class LiveTurnTools(TurnToolBridge):
                     emit_cli_run_event(event, parent=parent, toolkit_name=child_toolkits[child_call_id])
 
         while True:
-            async with AsyncExitStack() as dispatch:
-                try:
-                    await dispatch.enter_async_context(self.catalog.dispatch(binding, authorize, exclusive=False))
-                except CliCatalogReloadedError as exc:
-                    # The catalog lock has unwound; only an already presented child wait can need settlement.
-                    reason = str(exc)
+            try:
+                async with self.catalog.dispatch(binding, authorize, exclusive=False):
+                    if not started:
+                        started = True
+                        yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)
+                    # Child progress and refusals belong to its own calls, not this call's receipt.
                     with call_progress_sink_scope(None):
-                        settled = approval_calls is not None and await refuse_cli_delegation(
+                        result = await advance_cli_delegation(
                             binding,
                             requirement,
-                            reason=reason,
+                            parent_bash_call_id=parent,
+                            delegation_depth=self._delegation_depth,
+                            refresh_scheduler=self._refresh_scheduler,
+                            approval_calls=approval_calls,
                             on_event=on_child_event,
+                            run_child=self._run_child,
                         )
-                    if settled:
-                        call = replace(requirement.tool_execution.call, result=reason, is_error=True)
-                        emit_cli_tool_event(AgentToolCallStep("completed", binding.key, call), parent)
+            except (CliCatalogReloadedError, ThreadWorkerPlacementChangedError) as exc:
+                # Dispatch has unwound; only an already presented child wait can need settlement.
+                if approval_calls is None:
                     raise
-                if not started:
-                    started = True
-                    yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)
-                # The child's worker progress and refusals belong to its own calls, not to this call's receipt.
+                reason = str(exc)
                 with call_progress_sink_scope(None):
-                    result = await advance_cli_delegation(
-                        binding,
-                        requirement,
-                        parent_bash_call_id=parent,
-                        delegation_depth=self._delegation_depth,
-                        refresh_scheduler=self._refresh_scheduler,
-                        approval_calls=approval_calls,
-                        on_event=on_child_event,
-                        run_child=self._run_child,
-                        settle_placement_refusal=True,
-                    )
+                    settled = await refuse_cli_delegation(binding, requirement, reason=reason, on_event=on_child_event)
+                call = replace(requirement.tool_execution.call, result=reason, is_error=True)
+                completion = AgentToolCallStep("completed", binding.key, call)
+                if isinstance(exc, CliCatalogReloadedError):
+                    if settled:
+                        emit_cli_tool_event(completion, parent)
+                    raise
+                yield completion
+                return
             if not isinstance(result, PausedAttempt):
                 yield AgentToolCallStep("completed", binding.key, result.call)
                 return

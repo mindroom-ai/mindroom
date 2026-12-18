@@ -33,7 +33,7 @@ from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.delegation.records import DelegationRecordLocator, DelegationRecordOwner
 from mindroom.delegation.sessions import load_retained_subagent_turn
-from mindroom.delegation.state import DelegationState
+from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.history.types import HistoryScope
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted
@@ -873,24 +873,50 @@ async def test_hidden_child_pause_reuses_native_resume(tmp_path, monkeypatch, mo
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("reload", [False, True], ids=["unchanged", "catalog_reloaded"])
-async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_path, monkeypatch, reload) -> None:
-    """The old Bash stops on reload only after its hidden child's approval wait is closed."""
-    paths = _runtime_paths(tmp_path)
-    config = with_responder_access(_delegation_config(tools=["shell"]), "helper", users=["@alice:example.org"])
-    config.agents["code"].tools = ["report"]
+@pytest.mark.parametrize(
+    "change",
+    ["unchanged", "catalog_reload", "parent_placement", "child_placement", "nested_placement"],
+)
+async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_path, monkeypatch, change) -> None:
+    """A refusal closes the hidden child wait; only a stale parent catalog stops the old Bash."""
+    paths = replace(
+        _runtime_paths(tmp_path),
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_API_KEY": "test-api-key",
+            "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://mindroom.example.test:8765",
+        },
+    )
+    config = with_responder_access(
+        _delegation_config(tools=["shell"], thread_workers=True),
+        "helper",
+        users=["@alice:example.org"],
+    )
+    child_agent = "other" if change == "nested_placement" else "code"
+    config.agents[child_agent].tools = ["report"]
+    config.agents[child_agent].thread_workers = True
     config.tool_approval.rules = [ApprovalRuleConfig(match="write_report", action="require_approval")]
     current = config
-    code = ScriptedModel([calls(tool_call("write_report", "child-write")), answer("child done")])
-    ScriptedAgents({"code": code}).install(monkeypatch)
+    writer = ScriptedModel([calls(tool_call("write_report", "child-write")), answer("child done")])
+    models = {child_agent: writer}
+    if child_agent == "other":
+        config.agents["code"].delegate_to = ["other"]
+        models["code"] = ScriptedModel([calls(tool_call("run_subagent", "nested", agent_name="other", task="work"))])
+    ScriptedAgents(models).install(monkeypatch)
+    refused = change != "unchanged"
+    reload_ends_run = change in {"catalog_reload", "parent_placement"}
     call_id = uuid4()
 
     async def approve(paused):
         nonlocal current
-        assert paused.approval_agent_name == "code"
-        if reload:
+        assert paused.approval_agent_name == child_agent
+        if refused:
             current = config.model_copy(deep=True)
-            current.agents["helper"].max_tool_calls_per_turn = 20
+            if change == "catalog_reload":
+                current.agents["helper"].max_tool_calls_per_turn = 20
+            else:
+                changed_agent = "helper" if change == "parent_placement" else child_agent
+                current.agents[changed_agent].thread_workers = False
         decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
         return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
 
@@ -918,6 +944,7 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
         )
         catalog.authority = replace(
             runtime,
+            target=replace(runtime.target, source_thread_id="$thread", resolved_thread_id="$thread"),
             orchestrator=ready_runtime(config, paths),
             config_provider=lambda: current,
             turn_id="$turn",
@@ -931,6 +958,7 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
                     session_id="session",
                     run_id="run",
                     room_id=runtime.room_id,
+                    thread_id=catalog.authority.execution_identity.resolved_thread_id,
                     requester_id=runtime.requester_id,
                 ),
                 context_documents={},
@@ -946,14 +974,21 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
 
             events = [event async for event in stream_cli_events(batch())]
             receipt = await owner.get_call(str(call_id))
-        assert report.written == ([] if reload else ["written"])
-    assert receipt["status"] == ("failed" if reload else "completed"), receipt
-    assert ("configuration was reloaded" if reload else "child done") in str(receipt["outcome"])
-    assert [call.tool_name for call in owner.control_calls] == ([CONFIG_RELOAD_CALL] if reload else [])
-    assert len(code.requests) == (1 if reload else 2)
+        assert report.written == ([] if refused else ["written"])
+    assert receipt["status"] == ("failed" if refused else "completed"), receipt
+    outcome = str(receipt["outcome"])
+    if reload_ends_run:
+        assert "configuration was reloaded" in outcome
+    elif refused:
+        assert "thread worker placement changed" in outcome
+        assert "retry" in outcome
+    else:
+        assert "child done" in outcome
+    assert [call.tool_name for call in owner.control_calls] == ([CONFIG_RELOAD_CALL] if reload_ends_run else [])
+    assert len(writer.requests) == (1 if refused else 2)
     record = events[-1]
     assert isinstance(record, RunRecord)
-    assert record.content == (None if reload else "done")
+    assert record.content == (None if reload_ends_run else "done")
     assert catalog.store is not None
     saved = catalog.store.get_run("run")
     assert isinstance(saved, RunRecord)
@@ -964,95 +999,28 @@ async def test_live_child_pause_settles_when_approval_redispatch_is_refused(tmp_
     [child] = state.children
     retained = await load_retained_subagent_turn(child, paths)
     assert retained is not None
-    assert child.status == retained.status == ("cancelled" if reload else "completed")
+    assert child.status == retained.status == ("cancelled" if refused else "completed")
     [hook] = state.hooks.values()
     assert hook.after_called
     handle = await DelegationRecordOwner(config, paths).reopen(DelegationRecordLocator.from_dict(child.record_locator))
     audit = json.loads((handle.child_workspace / handle.scoped_path / "run.json").read_text())
     assert audit["status"] == retained.status
     assert audit["finished_at"]
+    if child_agent == "other":
+        child_store = create_session_storage("code", config, paths, child_execution_identity(child))
+        child_run = child_store.get_run(child.run_id)
+        assert isinstance(child_run, RunRecord)
+        child_state = DelegationState.from_metadata(child_run.metadata)
+        assert child_state.pending_child_id is None
+        [nested] = child_state.children
+        nested_turn = await load_retained_subagent_turn(nested, paths)
+        assert nested_turn is not None
+        assert nested_turn.status == "cancelled"
     closed = [event.call for event in events if isinstance(event, ToolCompleted)]
     assert [(call.tool_name, bool(call.is_error)) for call in closed] == [
-        ("write_report", reload),
-        ("run_subagent", reload),
+        ("write_report", refused),
+        ("run_subagent", refused),
     ]
-
-
-@pytest.mark.asyncio
-async def test_live_cli_refuses_and_settles_changed_child_placement(tmp_path, monkeypatch) -> None:
-    """A live Bash call must settle the child it cannot resume before answering."""
-    paths = replace(_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
-    config = _delegation_config()
-    config.agents["code"].tools = ["report"]
-    config.agents["code"].thread_workers = True
-    config.tool_approval.rules = [ApprovalRuleConfig(match="write_report", action="require_approval")]
-    current = config
-    code = ScriptedModel([calls(tool_call("write_report", "child-write")), answer("child done")])
-    ScriptedAgents({"helper": ScriptedModel([]), "code": code}).install(monkeypatch)
-
-    async def approve(paused):
-        nonlocal current
-        assert paused.approval_agent_name == "code"
-        current = config.model_copy(deep=True)
-        current.agents["code"].thread_workers = False
-        decisions = answered_calls([tool.tool_call_id for tool in paused.tools], approved=True)
-        return tuple(apply_exact_approval_decisions(paused.requirements, decisions))
-
-    async def checkpoint(parent):
-        assert parent == "bash-parent"
-
-    with registered_report_tool() as report:
-        catalog, runtime, _ = await _delegation_catalog(
-            tmp_path,
-            config,
-            paths,
-            [_flagged("delegate", run_subagent, gate=ToolGate.DELEGATION)],
-            approval_handler=approve,
-        )
-        catalog.authority = replace(
-            runtime,
-            target=replace(runtime.target, source_thread_id="$thread", resolved_thread_id="$thread"),
-            config_provider=lambda: current,
-        )
-        owner = _owner(catalog, run_child=run_delegated_child_response)
-        # The test window starts with the Bash checkpoint saved by _delegation_catalog.
-        monkeypatch.setattr(owner.checkpoint, "persist_approval", checkpoint)
-        call_id = uuid4()
-        try:
-            async with owner._window("bash-parent") as window:
-                await owner.operation(
-                    window=window,
-                    operation=ToolCallOperation(
-                        operation="tools.call",
-                        call_id=call_id,
-                        toolkit="delegate",
-                        function="run_subagent",
-                        arguments={"agent_name": "code", "task": "work"},
-                    ),
-                )
-            receipt = await owner.get_call(str(call_id))
-            assert receipt["status"] == "failed", receipt
-            assert "thread worker placement changed" in receipt["outcome"], receipt
-            assert "retry" in receipt["outcome"], receipt
-            assert not report.written
-            assert len(code.requests) == 1
-            assert catalog.store is not None
-            saved = catalog.store.get_run("run")
-            assert isinstance(saved, RunRecord)
-            state = DelegationState.from_metadata(saved.metadata)
-            assert state.pending_child_id is None
-            assert not state.pending_tools
-            [child] = state.children
-            retained = await load_retained_subagent_turn(child, paths)
-            assert retained is not None
-            assert retained.status == "cancelled"
-            locator = DelegationRecordLocator.from_dict(child.record_locator)
-            handle = await DelegationRecordOwner(config, paths).reopen(locator)
-            audit = json.loads((handle.child_workspace / handle.scoped_path / "run.json").read_text())
-            assert audit["status"] == "cancelled"
-            assert audit["finished_at"]
-        finally:
-            await owner.close()
 
 
 @pytest.mark.asyncio
