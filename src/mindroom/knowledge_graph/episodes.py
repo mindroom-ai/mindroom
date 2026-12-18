@@ -98,7 +98,8 @@ _MEMORY_COMMAND = re.compile(
     r"(?:@\S+\s+)?(?:(?:can|could|would|will) you\s+)?(?:please[, ]+)?"
     r"(?:remember\b|(?:don['\u2019]t\s+)?forget\b|(?:save|store)\s*:|"
     r"(?:save|store|add|update|correct|delete|remove)\s+"
-    r"(?:(?:(?:a|the|this|that|my|your)\s+)?memor(?:y|ies)\b|(?:this|that)\s+(?:in|to)\s+memory\b))",
+    r"(?:(?:(?:a|the|this|that|my|your)\s+)?memor(?:y|ies)\b|"
+    r"(?:(?:this|that)\s+)?(?:in|to)\s+(?:(?:my|your)\s+)?memory\b))",
     re.IGNORECASE,
 )
 

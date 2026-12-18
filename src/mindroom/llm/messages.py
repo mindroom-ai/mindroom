@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, UNSET, MessageMeta
+from mindroom.llm.message_meta import (
+    EMPTY_META,
+    RESPONSE_OUTPUT_KEY,
+    RESPONSE_TOOL_SEARCH_ITEM_TYPES,
+    UNSET,
+    MessageMeta,
+)
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -113,6 +119,18 @@ def is_standing_turn_context(message: Message) -> bool:
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 
+def _tool_search_replay_data(message: Message) -> dict[str, Any] | None:
+    """Keep the hosted search records Responses needs to replay namespaced calls, never opaque replay items."""
+    output = (message.provider_data or {}).get(RESPONSE_OUTPUT_KEY)
+    if isinstance(output, list):
+        items = [
+            item for item in output if isinstance(item, dict) and item.get("type") in RESPONSE_TOOL_SEARCH_ITEM_TYPES
+        ]
+        if items:
+            return {RESPONSE_OUTPUT_KEY: items}
+    return None
+
+
 def reauthorize_turn_memory(messages: list[Message], allowed_token: str | None = None) -> list[Message]:
     """Drop unauthorized ephemeral memory and any opaque replay state derived from the changed prefix."""
     if not any(m.meta.turn_memory_token is not None and m.meta.turn_memory_token != allowed_token for m in messages):
@@ -129,9 +147,10 @@ def reauthorize_turn_memory(messages: list[Message], allowed_token: str | None =
                 message,
                 reasoning_content=None,
                 redacted_reasoning_content=None,
-                provider_data=None,
+                provider_data=_tool_search_replay_data(message),
                 tool_calls=[
-                    {k: v for k, v in call.items() if k in {"id", "type", "function"}} for call in message.tool_calls
+                    {k: v for k, v in call.items() if k in {"id", "call_id", "namespace", "type", "function"}}
+                    for call in message.tool_calls
                 ]
                 if message.tool_calls is not None
                 else None,

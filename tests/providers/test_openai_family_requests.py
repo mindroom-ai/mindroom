@@ -27,8 +27,8 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
-from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, reauthorize_turn_memory
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TurnCompleted
 from mindroom.llm.runs import RunRecord
 from mindroom.media_inputs import MediaInputs
@@ -37,7 +37,6 @@ from mindroom.providers.openai.build import accepted_extra_kwargs, build_provide
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, chat_request_kwargs, sdk_call_kwargs
 from mindroom.providers.openai.media import chat_file_part, responses_file_part
-from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
@@ -386,7 +385,8 @@ def test_a_cut_off_reply_replays_rebuilt_after_the_searches_it_ran() -> None:
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
-def test_a_call_into_a_searched_namespace_replays_with_its_namespace(status: str) -> None:
+@pytest.mark.parametrize("removed_recall", [False, True], ids=["normal", "graph-recall-removed"])
+def test_a_call_into_a_searched_namespace_replays_with_its_namespace(status: str, *, removed_recall: bool) -> None:
     """A call to a tool a hosted search loaded under a namespace names that namespace again whenever it replays.
 
     The provider resolves the call's name only within its namespace and rejects the call without it. A completed
@@ -407,14 +407,26 @@ def test_a_call_into_a_searched_namespace_replays_with_its_namespace(status: str
     parts = _streamed(_response(output, status=status), store=False)
     reply = Message(role="assistant", tool_calls=parts.tool_calls, provider_data=parts.provider_data)
 
-    replay = _input(
-        [
-            Message.from_dict(json.loads(json.dumps(reply.to_dict()))),
-            Message(role="tool", tool_call_id="fc_lookup", content="Found"),
-        ],
-    )
+    messages = [reply, Message(role="tool", tool_call_id="fc_lookup", content="Found")]
+    if removed_recall:
+        scope_reference = "graph:a"
+        recall = Message(
+            role="user",
+            content="Graph recall",
+            ephemeral=True,
+            meta=MessageMeta(turn_memory_token=scope_reference),
+        )
+        messages = reauthorize_turn_memory([recall, *messages])
+    replay = _input([Message.from_dict(json.loads(json.dumps(message.to_dict()))) for message in messages])
 
     assert [item.get("namespace") for item in replay if item.get("type") == "function_call"] == ["crm"]
+    if removed_recall:
+        assert replay == [
+            _without_item_id(_SEARCH_CALL),
+            _without_item_id(search_output),
+            _without_item_id({**_CALL, "namespace": "crm"}),
+            {"type": "function_call_output", "call_id": "call_lookup", "output": "Found"},
+        ]
 
 
 @pytest.mark.parametrize("reasoning", [None, _REASONING, {"type": "reasoning", "id": "rs_last", "summary": []}])

@@ -10,16 +10,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, RESPONSE_TOOL_SEARCH_ITEM_TYPES
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.openai.legacy_response_replay import legacy_tool_search_items
 
 if TYPE_CHECKING:
     from mindroom.llm.messages import Message
 
-__all__ = ["RESPONSE_OUTPUT_KEY", "assistant_replay_items", "recorded_output", "replay_safe_compaction"]
-
-RESPONSE_OUTPUT_KEY = "mindroom_response_output"
-_TOOL_SEARCH_ITEM_TYPES = frozenset({"tool_search_call", "tool_search_output"})
+__all__ = ["assistant_replay_items", "recorded_output", "replay_safe_compaction"]
 
 
 def recorded_output(message: Message) -> list[dict[str, Any]] | None:
@@ -58,7 +56,7 @@ def assistant_replay_items(
         return _rebuilt(message, legacy_tool_search_items(message), calls)
     if encrypted and (replayed := _as_recorded(message, output, calls)) is not None:
         return replayed
-    return _rebuilt(message, [item for item in output if item.get("type") in _TOOL_SEARCH_ITEM_TYPES], calls)
+    return _rebuilt(message, [item for item in output if item.get("type") in RESPONSE_TOOL_SEARCH_ITEM_TYPES], calls)
 
 
 def _function_call_items(message: Message) -> list[dict[str, Any]]:

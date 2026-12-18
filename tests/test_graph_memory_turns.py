@@ -262,11 +262,14 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
     _enable_matrix_graph(turn)
     monkeypatch.setattr(turn.bot._turn_ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
     events = (
-        ("$assertion", "Alice remembers visiting Orchard last summer"),
+        ("$assertion", "Alice works at Orchard"),
         ("$status", "Update: The Atlas worker now has 32 GB of memory"),
         ("$remember", "Remember: Alice works at Orchard"),
         ("$please", "Could you please remember that Alice mentors at Orchard?"),
         ("$save", "@General please save this to memory: Alice interviews at Orchard"),
+        ("$save-destination", "Save to memory: Alice works at Orchard"),
+        ("$add-destination", "Add to memory: Alice works at Orchard"),
+        ("$save-possessive", "Please save this in your memory: Alice works at Orchard"),
         ("$correction", "Could you update the memory about Alice to say she works remotely?"),
     )
     for i, (event, text) in enumerate(events, 2):
@@ -279,7 +282,7 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
     config = turn.bot.config
     assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $assertion", "memory_human $status"]
-    assert "Alice remembers visiting Orchard last summer" in store.episodes[0][1].body
+    assert "Alice works at Orchard" in store.episodes[0][1].body
     assert "The Atlas worker now has 32 GB of memory" in store.episodes[1][1].body
 
 

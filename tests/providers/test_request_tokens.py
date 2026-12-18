@@ -16,14 +16,13 @@ import httpx2
 import pytest
 
 from mindroom.llm.media import File, Image
-from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS, plain_request_parts, route_request_tokens
 from tests.fakes.scripted_model import ScriptedModel

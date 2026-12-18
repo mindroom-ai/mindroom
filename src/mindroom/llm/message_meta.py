@@ -18,6 +18,10 @@ class Unset(Enum):
 
 UNSET = Unset.UNSET
 
+# The Responses codec records ordered output, including non-opaque hosted tool registrations needed by replay.
+RESPONSE_OUTPUT_KEY = "mindroom_response_output"
+RESPONSE_TOOL_SEARCH_ITEM_TYPES = ("tool_search_call", "tool_search_output")
+
 
 @dataclass(frozen=True, slots=True)
 class ModelProvenance:
@@ -192,6 +196,8 @@ EMPTY_META = MessageMeta()
 
 __all__ = [
     "EMPTY_META",
+    "RESPONSE_OUTPUT_KEY",
+    "RESPONSE_TOOL_SEARCH_ITEM_TYPES",
     "UNSET",
     "InvalidStamp",
     "MessageMeta",
