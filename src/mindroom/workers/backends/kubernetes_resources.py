@@ -948,13 +948,14 @@ class KubernetesResourceManager:
 
     def delete_deployment(self, deployment_name: str, *, timeout_seconds: float, uid: str | None = None) -> None:
         """Delete one worker Deployment, ignoring 404s, and wait until its dependent pods terminate."""
+        # Kubernetes accepts delete options in the query or the body, not both.
+        options: dict[str, object] = (
+            {"propagation_policy": "Foreground"}
+            if uid is None
+            else {"body": {"propagationPolicy": "Foreground", "preconditions": {"uid": uid}}}
+        )
         try:
-            self._apps.delete_namespaced_deployment(
-                deployment_name,
-                self.config.namespace,
-                propagation_policy="Foreground",
-                **({"body": {"preconditions": {"uid": uid}}} if uid is not None else {}),
-            )
+            self._apps.delete_namespaced_deployment(deployment_name, self.config.namespace, **options)
         except self.api_exception as exc:
             if exc.status != 404:
                 raise

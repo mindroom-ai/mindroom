@@ -195,7 +195,10 @@ run_subagent(
 Outside scratch mode, a dedicated worker without `sandbox=True` sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
 Credentials and settings saved in the normal worker's own credential store and packages installed into its environment are not there, so a subagent that needs extra packages installs them again or uses a virtual environment in the workspace.
 The subagent's first worker call waits for the new worker to start, and `continue_subagent` follow-ups use the same worker while it exists.
-The worker is removed once it has been idle for the worker idle timeout, also while the subagent waits for an approval (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`, 30 minutes by default), which stops any process the subagent left running there; a later follow-up starts a new one.
+Ordinary dedicated workers have a 30-minute default idle timeout (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`).
+Sandboxed Kubernetes dedicated workers, including off-cluster scratch workers, use `MINDROOM_KUBERNETES_NAMED_WORKER_IDLE_TIMEOUT_SECONDS` (600 seconds by default).
+With a nonzero `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS`, idle cleanup removes the worker even while the subagent waits for an approval and stops any processes left there.
+A later follow-up starts a new worker.
 If the calling agent loses the setting or the backend stops supporting dedicated workers, the subagent's next attempt, including a call it resumes after an approval, uses its normal worker.
 A [background script](background-scripts.md) the subagent starts calls its tools on the subagent's normal worker, because it outlives the subagent's turn.
 MindRoom Chat's Computer panel for [Worker Computer](worker-computer.md) shows the agent's normal worker, never a subagent's dedicated one.

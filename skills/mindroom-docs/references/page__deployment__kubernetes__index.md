@@ -384,6 +384,9 @@ This setting makes the entire primary's Kubernetes backend scratch-only; ordinar
 A workflow's Python interpreter is placed separately from the named shell workers or dedicated subagents its script calls.
 Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
 
+Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.
+Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
+
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
    The template is unset by default and must contain exactly one literal `{worker}` as a whole DNS label or path segment, with no user info, query, or fragment.

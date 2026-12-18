@@ -9239,8 +9239,8 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(tmp_path: Path) -> No
     uid = apps.deployments[worker_id].metadata.uid
     backend.retire_worker(spec.worker_key)
     [delete] = apps.deleted_bodies
-    assert delete is not None
-    assert delete["preconditions"] == {"uid": uid}
+    assert delete == {"propagationPolicy": "Foreground", "preconditions": {"uid": uid}}
+    assert apps.deleted_propagation_policies == [None]
     assert apps.deployments == core.services == core.secrets == {}
 
 
