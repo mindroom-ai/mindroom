@@ -69,9 +69,8 @@ async def _write_marker(
 
 @dataclass(frozen=True, slots=True)
 class _LinkRecord:
-    """One parsed marker bound to its local endpoint and audience visibility."""
+    """One parsed local marker and its audience visibility."""
 
-    endpoint: Endpoint
     event_id: str
     sender: str
     marker: LinkMarker
@@ -79,7 +78,7 @@ class _LinkRecord:
     visible: bool = True
 
 
-def _marker(room_id: str, source: dict[str, Any] | None) -> _LinkRecord | None:
+def _marker(endpoint: Endpoint, source: dict[str, Any] | None) -> _LinkRecord | None:
     if source is None or source.get("type") != LINK_EVENT_TYPE:
         return None
     content = source.get("content")
@@ -90,10 +89,11 @@ def _marker(room_id: str, source: dict[str, Any] | None) -> _LinkRecord | None:
         or not isinstance(sender := source.get("sender"), str)
         or not is_concrete_matrix_user_id(sender)
         or not is_valid_history_timestamp(timestamp := source.get("origin_server_ts"))
+        or marker.root_id != endpoint.thread_id
+        or marker.peer == endpoint
     ):
         return None
-    endpoint = Endpoint(room_id, marker.root_id)
-    return None if marker.peer == endpoint else _LinkRecord(endpoint, event_id, sender, marker, timestamp)
+    return _LinkRecord(event_id, sender, marker, timestamp)
 
 
 async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[set[_LinkRecord], int | None]:
@@ -120,7 +120,7 @@ async def _read_local_markers(access: LinkAccess, endpoint: Endpoint) -> tuple[s
                 if event is None:
                     return records, count
                 source = access.event_source(endpoint.room_id, event)
-                if (record := _marker(endpoint.room_id, source)) is None or record.endpoint != endpoint:
+                if (record := _marker(endpoint, source)) is None:
                     continue
                 # An older, invisible marker must not invalidate unrelated fresh pairs. A
                 # known invisible unlink can still suppress its own ID without exposing it.

@@ -47,9 +47,10 @@ class ThreadLinksTools(Toolkit):
             room_id: Room ID, alias or name. Requires thread_id; defaults to this room.
 
         """
-        problem = _invalid_selection(action, thread_id, room_id)
-        if problem is not None:
-            return _payload("error", message=problem)
+        if action not in ("list", "link", "unlink") or (
+            thread_id is None and (action != "list" or room_id is not None)
+        ):
+            return _payload("error", message="Choose list, link, or unlink. Supply thread_id to select a counterpart.")
         if isinstance(ctx := tool_context_or_error(_payload, "Thread links"), str):
             return ctx
         try:
@@ -65,16 +66,6 @@ class ThreadLinksTools(Toolkit):
             return _payload("error", action=action, message=str(exc))
         except (*LINK_READ_ERRORS, TimeoutError):
             return _payload("error", action=action, message="Could not verify thread link access or delivery.")
-
-
-def _invalid_selection(
-    action: str,
-    thread_id: str | None,
-    room_id: str | None,
-) -> str | None:
-    if action not in ("list", "link", "unlink") or (thread_id is None and (action != "list" or room_id is not None)):
-        return "Choose list, link, or unlink. Supply thread_id to select a counterpart."
-    return None
 
 
 async def _select_endpoints(
