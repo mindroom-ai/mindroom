@@ -193,6 +193,14 @@ def test_template_conflicts_are_checked_without_a_roster(template: dict, users: 
         _config(personal_agents={"p": {"agent": {"display_name": "P", **template}, "users": users}})
 
 
+def test_unmaterialized_legacy_template_does_not_require_model() -> None:
+    """A legacy-only template still validates its model when it materializes, not before."""
+    config = Config.model_validate(
+        {"personal_agents": {"p": {"agent": {"display_name": "P", "knowledge_graph": True}}}},
+    )
+    assert not config.graph_store_agents()
+
+
 @pytest.mark.parametrize("other", ["graph", "file"])
 def test_graph_team_never_falls_back_to_mem0(other: str) -> None:
     """Graph does not have a team scope, regardless of what other team members select."""

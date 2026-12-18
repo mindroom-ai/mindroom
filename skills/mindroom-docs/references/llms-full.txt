@@ -4219,7 +4219,8 @@ With `none`, the agent gets no memories in its prompt, stores none after its tur
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, Graph, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](https://docs.mindroom.chat/configuration/history/).
-Except with Graph, memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
+Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), including when resuming a paused tool call.
+Editing or deleting a memory, disabling its backend, or restricting future searches does not remove it from existing conversation history.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
@@ -4254,11 +4255,11 @@ Set `memory_backend: graph` for one agent, or `memory.backend: graph` as the def
 If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: false` on the agent; using both on one agent is an error.
 The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
 
-Graph learns from new human statements in the background, not requests to save or change memories, old chat history, agent replies, or tool output.
+Graph learns from new human statements in the background, not old chat history, recalled memories, agent replies, or tool output.
+MindRoom skips recognizable requests to save, edit, or forget memories, but indirect wording or a request mixed into one message with an assertion may not be recognized.
 Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
 Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
-In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
-On model routes that require signed reasoning to continue tool calls, such as Claude with manual thinking, use the `memory` tool directly instead of automatic Graph recall.
+In standard mode, Graph can recall matches automatically for a requester whose agent offers `memory` search without approval or intervening tool hooks and whose AI policy permits the search.
 If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
 If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
 
@@ -21445,7 +21446,8 @@ Do not report or "fix" these; they are deliberate.
 - Approval rules judge the text of each command an agent runs, not what running it does, so files an earlier approved or allowed command left in the workspace can change what a later allowed command does, such as a [`.mindroom/worker-env.sh`](https://docs.mindroom.chat/deployment/sandbox-proxy/#workspace-env-hook-mindroomworker-envsh) that sets `BASH_ENV`, whose file Bash then reads before each later shell command.
   The terminal toolkit's typing rule above follows from the same limit.
 - A plugin's `tool:environment` hook decides which variables a tool call's `shell` commands receive, in the primary or a worker, including values it passes through from the primary's process environment; plugins already run with the primary's full trust, the variables travel only with that call's request, except that a terminal a `terminal_write(action="open")` call starts keeps them in its shell, and other code in the same worker can read them, as with the CLI grant.
-- Graph memory learns only from redacted, attributed original human input in saved runs; its automatic recall stays turn-local and has no separate reply-delivery authorization.
+- Graph memory learns only from redaction-checked original human input in saved runs.
+  Automatic recall checks current search authority before reading and admitting results; once admitted, recall follows ordinary conversation-history visibility.
 - A shared agent's knowledge graph holds facts from every requester's conversations and tool results, and any requester of that agent can query it, like shared-agent memory; private agents get one graph per requester.
 - A shared agent's later turns in a conversation replay each earlier turn's context, including another requester's `persist=False` hook items such as a location, so it can repeat them to anyone in that conversation, like persisted items; private agents keep each requester's conversations apart.
 - Unless `knowledge_graph_edits` is off, any requester of a shared agent, or a tool result that steers it, can have it delete facts and entities from the shared graph, merge its entities, or rewrite their summaries, as with any write tool; the edits reach only that agent's own graph.

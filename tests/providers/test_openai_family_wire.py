@@ -54,7 +54,7 @@ from mindroom.llm.errors import (
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import COMPACTION_STATUS_KEY, CONTEXT_GAUGE_KEY, MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
@@ -94,6 +94,7 @@ from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import _CHAT_CHUNK_FIELDS, ChatStream, ChatWire, is_empty_keepalive_chunk
 from mindroom.providers.openai.codex_auth import borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
+from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesStream, _replay_item, is_heartbeat_event, usage_report
 from mindroom.providers.pipeline import retry as retry_stage

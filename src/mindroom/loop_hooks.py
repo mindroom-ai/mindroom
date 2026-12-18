@@ -53,7 +53,6 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
-from mindroom.memory.turn_recall import authorized_turn_memory
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
@@ -199,12 +198,6 @@ def agent_loop_hooks(
     hooks = replace(
         hooks,
         before_request=(child_usage_hook(turn.config), *hooks.before_request),
-        authorize_turn_memory=lambda: authorized_turn_memory(
-            build,
-            turn.config,
-            turn.runtime_paths,
-            turn.execution_identity,
-        ),
     )
     if (resolve := build.inline_tool_approval) is not None:
         plugin_plan = hooks.plan_tool_batch

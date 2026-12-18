@@ -48,7 +48,7 @@ from mindroom.llm.errors import (
     fails_over,
 )
 from mindroom.llm.media import File, Image
-from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
@@ -76,6 +76,7 @@ from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
+from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses_wire import (
     ResponsesWire,
     conversation_digest,

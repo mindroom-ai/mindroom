@@ -1889,7 +1889,6 @@ depends_on = [
     "mindroom.hooks.context",
     "mindroom.hooks.execution",
     "mindroom.hooks.types",
-    "mindroom.memory.turn_recall",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
 
@@ -7505,9 +7504,7 @@ path = "mindroom.memory.turn_recall"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.approval.tool_approval",
-    "mindroom.config.resolution",
     "mindroom.knowledge_graph.scope",
-    "mindroom.providers.registry",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.context_scope",
@@ -7516,7 +7513,7 @@ depends_on = [
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.tool_hooks",
 ]
-visibility = ["mindroom.ai", "mindroom.loop_hooks"]
+visibility = ["mindroom.ai"]
 
 [[modules]]
 path = "mindroom.memory._backend"

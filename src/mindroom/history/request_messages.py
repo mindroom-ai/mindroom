@@ -16,12 +16,7 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import (
-    is_continuation_notice,
-    is_point_in_time_notice,
-    is_queued_notice_message,
-    reauthorize_turn_memory,
-)
+from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -140,7 +135,7 @@ def replayable_messages(runs: Iterable[AnyRunRecord]) -> list[Message]:
     The messages are the stored ones, never copies. A request's history and a compaction's input both select their
     messages here, so each counts the same messages against its limits.
     """
-    return [message for run in runs for message in reauthorize_turn_memory(run.messages) if not message.ephemeral]
+    return [message for run in runs for message in run.messages]
 
 
 def _history_copy(message: Message) -> Message:

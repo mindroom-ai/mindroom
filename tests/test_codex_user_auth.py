@@ -34,7 +34,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.live_vision import LiveVision
 from mindroom.llm.media import File, Image
-from mindroom.llm.message_meta import RESPONSE_OUTPUT_KEY, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.request_context import bind_request_headers
@@ -57,6 +57,7 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_home,
     write_codex_auth,
 )
+from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import replays_encrypted_state, request_replay
 from mindroom.providers.openai.settings import ResponsesSettings

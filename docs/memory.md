@@ -53,7 +53,8 @@ With `none`, the agent gets no memories in its prompt, stores none after its tur
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, Graph, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
-Except with Graph, memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
+Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), including when resuming a paused tool call.
+Editing or deleting a memory, disabling its backend, or restricting future searches does not remove it from existing conversation history.
 OpenClaw-compatible agents use this same backend selection.
 
 ## Memory Scopes
@@ -88,11 +89,11 @@ Set `memory_backend: graph` for one agent, or `memory.backend: graph` as the def
 If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: false` on the agent; using both on one agent is an error.
 The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
 
-Graph learns from new human statements in the background, not requests to save or change memories, old chat history, agent replies, or tool output.
+Graph learns from new human statements in the background, not old chat history, recalled memories, agent replies, or tool output.
+MindRoom skips recognizable requests to save, edit, or forget memories, but indirect wording or a request mixed into one message with an assertion may not be recognized.
 Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
 Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
-In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
-On model routes that require signed reasoning to continue tool calls, such as Claude with manual thinking, use the `memory` tool directly instead of automatic Graph recall.
+In standard mode, Graph can recall matches automatically for a requester whose agent offers `memory` search without approval or intervening tool hooks and whose AI policy permits the search.
 If semantic search is unavailable, `memory` search reports the failure and can still find explicit notes by keyword.
 If the graph database itself is unavailable, you can still save notes and manage saved notes and existing corrections by ID.
 

@@ -310,6 +310,13 @@ def render_human_episodes(
         sources = proof.get("sources")
         if not isinstance(sources, list):
             continue
+        # A solitary source that led to an explicit mutation is not independent evidence. In a batch,
+        # the call cannot identify its source; skip recognizable commands without dropping sibling assertions.
+        if len(sources) == 1 and any(
+            call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
+            for call in run.tools or ()
+        ):
+            continue
         by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
         known = names.known_entities(agent_name, [by])
         # Keep the original indices even when a source is skipped, so retries resume at the same place.

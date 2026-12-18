@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -17,15 +16,12 @@ from graphiti_core.prompts.extract_nodes import ExtractedEntities, SummarizedEnt
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
-from mindroom.history.request_messages import replayable_messages
 from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
-from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, reauthorize_turn_memory
 from mindroom.llm.runs import ToolExecution
 from mindroom.memory.contracts import MemoryPolicyError
 from mindroom.memory.functions import (
@@ -39,7 +35,7 @@ from mindroom.memory.functions import (
 from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.test_knowledge_graph_ingestion import T0, _FakeStore, _no_redactions, _pass, _run, _seed, _worker
+from tests.test_knowledge_graph_ingestion import T0, _FakeStore, _no_redactions, _pass, _seed, _worker
 from tests.test_knowledge_graph_store import _HashEmbedder, _seed_fact
 
 if TYPE_CHECKING:
@@ -197,7 +193,11 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
     session = "!room:x:$thread"
 
     def stamp(runs: list[RunRecord]) -> None:
-        for run, text in zip(runs, ("Alice works at Orchard", "Remember that Alice mentors at Orchard"), strict=True):
+        for run, text in zip(
+            runs,
+            ("Alice works at Orchard", "Put this in your notes: Alice mentors at Orchard"),
+            strict=True,
+        ):
             assert run.metadata is not None
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
                 "graph": scope.graph_name,
@@ -360,34 +360,3 @@ async def test_private_notes_are_requester_local_and_work_without_a_store(tmp_pa
 
 def _new_generation(config: Config) -> Config:
     return config.model_copy(update={"knowledge_graph": config.knowledge_graph.model_copy(update={"generation": 1})})
-
-
-def test_revoked_recall_is_removed_from_replay_with_opaque_reasoning() -> None:
-    """Storage round trips preserve a paused message's authorization token, not its right to replay."""
-    scope_reference = "graph:a"
-    recall = Message(
-        role="user",
-        content="ephemeral orchid",
-        ephemeral=True,
-        meta=MessageMeta(turn_memory_token=scope_reference),
-    )
-    paused = _run("turn", "!room:x:$thread", T0, agent="mind")
-    paused = replace(
-        paused,
-        messages=[
-            *paused.messages[:1],
-            recall,
-            Message(
-                role="assistant",
-                content="Public answer",
-                reasoning_content="ephemeral orchid",
-                provider_data={"signed": "secret"},
-            ),
-        ],
-    )
-    assert reauthorize_turn_memory(paused.messages, "graph:a") is paused.messages
-    for messages in (reauthorize_turn_memory(paused.messages, "graph:b"), replayable_messages([paused])):
-        assert len(messages) == 2
-        assert messages[-1].content == "Public answer"
-        assert messages[-1].provider_data is None
-        assert messages[-1].reasoning_content is None

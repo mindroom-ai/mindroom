@@ -1879,15 +1879,24 @@ class Config(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def validate_knowledge_graph(self) -> Config:
+    def validate_knowledge_graph(self) -> Config:  # noqa: C901 - effective agents and unmaterialized templates
         """Validate effective graph selections, including templates not yet expanded against a roster."""
-        graph_selected = self.memory.backend == "graph"
-        flag = TypeAdapter(bool | None)
+        needs_model = self.memory.backend == "graph"
 
-        def check(name: str, enabled: bool | None, backend: object, *, edits: bool = False) -> None:
-            nonlocal graph_selected
+        def selects_graph(backend: object) -> bool:
+            return (self.memory.backend if backend is None else backend) == "graph"
+
+        def check(
+            name: str,
+            enabled: bool | None,
+            backend: object,
+            *,
+            active: bool = False,
+            edits: bool = False,
+        ) -> None:
+            nonlocal needs_model
             legacy = self.defaults.knowledge_graph if enabled is None else enabled
-            graph = (self.memory.backend if backend is None else backend) == "graph"
+            graph = selects_graph(backend)
             if legacy and graph:
                 msg = (
                     f"Agent {name!r} would ingest into the graph twice with knowledge_graph: true and "
@@ -1897,21 +1906,30 @@ class Config(BaseModel):
             if edits and not legacy:
                 msg = f"Agent {name!r} knowledge_graph_edits needs knowledge_graph: true"
                 raise ValueError(msg)
-            graph_selected |= legacy or graph
+            needs_model |= graph or (active and legacy)
 
         for name, agent in self.agents.items():
-            check(name, agent.knowledge_graph, agent.memory_backend, edits=bool(agent.knowledge_graph_edits))
+            check(
+                name,
+                agent.knowledge_graph,
+                agent.memory_backend,
+                active=True,
+                edits=bool(agent.knowledge_graph_edits),
+            )
+        flag = TypeAdapter(bool | None)
         for name, template in self.personal_agents.items():
             agent = template.agent
             check(f"personal_agents.{name}.agent", agent.knowledge_graph, agent.memory_backend)
             for user, overrides in template.users.items():
-                check(
-                    f"personal_agents.{name}.users[{user}]",
-                    flag.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph)),
-                    overrides.get("memory_backend", agent.memory_backend),
-                )
+                backend = overrides.get("memory_backend", agent.memory_backend)
+                if selects_graph(backend):
+                    check(
+                        f"personal_agents.{name}.users[{user}]",
+                        flag.validate_python(overrides.get("knowledge_graph", agent.knowledge_graph)),
+                        backend,
+                    )
         settings = self.knowledge_graph
-        if not graph_selected:
+        if not needs_model:
             return self
         if settings.model is None:
             msg = "knowledge_graph.model is required when using memory_backend: graph or knowledge_graph: true"

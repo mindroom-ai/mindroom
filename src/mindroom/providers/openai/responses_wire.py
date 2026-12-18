@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.message_meta import EMPTY_META, RESPONSE_OUTPUT_KEY, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import media_items, tool_result_view
 from mindroom.llm.provider import (
     ReasoningDelta,
@@ -41,7 +41,11 @@ from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kw
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
 from mindroom.providers.openai.errors import body_retry_after, rejected_download_media
 from mindroom.providers.openai.media import responses_file_part, responses_image_part, responses_video_part
-from mindroom.providers.openai.response_replay import assistant_replay_items, replay_safe_compaction
+from mindroom.providers.openai.response_replay import (
+    RESPONSE_OUTPUT_KEY,
+    assistant_replay_items,
+    replay_safe_compaction,
+)
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids

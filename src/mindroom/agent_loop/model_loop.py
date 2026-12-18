@@ -51,7 +51,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.live_vision import LiveVision, live_tool_scope
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, reauthorize_turn_memory
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ModelSelected,
@@ -349,7 +349,6 @@ class LoopHooks:
 
     on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
-    authorize_turn_memory: Callable[[], str | None] | None = None
     optional_input: OptionalInputHook | None = None
     live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -477,11 +476,6 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 if isinstance(decision, EndRun):
                     stop_reason = decision.reason
                     break
-                requires_input = continuation is not None and continuation.requires_optional_input
-                extra = await hooks.optional_input(state) if hooks.optional_input is not None else None
-                if extra is None and requires_input:
-                    break
-                _reauthorize_memory(state, hooks)
                 request = state.request()
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
@@ -501,13 +495,16 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     )
                 ):
                     request = replace(request, live_vision=hooks.live_vision, native_compaction=None)
-                if extra is not None:
+                requires_input = continuation is not None and continuation.requires_optional_input
+                if hooks.optional_input is not None and (extra := await hooks.optional_input(state)) is not None:
                     request = replace(
                         request,
                         messages=(*request.messages, extra),
                         optional_tail_id=extra.id,
                         requires_optional_tail=requires_input,
                     )
+                elif requires_input:
+                    break
                 if _interrupted(hooks):
                     break
                 started_prose = False
@@ -705,22 +702,6 @@ def _stage_retry_notice(state: LoopState, notice: Message | None) -> Iterator[No
             state.messages[:] = [message for message in state.messages if message.id != notice.id]
 
 
-def _reauthorize_memory(state: LoopState, hooks: LoopHooks) -> None:
-    if not any(message.meta.turn_memory_token is not None for message in state.messages):
-        return
-    token = hooks.authorize_turn_memory() if hooks.authorize_turn_memory is not None else None
-    retained = reauthorize_turn_memory(state.messages, token)
-    if retained is not state.messages:
-        state.messages[:] = retained
-        state.request_template = replace(
-            state.request_template,
-            portable_replay=True,
-            strip_encrypted_replay=True,
-            native_compaction=None,
-            compact_on_demand=False,
-        )
-
-
 async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:
     """Apply request limits and interruption before invoking pre-request hooks."""
     if _interrupted(hooks):
@@ -738,7 +719,6 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
             assert budget is not None
             budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
-    _reauthorize_memory(state, hooks)
     for hook in hooks.before_request:
         decision = await hook(state)
         if isinstance(decision, EndRun):

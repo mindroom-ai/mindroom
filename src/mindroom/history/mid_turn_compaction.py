@@ -62,7 +62,6 @@ from mindroom.llm.messages import (
     is_media_follow_up,
     is_queued_notice_message,
     is_standing_turn_context,
-    reauthorize_turn_memory,
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -1146,7 +1145,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         (index for index, message in enumerate(messages) if message.role != "system"),
         len(messages),
     )
-    body = reauthorize_turn_memory(messages[leading:])
+    body = messages[leading:]
     prompt = _current_prompt(body, prompt_id)
     exchanges = _exchanges(body)
     # Assistant messages always head exchanges; tool results can look back without moving a steering update.

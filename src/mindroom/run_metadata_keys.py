@@ -32,9 +32,10 @@ __all__ = [
 AI_RUN_METADATA_VERSION = 1
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
 
-# Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
+# Original human input admitted as evidence for one Graph memory generation.
 GRAPH_MEMORY_INPUT_KEY = "graph_memory_input"
 
+# Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
 HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
 # Run metadata key holding trusted automation provenance, even when the router relayed the turn for a person.
 AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"

@@ -26,6 +26,7 @@ class PromptMemoryOverlap(Enum):
     """When recall can run alongside agent construction."""
 
     SERIAL = auto()
+    AFTER_BUILD = auto()
     PARALLEL = auto()
     WHEN_WORKSPACE_READY = auto()
 
@@ -33,6 +34,11 @@ class PromptMemoryOverlap(Enum):
     def is_parallel(self) -> bool:
         """Return whether recall and build can overlap without a workspace check."""
         return self is PromptMemoryOverlap.PARALLEL
+
+    @property
+    def requires_build(self) -> bool:
+        """Return whether recall needs the completed build to authorize the read."""
+        return self is PromptMemoryOverlap.AFTER_BUILD
 
     @property
     def needs_workspace_check(self) -> bool:
@@ -62,6 +68,7 @@ _BUILTIN_BEHAVIOR = {
         uses_core_embedder_degradation=True,
     ),
     "graph": _ProviderBehavior(
+        prompt_overlap=PromptMemoryOverlap.AFTER_BUILD,
         defers_solo_completed_conversation=True,
         uses_core_embedder_degradation=True,
     ),

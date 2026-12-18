@@ -114,11 +114,11 @@ class GraphMemoryBackend:
         remaining = limit - len(notes)
         self._location(ctx)
         if not remaining:
-            return MemorySearchOutcome(self._expose(ctx, location.scope, notes))
+            return MemorySearchOutcome(notes)
         store = knowledge_graph_store()
         if store is None:
             return MemorySearchOutcome(
-                self._expose(ctx, location.scope, notes),
+                notes,
                 degraded_reason="graph search is unavailable",
             )
         with _storage_errors():
@@ -142,7 +142,7 @@ class GraphMemoryBackend:
         except Exception:
             reason = "graph search is unavailable"
         self._location(ctx)
-        return MemorySearchOutcome(self._expose(ctx, location.scope, notes + facts), degraded_reason=reason)
+        return MemorySearchOutcome(notes + facts, degraded_reason=reason)
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
         """List notes and current facts as separate records, up to the caller's limit."""
@@ -158,7 +158,7 @@ class GraphMemoryBackend:
             facts = await self._current(location.scope, remaining, CurrentFacts(exclude_uuids=excluded))
             self._location(ctx)
             notes.extend(map(_fact_result, facts))
-        return self._expose(ctx, location.scope, notes)
+        return notes
 
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Load an exact note or a current fact by its opaque ID."""
@@ -167,13 +167,11 @@ class GraphMemoryBackend:
             note = await asyncio.to_thread(location.ledger.get, memory_id)
         if note is not None:
             self._location(ctx)
-            ctx.expose(location.scope.graph_name)
             return note
         fact = await self._find_fact(location, memory_id)
         self._location(ctx)
         if fact is None:
             return None
-        ctx.expose(location.scope.graph_name)
         return _fact_result(fact)
 
     async def update(self, ctx: MemoryCallContext, memory_id: str, content: str) -> None:
@@ -221,12 +219,6 @@ class GraphMemoryBackend:
                 return await store.current_facts(scope, limit, selection)
         except Exception:
             raise MemoryBackendUnavailableError from None
-
-    @staticmethod
-    def _expose(ctx: MemoryCallContext, scope: GraphScope, results: list[MemoryResult]) -> list[MemoryResult]:
-        if results:
-            ctx.expose(scope.graph_name)
-        return results
 
     async def store_conversation(self, ctx: MemoryCallContext, messages: list[dict[str, str]]) -> None:
         """Only the supervised human-source worker extracts graph facts."""

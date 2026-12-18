@@ -1,9 +1,8 @@
-"""Graph memory admission and transient recall through real Matrix turns."""
+"""Graph memory evidence admission through real Matrix turns."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -11,41 +10,24 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.config.agent import AgentPrivateConfig
-from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
-from mindroom.config.models import ModelConfig, ToolConfigEntry
-from mindroom.config.plugin import PluginEntryConfig
-from mindroom.event_journal.approval_calls import CallKey
-from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
-from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.runs import RunStatus
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.memory.functions import (
-    add_agent_memory,
-    delete_agent_memory,
     get_agent_memory,
     list_all_agent_memories,
     search_agent_memories,
 )
-from mindroom.tool_system.plugins import prepare_plugins, publish_plugins
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.access_schema_support import with_responder_access
-from tests.approval_continuation_helpers import dispatch_approval
-from tests.fakes.scripted_model import Await, answer, calls, tool_call
-from tests.providers.anthropic_family_support import isolated_provider_environment, route_provider, sse_reply
-from tests.providers.golden_support import Wire
+from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.response_runner_helpers import _target
-from tests.scripted_agent_helpers import stored_runs
 from tests.support.turn_inputs import drain_coalescing
-from tests.support.turn_mocks import install_model_providers
 from tests.test_graph_memory_provider import _extraction_result
 from tests.test_knowledge_graph_ingestion import _FakeStore, _no_redactions, _pass, _worker
 from tests.test_knowledge_graph_store import _HashEmbedder
@@ -54,7 +36,6 @@ from tests.test_reply_endings_characterization import (
     _ROOM,
     _SOURCE,
     _dispatch_room_message,
-    _require_echo_approval,
     _turn,
 )
 from tests.test_response_payload_preparation import _held, _preparation, _request
@@ -62,7 +43,6 @@ from tests.test_response_payload_preparation import _held, _preparation, _reques
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.llm.messages import Message
     from tests.test_reply_endings_characterization import _Turn
 
 
@@ -287,280 +267,11 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
     await drain_coalescing(turn.bot)
     [request] = turn.models["default"].requests
     assert ("memory" in {tool.name for tool in request.tools}) is bool(tools)
-    assert all(text in request.messages[-1].get_content_string() for _, text in events)
+    originals = [m.get_content_string() for m in request.messages if m.role == "user" and not m.is_turn_context]
+    assert all(any(text in message for message in originals) for _, text in events)
     store = _FakeStore()
     config = turn.bot.config
     assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $assertion", "memory_human $status"]
     assert "Alice works at Orchard" in store.episodes[0][1].body
     assert "The Atlas worker now has 32 GB of memory" in store.episodes[1][1].body
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "overrides",
-    [{"include_tools": []}, {"exclude_tools": ["memory"]}, pytest.param(None, id="plugin-only-reload")],
-)
-async def test_in_flight_graph_recall_revoked_by_live_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    overrides: dict[str, object] | None,
-) -> None:
-    """No recalled block or opaque reasoning crosses the next request after a live policy publication."""
-    plugin = tmp_path / "memory-policy"
-    hooks = plugin / "hooks.py"
-
-    async def reload_policy() -> None:
-        if overrides is not None:
-            live = config.model_copy(deep=True)
-            live.agents["general"].tools = [ToolConfigEntry(name="memory", overrides=overrides), "calculator"]
-            monkeypatch.setattr(turn.bot.orchestrator, "config", live)
-            return
-        hooks.write_text(
-            "from mindroom.plugin_api import hook\n"
-            "@hook('tool:before_call')\n"
-            "async def restrict_memory(ctx):\n"
-            "    if ctx.tool_name == 'memory':\n"
-            "        ctx.decline('Memory is disabled for this turn')\n",
-            encoding="utf-8",
-        )
-        result = publish_plugins(prepare_plugins(config, turn.bot.runtime_paths))
-        assert result.active_plugin_names == ("memory-policy",)
-        assert turn.bot.config is config
-
-    first = calls(tool_call("calculate", "calc", action="multiply", a=2, b=3))
-    end = first[-1]
-    assert isinstance(end, TurnCompleted)
-    end.message.provider_data = {"signature": "opaque reason from recalled input"}
-    end.message.reasoning_content = "reason from recalled input"
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        seed_source=False,
-        tools=["memory", "calculator"],
-        scripts={"default": [[Await(reload_policy), *first], answer("Done")]},
-    )
-    _enable_matrix_graph(turn)
-    config = turn.bot.config
-    if overrides is None:
-        plugin.mkdir()
-        (plugin / "mindroom.plugin.json").write_text(
-            '{"name": "memory-policy", "hooks_module": "hooks.py", "skills": []}',
-            encoding="utf-8",
-        )
-        hooks.write_text("# No hooks before the reload.\n", encoding="utf-8")
-        config.plugins = [PluginEntryConfig(path=str(plugin), required=True)]
-        publish_plugins(prepare_plugins(config, turn.bot.runtime_paths))
-    note = "Orchard opens at dawn"
-    await add_agent_memory(note, "general", turn.bot.config, turn.bot.runtime_paths)
-    await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "When does Orchard open?"))
-    await drain_coalescing(turn.bot)
-    original, resumed = turn.models["default"].requests
-    [recall] = [message for message in original.messages if note in message.get_content_string()]
-    assert recall.ephemeral
-    assert recall.is_turn_context
-    assert recall.meta.turn_memory_token is not None
-    assert recall.role == "user"
-    assert original.messages.index(recall) < len(original.messages) - 1
-    text = recall.get_content_string()
-    assert text.startswith("<mindroom_transient_context>\n")
-    assert text.endswith("\n</mindroom_transient_context>")
-    assert text.count("<mindroom_transient_context>") == 1
-    assert "When does Orchard open?" in original.messages[-1].get_content_string()
-    assert all(note not in message.get_content_string() for message in resumed.messages)
-    [tool_request] = [message for message in resumed.messages if message.role == "assistant" and message.tool_calls]
-    assert tool_request.provider_data is None
-    assert tool_request.reasoning_content is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("with_tool", [False, True], ids=["no-tool", "requires-approval"])
-async def test_graph_recall_requires_an_offered_unapproved_search(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    with_tool: bool,
-) -> None:
-    """Neither a missing build function nor a gated search may silently supply memories to the model."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        seed_source=False,
-        tools=["memory"] if with_tool else ["calculator"],
-        scripts={"default": [answer("Done")]},
-    )
-    _enable_matrix_graph(turn)
-    turn.bot.config.tool_approval = (
-        ToolApprovalConfig(
-            rules=[ApprovalRuleConfig(match="memory", action="require_approval", arguments={"action": "search"})],
-        )
-        if with_tool
-        else ToolApprovalConfig()
-    )
-    note = "Orchard opens at dawn"
-    await add_agent_memory(note, "general", turn.bot.config, turn.bot.runtime_paths)
-    await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "When does Orchard open?"))
-    await drain_coalescing(turn.bot)
-    [request] = turn.models["default"].requests
-    assert ("memory" in {tool.name for tool in request.tools}) is with_tool
-    assert all(note not in message.get_content_string() for message in request.messages)
-
-
-def _assert_no_graph_replay(messages: list[Message], note: str) -> None:
-    assert all(
-        message.meta.turn_memory_token is None and note not in message.get_content_string() for message in messages
-    )
-    [tool_request] = [message for message in messages if message.role == "assistant" and message.tool_calls]
-    assert tool_request.provider_data is None
-    assert tool_request.reasoning_content is None
-
-
-@pytest.mark.asyncio
-async def test_approval_after_restart_does_not_replay_deleted_graph_note(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An approval resumes from disk without replaying old Graph context, even with the same authority."""
-    first = calls(tool_call("calculate", "calc", action="multiply", a=2, b=3))
-    end = first[-1]
-    assert isinstance(end, TurnCompleted)
-    end.message.provider_data = {"signature": "opaque reason from recalled input"}
-    end.message.reasoning_content = "reason from recalled input"
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        seed_source=False,
-        show_tool_calls=False,
-        tools=["memory", "calculator"],
-        scripts={"default": [first]},
-    )
-    _enable_matrix_graph(turn)
-    config, paths = turn.bot.config, turn.bot.runtime_paths
-    with_responder_access(config, "general", users=(_REQUESTER,))
-    note = "Orchard opens at dawn"
-    await add_agent_memory(note, "general", config, paths)
-    [saved] = (await search_agent_memories("Orchard", "general", config, paths)).results
-    _require_echo_approval(turn, tool_name="calculate")
-    try:
-        await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "When does Orchard open?"))
-        await drain_coalescing(turn.bot)
-        [original] = turn.models["default"].requests
-        assert any(note in message.get_content_string() for message in original.messages if message.ephemeral)
-        approvals = turn.bot.journal_principal().approvals
-        waiting = await approvals.approval_continuation_for_source(_SOURCE)
-        assert waiting is not None
-        [call] = waiting.calls
-        assert call.tool_name == "calculate"
-        await delete_agent_memory(saved["id"], "general", config, paths)
-        assert await get_agent_memory(saved["id"], "general", config, paths) is None
-
-        await shutdown_approval_runtime()
-        restarted = await _turn(
-            tmp_path,
-            monkeypatch,
-            streaming=False,
-            seed_source=False,
-            show_tool_calls=False,
-            tools=["memory", "calculator"],
-            scripts={"default": [answer("Done")]},
-        )
-        _enable_matrix_graph(restarted)
-        with_responder_access(restarted.bot.config, "general", users=(_REQUESTER,))
-        _require_echo_approval(restarted, tool_name="calculate")
-        assert restarted.bot.config.authored_model_dump() == config.authored_model_dump()
-        [paused] = stored_runs(restarted.bot.config, restarted.bot.runtime_paths, waiting.session_id)
-        assert paused.status is RunStatus.paused
-        approvals = restarted.bot.journal_principal().approvals
-        await approvals.resolve_approval_call(
-            CallKey(waiting.approval_id, waiting.generation, call.tool_call_id),
-            requested_status="approved",
-            reason=None,
-            metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
-        )
-        ready = await approvals.approval_continuation(waiting.approval_id)
-        assert ready is not None
-        assert ready.state == "ready"
-        await dispatch_approval(restarted.runner.approvals, ready, target=_target(thread_id=ready.thread_id))
-    finally:
-        await shutdown_approval_runtime()
-
-    assert "Done" in restarted.homeserver.bodies[-1]
-    [resumed] = restarted.models["default"].requests
-    _assert_no_graph_replay(resumed.messages, note)
-    _assert_no_graph_replay(paused.messages, note)
-    [result] = [message for message in resumed.messages if message.role == "tool"]
-    assert result.tool_call_id == call.tool_call_id
-    assert "6" in result.get_content_string()
-
-
-@pytest.mark.asyncio
-async def test_manual_thinking_keeps_signed_claude_tool_call_on_approval_resume(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Claude's approved tool result stays in the same signed tool turn, without automatic Graph recall."""
-    thinking = {"type": "enabled", "budget_tokens": 1024}
-    block = {"type": "thinking", "thinking": "Use the calculator.", "signature": "test-signature"}
-    call = {
-        "type": "tool_use",
-        "id": "toolu_calc",
-        "name": "calculate",
-        "input": {"action": "multiply", "a": 2, "b": 3},
-    }
-    wire = Wire(sse_reply([block, call], stop_reason="tool_use"), sse_reply([{"type": "text", "text": "Done"}]))
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        seed_source=False,
-        show_tool_calls=False,
-        tools=["memory", "calculator"],
-        scripts={},
-    )
-    _enable_matrix_graph(turn)
-    config = turn.bot.config
-    with_responder_access(config, "general", users=(_REQUESTER,))
-    options = {"max_tokens": 4096, "request_params": {"extra_body": {"thinking": thinking}}}
-    model_id = "claude-sonnet-4-6"
-    config.models["default"] = ModelConfig(provider="anthropic", id=model_id, extra_kwargs=options)
-    note = "Orchard opens at dawn"
-    await add_agent_memory(note, "general", config, turn.bot.runtime_paths)
-    _require_echo_approval(turn, tool_name="calculate")
-    try:
-        with isolated_provider_environment():
-            provider = route_provider("anthropic", tmp_path / "claude", wire, id=model_id, extra_kwargs=options)
-            install_model_providers(monkeypatch, {"default": provider})
-            prompt = "When does Orchard open, and what is 2 times 3?"
-            await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, prompt))
-            await drain_coalescing(turn.bot)
-            approvals = turn.bot.journal_principal().approvals
-            waiting = await approvals.approval_continuation_for_source(_SOURCE)
-            assert waiting is not None
-            await approvals.resolve_approval_call(
-                CallKey(waiting.approval_id, waiting.generation, "toolu_calc"),
-                requested_status="approved",
-                reason=None,
-                metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
-            )
-            ready = await approvals.approval_continuation(waiting.approval_id)
-            assert ready is not None
-            await dispatch_approval(turn.runner.approvals, ready, target=_target(thread_id=ready.thread_id))
-    finally:
-        await shutdown_approval_runtime()
-        await wire.client.aclose()
-
-    assert len(wire.requests) == 2
-    resumed = wire.body(1)
-    assert resumed["thinking"] == thinking
-    assistant, user = resumed["messages"][-2:]
-    assert assistant == {"role": "assistant", "content": [block, call]}
-    assert user["role"] == "user"
-    [result] = [item for item in user["content"] if item["type"] == "tool_result"]
-    assert result["tool_use_id"] == "toolu_calc"
-    assert "6" in json.dumps(result["content"])
-    assert note not in json.dumps(wire.body(0))
-    assert note not in json.dumps(resumed)
-    assert "memory" in {tool["name"] for tool in wire.body(0)["tools"]}

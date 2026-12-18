@@ -26,7 +26,7 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import persist_goal_outcome
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice, reauthorize_turn_memory
+from mindroom.llm.messages import is_own_model_message, is_point_in_time_notice
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RUN_LOOP_STOP_REASON, RunRecord, RunStatus, run_tool_executions
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
@@ -536,7 +536,7 @@ async def _store_interrupted[R: AnyRunRecord](
 def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, status: RunStatus) -> None:
     """Snapshot the live messages the run stores, stamp its status, and set its duration, counted from ``started``.
 
-    Replayed history and ephemeral Graph recall never store, even for approval resumes. Other turn context, such as
+    Replayed history never stores. The turn context the run's requests sent (``is_turn_context=True``), such as
     memory results and the approval receipt, stores in place: a resume then sends the paused request unchanged, and
     the next turn's request can extend this run's last one whole, which append-only prompt caches such as Codex's
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
@@ -545,10 +545,9 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     Context meters and compaction status notices also stay so replay keeps the sent prefix.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
-    stored = reauthorize_turn_memory(list(messages))
     record.messages = [
         message.for_history()
-        for message in stored
+        for message in messages
         if not message.from_history
         and not message.ephemeral
         and (
