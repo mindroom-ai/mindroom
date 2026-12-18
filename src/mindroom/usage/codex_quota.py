@@ -6,7 +6,6 @@ import os
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -132,10 +131,9 @@ def read_codex_quota(
 
 
 def _read_quota(paths: RuntimePaths, home: Path, now: datetime, *, checkpoint: bool) -> CodexQuota:
-    manager = get_runtime_credentials_manager(paths)
-    generation = codex_login_owner(codex_home=home, credentials_manager=manager)
-    if not codex_login_status(codex_home=home, credentials_manager=manager).signed_in:
+    if (login := _signed_in_login(paths, home)) is None:
         return CodexQuota()
+    manager, generation = login
     scope = normalize_codex_scope_key(home, generation)
     reading = get_passive_windows("codex", scope, active_at=now, private_codex_ids=checkpoint)
     windows = reading.windows if reading is not None else ()
@@ -150,24 +148,20 @@ def _read_quota(paths: RuntimePaths, home: Path, now: datetime, *, checkpoint: b
     return CodexQuota(windows, format_utc_iso(reading.observed_at) if reading else None, stale, history)
 
 
-def _probe_login(
-    paths: RuntimePaths,
-    user_id: str,
-    connection: str | None,
-) -> tuple[Path, CredentialsManager, str] | None:
-    home = user_codex_home(paths.storage_root, user_id, connection)
+def _signed_in_login(paths: RuntimePaths, home: Path) -> tuple[CredentialsManager, str] | None:
     manager = get_runtime_credentials_manager(paths)
     generation = codex_login_owner(codex_home=home, credentials_manager=manager)
     if not codex_login_status(codex_home=home, credentials_manager=manager).signed_in:
         return None
-    return home, manager, generation
+    return manager, generation
 
 
 def codex_quota_scope(paths: RuntimePaths, user_id: str, connection: str | None) -> str | None:
     """Identify the login generation for probe deduplication without borrowing credentials."""
-    if (login := _probe_login(paths, user_id, connection)) is None:
+    home = user_codex_home(paths.storage_root, user_id, connection)
+    if (login := _signed_in_login(paths, home)) is None:
         return None
-    home, _, generation = login
+    _, generation = login
     return normalize_codex_scope_key(home, generation)
 
 
@@ -180,10 +174,11 @@ async def probe_codex_quota(
     expected_scope: str | None = None,
 ) -> bool:
     """Fetch display windows only for the login that was admitted to the probe queue."""
-    login = await run_blocking_until_complete(partial(_probe_login, paths, user_id, connection))
+    home = user_codex_home(paths.storage_root, user_id, connection)
+    login = await run_blocking_until_complete(_signed_in_login, paths, home)
     if login is None:
         return False
-    home, manager, generation = login
+    manager, generation = login
     scope = normalize_codex_scope_key(home, generation)
     if expected_scope is not None and expected_scope != scope:
         return False
