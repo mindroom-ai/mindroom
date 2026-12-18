@@ -85,7 +85,7 @@ async def test_api_graph_recall_requires_live_responder_grant_and_search_route(
     if portable:
         # A non-resumable API build hides call_tool when policy would ask for approval.
         live.tool_approval = ToolApprovalConfig(
-            rules=[ApprovalRuleConfig(match="call_tool", action="require_approval")]
+            rules=[ApprovalRuleConfig(match="call_tool", action="require_approval")],
         )
     else:
         with_responder_access(live, "general", users=["@someone-else:localhost"])
