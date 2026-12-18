@@ -46,8 +46,9 @@ Restricted search checks up to 10 homeserver pages per call. If the scan cap is 
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
 The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Cross-room links require proof of audience access to the roots and markers. Mirrored unlinks do not disclose markers to people who could not read them.
-Cross-room markers contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation.
+Cross-room links require proof of audience access to the roots and markers.
+New cross-room link markers name the opposite room and root, so MindRoom writes them only under `invited` or `joined` history visibility to keep later joiners from learning those identifiers through room history.
+Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
 ## Protecting the primary from worker code

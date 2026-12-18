@@ -44,6 +44,8 @@ async def test_catalog_offers_action_scoped_thread_links(context: ToolRuntimeCon
 async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: ThreadLinksMatrix) -> None:
     """An incomplete write stays invisible and either endpoint can unlink a complete pair."""
     work, notes = server.rooms
+    server.rooms[work].history_visibility = "joined"
+    server.rooms[notes].history_visibility = "invited"
     await server.message(work, "$planning")
     await server.message(notes, "$notes")
     await server.message(notes, "$reply", **{"m.relates_to": {"rel_type": "m.thread", "event_id": "$notes"}})
@@ -80,9 +82,47 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
     assert not (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
 
 
+@pytest.mark.parametrize("side", ["focus", "peer"])
+@pytest.mark.parametrize("explicit_shared", [False, True], ids=["default", "explicit"])
+async def test_cross_room_link_does_not_publish_peers_to_future_joiners(
+    server: ThreadLinksMatrix,
+    side: str,
+    explicit_shared: bool,
+) -> None:
+    """Identical current members do not justify publishing peer IDs to shared history."""
+    work, notes = server.rooms
+    shared, restricted = (work, notes) if side == "focus" else (notes, work)
+    server.rooms[restricted].history_visibility = "joined"
+    if explicit_shared:
+        state = room_state_from_room(server.rooms[shared])
+        state.events.append(
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "origin_server_ts": 0,
+                "content": {"history_visibility": "shared"},
+            },
+        )
+        server.state_overrides[shared] = state
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    target = {"room_id": notes, "thread_id": "$notes"}
+    assert (await server.tool("link", **target))["status"] == "error"
+    assert not server.attempts
+
+    for half in server.fixture["manualHalves"]:
+        await server.ingest(half)
+    assert (await server.tool())["links"] == [target]
+    assert not (await server.tool("link", **target))["changed"]
+    assert not server.attempts
+    assert (await server.tool("unlink", **target))["changed"]
+
+
 async def test_links_room_v3_event_ids(server: ThreadLinksMatrix) -> None:
     """Write and discover a link to an event ID using standard base64."""
     work, notes = server.rooms
+    for room in server.rooms.values():
+        room.history_visibility = "joined"
     root = "$xFy2y5EqWpXSNf2FeT5li/ly9S4HIpxM9ZEPdB+3mYU"
     await server.message(work, "$planning")
     await server.message(notes, root)

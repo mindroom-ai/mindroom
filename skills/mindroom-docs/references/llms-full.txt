@@ -15427,6 +15427,8 @@ Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
 The original human requester must be joined to both unencrypted rooms.
 The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Creating a new cross-room link requires `invited` or `joined` history visibility in both rooms.
+An unfiltered list can omit links whose peers cannot be verified.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
@@ -15907,7 +15909,7 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
-After a fresh successful send from one thread to another, MindRoom tries to [link the two threads](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) when both rooms are verified as unencrypted and the requester and both audiences can read the linked roots.
+After a fresh successful send from one thread to another, MindRoom tries to link the two threads if the [link privacy checks](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) allow it.
 This applies to new threads and attachment sends.
 Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
@@ -20748,8 +20750,9 @@ Restricted search checks up to 10 homeserver pages per call. If the scan cap is 
 It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
 Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
 The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Cross-room links require proof of audience access to the roots and markers. Mirrored unlinks do not disclose markers to people who could not read them.
-Cross-room markers contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation.
+Cross-room links require proof of audience access to the roots and markers.
+New cross-room link markers name the opposite room and root, so MindRoom writes them only under `invited` or `joined` history visibility to keep later joiners from learning those identifiers through room history.
+Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
 
 ## Protecting the primary from worker code

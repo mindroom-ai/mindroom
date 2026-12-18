@@ -141,6 +141,8 @@ Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
 The original human requester must be joined to both unencrypted rooms.
 The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Creating a new cross-room link requires `invited` or `joined` history visibility in both rooms.
+An unfiltered list can omit links whose peers cannot be verified.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 

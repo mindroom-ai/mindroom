@@ -203,6 +203,28 @@ def _has_link_capacity(records: set[_LinkRecord], raw_count: int) -> bool:
     return raw_count + len(linked - _canceled_ids(records)) + 2 < _RELATION_LIMIT
 
 
+async def _write_link_pair(
+    access: LinkAccess,
+    focus: Endpoint,
+    other: Endpoint,
+    restrictions: TurnRestrictions,
+) -> None:
+    if focus.room_id != other.room_id:
+        # Current audience checks cannot authorize the peer IDs for future readers of shared history.
+        for room_id in (focus.room_id, other.room_id):
+            room = await access.room(room_id)
+            if room is None or room[0].history.visibility not in ("invited", "joined"):
+                msg = "Cross-room links require invited or joined history in both rooms."
+                raise ThreadLinkError(msg)
+    link_id = new_link_id()
+    if not (
+        await _write_marker(access, focus, "link", link_id, restrictions, peer=other)
+        and await _write_marker(access, other, "link", link_id, restrictions, peer=focus)
+    ):
+        msg = "Could not confirm both halves of the link."
+        raise ThreadLinkError(msg)
+
+
 async def mutate_pair(
     access: LinkAccess,
     action: Literal["link", "unlink"],
@@ -238,13 +260,7 @@ async def mutate_pair(
         msg = "A thread has reached its link marker limit."
         raise ThreadLinkError(msg)
     if action == "link":
-        link_id = new_link_id()
-        if not (
-            await _write_marker(access, focus, action, link_id, restrictions, peer=other)
-            and await _write_marker(access, other, action, link_id, restrictions, peer=focus)
-        ):
-            msg = "Could not confirm both halves of the link."
-            raise ThreadLinkError(msg)
+        await _write_link_pair(access, focus, other, restrictions)
         return True
 
     # Suppress at the focus. Mirror only when the other audience can read its prior marker and has space.
