@@ -125,7 +125,9 @@ _UNMANAGED_RUN_NOTE = (
     "at 120s; set `kill_after` above 120s for longer calls in this case. "
     "Wait in one command (`until <check>; do sleep 10; done`), not in repeated tool calls."
 )
-_WORKER_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
+_WORKER_SELECTORS = frozenset({"worker", "resource_profile", "mount_dir"})
+_WORKER_FLAGS = ("sandbox", "mount_read_only")
+_WORKER_PLACEMENT_ARGUMENTS = _WORKER_SELECTORS.union(_WORKER_FLAGS)
 _SAVE_OUTPUT_NOTE = "`mindroom_output_path` saves full output (up to the byte limit, ignoring `tail`) on completion."
 
 # How a call uses the named workers its agent may run, which `workers.named` owns and removes.
@@ -492,27 +494,22 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                         "For unsandboxed host access, request run_unsandboxed_shell_command with a justification.",
                     )
             if self._named_workers:
-                notes = (
-                    *notes,
-                    (
-                        "Omit `worker` to run locally; a named worker starts with empty Kubernetes scratch. "
-                        "Reuse its name in this reply; set `resource_profile` on its first call."
-                        if self._scratch_workers
-                        else _NAMED_WORKERS_NOTE
-                    ),
-                )
                 managed += " Cold pod startup counts toward `background_after`; set `background_after=0` to fan out."
                 if self._scratch_workers:
+                    notes += (
+                        "Omit `worker` to run locally; a named worker starts with empty Kubernetes scratch. "
+                        "Reuse its name in this reply; set `resource_profile` on its first call.",
+                    )
                     managed += " Use `service=True` only for local calls, without worker placement arguments."
+                else:
+                    notes += (_NAMED_WORKERS_NOTE,)
             if not read_only:
                 managed += f" {_SAVE_OUTPUT_NOTE} Stopped commands save no file."
                 unavailable = "Stopped" if self._local_sandbox_active else "Stopped or backgrounded"
                 unmanaged += f" {_SAVE_OUTPUT_NOTE} {unavailable} commands save no file."
-            hidden = set()
-            if self._scratch_workers or not self._named_workers:
-                hidden.update(("sandbox", "mount_dir", "mount_read_only"))
+            hidden = (*_WORKER_FLAGS, "mount_dir") if self._scratch_workers else ()
             if not self._named_workers:
-                hidden.update(("worker", "resource_profile"))
+                hidden = _WORKER_PLACEMENT_ARGUMENTS
             properties = {
                 name: value for name, value in function.parameters["properties"].items() if name not in hidden
             }
@@ -520,7 +517,8 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),
                 managed_description="\n\n".join((description, managed, *notes)).strip(),
-                literal_arguments=_WORKER_PLACEMENT_ARGUMENTS if self._scratch_workers else function.literal_arguments,
+                literal_arguments=_WORKER_SELECTORS if self._scratch_workers else function.literal_arguments,
+                strict_boolean_arguments=_WORKER_FLAGS if self._scratch_workers else function.strict_boolean_arguments,
                 offer_service=True,
                 offer_output_path=not read_only,
                 parameters=closed_parameters(self.run_shell_command, {**function.parameters, "properties": properties}),

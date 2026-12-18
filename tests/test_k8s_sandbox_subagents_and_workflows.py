@@ -2373,6 +2373,15 @@ async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools
     assert "empty Kubernetes scratch" in description
     assert "Supply inputs explicitly" in description
     assert "Mounts are unavailable" in description
+    # A checkpointed call skips provider decoding but must still refuse a malformed advertised selector.
+    resumed = await run_tool_call(
+        function,
+        {"task": "Check status", "dedicated_worker": "false"},
+        ToolCallContext(run_id="replay", session_id="parent", user_id=identity.requester_id),
+        middleware=(),
+    )
+    assert resumed.status == "failed"
+    assert "dedicated_worker must be a boolean or null" in resumed.failure_text
     opts = {"dedicated_worker": True, "resource_profile": "large"}
     assert parse_delegation_sandbox(opts, runtime_paths=paths) == (True, "large", WorkerSandboxConfig())
     for denied in ({"sandbox": False}, {"mount_dir": "repo"}):

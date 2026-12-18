@@ -140,16 +140,13 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return replace(function, offer_background_after=False, offer_output_path=False)
         if function.name != RUN_SUBAGENT:
             return function
+        sandbox_flags = ("sandbox", "mount_read_only")
         hidden = {
             *(() if self._offers_minimal() else ("minimal",)),
             *(() if self._authoring else ("system_prompt", "tools", "skills", "knowledge", "profile")),
             *(() if self._dedicated_workers else ("dedicated_worker",)),
             *(() if self._resource_profiles else ("resource_profile",)),
-            *(
-                ()
-                if self._sandbox_workers and not self._scratch_workers
-                else ("sandbox", "mount_dir", "mount_read_only")
-            ),
+            *(() if self._sandbox_workers and not self._scratch_workers else (*sandbox_flags, "mount_dir")),
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
@@ -203,10 +200,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         properties["title"] = {"type": "string", "description": properties["title"]["description"]}
         parameters = closed_parameters(self.run_subagent, {**function.parameters, "properties": properties})
         parameters["required"] = [*parameters["required"], "title"]
-        # Pass explicit placement values, including hidden mount options, to admission unchanged.
-        placement = {"dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}
-        literal = function.literal_arguments | placement if self._scratch_workers else function.literal_arguments
-        return replace(function, description=description, parameters=parameters, literal_arguments=literal)
+        literal = {"resource_profile", "mount_dir"} if self._scratch_workers else set()
+        flags = ("dedicated_worker", *sandbox_flags) if self._scratch_workers else ()
+        return replace(
+            function,
+            description=description,
+            parameters=parameters,
+            literal_arguments=function.literal_arguments | literal,
+            strict_boolean_arguments=function.strict_boolean_arguments + flags,
+        )
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
