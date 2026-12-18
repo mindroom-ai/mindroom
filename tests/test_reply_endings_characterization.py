@@ -3832,6 +3832,71 @@ async def test_a_silent_schedule_s_team_whose_leader_reports_nothing_after_an_ap
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("show_tools", "writer_text", "waiting_body"),
+    [
+        pytest.param(False, "NO_REPLY", "Waiting for approval: `echo`", id="marker-only"),
+        pytest.param(
+            False,
+            "Writer observed a leak.\n\nNO_REPLY",
+            f"{_TEAM_HEADER}**Writer**: Writer observed a leak.",
+            id="mixed-prose",
+        ),
+        pytest.param(
+            True,
+            "NO_REPLY",
+            f"{_TEAM_HEADER}**Writer**:\n\n🔧 `echo` [1] ⏳\n\n\n**Team Consensus**:\n\n🔧 `delegate_task_to_members` [2]",
+            id="tools-shown",
+        ),
+    ],
+)
+async def test_a_streaming_silent_team_shows_the_settled_approval_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    show_tools: bool,
+    writer_text: str,
+    waiting_body: str,
+) -> None:
+    """Live team prose is provisional; the waiting edit and durable display use the settled result."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        before_response=False,
+        show_tool_calls=show_tools,
+        scripts={
+            "default": [calls(tool_call("delegate_task_to_members", "delegate", task="Check"))],
+            "writer-model": [calls(tool_call("echo", "approve", text="sample"), content=writer_text)],
+            "checker-model": [answer("NO_REPLY")],
+        },
+    )
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    _require_echo_approval(turn)
+    try:
+        assert await _team_reply(turn, _silent_schedule(_plain_request(_target()))) == Owned()
+    finally:
+        await shutdown_approval_runtime()
+
+    reply = await turn.reply()
+    waiting = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
+    assert waiting is not None
+    assert (waiting.state, waiting.entity_kind) == ("waiting", "team")
+    [call] = waiting.calls
+    assert (call.tool_call_id, call.tool_name, call.decision) == ("approve", "echo", None)
+    assert reply.state is rl.ReplyState.PAUSED
+    assert reply.confirmed
+    assert reply.event_id == waiting.response_event_id == next(iter(turn.homeserver.events.values()))
+    assert STREAM_STATUS_STREAMING in turn.homeserver.statuses[:-1]
+    assert turn.homeserver.statuses[-1] == STREAM_STATUS_APPROVAL_PENDING
+    assert turn.homeserver.writes[-1]["m.relates_to"]["event_id"] == reply.event_id
+    assert turn.homeserver.bodies[-1] == waiting_body
+    assert reply.possibly_shown is not None
+    assert render_body(decode_presentation(reply.possibly_shown))[0] == waiting_body
+    assert await turn.pending()
+    assert await turn.final() is None
+
+
+@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [True, False], ids=["calls-shown", "calls-hidden"])
 async def test_a_silent_schedule_s_team_waiting_message_never_shows_a_member_s_no_report_line(
     tmp_path: Path,

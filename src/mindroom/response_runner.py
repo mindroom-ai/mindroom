@@ -226,9 +226,13 @@ def _paused_with_committed_presentation(
     error: ResponsePausedForApproval,
     *,
     show_tool_calls: bool,
+    silent: bool = False,
 ) -> PausedAttempt:
     """Attach the canonical state of the last acknowledged update and the body that was shown."""
     if error.presentation is None:
+        return error.paused
+    if silent and not show_tool_calls and error.paused.response_presentation_state and not error.paused.response_text:
+        # The settled team pause is empty; an older stream acknowledgement must not fill it again.
         return error.paused
     if show_tool_calls:
         tool_trace = error.presentation.tool_trace
@@ -2508,7 +2512,11 @@ class ResponseRunner:
                 build_post_response_outcome=build_post_response_outcome,
                 post_response_deps=dispatched.post_response_deps,
                 approval_suspension_handler=lambda pause: self.approvals.suspend_for_approval(
-                    _paused_with_committed_presentation(pause, show_tool_calls=dispatched.runtime.show_tool_calls),
+                    _paused_with_committed_presentation(
+                        pause,
+                        show_tool_calls=dispatched.runtime.show_tool_calls,
+                        silent=request.response_envelope.origin.silent,
+                    ),
                     request=request,
                     target=dispatched.runtime.tool_context.target,
                     execution_identity=dispatched.execution_identity,
