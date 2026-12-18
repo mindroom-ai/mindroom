@@ -669,6 +669,15 @@ class GraphitiStore:
         require_embedder_allowed(self._config_provider())
         from graphiti_core.nodes import EpisodeType  # noqa: PLC0415
 
+        instructions = extraction_instructions(
+            self._config_provider().knowledge_graph.extraction_instructions,
+            episode.known_entities,
+        )
+        if scope.memory:
+            instructions += (
+                "\nLearn only facts the human asserts. A request to save, correct, or forget a memory "
+                "is not evidence for the fact mentioned in that request."
+            )
         with usage_target(usage):
             await graphiti.add_episode(
                 name=episode.name,
@@ -682,10 +691,7 @@ class GraphitiStore:
                 previous_episode_uuids=[],
                 entity_types=ENTITY_TYPES,
                 excluded_entity_types=EXCLUDED_ENTITY_TYPES,
-                custom_extraction_instructions=extraction_instructions(
-                    self._config_provider().knowledge_graph.extraction_instructions,
-                    episode.known_entities,
-                ),
+                custom_extraction_instructions=instructions,
             )
 
     async def _search_facts(

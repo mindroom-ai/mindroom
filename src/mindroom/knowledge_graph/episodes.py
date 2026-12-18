@@ -93,6 +93,13 @@ _PROSE_FUNCTIONS = (
     "job",
 )
 _MAX_LISTED_CALLS = 20
+# Recognize direct memory instructions in one original, not text the model copied into a tool call.
+_MEMORY_COMMAND = re.compile(
+    r"(?:@\S+\s+)?(?:(?:can|could|would|will) you\s+)?(?:please[, ]+)?"
+    r"(?:remember\b|(?:don['\u2019]t\s+)?forget\b|(?:save|store)\s*:|"
+    r"(?:save|store|add|update|correct|delete|remove)\b[^\n]*\bmemor(?:y|ies)\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -290,7 +297,6 @@ def render_human_episodes(
     """Read positively stamped originals, never model prompts, replies, or tool output."""
     episodes: list[RenderedEpisode] = []
     for seq, run in turns:
-        # Approval can still turn this input into a memory mutation; completed runs get a new sequence.
         if run.status is not RunStatus.completed:
             continue
         requester = run_requester(run)
@@ -302,21 +308,14 @@ def render_human_episodes(
         sources = proof.get("sources")
         if not isinstance(sources, list):
             continue
-        # Keep the original indices even when a source is skipped, so retries resume at the same place.
-        originals = {
-            index: (source[0], source[1])
-            for index, source in enumerate(sources, 1)
-            if isinstance(source, list)
-            and len(source) == 2
-            and all(isinstance(item, str) for item in source)
-            and source[0].startswith("$")
-            and source[1].strip()
-        }
-        excluded = _explicit_memory_sources(originals, run.tools or ())
         by = names.speaker(requester, display_names=display_names, own_agent=agent_name)
         known = names.known_entities(agent_name, [by])
-        for index, (event_id, text) in originals.items():
-            if index in excluded:
+        # Keep the original indices even when a source is skipped, so retries resume at the same place.
+        for index, source in enumerate(sources, 1):
+            if not isinstance(source, list) or len(source) != 2 or not all(isinstance(item, str) for item in source):
+                continue
+            event_id, text = source
+            if not event_id.startswith("$") or not text.strip() or _MEMORY_COMMAND.match(text.lstrip()):
                 continue
             episode = _episode(
                 "memory_human",
@@ -335,35 +334,6 @@ def render_human_episodes(
                 ),
             )
     return episodes
-
-
-def _explicit_memory_sources(
-    originals: Mapping[int, tuple[str, str]],
-    executions: Sequence[ToolExecution],
-) -> AbstractSet[int]:
-    """Keep explicit mutations out of learning, retaining independently attributable batch siblings."""
-    excluded: set[int] = set()
-    for call in executions:
-        # Deferred invocations are resolved to their real function before the loop records them.
-        if call.tool_name != "memory":
-            continue
-        args = call.tool_args or {}
-        action = args.get("action")
-        if action not in ("add", "update", "delete"):
-            continue
-        value = args.get("memory_id" if action == "delete" else "content")
-        text = " ".join(redact_memory_text(value).casefold().split()) if isinstance(value, str) else ""
-        matched = {
-            index
-            for index, (_, original) in originals.items()
-            if text and text in " ".join(original.casefold().split())
-        }
-        # A paraphrased write or forget-by-ID may not identify a source within a coalesced turn. In that case
-        # do not guess which source is safe to learn, but leave the worker's other turns unaffected.
-        if not matched:
-            return originals.keys()
-        excluded.update(matched)
-    return excluded
 
 
 def newest_display_names(turns: Sequence[LoggedRun]) -> dict[str, str]:

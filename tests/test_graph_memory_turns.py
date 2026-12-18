@@ -170,9 +170,12 @@ async def test_graph_ignores_the_candidate_superseded_by_locked_route_refresh(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True], ids=["separate-turns", "same-batch"])
 async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    coalesced: bool,
 ) -> None:
     """The idle worker learns the earlier assertion and a batch sibling, but not the save or forget command."""
     saved = "Alice works at Orchard"
@@ -185,7 +188,11 @@ async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
         tools=["memory"],
         show_tool_calls=False,
         scripts={
-            "default": [answer("OK"), calls(tool_call("memory", "save", action="add", content=saved)), answer("Saved")],
+            "default": [
+                *([] if coalesced else [answer("OK")]),
+                calls(tool_call("memory", "save", action="add", content=saved)),
+                answer("Saved"),
+            ],
         },
     )
     _enable_matrix_graph(turn)
@@ -204,22 +211,23 @@ async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
     store = GraphitiStore(lambda: config, paths, asyncio.get_running_loop())
     set_knowledge_graph_store(store)
     try:
-        await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, saved))
-        await drain_coalescing(turn.bot)
-        assert turn.homeserver.bodies[-1] == "OK"
+        await _dispatch_room_message(turn, "$assertion", 2, _text(turn, saved, thread=_SOURCE))
+        if not coalesced:
+            await drain_coalescing(turn.bot)
+            assert turn.homeserver.bodies[-1] == "OK"
         await _dispatch_room_message(turn, "$save", 3, _text(turn, f"Remember: {saved}", thread=_SOURCE))
-        await _dispatch_room_message(turn, "$sibling", 4, _text(turn, sibling, thread=_SOURCE))
         await drain_coalescing(turn.bot)
         assert turn.homeserver.bodies[-1] == "Saved"
-        batch = turn.models["default"].requests[1].messages[-1].get_content_string()
-        assert f"Remember: {saved}" in batch
-        assert sibling in batch
+        save_request = turn.models["default"].requests[0 if coalesced else 1].messages[-1].get_content_string()
+        assert f"Remember: {saved}" in save_request
+        assert (save_request.count(saved) == 2) is coalesced
         [note] = await list_all_agent_memories(*caller)
         assert note["id"].startswith("gn_")
         turn.models["default"].turns.extend(
             [calls(tool_call("memory", "forget", action="delete", memory_id=note["id"])), answer("Forgotten")],
         )
-        await _dispatch_room_message(turn, "$forget", 5, _text(turn, f"Forget that {saved}", thread="$other-thread"))
+        await _dispatch_room_message(turn, "$forget", 4, _text(turn, f"Forget that {saved}", thread="$other-thread"))
+        await _dispatch_room_message(turn, "$sibling", 5, _text(turn, sibling, thread="$other-thread"))
         await drain_coalescing(turn.bot)
         assert turn.homeserver.bodies[-1] == "Forgotten"
         assert not await list_all_agent_memories(*caller)
@@ -233,6 +241,44 @@ async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
     finally:
         set_knowledge_graph_store(None)
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [[], ["memory"]], ids=["no-memory-tool", "no-tool-call"])
+async def test_save_requests_do_not_become_evidence_without_a_tool_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[str],
+) -> None:
+    """The original message decides whether this is a save request, not the model's choice of tools."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=tools,
+        scripts={"default": [answer("OK")]},
+    )
+    _enable_matrix_graph(turn)
+    monkeypatch.setattr(turn.bot._turn_ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    events = (
+        ("$assertion", "Alice remembers visiting Orchard last summer"),
+        ("$remember", "Remember: Alice works at Orchard"),
+        ("$please", "Could you please remember that Alice mentors at Orchard?"),
+        ("$save", "@General please save this to memory: Alice interviews at Orchard"),
+    )
+    for i, (event, text) in enumerate(events, 2):
+        await _dispatch_room_message(turn, event, i, _text(turn, text, thread=_SOURCE))
+    await drain_coalescing(turn.bot)
+    [request] = turn.models["default"].requests
+    assert ("memory" in {tool.name for tool in request.tools}) is bool(tools)
+    assert all(text in request.messages[-1].get_content_string() for _, text in events)
+    store = _FakeStore()
+    config = turn.bot.config
+    assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
+    [(_, episode, _)] = store.episodes
+    assert episode.name == "memory_human $assertion"
+    assert "Alice remembers visiting Orchard last summer" in episode.body
 
 
 @pytest.mark.asyncio

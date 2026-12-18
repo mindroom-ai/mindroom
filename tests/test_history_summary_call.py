@@ -42,6 +42,7 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     GOAL_START_INVOCATION_METADATA_KEY,
+    GRAPH_MEMORY_INPUT_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     OWNER_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
@@ -579,6 +580,7 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     metadata = {
         AI_RUN_METADATA_KEY: {"compaction": {"decision": "required"}},
         MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY: {"$request": "Look up the deployment outcome."},
+        GRAPH_MEMORY_INPUT_KEY: {"sources": [["$request", "Graph ingestion-only source"]]},
         "matrix_event_id": "$request",
         "started_at": "2026-07-17T20:00:00Z",
         "durable_outcome": {"state": "delivered"},
@@ -619,6 +621,8 @@ def test_build_summary_input_normal_run_omits_non_summary_metadata() -> None:
     assert PROVIDER_CALLS_INCOMPLETE not in summary_input
     assert AI_RUN_METADATA_KEY not in summary_input
     assert MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY not in summary_input
+    assert GRAPH_MEMORY_INPUT_KEY not in summary_input
+    assert "Graph ingestion-only source" not in summary_input
     assert GOAL_START_INVOCATION_METADATA_KEY not in summary_input
     assert CONTINUED_RUNS_METADATA_KEY not in summary_input
     assert "$request" in summary_input

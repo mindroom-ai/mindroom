@@ -84,7 +84,7 @@ Set `memory_backend: graph` for one agent, or `memory.backend: graph` as the def
 If that agent inherits `defaults.knowledge_graph: true`, set `knowledge_graph: false` on the agent; using both on one agent is an error.
 The Graph provider does not enable the legacy `knowledge_graph` tool, and does not import that feature's data.
 
-Graph learns from new human messages in the background, not old chat history, agent replies, or tool output.
+Graph learns from new human statements in the background, not requests to save or change memories, old chat history, agent replies, or tool output.
 Use the `memory` tool to save notes verbatim, or to correct or delete a single record by ID.
 Independently learned facts may still appear after you delete another record with the same text, and you can manage them separately.
 In standard mode, when the `memory` search is available without approval or tool hooks, current matches can inform the reply without adding the recall block to later turns' history.
