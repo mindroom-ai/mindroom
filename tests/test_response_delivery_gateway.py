@@ -3100,6 +3100,68 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         ]
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$primary"
 
+    @pytest.mark.parametrize(
+        ("recovery_device", "leave_during_copy_scan"),
+        [
+            pytest.param("CURRENT-DEVICE", False, id="same-device"),
+            pytest.param("NEW-DEVICE", False, id="new-device"),
+            pytest.param("NEW-DEVICE", True, id="departure-during-copy-scan"),
+        ],
+    )
+    async def test_stale_split_reply_adopts_only_the_primary(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        recovery_device: str,
+        *,
+        leave_during_copy_scan: bool,
+    ) -> None:
+        """Recovery records the primary that landed but cannot repair tails after departure."""
+        await admit_room_membership(alice, _ROOM_ID, "join")
+        live = _gateway(tmp_path, alice, large_message_strategy="split")
+        first_attempt = AsyncMock(side_effect=[DeliveredMatrixEvent("$primary", {}), _failed_delivery()])
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", first_attempt):
+            outcome = await final_in_span(live, alice, self._final_request("x" * 70_000))
+        assert outcome.ending == Owed()
+        primary, _interrupted_tail = first_attempt.await_args_list
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id is None
+
+        prior = nio.Event.parse_event(
+            {
+                "event_id": "$primary",
+                "sender": _AGENT_USER_ID,
+                "origin_server_ts": 1_000,
+                "type": "m.room.message",
+                "content": dict(primary.args[2]),
+            },
+        )
+        assert isinstance(prior, nio.Event)
+
+        async def rejoin() -> None:
+            await admit_room_membership(alice, _ROOM_ID, "leave", source=DepartureSource.LOCAL)
+            await admit_room_membership(alice, _ROOM_ID, "join")
+
+        async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+            if leave_during_copy_scan and history.await_count == 2:
+                await rejoin()
+            return nio.RoomMessagesResponse(room_id=_ROOM_ID, chunk=[prior], start="start", end=None)
+
+        recovery = _gateway(tmp_path, alice, sending_device_id=recovery_device, large_message_strategy="split")
+        history = AsyncMock(side_effect=read_history)
+        recovery.deps.runtime.client.room_messages = history
+        if not leave_during_copy_scan:
+            await rejoin()
+        sent = AsyncMock(return_value=DeliveredMatrixEvent("$unwanted-tail", {}))
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", sent):
+            recovered = await recovery.recover_deliveries()
+
+        assert recovered == RecoveryOutcome(recovered=1)
+        adopted = await _turn_row(alice, DeliveryStage.FINAL)
+        assert adopted.acknowledged_event_id == "$primary"
+        assert not adopted.retired
+        sent.assert_not_awaited()
+        assert history.await_count == (2 if leave_during_copy_scan else 1)
+
     async def test_delivery_identity_is_included_in_the_validated_event_size(
         self,
         tmp_path: Path,
