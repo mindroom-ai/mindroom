@@ -27,6 +27,7 @@ from mindroom.constants import MID_TURN_MODE_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.history.conversation_text import utterances
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -36,6 +37,8 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
+from mindroom.session_storage.store import LoggedRun
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
@@ -49,6 +52,7 @@ from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.composable_graph_memory import episode_text
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
@@ -71,8 +75,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from tests.fakes.scripted_model import ScriptStep
@@ -544,6 +550,8 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert sum(content.count(_STEER_CONTINUATION_LINE) for content in _contents(follow_up)) == 1
     assert text.index(_STEER_TEXT) < text.index(_STEER_CONTINUATION_LINE)
 
+    _assert_steer_human_evidence(new_run, turn.bot.config)
+
     # Two replies, each answering its own message, each source settled once by its own completed turn.
     new_reply = await _reply(turn, _STEER)
     assert new_reply.reply_id != old_reply.reply_id
@@ -554,6 +562,16 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert "ended_for" not in _completed_run_metadata(_last_edit(turn, new_reply.event_id))
     await _assert_settled(turn, _SOURCE)
     await _assert_settled(turn, _STEER)
+
+
+def _assert_steer_human_evidence(run: AnyRunRecord, config: Config) -> None:
+    """The stored prompt keeps the human steer without attributing the runtime line to them."""
+    spoken = [line.unredacted for line in utterances(run) if _STEER_TEXT in line.unredacted]
+    # Apply the strict filter to the saved prompt without changing what the real steer sent to the model.
+    recalled = replace(run, metadata={**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]})
+    evidence = episode_text(config, [LoggedRun(1, recalled)], "conversation", agent_name="general")
+    assert _STEER_TEXT in evidence
+    assert (spoken, _STEER_CONTINUATION_LINE in evidence) == ([_STEER_TEXT], False)
 
 
 async def test_team_leader_steer_ends_its_run_and_the_team_followup_replays_it(

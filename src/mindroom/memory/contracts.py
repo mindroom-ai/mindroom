@@ -7,11 +7,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier, RoomStateEvent
+    from mindroom.knowledge.retrieval import Candidate
     from mindroom.memory.shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -24,7 +26,44 @@ __all__ = [
     "MemoryOperation",
     "MemoryPolicyError",
     "MemoryProvider",
+    "RecallBatch",
+    "RecallContext",
+    "RecallSource",
 ]
+
+
+@dataclass(frozen=True)
+class RecallContext:
+    """Pinned host context for a scoped read or replay check."""
+
+    build: AgentBuild
+    config: Config
+    runtime_paths: RuntimePaths
+    identity: ToolExecutionIdentity | None
+
+
+@dataclass(frozen=True)
+class RecallBatch:
+    """One source's ordered, rendered candidates before host selection."""
+
+    source: str
+    hits: Sequence[Candidate[str]]
+    scope: str | None = None
+    notice: str = ""
+    check_scope: Callable[[], bool] | None = None
+
+    def still_allowed(self) -> bool:
+        """The pinned scope must still be authorized before releasing these candidates."""
+        return self.check_scope is None or self.check_scope()
+
+
+@dataclass(frozen=True)
+class RecallSource:
+    """Internal reader declaration, not a memory provider or plugin surface."""
+
+    name: str
+    authorize: Callable[[RecallContext], str | None]
+    search: Callable[[str, RecallContext, str], Awaitable[tuple[list[Candidate[str]], str]]]
 
 
 @dataclass(frozen=True)

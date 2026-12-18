@@ -62,6 +62,7 @@ from mindroom.llm.messages import (
     is_media_follow_up,
     is_queued_notice_message,
     is_standing_turn_context,
+    without_scoped_recall,
 )
 from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -301,11 +302,16 @@ class _Layout:
     history: tuple[Message, ...]
     # This turn's folded messages, oldest first, with each tool batch whole.
     folded: tuple[Message, ...]
+    portable_by_id: dict[str, Message]
     prompt: Message | None
     prompt_before_summary: bool
     prompt_folded: bool
     handoff_folded: bool
     previous_run_local_summary: str | None
+
+    def portable_messages(self, messages: Sequence[Message]) -> tuple[Message, ...]:
+        """Read a partition of the recall-free history without replacing its live messages."""
+        return tuple(self.portable_by_id[message.id] for message in messages if message.id in self.portable_by_id)
 
     @property
     def prompt_remains(self) -> bool:
@@ -826,7 +832,7 @@ async def _summarize(
             # Without a stored session to append a summary row to, replayed history is summarized with the turn's
             # exchanges, each message as a snapshot of its own.
             snapshots = [
-                *(_snapshot_run(record, [message], None) for message in layout.history),
+                *(_snapshot_run(record, [message], None) for message in layout.portable_messages(layout.history)),
                 *_snapshots(record, layout, inputs),
             ]
             prepared: tuple[list[Message], int] | None = None
@@ -869,8 +875,8 @@ async def _summarize(
                 session_runs = compaction.storage.session.runs if compaction.storage is not None else ()
                 transcript = (
                     projected_messages_transcript(
-                        layout.history,
-                        layout.folded,
+                        layout.portable_messages(layout.history),
+                        layout.portable_messages(layout.folded),
                         record=record,
                         session_runs=session_runs,
                     )
@@ -1111,7 +1117,11 @@ def _fold(record: AnyRunRecord, layout: _Layout) -> Fold:
     ended so far are the fold's part of the turn; a member an earlier fold of the run took stays that fold's.
     """
     members = record.ended_member_runs if isinstance(record, TeamRunRecord) else []
-    return Fold(run=record, messages=layout.folded, member_run_ids=frozenset(member.run_id for member in members))
+    return Fold(
+        run=record,
+        messages=layout.portable_messages(layout.folded),
+        member_run_ids=frozenset(member.run_id for member in members),
+    )
 
 
 def _folded_calls(fold: Fold) -> set[str]:
@@ -1141,6 +1151,8 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
     A run-local summary this run already wrote seeds the next run-local summary; a scoped compaction folds it into
     the snapshots instead, since the scope summary never saw it.
     """
+    # Project once in request order: after the split, folds no longer see the evidence their replies depended on.
+    portable = {message.id: message for message in without_scoped_recall(messages)}
     leading = next(
         (index for index, message in enumerate(messages) if message.role != "system"),
         len(messages),
@@ -1182,6 +1194,7 @@ def _layout(messages: list[Message], prompt_id: str | None, *, scoped: bool) -> 
         after_summary=tuple(after_summary),
         history=tuple(history),
         folded=tuple(message for message in folded if not message.ephemeral),
+        portable_by_id=portable,
         prompt=prompt,
         prompt_before_summary=prompt is not None and any(message is prompt for message in before_summary),
         prompt_folded=any(message.meta.runtime_event == "wake" for message in folded),
@@ -1240,12 +1253,9 @@ def _snapshots(record: AnyRunRecord, layout: _Layout, inputs: HistoryPreparation
     """
     snapshots: list[RunRecord] = []
     budget_tokens = inputs.execution_plan.summary_input_budget_tokens or 0
-    for index, message in enumerate(layout.folded):
-        lead = (
-            (_prompt_context(layout.prompt, budget_tokens),)
-            if index == 0 and layout.prompt_before_summary and layout.prompt is not None
-            else ()
-        )
+    prompt = layout.portable_by_id.get(layout.prompt.id) if layout.prompt_before_summary and layout.prompt else None
+    for index, message in enumerate(layout.portable_messages(layout.folded)):
+        lead = (_prompt_context(prompt, budget_tokens),) if index == 0 and prompt is not None else ()
         # The run's metadata is the same for every message, so only the first snapshot shows it to the summarizer.
         metadata = deepcopy(record.metadata) if index == 0 else None
         snapshots.append(_snapshot_run(record, [*lead, message], metadata))

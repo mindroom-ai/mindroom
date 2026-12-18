@@ -225,7 +225,10 @@ def test_an_answer_and_what_follows_it_count_none_of_the_definitions_sent_before
     golden = load_golden(path)
     adapter = _adapter(path, tmp_path)
     request = golden_request(golden["input"], native=adapter.native_history_route)
-    bare = replace(request, tools=(), output_schema=None)
+    # DeepSeek and Kimi change the history format when tools are removed. Compare different schemas in the same mode.
+    strict_tools = (ToolSpec(name="sizing_probe", description="Probe", parameters={"type": "object"}, strict=None),)
+    tools = strict_tools if path.parent.name in {"deepseek", "kimi"} and request.tools else ()
+    bare = replace(request, tools=tools, output_schema=None)
     for index, message in enumerate(request.messages):
         if message.role != "assistant" or index == 0 or request.deferred_tools.names:
             continue
@@ -542,6 +545,8 @@ def test_what_request_params_authors_counts_once_per_reported_request(
     answer = Message(
         role="assistant",
         content="Pack a light rain jacket.",
+        # A complete DeepSeek turn has the same wire history with or without the authored tools.
+        reasoning_content="Check the forecast first." if family == "deepseek" else None,
         meta=MessageMeta(model=ModelProvenance(plain.identity.id, plain.identity.provider)),
     )
     request = _conversation(answer)

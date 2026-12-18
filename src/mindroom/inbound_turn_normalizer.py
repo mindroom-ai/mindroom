@@ -21,6 +21,8 @@ from mindroom.attachments.storage import (
 from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_handoff import MediaDispatchEvent, PreparedIngress
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.client_visible_messages import resolve_visible_event_source
 from mindroom.matrix.image_handler import download_image
@@ -438,6 +440,10 @@ class InboundTurnNormalizer:
         if request.voice_transcript and not request.raw_audio_fallback:
             attachment_prompt_blocks.append(format_voice_transcript_attachment_guidance(current_records))
         attachment_prompt = "\n\n".join(block for block in attachment_prompt_blocks if block) or None
+        if attachment_prompt:
+            attachment_prompt = render_enrichment_block(
+                [EnrichmentItem(key="current_attachments", text=attachment_prompt, persist=False)],
+            )
         resolved_attachment_ids = [record.attachment_id for record in resolved_records]
         return DispatchPayload(
             prompt=request.prompt,

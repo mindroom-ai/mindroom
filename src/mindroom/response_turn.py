@@ -56,6 +56,8 @@ from mindroom.run_metadata_keys import (
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_SOURCE_EVENT_PROMPTS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
+    recalled_sources,
 )
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
@@ -298,6 +300,7 @@ class TurnContinuationRunState:
     continuation_model_prompt_tail: str
     # The model a switch for the current response moved the turn to, which its team's members run on too.
     active_model_name: str | None
+    active_prompt_is_notice: bool = False
     owner_run: OwnerRun | None = None
     requested_model_name: str | None = None
 
@@ -333,6 +336,7 @@ class TurnContinuationRunState:
         return replace(
             self._next_attempt(),
             active_prompt=next_attempt.prompt,
+            active_prompt_is_notice=next_attempt.prompt_is_notice,
             active_model_prompt=self.continuation_model_prompt_tail or None,
             active_current_timestamp_ms=None,
             active_current_prompt_is_structured=False,
@@ -352,6 +356,7 @@ class TurnContinuationRunState:
             active_prompt=(
                 "[SYSTEM NOTICE - EMPTY RESPONSE RETRY] Continue and complete your reply from the compacted history above."
             ),
+            active_prompt_is_notice=True,
             active_model_prompt=self.continuation_model_prompt_tail or None,
         )
 
@@ -386,6 +391,7 @@ class ResponseTurnContext:
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
     recovered_model_calls: int = 0
+    recovered_recall_sources: frozenset[str] = frozenset()
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -602,10 +608,20 @@ class TurnRunState:
     model_call_budget: ModelCallBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
+    # Later attempts can read graph-derived replies even when their own recall is empty.
+    recall_sources: frozenset[str] = frozenset()
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
     prior_login_fallback: FallbackLoginNotice | None = None
+
+    def stamp_recall(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Use the turn's exposure, never a marker supplied in the incoming metadata."""
+        if self.recall_sources:
+            metadata[RECALL_SOURCES_RUN_METADATA_KEY] = sorted(self.recall_sources)
+        else:
+            metadata.pop(RECALL_SOURCES_RUN_METADATA_KEY, None)
+        return metadata
 
     @property
     def _can_retry_empty_reply(self) -> bool:
@@ -900,7 +916,7 @@ def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> di
     if run.run_metadata is not None:
         return run.run_metadata
     # Prepare had not finished, so the turn consumed no unseen events yet.
-    return build_matrix_run_metadata(
+    metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,
         [],
         room_id=ctx.room_id,
@@ -910,6 +926,7 @@ def _interrupted_run_metadata(ctx: ResponseTurnContext, run: TurnRunState) -> di
         extra_metadata=deepcopy(ctx.matrix_run_metadata),
         owner_run=ctx.owner_run,
     )
+    return run.stamp_recall(metadata)
 
 
 async def _record_interrupted(
@@ -1408,6 +1425,13 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         prior_provider_calls=prior_calls,
         model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
+        recall_sources=ctx.recovered_recall_sources.union(
+            *(
+                recalled_sources(record.metadata)
+                for record in (predecessor, resume.attempt.record if resume.attempt is not None else None)
+                if record is not None
+            ),
+        ),
     )
     run.record.start(
         user_message=adapter.user_message,

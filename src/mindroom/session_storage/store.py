@@ -34,7 +34,7 @@ from uuid import uuid4
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, without_scoped_recall
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, decode_provider_calls
 from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
@@ -2270,6 +2270,32 @@ def _replay_summary(
     return ScopeSummary(text=latest[0], updated_at=datetime.fromtimestamp(latest[1], UTC), row_id=latest[2])
 
 
+def _project_paused_fold(
+    connection: Connection,
+    names: TableNames,
+    run_id: str,
+    folded_ids: set[str],
+) -> None:
+    """Retire private state from the stored pause's first-fold rows, not from the live resume."""
+    raw = _rows_by_run(connection, names.log_messages, [run_id], "folded_by IS NULL").get(run_id, [])
+    messages = [Message.from_dict(data) for data in raw]
+    projected = {message.id: message for message in without_scoped_recall(messages)}
+    changed: list[_MessageChange] = []
+    for position, (old, message) in enumerate(zip(raw, messages, strict=True)):
+        if message.id not in folded_ids or (retained := projected.get(message.id)) is None or retained is message:
+            continue
+        # The pause owns the payload; apply only the projection's codec delta, preserving other stored fields.
+        before, after = message.to_dict(), retained.to_dict()
+        if before == after:
+            continue
+        data = {key: value for key, value in old.items() if key not in before or key in after}
+        data.update({key: value for key, value in after.items() if before.get(key) != value})
+        text = json.dumps(data)
+        changed.append((data, position, text, _digest(text)))
+    if changed:
+        _write_messages(connection, names, run_id, {}, changed, trim=False)
+
+
 def store_fold(
     connection: Connection,
     names: TableNames,
@@ -2282,16 +2308,19 @@ def store_fold(
     """Store what fold summary ``summary_id`` took out of ``run``, the live running record, in the caller's transaction.
 
     The run takes the next ``seq``, so it sorts after the summary; one without a row gets a cancelled one with its live
-    scalars and metadata, which a crash leaves as a run that does not replay. The folded ``messages``, and the run's
-    member runs that ``member_run_ids`` names, are flagged with the summary, a stored message keeping its data, so none
-    replays again. The caller creates the session row (``ensure_session_row``) before it inserts the summary row.
+    scalars and metadata, which a crash leaves as a run that does not replay. Before the fold flags existing messages,
+    a stored pause loses any private state that depended on its scoped evidence. The caller creates the session row
+    (``ensure_session_row``) before it inserts the summary row.
     """
     runs, now, seq = table(connection, names.log_runs), int(time()), _next_seq(connection, names)
-    move = f"UPDATE {runs} SET seq = ? WHERE {store_scope(connection)}session_id = ? AND run_id = ?"  # noqa: S608
-    if not connection.execute(move, (seq, session_id, run.run_id)).rowcount:
+    move = f"UPDATE {runs} SET seq = ? WHERE {store_scope(connection)}session_id = ? AND run_id = ? RETURNING status"  # noqa: S608
+    stored = connection.execute(move, (seq, session_id, run.run_id)).fetchone()
+    if stored is None:
         data = {**run.to_dict(), "status": RunStatus.cancelled.value, "tools": None}
         created_at, kind = run.created_at or now, run_kind(run)
         upsert_run(connection, names, session_id, data, kind, seq=seq, created_at=created_at, updated_at=now)
+    elif stored[0] == RunStatus.paused.value and messages:
+        _project_paused_fold(connection, names, run.run_id, {message.id for message in messages})
     folded = [message.to_dict() for message in messages]
     flag_folded(connection, names, session_id, run.run_id, folded, member_run_ids, summary_id)
 

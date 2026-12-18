@@ -21,7 +21,7 @@ from evals.memory_recall.rerank_arms import (
 )
 from evals.memory_recall.rerank_cache import CachedReranker, RerankCache
 from evals.memory_recall.run import latency_metrics, split_turns
-from mindroom.memory.file_backend import _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import RECALL_SELECTION, _retrieve_memories
 from mindroom.memory.shared import MemoryResult
 from mindroom.token_counting import families
 from tests.evals.test_memory_recall_run import (
@@ -142,7 +142,7 @@ async def test_a5_selection_without_scores_is_the_shipped_selection() -> None:
     assert await select_reranked("q", candidates, None, threshold=0.8) == await _retrieve_memories(
         "q",
         candidates,
-        _RECALL_SELECTION,
+        RECALL_SELECTION,
     )
 
 

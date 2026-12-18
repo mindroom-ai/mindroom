@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.attachments.storage import (
+    ATTACHMENT_ANNOTATION_ENRICHMENT_KEY,
     attachment_records_for_visible_message,
     format_attachment_annotation,
     format_omitted_inline_files_note,
@@ -24,7 +25,12 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
     RuntimePaths,
 )
-from mindroom.dispatch_source import hook_source_from_content
+from mindroom.dispatch_source import (
+    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+    hook_source_from_content,
+    is_visible_router_voice_echo_content,
+    source_kind_from_content,
+)
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
@@ -38,9 +44,12 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
+from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix_content_keys import (
@@ -54,7 +63,6 @@ from mindroom.matrix_content_keys import (
     THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.media_inputs import MediaInputs
-from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
@@ -68,6 +76,7 @@ from mindroom.token_counting.requests import file_tokens_within_budget
 from mindroom.tool_jobs.execution import offered_definitions
 from mindroom.tool_system.context_scope import turn_disallows_tools
 from mindroom.tool_system.events import has_tool_trace, strip_visible_tool_markers
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -273,12 +282,16 @@ def _context_message_from_visible_message(
     if own and msgtype == "m.audio":
         body = f"[audio message: {body}]"
     if annotation:
+        annotation = render_enrichment_block(
+            [EnrichmentItem(key=ATTACHMENT_ANNOTATION_ENRICHMENT_KEY, text=annotation, persist=False)],
+        )
         body = f"{body}\n{annotation}" if body else annotation
     hook_source = hook_source_from_content(message.content)
     if hook_source is not None:
         body = f"{_HOOK_OUTPUT_LABEL.format(hook_source=hook_source)}\n{body}"
     event_id = message.event_id or None
-    speaker_label = _relayed_sender(message) or message.sender or missing_sender_label
+    relayed_sender = _relayed_sender(message)
+    speaker_label = relayed_sender or message.sender or missing_sender_label
     if speaker_label == _IN_PROGRESS_REPLY_LABEL and response_sender_id is not None:
         # The turn still writing this reply stores it, so this copy is context, not the agent's words.
         return thread_context_note(
@@ -296,10 +309,16 @@ def _context_message_from_visible_message(
         # The agent's own message is a thread message marked as sent by it, never an assistant turn: providers merge
         # that into the answer before it, and the model then ends its answers with what it sent.
         return own_thread_message(content, media_msgtype=media_msgtype)
+    relay = None
+    internal_relay = source_kind_from_content(message.content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+    voice_echo = relayed_sender is not None and is_visible_router_voice_echo_content(message.content)
+    if carries_agent_authored_marker(message.content) or ((relayed_sender or internal_relay) and not voice_echo):
+        # Only known own relay copies are deduped in ordinary episodes. Other copies lack authorship proof.
+        relay = "own" if internal_relay and not voice_echo and message.sender == response_sender_id else "peer"
     return Message(
         role="user",
         content=content,
-        meta=MessageMeta(media_msgtype=media_msgtype) if media_msgtype is not None else EMPTY_META,
+        meta=MessageMeta(media_msgtype=media_msgtype, agent_relay=relay) if media_msgtype or relay else EMPTY_META,
     )
 
 

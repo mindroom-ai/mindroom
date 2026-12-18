@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
@@ -72,7 +74,8 @@ def _steered_follow_up_prompt(prompt: str) -> str:
     The line follows the message and its enrichment, as every model-only addition does, so the person's own text
     still opens the model's copy and is read once.
     """
-    return f"{prompt.rstrip()}\n\n{_STEER_CONTINUATION_LINE}"
+    guidance = EnrichmentItem(key="steer_continuation", text=_STEER_CONTINUATION_LINE, persist=False)
+    return f"{prompt.rstrip()}\n\n{render_enrichment_block([guidance])}"
 
 
 @dataclass(frozen=True)

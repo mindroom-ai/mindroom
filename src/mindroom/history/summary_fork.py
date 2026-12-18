@@ -12,7 +12,7 @@ from mindroom.history.summary_message import compaction_summary_text, is_scope_s
 from mindroom.history.types import replayed_summary_text
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, without_scoped_recall
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.request_identity import is_v2_stamp, message_digest
@@ -224,7 +224,7 @@ def compaction_fork_request(base: ModelRequest, *, warm_only: bool) -> ModelRequ
     hold_pin = list(base.prompt_hold_pin or ()) if base.prompt_hold is not None else None
     return replace(
         base,
-        messages=tuple(message for message in base.messages if not message.ephemeral),
+        messages=tuple(message for message in without_scoped_recall(base.messages) if not message.ephemeral),
         overrides=replace(
             base.overrides,
             transient_retries="caller",

@@ -126,6 +126,7 @@ from mindroom.tool_system.plugins import (
     release_plugins,
     validate_memory_plugins,
 )
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.tool_system.tool_calls import aclose_tool_call_logs
 from mindroom.turn_restrictions import DENY_ALL
@@ -536,6 +537,7 @@ class _MultiAgentOrchestrator:
         self._knowledge_graph = KnowledgeGraphRuntime(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
+            request_config_provider=live_runtime_config,
             redacted_event_ids=self.redacted_event_ids,
         )
         self._todo_poke_runtime = TodoPokeRuntimeCoordinator(
@@ -920,6 +922,13 @@ class _MultiAgentOrchestrator:
         await asyncio.to_thread(ensure_default_agent_workspaces, config, self.runtime_paths)
         self._configure_approval_store_transport()
         for service in self._services:
+            if (
+                service is self._knowledge_graph
+                and (not self._runtime_ready_event.is_set() or self._startup_maintenance.replay_pending)
+                and config.knowledge_graph_agents()
+            ):
+                # Leave first ingestion to maintenance; this does not defer OFF or withdraw lazy reads.
+                continue
             if service is self.reactive_triggers:
                 if not self._runtime_ready_event.is_set():
                     # A reload during the initial first-sync wait must not start reactive work before publication.
@@ -1477,6 +1486,8 @@ class _MultiAgentOrchestrator:
             await self.initialize(sync_mcp=False)
             log_startup_phase_finished("initialize_runtime", phase_started)
 
+        # Bind the lazy graph before bots can read; startup maintenance still owns ingestion.
+        self._knowledge_graph.bind_store(self.config)
         set_runtime_starting("Starting Matrix bot accounts")
         phase_started = log_startup_phase_started("start_bots")
         start_results = await (
@@ -2207,6 +2218,8 @@ async def _run_api_server(  # noqa: PLR0915
     script_runtime = orchestrator.script_runtime
     api_server = _EmbeddedApiServerContext(host=host, port=port)
     embedded_runtime = orchestrator.embedded_runtime()
+    # Detached completions can read before Matrix is ready; startup maintenance still owns ingestion.
+    orchestrator._knowledge_graph.bind_store(orchestrator.config)
     api_main.bind_embedded_runtime(api_main.app, embedded_runtime)
     # The reader picks a running bot at each lookup, so restarts and reloads never need to withdraw it.
     bind_room_members(api_main.app, orchestrator.agent_bots)

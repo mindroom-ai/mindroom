@@ -18,12 +18,18 @@ from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
+from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
+from mindroom.llm.provider import TextDelta
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    CONTINUED_RUNS_METADATA_KEY,
+    MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
+)
 from mindroom.skill_learning.transcript import build_session_digest
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
@@ -37,6 +43,8 @@ from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.composable_graph_memory import GRAPH_TEXT, episode_text
+from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import (  # noqa: F401
     _ECHO_TOOL,
@@ -356,6 +364,95 @@ async def test_reaction_rerun_has_its_own_goal_completion(
         == final["m.new_content"][TURN_RESTRICTIONS_KEY]
         == restrictions.derived().to_dict()
     )
+
+
+async def test_interrupted_reaction_rerun_recovers_only_its_graph_exposed_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    graph_search: AsyncMock,
+) -> None:
+    """Replay the real journaled reaction, not the original reply or a later sibling reaction."""
+    writing = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        tools=("knowledge_graph",),
+        scripts={
+            "default": [
+                answer("Original."),
+                [TextDelta(GRAPH_TEXT), _blocks(writing)],
+                answer(GRAPH_TEXT),
+                answer("Sibling."),
+            ],
+        },
+    )
+    original = await _original(turn)
+    config = turn.bot.config
+    config.memory.recall = ["knowledge_graph"]
+    config.knowledge_graph.model = "default"
+    config.agents["general"].knowledge_graph = True
+    graph_search.side_effect = [graph_search.return_value, [], []]
+
+    @hook(EVENT_REACTION_RECEIVED)
+    async def rerun(ctx: ReactionReceivedContext) -> None:
+        assert (await ctx.request_rerun()).accepted
+
+    _publish_hooks(turn.bot, [rerun])
+    await _emit(turn.bot, original)
+    await asyncio.wait_for(writing.wait(), SETTLE_TIMEOUT_SECONDS)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        while not any(GRAPH_TEXT in body for body in turn.homeserver.bodies):  # noqa: ASYNC110 - observe transport
+            await asyncio.sleep(0.01)
+    inbox = turn.runner.inbox
+    inbox.begin_process_shutdown()
+    assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+    principal = turn.bot.journal_principal()
+    rerun_id = "rerun:$reaction"
+    assert await principal.is_pending(rerun_id)
+    session_id = _target(thread_id="$root").session_id
+    storage = turn.runner.deps.state_writer.create_storage(None)
+    [interrupted] = [
+        r for r in storage.list_runs(session_id) if (r.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY)
+    ]
+    session = storage.load_session(session_id)
+    assert session is not None
+    # An older interrupted sibling has the same original redaction sources and reply target, but not this delivery.
+    await save_run_checkpoint(
+        storage,
+        session,
+        replace(
+            interrupted,
+            run_id="other-rerun-checkpoint",
+            metadata={
+                **(interrupted.metadata or {}),
+                MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["rerun:$other"],
+            },
+        ),
+    )
+
+    turn.bot._reply_runtime.generation += "-replacement"
+    await turn.bot._reply_runtime.start()
+    event = await principal.load_event(rerun_id)
+    assert event is not None
+    await turn.runner.handoff_runtime_source(event)
+    await inbox.wait_for_source_owned_inbox_responses()
+    assert not await principal.is_pending(rerun_id)
+    resumed = storage.logged_runs(session_id)[-1]
+    assert (resumed.run.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == [interrupted.run_id]
+    assert (resumed.run.metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY) == ["knowledge_graph"]
+    [_, _, request] = turn.models["default"].requests
+    assert any(message.role == "user" and GRAPH_TEXT in message.get_content_string() for message in request.messages)
+    assert all(not message.meta.recall_scopes for message in request.messages)
+    evidence = episode_text(config, [resumed], "conversation", agent_name="general")
+    assert GRAPH_TEXT not in evidence
+    assert "hello" not in evidence  # The reaction proves approval to rerun, not authorship of the copied prompt.
+
+    await _emit(turn.bot, original, event_id="$sibling")
+    await inbox.wait_for_source_owned_inbox_responses()
+    sibling = storage.logged_runs(session_id)[-1].run
+    assert sibling.run_id != resumed.run.run_id
+    assert not (sibling.metadata or {}).keys() & {CONTINUED_RUNS_METADATA_KEY, RECALL_SOURCES_RUN_METADATA_KEY}
 
 
 @pytest.mark.parametrize(

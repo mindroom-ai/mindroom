@@ -8,7 +8,9 @@ __all__ = [
     "CONTINUED_RUNS_METADATA_KEY",
     "DIRECT_CHILD_RUNS_KEY",
     "GOAL_START_INVOCATION_METADATA_KEY",
+    "GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
+    "INTERACTIVE_SELECTION_RUN_METADATA_KEY",
     "LEGACY_COST_ID",
     "MATRIX_EVENT_ID_METADATA_KEY",
     "MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY",
@@ -22,10 +24,12 @@ __all__ = [
     "OWNER_RUN_METADATA_KEY",
     "PRIOR_USAGE_BY_RUN_METADATA_KEY",
     "PRIOR_USAGE_RUN_METADATA_KEY",
+    "RECALL_SOURCES_RUN_METADATA_KEY",
     "RECEIVED_DELEGATIONS_KEY",
     "SUBAGENT_COST_RUN_METADATA_KEY",
     "SUBAGENT_RECEIPTS_RUN_METADATA_KEY",
     "TURN_INTENT_RUN_METADATA_KEY",
+    "recalled_sources",
 ]
 
 AI_RUN_METADATA_VERSION = 1
@@ -38,6 +42,12 @@ AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
+# Automatic recall sources that contributed to this turn, including its earlier attempts.
+RECALL_SOURCES_RUN_METADATA_KEY = "mindroom_recall_sources"
+# The stored prompt lacks proof of human authorship, even if a person is its requester.
+GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY = "mindroom_graph_unproven_prompt"
+# The stored turn prompt was assembled from a trusted interactive selection, not a typed message.
+INTERACTIVE_SELECTION_RUN_METADATA_KEY = "mindroom_interactive_selection"
 # Exact delivery and revision on which the goal proposal was offered.
 GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"
 
@@ -67,3 +77,9 @@ MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY = "matrix_source_event_revisions"
 MINDROOM_HISTORY_METADATA_KEY = "mindroom_history"
 ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY = "absent_mentioned_entities"
 MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY = "matrix_message_target"
+
+
+def recalled_sources(metadata: dict[str, object] | None) -> frozenset[str]:
+    """Read the source exposure set from trusted stored turn metadata."""
+    raw = (metadata or {}).get(RECALL_SOURCES_RUN_METADATA_KEY)
+    return frozenset(source for source in raw if isinstance(source, str)) if isinstance(raw, list) else frozenset()

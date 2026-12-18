@@ -52,6 +52,7 @@ async def test_runtime_services_share_the_sync_and_stop_lifecycle(tmp_path: Path
         KnowledgeGraphRuntime(
             runtime_paths=runtime_paths,
             config_provider=lambda: config,
+            request_config_provider=lambda: None,
             redacted_event_ids=_no_redactions,
         ),
         TodoPokeRuntimeCoordinator(

@@ -13,6 +13,7 @@ import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -37,7 +38,6 @@ from mindroom.tool_system.dependencies import ensure_tool_deps, optional_depende
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
-    from datetime import datetime
 
     from graphiti_core import Graphiti
     from graphiti_core.driver.driver import GraphDriver
@@ -59,10 +59,10 @@ __all__ = [
     "GraphStore",
     "GraphitiStore",
     "StaleGraphScopeError",
+    "bind_knowledge_graph_store",
     "knowledge_graph_failure",
     "knowledge_graph_store",
     "record_knowledge_graph_failure",
-    "set_knowledge_graph_store",
 ]
 
 type EpisodeKind = Literal["conversation", "tool_results"]
@@ -125,7 +125,7 @@ class _FactSource:
 
 @dataclass(frozen=True)
 class GraphFact:
-    """A fact with the window it held in; ``invalid_at`` is set once later evidence superseded it."""
+    """A fact with an optional inclusive start and exclusive end to its validity."""
 
     uuid: str
     fact: str
@@ -177,8 +177,15 @@ class GraphStore(Protocol):
     async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
-        """Return the scope's facts most relevant to ``query``."""
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
+        """Return the scope's facts most relevant to ``query``, optionally limited to those valid now."""
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -198,18 +205,18 @@ class GraphStore(Protocol):
 
 _SHOWN_SOURCES = 3
 _failure: str | None = None
-_runtime_store: GraphStore | None = None
+_runtime_store: Callable[[], GraphStore | None] | None = None
 
 
 def knowledge_graph_store() -> GraphStore | None:
     """Return the running runtime's graph store, or None while no agent enables the graph."""
-    return _runtime_store
+    return _runtime_store() if _runtime_store is not None else None
 
 
-def set_knowledge_graph_store(store: GraphStore | None) -> None:
-    """Register the runtime's one graph store, or clear it with None."""
+def bind_knowledge_graph_store(provider: Callable[[], GraphStore | None] | None) -> None:
+    """Register the runtime's live graph binding, or clear it on shutdown."""
     global _runtime_store
-    _runtime_store = store
+    _runtime_store = provider
 
 
 def knowledge_graph_failure() -> str | None:
@@ -358,8 +365,11 @@ class GraphitiStore:
         config_provider: Callable[[], Config],
         runtime_paths: RuntimePaths,
         runtime_loop: asyncio.AbstractEventLoop,
+        *,
+        extraction_config_provider: Callable[[], Config] | None = None,
     ) -> None:
         self._config_provider = config_provider
+        self._extraction_config_provider = extraction_config_provider or config_provider
         self._runtime_paths = runtime_paths
         # The runtime's loop, which extraction calls go back to; taken from the owner, not from whoever calls first.
         self._runtime_loop = runtime_loop
@@ -530,7 +540,7 @@ class GraphitiStore:
         try:
             graphiti = MindRoomGraphiti(
                 graph_driver=driver,
-                llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
+                llm_client=MindRoomLLMClient(self._extraction_config_provider, self._runtime_paths, self._runtime_loop),
                 embedder=embedder,
                 cross_encoder=UnusedCrossEncoder(),
             )
@@ -562,12 +572,19 @@ class GraphitiStore:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
         await self._run_scoped(scope, functools.partial(self._add_episode, scope, episode, usage))
 
-    async def search_facts(self, scope: GraphScope, query: str, limit: int) -> list[GraphFact]:
+    async def search_facts(
+        self,
+        scope: GraphScope,
+        query: str,
+        limit: int,
+        *,
+        current_only: bool = False,
+    ) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``, without an LLM call."""
         query = _search_query(query)
         if not query:
             return []
-        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit))
+        return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit, current_only))
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
         """Return the scope's entity with id ``name``, named ``name`` or the name it stands for, else the best fuzzy match."""
@@ -622,15 +639,29 @@ class GraphitiStore:
                 ),
             )
 
-    async def _search_facts(self, query: str, limit: int, graphiti: Graphiti) -> list[GraphFact]:
+    async def _search_facts(self, query: str, limit: int, current_only: bool, graphiti: Graphiti) -> list[GraphFact]:
         require_embedder_allowed(self._config_provider())
         from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF  # noqa: PLC0415
+        from graphiti_core.search.search_filters import ComparisonOperator, DateFilter, SearchFilters  # noqa: PLC0415
 
+        filters = SearchFilters()
+        if current_only:
+            # Both search methods use the same instant and open bounds before filling their result limits.
+            as_of = datetime.now(UTC)
+            unbounded = DateFilter(comparison_operator=ComparisonOperator.is_null)
+            filters = SearchFilters(
+                valid_at=[
+                    [unbounded],
+                    [DateFilter(date=as_of, comparison_operator=ComparisonOperator.less_than_equal)],
+                ],
+                invalid_at=[[unbounded], [DateFilter(date=as_of, comparison_operator=ComparisonOperator.greater_than)]],
+            )
         # This store already isolates the scope; Relate's grouped fulltext query can miss lexical matches.
         results = await graphiti.search_(
             query,
             config=EDGE_HYBRID_SEARCH_RRF.model_copy(update={"limit": limit}),
             group_ids=None,
+            search_filter=filters,
         )
         return await _facts(graphiti.driver, results.edges)
 

@@ -8,7 +8,7 @@ with fixed 5,000-character chunks and no excludes. Hits that may have been writt
 selection, so a note written from that very turn cannot leak its answer.
 
 The `shipped` arms measure the agent's own semantic hits, the part of the shipped per-turn recall that
-`_RECALL_SELECTION` chooses. The file backend appends team keyword hits after them, and its keyword fallback for a
+`RECALL_SELECTION` chooses. The file backend appends team keyword hits after them, and its keyword fallback for a
 cold index keeps the top 3; neither is replayed, since the benchmarked agents have no team memory.
 """
 
@@ -36,7 +36,7 @@ from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID, split_
 from mindroom.knowledge.read_protocol import SOURCE_PATH_KEY
 from mindroom.knowledge.utils import resolve_knowledge_base_access_async
 from mindroom.memory._semantic_file_search import _memory_results_from_hits
-from mindroom.memory.file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import RECALL_SEARCH_LIMIT, RECALL_SELECTION, _retrieve_memories
 from mindroom.path_globs import matches_root_glob
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.token_counting.families import load_o200k
@@ -67,7 +67,7 @@ class Arm:
     exclude: tuple[str, ...]
     #: Index each memory entry as its own file instead of the stock 5,000-character chunks of whole files.
     entry_chunks: bool
-    #: `top3` injects the three best hits, as today; `gap` uses the shipped `_RECALL_SELECTION`.
+    #: `top3` injects the three best hits, as today; `gap` uses the shipped `RECALL_SELECTION`.
     selection: Literal["top3", "gap"]
     #: Inject nothing for a short reply in an existing thread.
     skip_short: bool
@@ -176,7 +176,7 @@ async def replay(
         index_dir=index_dir,
         arm=arm,
     )
-    limit = _RECALL_SEARCH_LIMIT if arm.shipped else _OVER_FETCH
+    limit = RECALL_SEARCH_LIMIT if arm.shipped else _OVER_FETCH
     # Loaded up front: until it is, selection estimates o200k tokens instead of counting them.
     load_o200k()
     hit_times = _HitTimes(corpus, entry_chunks=arm.entry_chunks, first_added=first_added)
@@ -196,7 +196,7 @@ async def replay(
         candidates = _memory_results_from_hits(kept, scope_user_id=_SCOPE_USER_ID)
         if arm.reranker is not None:
             return candidates
-        return await _retrieve_memories(turn.query, candidates, _RECALL_SELECTION)
+        return await _retrieve_memories(turn.query, candidates, RECALL_SELECTION)
 
     return list(await asyncio.gather(*(recall(turn) for turn in turns)))
 

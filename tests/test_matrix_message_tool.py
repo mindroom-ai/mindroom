@@ -17,11 +17,13 @@ from pydantic import ValidationError
 import mindroom.tools  # noqa: F401
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.attachments.storage import load_attachment, register_local_attachment
+from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
+    AGENT_AUTHORED_KEY,
     ATTACHMENT_IDS_KEY,
     AUTOMATION_ORIGIN_KEY,
     FORK_CONTENT_KEY,
@@ -30,6 +32,7 @@ from mindroom.constants import (
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
+    VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_agent_discovery import _MatrixRoomAgent
@@ -43,7 +46,11 @@ from mindroom.dispatch_source import (
     SCHEDULED_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
+from mindroom.execution_preparation import _without_untrusted_authorship_claims
+from mindroom.history.conversation_text import utterances
+from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.interactive import parse_and_format_interactive
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import trusted_visible_sender_ids
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
@@ -53,9 +60,17 @@ from mindroom.matrix.message_builder import build_thread_relation
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
-from mindroom.matrix_content_keys import STREAM_VISIBLE_BODY_KEY, SUPPRESS_PUSH_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    STREAM_VISIBLE_BODY_KEY,
+    SUPPRESS_PUSH_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.message_target import MessageTarget
+from mindroom.response_runner import _turn_run_metadata
+from mindroom.run_metadata_keys import RECALL_SOURCES_RUN_METADATA_KEY
 from mindroom.session_ids import create_session_id
+from mindroom.session_storage.store import LoggedRun
 from mindroom.teams.members import _as_member
 from mindroom.thread_summary import automatic as thread_summary_automatic
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
@@ -76,6 +91,8 @@ from tests.authorization_helpers import (
 )
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import make_room_get_state_mock, save_matrix_state
+from tests.response_runner_helpers import _plain_request, _target
+from tests.runtime_fakes import ready_runtime
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -84,6 +101,7 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.support.composable_graph_memory import episode_text
 from tests.support.delivery import (
     delivered_matrix_event,
     delivered_matrix_side_effect,
@@ -94,6 +112,7 @@ from tests.support.delivery import (
     serve_conversation_reader,
 )
 from tests.support.turn_mocks import make_visible_message
+from tests.support.turn_preparation import build_unseen_context_messages_for_test
 from tests.test_background_delegation import _prepared_child
 from tests.tool_position_helpers import _case, _sent, _wire
 
@@ -303,6 +322,117 @@ async def test_matrix_message_active_mentions_mark_trusted_human_relay() -> None
     assert sent_content[ORIGINAL_SENDER_KEY] == ctx.requester_id
     assert sent_content[SOURCE_KIND_KEY] == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
     assert sent_content[TURN_RESTRICTIONS_KEY] == {"denied": [AUTOMATION_WRITE_CAPABILITY]}
+
+
+@pytest.mark.parametrize(
+    ("path", "recalled", "kept"),
+    [
+        ("current", True, False),
+        ("history", True, False),
+        ("own-history", False, False),
+        ("history", False, True),
+        ("router", True, True),
+        ("voice-history", True, True),
+        ("marked-voice-history", True, False),
+        ("masquerade-history", True, False),
+        ("masquerade-history", False, True),
+        ("voice-current", True, True),
+        ("moved-history", True, False),
+        ("moved-history", False, True),
+        ("external-history", True, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_graph_does_not_attribute_agent_tool_relay_to_requester(
+    tmp_path: Path,
+    path: str,
+    *,
+    recalled: bool,
+    kept: bool,
+) -> None:
+    """Check the authored evidence of the actual tool event in both recipient and later history."""
+    tool = MatrixMessageTools()
+    ctx = _make_context(thread_id=None, storage_path=tmp_path)
+    ctx.config.agents["recipient"] = AgentConfig(display_name="Recipient")
+    identities = entity_ids(ctx.config, ctx.runtime_paths)
+    sender = identities["general"].full_id
+    recipient = identities["recipient"].full_id
+    ctx.client.rooms[ctx.room_id].add_member(recipient, "Recipient", None)
+    body = "The observatory crew found a spare lens."
+    with (
+        patch(
+            "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
+            new=AsyncMock(side_effect=delivered_matrix_side_effect("$relay")),
+        ) as mock_send,
+        tool_runtime_context(ctx),
+    ):
+        response = json.loads(await tool.matrix_message(action="send", message=body, recipient="recipient"))
+    assert response["status"] == "ok", response
+    content = stamped(mock_send.await_args.args[2], mock_send.await_args.kwargs["provenance"])
+    validator = IngressValidator(
+        IngressValidatorDeps(
+            runtime=BotRuntimeState(orchestrator=ready_runtime(ctx.config, ctx.runtime_paths)),
+            runtime_paths=ctx.runtime_paths,
+            agent_name="recipient",
+            matrix_id=identities["recipient"],
+            turn_store=MagicMock(),
+            turn_policy=MagicMock(),
+            settle_ignored_sources=AsyncMock(),
+        ),
+    )
+    routed = path == "router"
+    carried = path.endswith("history")
+    if path in {"voice-history", "marked-voice-history"}:
+        content[VISIBLE_ROUTER_VOICE_ECHO_KEY] = True
+    if path == "marked-voice-history":
+        content[AGENT_AUTHORED_KEY] = sender
+    if path == "moved-history":
+        content.pop(SOURCE_KIND_KEY)
+    if path == "masquerade-history":
+        content = {"body": body, "msgtype": "m.text", AGENT_AUTHORED_KEY: sender}
+    if path == "voice-current":
+        content[SOURCE_KIND_KEY] = "voice"
+    source = {"content": content, **({ROUTE_EVENT_TYPE: ["$human"]} if routed else {})}
+    facts = validator.classify_source(sender, source, room_id=ctx.room_id)
+    if not carried:
+        assert facts.run_requester_id == ctx.requester_id
+    visible_sender = ctx.requester_id if path in {"external-history", "masquerade-history"} else sender
+    visible = make_visible_message(sender=visible_sender, body=content["body"], content=content, event_id="$relay")
+    history = _without_untrusted_authorship_claims([visible] if carried else [], ctx.config, ctx.runtime_paths)
+    prepared, _ = build_unseen_context_messages_for_test(
+        "Where is it?" if carried else content["body"],
+        history or (),
+        seen_event_ids=set(),
+        current_event_id="$next" if carried else "$relay",
+        active_event_ids=(),
+        response_sender_id=sender if path == "own-history" else recipient,
+        current_sender_id=ctx.requester_id if carried else facts.origin.speaker_id,
+        config=ctx.config,
+    )
+    request = _plain_request(_target())
+    if not carried:
+        request = replace(
+            request,
+            response_envelope=replace(request.response_envelope, origin=facts.origin),
+            prompt_source_event_ids=("$human",) if routed else (),
+        )
+    run = RunRecord(
+        run_id="relay-evidence",
+        agent_id="recipient",
+        messages=list(prepared.in_request_order()),
+        user_id=ctx.requester_id,
+        status=RunStatus.completed,
+        metadata={
+            **_turn_run_metadata(request),
+            RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"] if recalled else [],
+        },
+    )
+    stored = RunRecord.from_dict(run.to_dict())
+    assert any(body in line.unredacted for line in utterances(stored))
+    evidence = episode_text(ctx.config, [LoggedRun(1, stored)], "conversation", agent_name="recipient")
+    assert (body in evidence) is kept, evidence
+    if carried:
+        assert "Where is it?" in evidence
 
 
 @pytest.mark.asyncio

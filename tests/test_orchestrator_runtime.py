@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import nio
@@ -60,6 +60,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
+from mindroom.custom_tools.knowledge_graph import KnowledgeGraphTools
 from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import file_lock_is_held, release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
@@ -67,6 +68,8 @@ from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_BOT_READY
+from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
+from mindroom.knowledge_graph.store import GraphitiStore, knowledge_graph_store
 from mindroom.matrix import client_session
 from mindroom.matrix.client_session import PermanentMatrixStartupError
 from mindroom.matrix.invited_rooms_store import invited_rooms_path
@@ -129,6 +132,7 @@ from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import WorkflowRun, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
+from tests.api.conftest import api_snapshot, publish_api_config, request_for, save_edited_config
 from tests.bot_helpers import (
     AgentBotTestBase,
     _configured_team_test_config,
@@ -137,15 +141,21 @@ from tests.bot_helpers import (
     _run_orchestrator_start_until_ready,
     _runtime_bound_config,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.identity_helpers import persist_entity_accounts
 from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fakes import openai_compat_app
 from tests.runtime_fixture_helpers import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.composable_graph_memory import composed_graph_config
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths, published_config_load, swap_fleet_bot
 from tests.support.plugins import cached_plugin_module
 from tests.support.turn_inputs import bound_worker_launch_config
+from tests.support.turn_mocks import install_model_providers
 from tests.test_docker_worker_backend import _backend, _install_health, _use_real_wait_for_ready
+from tests.test_knowledge_graph_tool import FACT
 from tests.test_script_run_manager import _context as _script_launch_context
 from tests.tool_job_helpers import start_job
 
@@ -248,6 +258,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
+
+    from fastapi import FastAPI
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.http_receiver import MatrixHttpTarget
@@ -7057,6 +7069,164 @@ async def test_startup_maintenance_starts_after_first_syncs_and_before_runtime_r
     assert events == ["wait_for_first_syncs", "startup_maintenance_start"]
 
 
+async def _save_graph_enabled(app: FastAPI, *, enabled: bool) -> None:
+    def edit(payload: dict[str, Any]) -> None:
+        payload["agents"]["mind"]["knowledge_graph"] = enabled
+        payload["memory"]["recall"] = ["knowledge_graph"] if enabled else None
+
+    await asyncio.to_thread(save_edited_config, request_for(app), edit)
+
+
+async def _disable_graph_and_check_retained_tool(app: FastAPI, paths: RuntimePaths) -> None:
+    enabled = api_snapshot(app).runtime_config
+    assert enabled is not None
+    stale_tool = KnowledgeGraphTools("mind", enabled, paths, None)
+    await _save_graph_enabled(app, enabled=False)
+    assert await stale_tool.knowledge_graph(action="search", query="Atlas") == "The knowledge graph is not running."
+
+
+async def _complete_with_graph(
+    app: FastAPI,
+    base_url: str,
+    runtime: _MultiAgentOrchestrator,
+    read: AsyncMock,
+    *,
+    enable_on_save: bool,
+) -> None:
+    query = {"model": "mind", "messages": [{"role": "user", "content": "What about Atlas?"}]}
+    async with httpx.AsyncClient(base_url=base_url, trust_env=False) as client:
+        if enable_on_save:
+            disabled = await client.post("/v1/chat/completions", json=query)
+            assert disabled.status_code == 200, disabled.text
+            read.assert_not_awaited()
+            # Reconciliation while OFF must not remove the binding needed by a later dashboard save.
+            await runtime._knowledge_graph.sync(runtime.config)
+            # The actual dashboard commit publishes while the orchestrator still serves the OFF config.
+            await _save_graph_enabled(app, enabled=True)
+            assert not runtime.config.knowledge_graph_agents()
+        response = await client.post("/v1/chat/completions", json=query)
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_on_save", [False, True], ids=["startup", "dashboard-off-to-on"])
+async def test_embedded_completion_recalls_graph_before_matrix_is_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    enable_on_save: bool,
+) -> None:
+    """The first detached completion can read the lazy graph while Matrix and ingestion have not started."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"},
+    )
+    config = bind_runtime_paths(composed_graph_config("none", graph=not enable_on_save), paths)
+    config.agents["mind"].knowledge_graph = not enable_on_save
+    persist_entity_accounts(config, paths)
+    app = openai_compat_app(paths)
+    publish_api_config(app, config)
+    monkeypatch.setattr(api_main, "app", app)
+    model = ScriptedModel([answer("Done.")] * (2 if enable_on_save else 1))
+    install_model_providers(monkeypatch, {"default": model})
+    runtime = _MultiAgentOrchestrator(runtime_paths=paths, config=config, api_enabled=True)
+    matrix_blocked, shutdown = asyncio.Event(), asyncio.Event()
+
+    async def block_matrix(*, runtime_paths: RuntimePaths) -> None:
+        assert runtime_paths == paths
+        matrix_blocked.set()
+        await shutdown.wait()
+        raise asyncio.CancelledError
+
+    with (
+        patch("mindroom.orchestrator.wait_for_matrix_homeserver", side_effect=block_matrix),
+        patch.object(KnowledgeGraphIngestionWorker, "run", new_callable=AsyncMock) as ingest,
+        patch.object(GraphitiStore, "search_facts", return_value=[replace(FACT, invalid_at=None)]) as read,
+    ):
+        api = asyncio.create_task(_run_api_server("127.0.0.1", 0, "ERROR", runtime, shutdown))
+        startup = asyncio.create_task(runtime.start())
+        try:
+            await asyncio.wait_for(matrix_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await _await_until(lambda: runtime.matrix_http_target is not None)
+            address = get_api_server_address()
+            assert address is not None
+            await _complete_with_graph(app, address.base_url, runtime, read, enable_on_save=enable_on_save)
+            request = model.requests[-1]
+            assert any(FACT.fact in message.get_content_string() for message in request.messages)
+            read.assert_awaited_once()
+            assert read.await_args.kwargs == {"current_only": True}
+            if enable_on_save:
+                await _disable_graph_and_check_retained_tool(app, paths)
+                read.assert_awaited_once()
+            assert not runtime._runtime_ready_event.is_set()
+            ingest.assert_not_called()
+        finally:
+            shutdown.set()
+            startup.cancel()
+            try:
+                await asyncio.wait_for(api, timeout=SETTLE_TIMEOUT_SECONDS)
+            finally:
+                await asyncio.gather(startup, return_exceptions=True)
+                await runtime.stop()
+    assert knowledge_graph_store() is None
+
+
+@pytest.mark.asyncio
+async def test_startup_binds_lazy_graph_reads_before_admission_and_recovery(tmp_path: Path) -> None:
+    """A first reply can recall the graph while room setup is blocked, without starting ingestion."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"general": AgentConfig(display_name="General", knowledge_graph=True)},
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            knowledge_graph={"model": "default"},
+        ),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    bot = _startable_bot("general")
+    install_bots(orchestrator, {"general": bot})
+    rooms_blocked, replayed = asyncio.Event(), asyncio.Event()
+    published, recovered = Mock(), Mock()
+    publish = orchestrator.config_reload.startup_published
+
+    def record_publication(published_config: Config) -> None:
+        published(knowledge_graph_store())
+        publish(published_config)
+
+    async def block_room_setup(_bots: list[AgentBot]) -> None:
+        rooms_blocked.set()
+        await asyncio.Future()
+
+    async def record_recovery() -> None:
+        recovered(knowledge_graph_store())
+        replayed.set()
+
+    bot.recover_pending_turn_journal_events.side_effect = record_recovery
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator.config_reload, "startup_published", side_effect=record_publication),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", side_effect=block_room_setup),
+        patch.object(KnowledgeGraphIngestionWorker, "run", new_callable=AsyncMock) as ingest,
+        patch.object(GraphitiStore, "_run", new_callable=AsyncMock) as open_graph,
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await asyncio.wait_for(rooms_blocked.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(replayed.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert orchestrator._runtime_ready_event.is_set()
+            store = knowledge_graph_store()
+            assert isinstance(store, GraphitiStore)
+            published.assert_called_once_with(store)
+            recovered.assert_called_once_with(store)
+            ingest.assert_not_called()
+            open_graph.assert_not_called()
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, timeout=SETTLE_TIMEOUT_SECONDS)
+    assert knowledge_graph_store() is None
+
+
 @pytest.mark.asyncio
 async def test_initial_budget_scan_finishes_while_startup_room_setup_is_blocked(tmp_path: Path) -> None:
     """Monthly spend is ready before unrelated room setup completes."""
@@ -7671,6 +7841,76 @@ async def test_reload_cannot_start_reactive_work_before_runtime_publication(tmp_
             await orchestrator.stop()
             await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
         assert (orchestrator._reminders._loop.running, orchestrator._budgets._loop.running) == (False, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_replay", [False, True], ids=["first-sync", "pending-maintenance"])
+async def test_reload_defers_graph_ingestion_until_startup_maintenance(tmp_path: Path, *, during_replay: bool) -> None:
+    """Reload enables lazy reads immediately but must leave the first ingestion worker to startup."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"general": AgentConfig(display_name="General", model="default")},
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+            knowledge_graph={"model": "default"},
+            server_emoji={"enabled": True},
+        ),
+        tmp_path,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths_for(config), config=config)
+    slow = _startable_bot("general", synced=False)
+    slow.prepare_for_sync_shutdown = AsyncMock()
+    slow.refresh_server_state = AsyncMock()
+    router = _startable_bot("router")
+    router.prepare_for_sync_shutdown = AsyncMock()
+    router.refresh_server_state = AsyncMock()
+    bots = {"general": slow, "router": router}
+    install_bots(orchestrator, bots)
+    room_setup, resume_maintenance, worker_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sync_support = orchestrator._sync_runtime_support_services
+
+    async def rooms(_bots: object) -> None:
+        room_setup.set()
+        await resume_maintenance.wait()
+
+    async def worker() -> None:
+        worker_started.set()
+        await asyncio.Event().wait()
+
+    with (
+        _matrix_free_startup(orchestrator),
+        patch.object(orchestrator, "_sync_runtime_support_services", sync_support),
+        patch.object(orchestrator._startup_maintenance, "setup_rooms_and_memberships", rooms),
+        patch.object(KnowledgeGraphIngestionWorker, "run", side_effect=worker),
+        patch(
+            "mindroom.orchestrator.prepare_managed_accounts",
+            new=AsyncMock(return_value={name: bot.agent_user for name, bot in bots.items()}),
+        ),
+        patch.object(orchestrator, "_create_managed_bot", side_effect=lambda name, _user: bots[name]),
+        patch.object(orchestrator, "_cleanup_orphaned_bots", new=AsyncMock()),
+        patch.object(orchestrator._startup_maintenance, "cleanup_orphaned_bots", new=AsyncMock()),
+    ):
+        startup = asyncio.create_task(orchestrator.start())
+        try:
+            await _await_until(lambda: orchestrator.running)
+            if during_replay:
+                slow.first_sync_complete = True
+                await asyncio.wait_for(room_setup.wait(), SETTLE_TIMEOUT_SECONDS)
+            reloaded = orchestrator.config.model_copy(deep=True)
+            reloaded.agents["general"].knowledge_graph = True
+            with patch.object(orchestrator.config_reload, "load_config", return_value=published_config_load(reloaded)):
+                applied = await asyncio.wait_for(orchestrator.config_reload._update_config(), SETTLE_TIMEOUT_SECONDS)
+            assert applied is not None
+            assert orchestrator.config.knowledge_graph_agents()
+            assert knowledge_graph_store() is not None
+            assert orchestrator._knowledge_graph._loop is None
+            assert not worker_started.is_set()
+            slow.first_sync_complete = True
+            resume_maintenance.set()
+            await asyncio.wait_for(worker_started.wait(), SETTLE_TIMEOUT_SECONDS)
+        finally:
+            await orchestrator.stop()
+            await asyncio.wait_for(startup, SETTLE_TIMEOUT_SECONDS)
+    assert knowledge_graph_store() is None
 
 
 @pytest.mark.asyncio

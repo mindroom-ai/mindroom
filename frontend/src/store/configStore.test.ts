@@ -4032,6 +4032,136 @@ describe("configStore", () => {
   });
 
   describe("memory config", () => {
+    it("saves reconciled global-writer lists without changing pinned or unauthored recall", async () => {
+      const graph = ["knowledge_graph", "file"];
+      const pinned = { memory_backend: "file", memory_recall: graph };
+      const inherits = { memory_recall: graph };
+      const explicitGlobal = { memory_backend: null, memory_recall: graph };
+      await loadFixture({
+        models: {},
+        agents: {
+          inherits,
+          pinned,
+          default: {},
+          nullRecall: { memory_recall: null },
+          writerOnly: { memory_recall: ["file"] },
+        },
+        defaults: { markdown: true },
+        router: { model: "default" },
+        memory: {
+          backend: "file",
+          recall: graph,
+          embedder: { provider: "openai", config: { model: "embedding" } },
+        },
+        personal_agents: {
+          inheriting: {
+            agent: inherits,
+            users: {
+              "@new:test": inherits,
+              "@no-recall:test": {},
+              "@pinned:test": pinned,
+            },
+          },
+          pinned: {
+            agent: pinned,
+            users: {
+              "@new:test": explicitGlobal,
+              "@default:test": { memory_backend: null },
+              "@inherits:test": inherits,
+            },
+          },
+        },
+      });
+      useConfigStore
+        .getState()
+        .updateAgent("inherits", { role: "unsaved edit" });
+      async function change(
+        backend: "file" | "none" | "mem0" | "plugin:notes",
+      ) {
+        const state = useConfigStore.getState();
+        state.updateMemoryConfig({ ...state.config!.memory, backend });
+        return await savedPayload();
+      }
+
+      for (const [backend, recall, writerOnly] of [
+        ["mem0", ["knowledge_graph", "mem0"], ["mem0"]],
+        ["none", ["knowledge_graph"], []],
+        ["mem0", ["mem0", "knowledge_graph"], ["mem0"]],
+        ["file", ["file", "knowledge_graph"], ["file"]],
+        ["plugin:notes", undefined, undefined],
+        ["none", undefined, undefined],
+      ] as const) {
+        const saved = await change(backend);
+        expect(saved.memory.backend).toBe(backend);
+        expect(saved.agents.inherits.role).toBe("unsaved edit");
+        expect(saved.agents.inherits.memory_recall).toEqual(recall);
+        expect(saved.memory.recall).toEqual(recall);
+        expect(saved.agents.writerOnly.memory_recall).toEqual(writerOnly);
+        expect(saved.agents.pinned).toMatchObject(pinned);
+        expect(saved.agents.default).not.toHaveProperty("memory_recall");
+        expect(saved.agents.nullRecall.memory_recall).toBeNull();
+        expect(saved.personal_agents.inheriting.agent.memory_recall).toEqual(
+          recall,
+        );
+        expect(
+          saved.personal_agents.inheriting.users["@new:test"].memory_recall,
+        ).toEqual(recall);
+        expect(
+          saved.personal_agents.inheriting.users["@no-recall:test"],
+        ).toEqual({});
+        expect(saved.personal_agents.inheriting.users["@pinned:test"]).toEqual(
+          pinned,
+        );
+        expect(saved.personal_agents.pinned.agent).toEqual(pinned);
+        expect(
+          saved.personal_agents.pinned.users["@new:test"].memory_backend,
+        ).toBeNull();
+        expect(
+          saved.personal_agents.pinned.users["@new:test"].memory_recall,
+        ).toEqual(recall);
+        expect(saved.personal_agents.pinned.users["@default:test"]).toEqual({
+          memory_backend: null,
+        });
+        expect(saved.personal_agents.pinned.users["@inherits:test"]).toEqual(
+          inherits,
+        );
+      }
+    });
+
+    it("does not dirty inheritors when the effective writer or their authored lists did not change", async () => {
+      await loadFixture({
+        models: {},
+        agents: {
+          inherits: {},
+          pinned: { memory_backend: "file", memory_recall: ["file"] },
+        },
+        defaults: { markdown: true },
+        router: { model: "default" },
+        memory: {
+          embedder: { provider: "openai", config: { model: "embedding" } },
+        },
+        personal_agents: {
+          pinned: {
+            agent: { memory_backend: "file", memory_recall: ["file"] },
+          },
+        },
+      });
+      const { config, updateMemoryConfig } = useConfigStore.getState();
+      updateMemoryConfig({
+        ...config!.memory,
+        backend: "mem0",
+        recall: ["mem0", "knowledge_graph"],
+      });
+      expect(useConfigStore.getState().dirtyRoots).toEqual(["memory"]);
+      const saved = await savedPayload();
+      expect(saved.memory.recall).toEqual(["mem0", "knowledge_graph"]);
+      updateMemoryConfig({
+        ...useConfigStore.getState().config!.memory,
+        backend: "file",
+      });
+      expect(useConfigStore.getState().dirtyRoots).toEqual(["memory"]);
+    });
+
     it("should update memory configuration", () => {
       useConfigStore.setState({
         config: {

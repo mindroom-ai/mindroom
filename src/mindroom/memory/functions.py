@@ -16,6 +16,7 @@ from mindroom.ai_policy import (
     with_ai_policy_scope,
 )
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.knowledge.retrieval import Candidate
 from mindroom.logging_config import get_logger
 from mindroom.preload_cap import cap_preload_text
 from mindroom.prompt_templates import render_prompt_template
@@ -24,7 +25,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
 
-from ._backend import resolve_memory_backend
+from ._backend import PooledRecallSearch, resolve_memory_backend
 from ._policy import caller_memory_backend
 from .contracts import (
     MemoryAddResult,
@@ -32,10 +33,12 @@ from .contracts import (
     MemoryCallContext,
     MemoryCapabilities,
     MemoryPolicyError,
+    RecallBatch,
 )
 from .entrypoint_snapshots import stable_entrypoint_preamble
-from .file_backend import append_agent_daily_file_memory
+from .file_backend import RECALL_SEARCH_LIMIT, append_agent_daily_file_memory
 from .prompting import build_memory_messages, format_memories_as_context
+from .recall import render_pooled_recall
 from .shared import MemoryNotFoundError, MemorySearchOutcome
 
 if TYPE_CHECKING:
@@ -79,6 +82,9 @@ class MemoryPromptParts:
 
     session_preamble: str = ""
     transient_turn_context: str = ""
+    recall_context: str = ""
+    recall_scopes: tuple[tuple[str, str], ...] = ()
+    recall_sources: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -319,9 +325,12 @@ async def _search(
     limit: int = 3,
     editable: bool = False,
     recall: bool = False,
+    pool: bool = False,
 ) -> MemorySearchOutcome:
     assert ctx.agent_name is not None
     with agent_ai_policy_scope(ctx.config, ctx.agent_name):
+        if pool and isinstance(backend, PooledRecallSearch):
+            return await backend.search_recall_candidates(ctx, query, limit=limit)
         return await backend.search(ctx, query, limit=limit, editable=editable, recall=recall)
 
 
@@ -500,55 +509,81 @@ async def build_memory_prompt_parts(
     execution_identity: ToolExecutionIdentity | None = None,
     *,
     conversation: ConversationRef | None = None,
+    scoped_recall: Sequence[RecallBatch] = (),
 ) -> MemoryPromptParts:
-    """Split stable entrypoint context from turn-local searched memories.
+    """Split stable entrypoint context from turn-local recall, including authorized scoped evidence.
 
     A turn in ``conversation`` keeps the entrypoint that conversation last sent while its inlined copy only gains lines,
     anywhere in a file within its preload limit, and its prompt cache may be warm.
     """
     logger.debug("Building enhanced prompt", agent=agent_name)
+    batches = [batch for batch in scoped_recall if batch.hits]
+    notice = "\n\n".join(batch.notice for batch in scoped_recall if batch.notice)
+    search_outcome = MemorySearchOutcome(results=[])
+    label = session_preamble = ""
+    entrypoint = None
+    plugin = False
     async with _memory_call("search", agent_name, config, runtime_paths, execution_identity) as call:
-        if call is None:
-            return MemoryPromptParts()
-        backend, ctx = call
-        search_outcome = await _search(backend, ctx, prompt, recall=True)
-        label = backend.context_label
-        entrypoint = (
-            await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
-            if backend.capabilities.supports_entrypoint_context
-            else None
-        )
-    agent_memories = search_outcome.results
-    if agent_memories:
-        logger.debug("Agent memories added", count=len(agent_memories))
+        if call is not None:
+            backend, ctx = call
+            label = backend.context_label
+            plugin = ctx.backend.startswith("plugin:")
+            search_outcome = await _search(
+                backend,
+                ctx,
+                prompt,
+                limit=RECALL_SEARCH_LIMIT if batches else 3,
+                recall=not batches,
+                pool=bool(batches),
+            )
+            if backend.capabilities.supports_entrypoint_context:
+                entrypoint = await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
+    if entrypoint is not None and call is not None:
+        session_preamble = await _entrypoint_preamble(entrypoint, call[1], conversation)
 
-    session_preamble = await _entrypoint_preamble(entrypoint, ctx, conversation) if entrypoint is not None else ""
-
-    # The automatic per-turn path must not silently drop the degradation
-    # signal: a broken embedder would otherwise look like an agent with no
-    # relevant memories, the original ISSUE-237 failure shape.
-    degradation_notice = ""
-    if search_outcome.degraded_reason is not None and ctx.backend.startswith("plugin:"):
-        degradation_notice = search_outcome.degraded_reason
-    elif search_outcome.degraded_reason is not None:
+    degradation_notice = search_outcome.degraded_reason or ""
+    if search_outcome.degraded_reason is not None and not plugin:
         degradation_notice = (
-            f"Semantic memory search is unavailable this turn ({search_outcome.degraded_reason}); "
+            f"Semantic memory search is unavailable this turn ({degradation_notice}); "
             "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
         )
-
+    if batches:
+        if call is not None:
+            writer = [
+                Candidate(text, f"[{label}] {text}", 0.0)
+                for result in search_outcome.results
+                if (text := result.get("memory"))
+            ]
+            batches.append(RecallBatch(call[1].backend, writer))
+        evidence, sources, scopes = await render_pooled_recall(
+            prompt,
+            batches,
+            label,
+            config=config,
+            runtime_paths=runtime_paths,
+            agent_name=agent_name,
+            identity=call[1].identity if call is not None else execution_identity,
+        )
+        return MemoryPromptParts(
+            session_preamble,
+            "\n\n".join(part for part in (degradation_notice, notice) if part),
+            evidence,
+            scopes,
+            sources,
+        )
     memory_context = (
         format_memories_as_context(
-            agent_memories,
+            search_outcome.results,
             label,
             prompt_template=config.get_prompt("MEMORY_CONTEXT_PROMPT_TEMPLATE"),
         )
-        if agent_memories
+        if search_outcome.results
         else ""
     )
-    transient_turn_context = "\n\n".join(part for part in (degradation_notice, memory_context) if part)
     return MemoryPromptParts(
         session_preamble=session_preamble,
-        transient_turn_context=transient_turn_context,
+        transient_turn_context="\n\n".join(part for part in (degradation_notice, memory_context) if part),
+        recall_context=notice,
     )
 
 

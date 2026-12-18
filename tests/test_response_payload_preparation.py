@@ -18,6 +18,7 @@ from mindroom.ai import _compose_current_turn_prompt
 from mindroom.conversation_resolver import MessageContext
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import strip_enrichment_blocks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
@@ -520,5 +521,13 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
     current = _compose_current_turn_prompt(raw_prompt=memory_prompt, model_prompt=model_prompt_text)
     assert current.count("raw prompt") == 1
     assert current.startswith("raw prompt\n\n")
-    assert current.endswith(_STEER_CONTINUATION_LINE) is stopped_reply
-    assert _steered_follow_up_prompt("Do X") == f"Do X\n\n{_STEER_CONTINUATION_LINE}"
+    guidance = (
+        '<mindroom_message_context>\n<item key="steer_continuation" cache_policy="volatile">\n'
+        f"{_STEER_CONTINUATION_LINE}\n</item>\n</mindroom_message_context>"
+    )
+    assert current.count(guidance) == int(stopped_reply)
+    assert current.endswith(guidance) is stopped_reply
+    assert strip_enrichment_blocks(current) == (model_prompt or memory_prompt)
+    follow_up = _steered_follow_up_prompt("Do X")
+    assert follow_up == f"Do X\n\n{guidance}"
+    assert strip_enrichment_blocks(follow_up) == "Do X"

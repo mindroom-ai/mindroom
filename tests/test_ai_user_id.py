@@ -108,6 +108,7 @@ from tests.ai_user_id_helpers import (
     _metadata_config,
     _runtime_paths,
 )
+from tests.delegation_helpers import respond
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.providers.golden_support import pipeline_provider
@@ -122,6 +123,8 @@ from tests.scripted_agent_helpers import (
     stored_runs,
     streamed_text,
 )
+from tests.support.composable_graph_memory import GRAPH_TEXT, composed_graph_config, matrix_identity
+from tests.support.composable_graph_memory import graph_search as graph_search  # noqa: PLC0414 - pytest fixture
 from tests.support.sessions import seed_session
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import (
@@ -1105,6 +1108,31 @@ class TestUserIdPassthrough:
             },
         ]
         assert all(sensitive_marker not in str(log) for log in logs if log["log_level"] != "debug")
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("graph_search")
+    async def test_scoped_recall_stays_in_the_request_but_not_general_debug_logs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Only explicit request logging can include scoped evidence, not general DEBUG."""
+        runtime_paths = _runtime_paths(tmp_path)
+        config = composed_graph_config("none", debug={"log_llm_requests": False})
+        persist_entity_accounts(config, runtime_paths)
+        model = _install(monkeypatch, answer("Done."))
+        prompt = "Ordinary prompt: what changed at the Atlas observatory?"
+        with capture_logs() as logs:
+            await respond("mind", prompt, config=config, runtime_paths=runtime_paths, identity=matrix_identity())
+
+        [request] = model.requests
+        [recall] = [message for message in request.messages if message.meta.recall_scopes]
+        assert GRAPH_TEXT in recall.get_content_string()
+        [debug] = [log for log in logs if log["event"] == "Prepared agent full prompt"]
+        assert debug["log_level"] == "debug"
+        assert prompt in debug["full_prompt"]
+        assert GRAPH_TEXT not in debug["full_prompt"]
+        assert all(GRAPH_TEXT not in str(log) for log in logs)
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("probe")

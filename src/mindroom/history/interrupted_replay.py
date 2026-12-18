@@ -76,6 +76,7 @@ class TurnInput:
     scope_summary_follows: bool = False
     prompt_folded: bool = False
     prompt_runtime_event: Literal["wake"] | None = None
+    prompt_is_synthetic: bool = False
     summary_before_prompt: bool = False
     prompt_text: str | None = None
 
@@ -119,6 +120,7 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
         prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
         prompt_text=prompt.get_content_string() if prompt is not None else None,
         prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
+        prompt_is_synthetic=prompt is not None and prompt.meta.synthetic_prompt,
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)
         ),
@@ -426,7 +428,10 @@ def _build_interrupted_replay_run(
         prompt = Message(
             role="user",
             content=user_content,
-            meta=MessageMeta(runtime_event=turn_input.prompt_runtime_event),
+            meta=MessageMeta(
+                runtime_event=turn_input.prompt_runtime_event,
+                synthetic_prompt=turn_input.prompt_is_synthetic,
+            ),
         )
         if turn_input.scope_summary_follows:
             mark_summary_follows(prompt)
@@ -484,6 +489,9 @@ def build_interrupted_replay_snapshot(
         # Keep a later attempt's stored prompt verbatim, not the original wake that a fold already covered.
         user_message = turn_input.prompt_text
         user_message_is_structured |= user_message is not None
+    elif turn_input.prompt_is_synthetic:
+        # This replay records the original user message, not the attempt's synthetic prompt.
+        turn_input = replace(turn_input, prompt_is_synthetic=False)
     metadata = dict(run_metadata or {})
     raw_response_event_id = response_event_id or metadata.get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY)
     if isinstance(raw_response_event_id, str) and raw_response_event_id:

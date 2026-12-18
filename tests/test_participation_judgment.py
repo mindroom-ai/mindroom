@@ -29,7 +29,8 @@ from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
-from mindroom.hooks.enrichment import render_transient_context
+from mindroom.hooks.enrichment import render_enrichment_block, render_transient_context
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
@@ -662,7 +663,8 @@ async def test_decisions_judge_reads_tool_calls_and_files_as_placeholders(
         ("assistant", "\n\n[audio message: {name}]", "[sent audio]"),
     ],
 )
-@pytest.mark.parametrize("name", ['tax "return" 2026.pdf', "tax return [2026]"])
+@pytest.mark.parametrize("name", ['tax "return" 2026.pdf', "tax return [2026]", "tax &amp; return & review.txt"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["legacy", "wrapped"])
 async def test_an_uncaptioned_file_reaches_the_judge_without_its_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -670,11 +672,16 @@ async def test_an_uncaptioned_file_reaches_the_judge_without_its_name(
     body: str,
     placeholder: str,
     name: str,
+    wrapped: bool,
 ) -> None:
     """Context stored without a media msgtype gives an uncaptioned file its name as body, which must not reach the judge."""
     gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
     kind = "audio" if "audio" in placeholder else "file"
-    text = f"{body.format(name=name)}\n{format_attachment_annotation([_record('att_file', kind, name)])}"
+    annotation = format_attachment_annotation([_record("att_file", kind, name)])
+    assert annotation is not None
+    if wrapped:
+        annotation = render_enrichment_block([EnrichmentItem(key="attachments", text=annotation, persist=False)])
+    text = f"{body.format(name=name)}\n{annotation}"
     messages = [
         Message(role="user", content=_msg("@alice:example.org", "Who has the latest copy?")),
         Message(role=role, content=_msg("@bob:example.org", text) if role == "user" else text),
@@ -687,20 +694,31 @@ async def test_an_uncaptioned_file_reaches_the_judge_without_its_name(
     wire = json.dumps(posted[0])
     assert "tax" not in wire
     assert "return" not in wire
-    assert placeholder in posted[0]["input"][1]["content"]
-    assert ("Here it is." in wire) is ("Here it is." in body)
+    if role == "user":
+        expected = f"Here it is.\n{placeholder}" if "Here it is." in body else placeholder
+        assert posted[0]["input"][1]["content"] == f'user: <msg from="speaker_2"><![CDATA[{expected}]]></msg>'
+    else:
+        assert posted[0]["input"][1]["content"] == f"assistant: \n\n{placeholder}"
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["legacy", "wrapped"])
 @pytest.mark.asyncio
 async def test_a_caption_that_names_its_file_reaches_the_judge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    wrapped: bool,
 ) -> None:
     """A caption is what its sender wrote, even when it names the file, and it says who is addressed."""
     gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
-    annotation = format_attachment_annotation([_record("att_file", "file", "report.pdf")])
+    annotation = format_attachment_annotation([_record("att_file", "file", "sales & returns.pdf")])
+    assert annotation is not None
+    if wrapped:
+        annotation = render_enrichment_block([EnrichmentItem(key="attachments", text=annotation, persist=False)])
     messages = [
-        Message(role="user", content=_msg("@bob:example.org", f"Alice, please review report.pdf\n{annotation}")),
+        Message(
+            role="user",
+            content=_msg("@bob:example.org", f"Alice, please review sales & returns.pdf\n{annotation}"),
+        ),
         Message(role="user", content=_msg("@alice:example.org", "Can you take a look now?")),
     ]
     model = ScriptedModel([answer("Useful answer")])
@@ -708,7 +726,7 @@ async def test_a_caption_that_names_its_file_reaches_the_judge(
     await _reply(model, gate, messages)
 
     assert posted[0]["input"][0]["content"] == (
-        'user: <msg from="speaker_1"><![CDATA[Alice, please review report.pdf\n[sent a file]]]></msg>'
+        'user: <msg from="speaker_1"><![CDATA[Alice, please review sales & returns.pdf\n[sent a file]]]></msg>'
     )
 
 

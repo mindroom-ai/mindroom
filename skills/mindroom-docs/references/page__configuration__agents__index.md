@@ -88,8 +88,9 @@ agents:
 | `knowledge_graph` | bool | `null` | Build a [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) from this agent's conversations and give it the `knowledge_graph` tool |
 | `knowledge_graph_edits` | bool | `null` | Let the agent correct its knowledge graph: delete wrong facts and entities, merge duplicate entities, and rewrite summaries; needs `knowledge_graph`. See [Letting the Agent Fix Its Graph](https://docs.mindroom.chat/knowledge-graph/#letting-the-agent-fix-its-graph) |
 | `timezone` | string | `null` | IANA timezone for this agent's dates, times, and schedules, such as `Europe/Amsterdam`; inherits the top-level `timezone`. See [Timezone](https://docs.mindroom.chat/scheduling/#timezone) |
-| `memory_backend` | string or null | `null` | `mem0`, `file`, `none`, or `plugin:<name>`; `null` inherits `memory.backend`, and `none` disables memory; see [Choosing a Backend](https://docs.mindroom.chat/memory/#choosing-a-backend) and [team compatibility](https://docs.mindroom.chat/memory/#memory-scopes) |
-| `memory_search` | object | `null` | File-memory search override (`mode`, `include`, `exclude`, `include_entrypoint`, `rerank`) when the backend is `file`; omitted fields inherit `memory.search`. See [Searching file memory](https://docs.mindroom.chat/memory/#searching-file-memory) |
+| `memory_backend` | string or null | `null` | [Memory backend selector](https://docs.mindroom.chat/memory/#choosing-a-backend); `null` inherits `memory.backend` |
+| `memory_recall` | list of strings or null | `null` | [Automatic recall sources](https://docs.mindroom.chat/memory/#automatic-graph-recall); inherits `memory.recall` unless `memory_backend` is set, in which case `null` uses that writer’s ordinary recall. A personal user’s writer override likewise resets the template’s recall unless that user sets a list. |
+| `memory_search` | object | `null` | Search overrides; omitted fields inherit `memory.search`. `mode` and `rerank` apply to file memory and every [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall) pool; `include`, `exclude`, and `include_entrypoint` configure [file-memory indexing](https://docs.mindroom.chat/memory/#searching-file-memory) only |
 | `automations` | list | `null` | Automations such as `prompt_curation`, `dreaming`, or one a plugin provides; `null` inherits the `defaults.automations` entries the agent can run and `[]` turns them off. See [Automations](https://docs.mindroom.chat/scheduling/#automations) |
 | `knowledge_bases` | list | `[]` | Keys under top-level `knowledge_bases`, each at most once; see [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
 | `context_files` | list | `[]` | Workspace files preloaded into the prompt; see [File-Based Context Loading](#file-based-context-loading) |
@@ -155,7 +156,7 @@ How a private agent behaves:
 - The template directory is copied into each new private root, and template files added later are copied in without overwriting requester edits.
 - The private root is created even without a template.
 - `private.context_files` load from the private root; agent-level `context_files` still load from the shared agent workspace.
-- With `memory_backend: file`, the private root is the requester's file-memory root; with any other backend, private files exist but are not file memory, and `none` turns memory off.
+- With `memory_backend: file`, the private root is the requester's file-memory root. Other backends do not use it for file memory.
 - Nothing is enabled implicitly: set `memory_backend`, `private.context_files`, and `private.knowledge` explicitly for whatever the template provides; the file names are up to you.
 - Because `private.per` sets the agent's worker scope, configuring both `private` and `worker_scope` fails with `Private agents derive their execution scope from private.per; configure private or worker_scope, not both`.
 - Private agents cannot be configured as team members, and a shared team member cannot reach one through `delegate_to`.

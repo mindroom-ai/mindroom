@@ -33,7 +33,7 @@ class TurnMessages:
     """A new turn's input around its prompt.
 
     ``context`` holds the Matrix messages the scope has not stored yet, sent before the prompt and stored with the run.
-    Ephemeral ``transient`` messages precede the prompt and are omitted from stored history. Other turn context
+    Ephemeral ``transient`` messages precede the prompt and do not replay in later turns. Other turn context
     follows the prompt and is stored there unless the run stopped after a call. Replaying it outside the history
     message limit keeps the request prefix intact for provider caches.
     """
@@ -132,10 +132,10 @@ def replayed_history(
 def replayable_messages(runs: Iterable[AnyRunRecord]) -> list[Message]:
     """Return the stored messages of ``runs``, oldest first; a visible stored run holds no prompt message to leave out.
 
-    The messages are the stored ones, never copies. A request's history and a compaction's input both select their
+    The messages are the stored ones, never copies, excluding any ephemeral evidence saved only for a resume. A request's history and a compaction's input both select their
     messages here, so each counts the same messages against its limits.
     """
-    return [message for run in runs for message in run.messages]
+    return [message for run in runs for message in run.messages if not message.ephemeral]
 
 
 def _history_copy(message: Message) -> Message:

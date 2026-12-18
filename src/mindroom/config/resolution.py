@@ -32,8 +32,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from mindroom.config.agent import AgentConfig, TeamConfig
+    from mindroom.config.knowledge import RerankerConfig
     from mindroom.config.main import Config
-    from mindroom.config.memory import MemorySearchConfig
+    from mindroom.config.memory import MemoryReader, MemorySearchConfig
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
 
@@ -50,6 +51,7 @@ __all__ = [
     "cheap_model",
     "configured_entity",
     "edits_knowledge_graph",
+    "effective_memory_recall",
     "entity_model_name",
     "entity_timezone",
     "expand_tool_names",
@@ -57,7 +59,10 @@ __all__ = [
     "file_access",
     "memory_backend",
     "memory_plugin_selectors",
+    "memory_recall",
+    "memory_reranker",
     "memory_search",
+    "recalls_knowledge_graph",
     "resolve_agent",
     "resolve_scope",
     "room_activity",
@@ -167,11 +172,31 @@ def _history_settings(config: Config, entity: AgentConfig | TeamConfig | None) -
 
 
 def memory_backend(config: Config, name: str | None) -> MemoryBackend:
-    """Return an agent's effective memory backend; every other scope uses the global one."""
+    """Return the writer selected by the agent or the global default."""
     agent = config.agents.get(name) if name is not None else None
-    if agent is not None and agent.memory_backend is not None:
-        return agent.memory_backend
-    return config.memory.backend
+    return agent.memory_backend if agent and agent.memory_backend is not None else config.memory.backend
+
+
+def effective_memory_recall(
+    recall: list[MemoryReader] | None,
+    writer: MemoryBackend | None,
+    default: list[MemoryReader] | None,
+) -> tuple[MemoryReader, ...]:
+    """Use authored readers, inheriting the default only without a writer override."""
+    return tuple((default if recall is None and writer is None else recall) or ())
+
+
+def memory_recall(config: Config, name: str) -> tuple[MemoryReader, ...]:
+    """Return the explicit automatic readers, if any; the writer's default path is independent."""
+    agent = config.agents.get(name)
+    if agent is None:
+        return ()
+    return effective_memory_recall(agent.memory_recall, agent.memory_backend, config.memory.recall)
+
+
+def recalls_knowledge_graph(config: Config, name: str) -> bool:
+    """Return whether this configured agent opted into automatic graph recall."""
+    return "knowledge_graph" in memory_recall(config, name) and uses_knowledge_graph(config, name)
 
 
 def memory_plugin_selectors(config: Config) -> dict[str, str]:
@@ -251,6 +276,12 @@ def memory_search(config: Config, name: str | None) -> MemorySearchConfig:
     # exclude_none keeps the "None inherits" tri-state; the deep copy keeps the record from aliasing memory.search.
     update = override.model_dump(exclude_none=True) if override is not None else {}
     return config.memory.search.model_copy(update=update, deep=True)
+
+
+def memory_reranker(config: Config, name: str) -> RerankerConfig | None:
+    """Resolve reranking of recalled memory evidence with the semantic search opt-in and provider defaults."""
+    reranker = config.reranker
+    return reranker if reranker is not None and memory_search(config, name).uses_reranker(reranker.provider) else None
 
 
 def room_activity(config: Config, name: str) -> RoomActivityConfig:

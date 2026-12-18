@@ -34,7 +34,7 @@ from mindroom.contacts.turns import contact_kickoff_item, contact_room, contact_
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
 from mindroom.conversation_state_writer import ReplySession
 from mindroom.delegation.background import carried_job_cost
-from mindroom.dispatch_source import is_automation_source_kind
+from mindroom.dispatch_source import VOICE_SOURCE_KIND, is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry, persisted_bot_user_ids
 from mindroom.error_handling import log_reply_error, model_error_labels
 from mindroom.event_journal.models import EventKind
@@ -134,9 +134,11 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
+    GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
+    recalled_sources,
 )
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -168,7 +170,7 @@ from mindroom.turn_model import (
     resolve_team_turn_models,
     resolve_turn_model,
 )
-from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
@@ -262,12 +264,21 @@ def _shows_placeholder(request: ResponseRequest) -> bool:
 
 
 def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
-    """Record what started this turn, so stored runs show which automation asked or that MindRoom wrote the prompt.
+    """Record the trusted origin of the turn prompt for readers of the stored run.
 
     The turn recorder gets it too, so a turn stopped before its run starts keeps it.
     """
     envelope = request.response_envelope
-    recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
+    origin = envelope.origin
+    recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: origin.intent.value}
+    # A promoted requester authorizes a relay; it does not attest that they wrote it.
+    authored = (
+        (origin.intent is TurnIntent.USER_MESSAGE and origin.source_kind != "rerun")
+        or (origin.source_kind == VOICE_SOURCE_KIND and origin.trust is TurnTrust.TRUSTED_USER_RELAY)
+        or (origin.intent is TurnIntent.ROUTER_HANDOFF and bool(request.prompt_source_event_ids))
+    )
+    if not authored or origin.effective_automation_origin is not None:
+        recorded[GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY] = True
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:
@@ -1432,6 +1443,7 @@ class ResponseRunner:
                 runtime.tool_context.target.session_id,
             ),
             active_model_name=runtime.active_model_name,
+            recovered_recall_sources=request.recovered_recall_sources,
             active_event_ids=frozenset(active_event_ids),
             participation=runtime.participation,
             model_prompt=runtime.model_prompt,
@@ -1551,6 +1563,9 @@ class ResponseRunner:
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
                     recovered_model_calls=turn.model_calls,
+                    recovered_recall_sources=frozenset().union(
+                        *(recalled_sources(turn.ran.get(run_id)) for run_id in turn.attempts),
+                    ),
                 )
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
 

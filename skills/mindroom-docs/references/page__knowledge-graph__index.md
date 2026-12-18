@@ -5,6 +5,8 @@ MindRoom builds it with [Graphiti](https://github.com/getzep/graphiti) in the ba
 To have the agent also explore its data sources on a schedule, add the [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) automation.
 [Memory](https://docs.mindroom.chat/memory/) keeps what is worth remembering as text and a [knowledge base](https://docs.mindroom.chat/knowledge/) searches your documents; the graph links the entities that conversations and tool results reveal, with dated facts, so an agent can answer who owns what, how things connect, and what changed.
 
+To recall graph facts before ordinary turns instead of relying only on explicit lookups, see [Automatic Graph Recall](https://docs.mindroom.chat/memory/#automatic-graph-recall).
+
 ## Enable It
 
 ```yaml
@@ -52,7 +54,10 @@ Replies and voice calls already running when you raise the generation keep readi
 
 ## What Goes Into the Graph
 
-- Every finished turn of the agent's Matrix conversations: what people said, what the agent answered, and the tool calls it made with their results.
+- Finished turns of the agent's Matrix conversations: what people said, the agent's original stored answers, and independent tool calls and results.
+  The agent's own posts replayed as thread context don't count as evidence, even if the original turn is unavailable.
+  When [automatic graph recall](https://docs.mindroom.chat/memory/#automatic-graph-recall) puts facts in a turn's prompt, only what people said and independent document hits from `search_knowledge_base` can become new evidence. Graph and semantic file-memory hits are not independent documents.
+  The source names the search, not its arguments. Other tool results, even a successful `todo` receipt that repeats a model-written title, and agent prose are excluded. The tools themselves still work as usual.
 - From [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) threads, tasks another agent delegated to it, and an automation's turn inside an ordinary conversation, only the tool calls and their results, never the agent's own summary.
 
 Not added: threads started by other automations such as `dreaming`, graph lookups and edits, including those through a shell, the graph facts that `search_knowledge_base` returns, knowledge searches through a shell, the `reasoning` tool's thoughts, answers from subagents, workflows, and Claude Code, results collected from background jobs, conversations through the OpenAI-compatible API, team conversations, and context that hooks attach to messages, such as location.
@@ -64,10 +69,15 @@ It records what the agent reports as facts about their subjects and leaves out t
 This steers the model rather than filtering its output, so an occasional untyped entity, such as a file that only a fact names, or a fact about the agent's own activity can still appear.
 
 Each fact keeps its sources: `conversation` means someone said it, `tool_results` means it came from a tool call, its arguments or what it returned.
-When later evidence contradicts a fact, the fact is marked superseded with the date it stopped holding instead of being deleted.
+When later evidence contradicts a fact, the graph records when it stopped holding instead of deleting it.
+An ongoing fact can also have a known future end date.
 Facts are extracted by a model, so they can be wrong; check a fact's source before relying on it.
 A message redacted before its conversation is added stays out of the graph, and so do the turn that read it and every later turn its redaction removes from [history](https://docs.mindroom.chat/configuration/history/#compacted-history-and-redaction).
-Redacting a message later does not remove facts already extracted from it; to stop new replies and calls from reading them, raise `knowledge_graph.generation`, or, to delete them too, instead stop MindRoom and delete `knowledge_graph/` in the storage directory, and either way the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
+Redacting a message later does not remove facts already extracted from it. Raise `knowledge_graph.generation` to stop new replies and calls from reading the old graphs.
+To also delete the old graph data, stop MindRoom, delete `knowledge_graph/` in the storage directory, and raise `knowledge_graph.generation` before restarting.
+Paused automatic recall is saved in the session store and checked against the scoped graph name, not the contents of its directory. Deleting the directory alone does not prevent a paused turn from reusing that evidence.
+Raising the generation prevents that reuse but does not erase saved session records, logs, or copies already sent to models or people.
+In either case the graphs rebuild from the remaining conversations of the last `backfill_days`, without redacted messages.
 
 ## Names
 
@@ -103,7 +113,7 @@ knowledge_graph(action="entity", query="Project Atlas")
 
 The agent decides when to look facts up; ask it to search the graph, or to cite each fact's source and date, when you want to be sure.
 A graph-enabled agent's `search_knowledge_base` also returns matching graph facts, labelled `knowledge_graph`, beside its knowledge-base results, so the agent has that tool even without knowledge bases.
-Each fact comes back with its validity, for example `valid 2026-01-05 until 2026-03-09 (superseded)`, and its sources with dates.
+Each fact comes back with its validity, for example `valid 2026-01-05 until 2026-03-09`, and its sources with dates.
 `knowledge_graph(action="entity", ...)` returns the entity whose name equals the given `query` in any letter case, and the one with the most facts when several do.
 A name listed in [`knowledge_graph.aliases`](#names), the username of a Matrix ID listed there, or an agent's key, Matrix ID, or display name finds the entity under its one name, or the entity named exactly as asked when there is none under that name yet.
 Without an exact name it returns the closest match and ends with `Other close matches: ...`, up to four more names to look up when the first is not the one meant.
@@ -125,7 +135,7 @@ knowledge_graph(action="update_summary", entity_id="<entity id>", summary="...")
 The kept entity keeps its name and summary, and facts between the two merged entities are dropped.
 An entity's summary is model-written text that collects what was said about it, so a deleted fact stays in it until the agent rewrites the summary.
 Ask the agent to fix what it finds wrong, or let an [`exploration`](https://docs.mindroom.chat/scheduling/#exploration) run do it: with edits on, its prompt also asks the agent to fix the mistakes it found in the graph.
-Deleting is permanent, and a later conversation or tool result that states a deleted fact again adds it back; the agent is told to keep a fact that held and later changed, because newer evidence marks it superseded.
+Deleting is permanent, and a later conversation or tool result that states a deleted fact again adds it back; the agent is told to keep a fact that held and later changed, because newer evidence records when it stopped holding.
 To approve each edit before it happens, add [`tool_approval`](https://docs.mindroom.chat/tool-approval/) rules for `knowledge_graph` (for example auto-approving `arguments: {action: [search, entity]}` and requiring approval for `knowledge_graph`; timed grants are scoped per `action`).
 To keep extraction from creating a merged-away name again, list it in [`knowledge_graph.aliases`](#names).
 

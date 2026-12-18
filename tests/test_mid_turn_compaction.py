@@ -32,6 +32,7 @@ from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -73,7 +74,7 @@ from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ContextWindowExceeded
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import (
     Message,
     is_compaction_status_message,
@@ -1209,6 +1210,12 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
     assert snapshot.user_message_is_structured
     assert snapshot.turn_input.scope_summary_follows
     assert not snapshot.turn_input.prompt_folded
+    assert recorder.run_id is not None
+    store = create_session_storage("test_agent", config, paths, runtime.execution_identity)
+    stored = store.get_run(recorder.run_id)
+    assert stored is not None
+    assert any("MODEL SWITCH TOOL CALL COMPLETED" in message.get_content_string() for message in stored.messages)
+    assert all("MODEL SWITCH TOOL CALL COMPLETED" not in line.unredacted for line in utterances(stored))
 
 
 @pytest.mark.asyncio
@@ -1259,9 +1266,16 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
     assert "Use short prose." in text
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
     assert 'event_id="$wake"' in text
-    assert prompt.meta == EMPTY_META
+    assert prompt.meta == MessageMeta(synthetic_prompt=True)
     assert not any(is_consumable_runtime_event(message) for message in retry.messages)
     assert all("A message after the wake." not in message.get_content_string() for message in retry.messages)
+    assert result.completed is not None
+    assert result.completed.run_id is not None
+    store = create_session_storage("test_agent", config, paths, ctx.execution_identity)
+    stored = store.get_run(result.completed.run_id)
+    assert stored is not None
+    assert any("EMPTY RESPONSE RETRY" in message.get_content_string() for message in stored.messages)
+    assert all("EMPTY RESPONSE RETRY" not in line.unredacted for line in utterances(stored))
 
 
 @pytest.mark.asyncio

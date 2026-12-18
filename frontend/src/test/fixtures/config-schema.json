@@ -442,8 +442,29 @@
             }
           ],
           "default": null,
-          "description": "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); inherits memory.backend when omitted",
+          "description": "Memory writer override; inherits memory.backend when omitted",
           "title": "Memory Backend"
+        },
+        "memory_recall": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "file",
+                  "mem0",
+                  "knowledge_graph"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ordered automatic recall override. Inherits memory.recall unless this agent overrides its writer, in which case omitted recall uses that writer's default",
+          "title": "Memory Recall"
         },
         "memory_search": {
           "anyOf": [
@@ -4706,8 +4727,29 @@
             }
           ],
           "default": "mem0",
-          "description": "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), or 'plugin:<name>' (enabled memory plugin)",
+          "description": "Memory writer: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (no writer), or 'plugin:<name>' (enabled memory plugin)",
           "title": "Backend"
+        },
+        "recall": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "file",
+                  "mem0",
+                  "knowledge_graph"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ordered automatic recall sources; defaults to the writer. An explicit list includes the built-in writer if present and can add 'knowledge_graph' for graph-enabled agents; not supported with a plugin writer",
+          "title": "Recall"
         },
         "embedder": {
           "$ref": "#/$defs/_MemoryEmbedderConfig",
@@ -7800,6 +7842,7 @@
       "$ref": "#/$defs/MemoryConfig",
       "default": {
         "backend": "mem0",
+        "recall": null,
         "embedder": {
           "config": {
             "api_key": null,

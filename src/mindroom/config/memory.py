@@ -18,7 +18,15 @@ from mindroom.path_globs import validate_safe_relative_pattern
 from mindroom.providers.names import normalized_provider_name
 from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
-__all__ = ["AgentMemorySearchConfig", "MemoryAutoFlushConfig", "MemoryBackend", "MemoryConfig", "MemorySearchConfig"]
+__all__ = [
+    "AgentMemorySearchConfig",
+    "MemoryAutoFlushConfig",
+    "MemoryBackend",
+    "MemoryConfig",
+    "MemoryReader",
+    "MemorySearchConfig",
+    "validate_memory_recall",
+]
 
 
 def _validate_plugin_selector(selector: str) -> str:
@@ -39,6 +47,24 @@ MemoryBackend = (
         AfterValidator(_validate_plugin_selector),
     ]
 )
+MemoryReader = Literal["file", "mem0", "knowledge_graph"]
+
+
+def validate_memory_recall(backend: MemoryBackend, recall: list[MemoryReader] | None, path: str) -> None:
+    """An explicit list can add readers, not select alternative memory storage."""
+    if recall is None:
+        return
+    if backend.startswith("plugin:"):
+        msg = f"{path} is not supported with a plugin memory backend"
+        raise ValueError(msg)
+    if len(set(recall)) != len(recall):
+        msg = f"{path} cannot repeat a source"
+        raise ValueError(msg)
+    if set(recall) - {"knowledge_graph"} != ({backend} if backend != "none" else set()):
+        msg = f"{path} must include the selected writer (if any) and no other memory backend"
+        raise ValueError(msg)
+
+
 _MemorySearchMode = Literal["keyword", "semantic"]
 
 # Rerankers that passed the file-memory recall benchmark and are used when ``memory.search.rerank`` is unset.
@@ -332,8 +358,15 @@ class MemoryConfig(BaseModel):
     backend: MemoryBackend = Field(
         default="mem0",
         description=(
-            "Memory backend: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (disabled memory), "
+            "Memory writer: 'mem0' (vector memory), 'file' (markdown memory files), 'none' (no writer), "
             "or 'plugin:<name>' (enabled memory plugin)"
+        ),
+    )
+    recall: list[MemoryReader] | None = Field(
+        default=None,
+        description=(
+            "Ordered automatic recall sources; defaults to the writer. An explicit list includes the built-in writer "
+            "if present and can add 'knowledge_graph' for graph-enabled agents; not supported with a plugin writer"
         ),
     )
     embedder: _MemoryEmbedderConfig = Field(

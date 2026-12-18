@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
     from mindroom.config.main import Config
+    from mindroom.config.memory import MemorySearchConfig
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.rerank import Reranker
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -60,6 +61,9 @@ if TYPE_CHECKING:
     from .contracts import MemoryCallContext
 
 __all__ = [
+    "RECALL_DEADLINE_SECONDS",
+    "RECALL_SEARCH_LIMIT",
+    "RECALL_SELECTION",
     "FileMemoryBackend",
     "append_agent_daily_file_memory",
     "read_scope_memory_files",
@@ -792,13 +796,13 @@ def _agent_keyword_results(scope: MemoryScope, query: str, limit: int) -> list[M
 # Semantic hits the per-turn recall, and a reranked search, fetch for their selection to choose from. The store
 # fuses `max(limit * 2, 50)` candidates per ranking, so up to 25 keeps the fusion width, and with it the ranking, of
 # a three-hit search.
-_RECALL_SEARCH_LIMIT = 20
+RECALL_SEARCH_LIMIT = 20
 #: The o200k tokens one turn's recalled memories may take in total.
 _RECALL_TOKEN_BUDGET = 800
 #: The semantic hits one turn's recall injects: within 0.05 of the best hybrid score, at most 5, 800 o200k tokens.
-_RECALL_SELECTION = Selection(limit=5, token_budget=_RECALL_TOKEN_BUDGET, hybrid_score_gap=0.05)
+RECALL_SELECTION = Selection(limit=5, token_budget=_RECALL_TOKEN_BUDGET, hybrid_score_gap=0.05)
 #: Seconds the per-turn recall waits for its reranker before keeping the hybrid selection.
-_RECALL_RERANK_DEADLINE_SECONDS = 2.0
+RECALL_DEADLINE_SECONDS = 2.0
 
 
 def _add_within_recall_budget(selected: Sequence[MemoryResult], extra: Sequence[MemoryResult]) -> list[MemoryResult]:
@@ -846,6 +850,44 @@ def _team_keyword_results(scopes: list[MemoryScope], query: str, limit: int) -> 
     return [result for scope in scopes for result in _keyword_results(scope, query, limit)]
 
 
+async def _semantic_candidates(
+    ctx: MemoryCallContext,
+    scope: MemoryScope,
+    settings: MemorySearchConfig,
+    query: str,
+    limit: int,
+) -> tuple[list[MemoryResult] | None, str | None]:
+    agent_name, config = ctx.agent_name, ctx.config
+    assert agent_name is not None
+    try:
+        require_embedder_allowed(config)
+        results = await search_semantic_file_memories(
+            query,
+            scope_user_id=scope.user_id,
+            root=scope.root,
+            config=config,
+            runtime_paths=ctx.runtime_paths,
+            search_config=settings,
+            limit=limit,
+            execution_identity=ctx.identity,
+            agent_name=agent_name,
+        )
+    except AIPolicyError as exc:
+        return None, str(exc)
+    except SemanticFileMemoryIndexUnavailableError as exc:
+        # A cold index kept unpublished by a classified embedder failure degrades loudly; plain warm-up stays silent.
+        logger.debug(
+            "File-memory semantic index unavailable; falling back to keyword search",
+            agent=agent_name,
+            degraded_reason=exc.degraded_reason,
+        )
+        return None, exc.degraded_reason
+    except Exception as exc:
+        logger.exception("File-memory semantic search failed; falling back to keyword search", agent=agent_name)
+        return None, classified_embedder_error(exc) or f"semantic memory search failed ({type(exc).__name__})"
+    return results, None
+
+
 class FileMemoryBackend:
     """File-backed adapter implementing the shared memory backend surface."""
 
@@ -868,6 +910,10 @@ class FileMemoryBackend:
         logger.info("File memory added", agent=ctx.agent_name)
         return MemoryAddResult("created")
 
+    async def search_recall_candidates(self, ctx: MemoryCallContext, query: str, *, limit: int) -> MemorySearchOutcome:
+        """Supply the host's pooled recall with native ranking, before selection and reranking."""
+        return await self.search(ctx, query, limit=limit, candidates_only=True)
+
     @timed("system_prompt_assembly.memory_search.file_backend")
     async def search(
         self,
@@ -877,6 +923,7 @@ class FileMemoryBackend:
         limit: int,
         editable: bool = False,
         recall: bool = False,
+        candidates_only: bool = False,
     ) -> MemorySearchOutcome:
         """Search file-backed memories visible to an agent: its own scope, then its teams' scopes by keyword.
 
@@ -886,11 +933,13 @@ class FileMemoryBackend:
         to keyword matches and surfaces its classified cause in the outcome.
 
         ``recall`` is the per-turn recall. Its semantic hits are chosen by
-        ``_RECALL_SELECTION`` from a wider search and come first; the best
+        ``RECALL_SELECTION`` from a wider search and come first; the best
         ``limit`` team keyword hits follow, since keyword and cosine scores
         are not comparable, each only if it fits the token budget the
         semantic hits left. Keyword matches, a fallback's included, rank as
         in any search.
+
+        A pooled recall asks for ``candidates_only``: return native rankings without selection or reranking.
 
         With reranking enabled and a configured reranker, semantic
         hits are reranked from a wider search; recall then keeps those at or
@@ -908,66 +957,46 @@ class FileMemoryBackend:
         semantic_search = search_config.mode == "semantic" and not editable
         reranker = (
             configured_reranker(config, ctx.runtime_paths)
-            if not editable and config.reranker is not None and search_config.uses_reranker(config.reranker.provider)
+            if not candidates_only
+            and not editable
+            and config.reranker is not None
+            and search_config.uses_reranker(config.reranker.provider)
             else None
         )
         # Recall chooses from a fixed 20; a reranked tool search reorders at least 20 and still returns its whole limit.
         candidate_limit = limit
         if recall:
-            candidate_limit = _RECALL_SEARCH_LIMIT
+            candidate_limit = RECALL_SEARCH_LIMIT
         elif reranker:
-            candidate_limit = max(limit, _RECALL_SEARCH_LIMIT)
+            candidate_limit = max(limit, RECALL_SEARCH_LIMIT)
         if semantic_search:
-            try:
-                require_embedder_allowed(config)
-                results = await search_semantic_file_memories(
-                    query,
-                    scope_user_id=agent_scope.user_id,
-                    root=agent_scope.root,
-                    config=config,
-                    runtime_paths=ctx.runtime_paths,
-                    search_config=search_config,
-                    limit=candidate_limit,
-                    execution_identity=ctx.identity,
-                    agent_name=agent_name,
-                )
-            except AIPolicyError as exc:
-                degraded_reason = str(exc)
-            except SemanticFileMemoryIndexUnavailableError as exc:
-                # A cold index kept unpublished by a classified embedder
-                # failure degrades loudly; plain warm-up stays silent.
-                degraded_reason = exc.degraded_reason
-                logger.debug(
-                    "File-memory semantic index unavailable; falling back to keyword search",
-                    agent=agent_name,
-                    degraded_reason=degraded_reason,
-                )
-            except Exception as exc:
-                degraded_reason = (
-                    classified_embedder_error(exc) or f"semantic memory search failed ({type(exc).__name__})"
-                )
-                logger.exception(
-                    "File-memory semantic search failed; falling back to keyword search",
-                    agent=agent_name,
-                )
+            results, degraded_reason = await _semantic_candidates(
+                ctx,
+                agent_scope,
+                search_config,
+                query,
+                candidate_limit,
+            )
         semantic = results is not None
         if results is None:
             results = await asyncio.to_thread(_agent_keyword_results, agent_scope, query, limit)
-        elif recall:
+        elif recall and not candidates_only:
             threshold = config.reranker.threshold if reranker and config.reranker else None
             results = await _retrieve_memories(
                 query,
                 results,
-                replace(_RECALL_SELECTION, min_rerank_score=threshold),
+                replace(RECALL_SELECTION, min_rerank_score=threshold),
                 reranker=reranker,
-                deadline_seconds=_RECALL_RERANK_DEADLINE_SECONDS,
+                deadline_seconds=RECALL_DEADLINE_SECONDS,
             )
-        else:
+        elif not candidates_only:
             results = await _retrieve_memories(query, results, Selection(limit), reranker=reranker)
 
         team_results = await asyncio.to_thread(_team_keyword_results, teams, query, limit)
-        if semantic and recall:
+        if semantic and (recall or candidates_only):
             team_results.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+            if candidates_only:
+                return MemorySearchOutcome(results=[*results, *team_results[:3]], degraded_reason=degraded_reason)
             return MemorySearchOutcome(
                 results=_add_within_recall_budget(results, team_results[:limit]),
                 degraded_reason=degraded_reason,

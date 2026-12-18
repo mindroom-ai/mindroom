@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_restrictions import TurnRestrictions
     from tests.fakes.scripted_model import ScriptedModel
 
 
@@ -410,6 +411,7 @@ async def resume(
     request_body: str = "",
     hook_registry: HookRegistry | None = None,
     correlation_id: str | None = None,
+    turn_restrictions: TurnRestrictions | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Continue ``paused`` with ``decisions`` on ``calls`` through the production approval execution.
 
@@ -443,7 +445,7 @@ async def resume(
     return await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
-        tool_context=runtime,
+        tool_context=runtime if turn_restrictions is None else runtime.with_turn_restrictions(turn_restrictions),
         tool_trace_collector=[],
         quiet=False,
         progress=None,

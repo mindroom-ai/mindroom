@@ -66,6 +66,18 @@ def _decode_model_stamp(raw: object) -> ModelProvenance | InvalidStamp:
     return InvalidStamp(raw)
 
 
+def _decode_recall_scopes(raw: object) -> tuple[tuple[str, str], ...] | InvalidStamp:
+    if (
+        isinstance(raw, dict)
+        and raw
+        and all(
+            isinstance(source, str) and source and isinstance(scope, str) and scope for source, scope in raw.items()
+        )
+    ):
+        return tuple(raw.items())
+    return InvalidStamp(raw)
+
+
 type _RuntimeEvent = Literal["notice", "handoff", "wake", "continuation", "workflow_peer"]
 _RUNTIME_EVENTS: tuple[str, ...] = get_args(_RuntimeEvent.__value__)
 
@@ -85,12 +97,16 @@ class MessageMeta:
     parent_steering: bool = False
     runtime_event: _RuntimeEvent | None = None
     prompt_update: bool = False
+    # Runtime-authored, but still the attempt's current prompt, not a consumable event.
+    synthetic_prompt: bool = False
     native_compaction: dict[str, Any] | InvalidStamp | None | Unset = UNSET
     encrypted_replay_reset: str | None = None
     compaction_summary: Literal["scope", "run"] | None = None
     compaction_summary_follows: bool = False
     thread_context_note: bool = False
     own_thread_message: bool = False
+    agent_relay: Literal["own", "peer"] | None = None
+    recall_scopes: tuple[tuple[str, str], ...] | InvalidStamp = ()
     request_identity: str | None = None
     cache_routing: str | None = None
     portable_replay: bool | None = None
@@ -121,6 +137,10 @@ class MessageMeta:
         if "mindroom_native_compaction" in pd:
             raw_native = pd.pop("mindroom_native_compaction")
             native = raw_native if raw_native is None or isinstance(raw_native, dict) else InvalidStamp(raw_native)
+        relay = pd.pop("mindroom_agent_relay", None)
+        recall_scopes = (
+            _decode_recall_scopes(pd.pop("mindroom_recall_scopes")) if "mindroom_recall_scopes" in pd else ()
+        )
         meta = cls(
             model=model,
             aggregate_usage=_pop_true(pd, "mindroom_aggregate_usage"),
@@ -133,12 +153,15 @@ class MessageMeta:
             parent_steering=_pop_true(pd, "mindroom_parent_steering"),
             runtime_event=runtime_event,
             prompt_update=_pop_true(pd, "mindroom_prompt_update"),
+            synthetic_prompt=_pop_true(pd, "mindroom_synthetic_prompt"),
             native_compaction=native,
             encrypted_replay_reset=_pop_str(pd, "mindroom_encrypted_replay_reset"),
             compaction_summary=compaction_summary,
             compaction_summary_follows=_pop_true(pd, "mindroom_compaction_summary_follows"),
             thread_context_note=_pop_true(pd, "mindroom_thread_context_note"),
             own_thread_message=_pop_true(pd, "mindroom_own_thread_message"),
+            agent_relay="own" if relay == "own" else "peer" if relay == "peer" else None,
+            recall_scopes=recall_scopes,
             request_identity=_pop_str(pd, "mindroom_request"),
             cache_routing=_pop_str(pd, "mindroom_cache_routing"),
             portable_replay=_pop_bool(pd, "mindroom_portable_replay"),
@@ -163,17 +186,23 @@ class MessageMeta:
                 ("mindroom_parent_steering", True if self.parent_steering else None),
                 ("mindroom_runtime_event", self.runtime_event),
                 ("mindroom_prompt_update", True if self.prompt_update else None),
+                ("mindroom_synthetic_prompt", True if self.synthetic_prompt else None),
                 ("mindroom_encrypted_replay_reset", self.encrypted_replay_reset),
                 ("mindroom_compaction_summary", self.compaction_summary),
                 ("mindroom_compaction_summary_follows", True if self.compaction_summary_follows else None),
                 ("mindroom_thread_context_note", True if self.thread_context_note else None),
                 ("mindroom_own_thread_message", True if self.own_thread_message else None),
+                ("mindroom_agent_relay", self.agent_relay),
                 ("mindroom_request", self.request_identity),
                 ("mindroom_cache_routing", self.cache_routing),
                 ("mindroom_portable_replay", self.portable_replay),
             )
             if value is not None
         }
+        if isinstance(self.recall_scopes, InvalidStamp):
+            out["mindroom_recall_scopes"] = self.recall_scopes.raw
+        elif self.recall_scopes:
+            out["mindroom_recall_scopes"] = dict(self.recall_scopes)
         if isinstance(self.model, ModelProvenance):
             out["mindroom_model"] = {"id": self.model.model_id, "provider": self.model.provider}
         elif isinstance(self.model, InvalidStamp):

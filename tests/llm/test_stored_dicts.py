@@ -15,7 +15,7 @@ import pytest
 from mindroom.llm import usage as llm_usage
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.message_meta import EMPTY_META, UNSET, InvalidStamp, MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, is_queued_notice_message, stable_serialize
+from mindroom.llm.messages import Message, is_queued_notice_message, stable_serialize, without_scoped_recall
 from mindroom.llm.request_identity import message_digest
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
@@ -1043,3 +1043,46 @@ def test_run_statuses_are_stored_by_value_and_named_in_lower_case() -> None:
         # ``.name`` is persisted as ``mindroom_original_status``, so the member names are stored values too.
         assert status.name == status.value.lower()
         assert status == str(status)
+
+
+def test_removing_scoped_recall_keeps_only_the_canonical_dependent_exchange() -> None:
+    evidence = Message(role="user", content="Scoped evidence", meta=MessageMeta(recall_scopes=(("graph", "scope"),)))
+    earlier = Message(role="assistant", content="Earlier reply", reasoning_content="Unaffected thinking")
+    call = {
+        "id": "fc_sum",
+        "call_id": "call_sum",
+        "type": "function",
+        "function": {"name": "calculate", "arguments": "{}"},
+        "namespace": "math",
+    }
+    dependent = Message(
+        role="assistant",
+        content="Visible reply",
+        reasoning_content="Private thinking",
+        redacted_reasoning_content="Redacted thinking",
+        provider_data={"response_id": "resp_old", "opaque": "checkpoint or provider blocks"},
+        tool_calls=[{**call, "thought_signature": "opaque-signature"}],
+        meta=MessageMeta(
+            native_compaction={
+                "route": "wire",
+                "items": [{"type": "compaction", "encrypted_content": "opaque-checkpoint"}],
+            },
+        ),
+    )
+    result = Message(role="tool", tool_call_id="fc_sum", content="42")
+    original = [earlier, evidence, dependent, result]
+    assert list(without_scoped_recall(original, {"graph": "scope"})) == original
+
+    before, projected, tool_result = without_scoped_recall(original)
+    assert before is earlier
+    assert tool_result is result
+    assert projected == replace(
+        dependent,
+        reasoning_content=None,
+        redacted_reasoning_content=None,
+        provider_data=None,
+        tool_calls=[call],
+        meta=MessageMeta(),
+    )
+    assert list(without_scoped_recall(original, {"graph": "scope"})) == original
+    assert dependent.tool_calls == [{**call, "thought_signature": "opaque-signature"}]

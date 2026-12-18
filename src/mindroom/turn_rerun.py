@@ -237,8 +237,10 @@ async def _prepare_rerun(  # noqa: C901, PLR0911 - one status per refusal
                 ),
             ),
         ),
-        # Retain source provenance for history redaction without letting this reply claim those sources.
-        matrix_run_metadata=store.build_run_metadata(record),
+        # Retain original redaction provenance and the exact delivery that owns interrupted recovery.
+        matrix_run_metadata=store.build_run_metadata(
+            replace(record, discovery_event_ids=(*record.discovery_event_ids, rerun_id)),
+        ),
         prompt_source_event_ids=record.indexed_event_ids,
         user_id=requester,
         correlation_id=trigger_id,

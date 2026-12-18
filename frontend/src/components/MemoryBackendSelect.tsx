@@ -8,7 +8,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { MemoryBackend } from "@/types/config";
+import { builtInWriter } from "@/lib/memoryRecall";
+import type { MemoryBackend, MemoryReader } from "@/types/config";
 
 type Props = {
   id: string;
@@ -62,13 +63,13 @@ export function MemoryBackendSelect({
   return (
     <>
       <FieldGroup
-        label="Memory Backend"
+        label="Memory Writer"
         htmlFor={id}
         required={!inheritFrom}
         helperText={
           inheritFrom
-            ? `Inherit global backend (${inheritFrom}) or override for this agent.`
-            : "Choose vector memory, markdown files, a plugin, or disabled memory."
+            ? `Inherit the global writer (${inheritFrom}) or override it for this agent.`
+            : "Where memory tools and background writes store new memories."
         }
       >
         <Select
@@ -93,7 +94,7 @@ export function MemoryBackendSelect({
             <SelectItem value="file">
               {inheritFrom ? "File (markdown memory)" : "File (markdown)"}
             </SelectItem>
-            <SelectItem value="none">Disabled (stateless)</SelectItem>
+            <SelectItem value="none">No writer</SelectItem>
             <SelectItem value="plugin">Plugin</SelectItem>
           </SelectContent>
         </Select>
@@ -131,5 +132,98 @@ export function MemoryBackendSelect({
         </FieldGroup>
       )}
     </>
+  );
+}
+
+const RECALL_LABELS: Record<MemoryReader, string> = {
+  file: "File",
+  mem0: "Mem0",
+  knowledge_graph: "Knowledge Graph",
+};
+
+export function describeRecall(
+  writer: MemoryBackend,
+  recall?: MemoryReader[] | null,
+) {
+  if (recall != null) {
+    return recall.map((reader) => RECALL_LABELS[reader]).join(" + ") || "None";
+  }
+  const builtIn = builtInWriter(writer);
+  return builtIn
+    ? RECALL_LABELS[builtIn]
+    : writer === "none"
+      ? "None"
+      : "Writer plugin";
+}
+
+export function AutomaticRecallSelect({
+  id,
+  writer,
+  value,
+  inheritFrom,
+  onChange,
+}: {
+  id: string;
+  writer: MemoryBackend;
+  value: MemoryReader[] | null | undefined;
+  inheritFrom?: MemoryReader[] | null;
+  onChange: (recall: MemoryReader[] | undefined) => void;
+}) {
+  const canInherit = inheritFrom !== undefined;
+  const effective = value ?? inheritFrom;
+  const writerOnly = builtInWriter(writer);
+  const writerSources: MemoryReader[] = writerOnly ? [writerOnly] : [];
+  const plugin = writer.startsWith("plugin:");
+  const selected =
+    value == null
+      ? "default"
+      : value.includes("knowledge_graph")
+        ? "graph"
+        : "writer";
+
+  return (
+    <FieldGroup
+      label="Automatic Recall"
+      htmlFor={id}
+      helperText={
+        plugin
+          ? "The writer plugin manages its own recall."
+          : "Graph recall requires Knowledge Graph to be enabled for the agent."
+      }
+    >
+      <Select
+        value={plugin ? "default" : selected}
+        disabled={plugin}
+        onValueChange={(next) =>
+          onChange(
+            next === "graph"
+              ? [...writerSources, "knowledge_graph"]
+              : next === "writer"
+                ? writerSources
+                : undefined,
+          )
+        }
+      >
+        <SelectTrigger id={id} className="transition-colors hover:border-ring">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="default">
+            {canInherit
+              ? `Inherit global (${describeRecall(writer, inheritFrom)})`
+              : `Writer default (${describeRecall(writer)})`}
+          </SelectItem>
+          {(canInherit || selected === "writer") && (
+            <SelectItem value="writer">
+              {writerOnly ? "Writer only" : "No automatic recall"}
+            </SelectItem>
+          )}
+          <SelectItem value="graph">Include Knowledge Graph</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="text-xs text-muted-foreground">
+        Sources: {describeRecall(writer, effective)}
+      </p>
+    </FieldGroup>
   );
 }

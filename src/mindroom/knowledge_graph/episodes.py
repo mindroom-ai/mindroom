@@ -20,11 +20,19 @@ from mindroom.automations.steps import AUTOMATION_HOOK_PREFIX, is_automation_hoo
 from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.conversation_text import is_draft_run, one_line, run_requester, utterances
+from mindroom.history.interrupted_replay import stored_prompt_index
 from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
-from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
+from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY,
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
+    recalled_sources,
+)
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -90,7 +98,7 @@ class RenderedEpisode:
     """One episode, how far into its conversation it reaches, and whose turns it holds."""
 
     episode: EpisodeInput
-    # `(seq, lines)`: its newest run's place in the log and how many of its lines it covers, or RUN_DONE once all.
+    # `(seq, lines)`: its newest run's place in the log and how many source items it covers, or RUN_DONE once all.
     progress: _Progress
     requester_id: str | None
 
@@ -135,8 +143,8 @@ def is_evidence(execution: ToolExecution) -> bool:
     return not any(_references_graph_lookup(text) for text in _iter_arg_strings(execution.tool_args or {}))
 
 
-def _observed(execution: ToolExecution) -> str:
-    """Return a call's result, keeping only the documents a knowledge search returns beside the agent's graph facts."""
+def _observed(execution: ToolExecution, *, independent_only: bool = False) -> str:
+    """Return a call's result, excluding graph hits and, for strict evidence, file-memory hits from knowledge search."""
     result = execution.result or ""
     if execution.tool_name != KNOWLEDGE_SEARCH_TOOL_NAME:
         return result
@@ -145,11 +153,10 @@ def _observed(execution: ToolExecution) -> str:
     except json.JSONDecodeError:
         # The search's no-result and failure texts hold no documents.
         return ""
-    documents = (
-        [hit for hit in hits if hit["meta_data"].get("source") != KNOWLEDGE_GRAPH_SOURCE_ID]
-        if isinstance(hits, list)
-        else []
-    )
+    if not isinstance(hits, list):
+        return ""
+    excluded = (KNOWLEDGE_GRAPH_SOURCE_ID, FILE_MEMORY_SOURCE_ID) if independent_only else (KNOWLEDGE_GRAPH_SOURCE_ID,)
+    documents = [hit for hit in hits if hit["meta_data"].get("source") not in excluded]
     return json.dumps(documents, indent=2, ensure_ascii=False) if documents else ""
 
 
@@ -186,12 +193,13 @@ def render_episodes(
     settings: KnowledgeGraphIngestConfig,
     names: EntityNames,
     display_names: Mapping[str, str],
+    first_run_offset: int = 0,
 ) -> list[RenderedEpisode]:
     """Render one kind of episode from turns in log order, at most ``max_episode_chars`` each, split at run boundaries.
 
     ``names`` names each agent and person, so each speaks under one name and agents never as people, and
     ``display_names`` holds each person's newest display name outside draft turns, so a turn stored without one,
-    such as a stopped turn, names them as earlier turns did.
+    such as a stopped turn, names them as earlier turns did. ``first_run_offset`` skips its committed source prefix.
     """
     # Exploration and delegated prompts come from an agent, and their answers restate the tool results.
     if thread_kind == "automation" or (episode_kind == "conversation" and thread_kind in ("exploration", "delegation")):
@@ -214,8 +222,15 @@ def render_episodes(
 
     speaker = partial(names.speaker, display_names=display_names, own_agent=agent_name)
     cap = settings.max_episode_chars
-    for seq, run in turns:
-        items = _episode_items(run, episode_kind, settings, speaker)
+    for index, (seq, run) in enumerate(turns):
+        items = _episode_items(
+            run,
+            episode_kind,
+            settings,
+            speaker,
+            names.is_human_sender,
+            start=first_run_offset if index == 0 else 0,
+        )
         if not items:
             continue
         # Runs stay whole where they fit and share an episode only with the same day and requester, so relative dates
@@ -224,15 +239,14 @@ def render_episodes(
             lines
             and newest is not None
             and (
-                _size(lines) + _size([line for line, _, _ in items]) > cap
+                _size(lines) + _size([line for _, line, _, _ in items]) > cap
                 or _day(run) != _day(newest)
                 or run_requester(run) != run_requester(newest)
             )
         ):
             flush()
-        for covered, (line, call, said_by) in enumerate(items):
-            # Only a run larger than the cap is split; each piece records how many of the run's lines it reaches, so
-            # pieces cut at another size after a settings change resume where the old ones stopped.
+        for covered, line, call, said_by in items:
+            # The next line's source position is how many items this piece covers, even across omitted lines.
             if lines and _size(lines) + len(line) + 1 > cap:
                 progress = (seq, covered)
                 flush()
@@ -261,24 +275,65 @@ def _day(run: AnyRunRecord) -> str:
     return datetime.fromtimestamp(run.created_at, UTC).date().isoformat()
 
 
+def _without_reply_fallback(text: str) -> str:
+    body = strip_user_turn_time_prefix(text)
+    reply = strip_matrix_rich_reply_fallback(body) if body.startswith(("> <@", "> * <@")) else body
+    return text.removesuffix(body) + reply if reply.strip() else ""
+
+
 def _episode_items(
     run: AnyRunRecord,
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig,
     speaker: Callable[[str | None], KnownEntity],
-) -> list[tuple[str, str | None, KnownEntity]]:
-    """Return a run's lines of one kind with who said each or called its tool, and the call each tool result lists."""
+    is_human_sender: Callable[[str | None], bool],
+    *,
+    start: int,
+) -> list[tuple[int, str, str | None, KnownEntity]]:
+    """Return pending evidence with its position in the run, line, call description, and speaker."""
     if is_draft_run(run):
         return []  # Drafts are not evidence for background extraction.
+    metadata = run.metadata or {}
+    recalled = "knowledge_graph" in recalled_sources(metadata)
     if episode_kind == "conversation":
-        spoken = [(speaker(said.sender), said.unredacted) for said in utterances(run)]
+        unproven_prompt = None
+        if recalled and (
+            metadata.get(INTERACTIVE_SELECTION_RUN_METADATA_KEY) is True
+            or metadata.get(GRAPH_UNPROVEN_PROMPT_RUN_METADATA_KEY) is True
+        ):
+            index = stored_prompt_index(run.messages)
+            if index < len(run.messages):
+                unproven_prompt = run.messages[index]
+        # Matrix copies are context even without the original or with recall off. After recall, keep human speakers and
+        # drop generated Matrix reply prefixes, not arbitrary Markdown or the meaning of pasted text.
+        spoken = [
+            (index, speaker(said.sender), said.unredacted)
+            for index, said in enumerate(utterances(run))
+            if index >= start
+            and said.message is not unproven_prompt
+            and not said.message.meta.own_thread_message
+            and said.message.meta.agent_relay != "own"
+            and (not recalled or (said.message.meta.agent_relay is None and is_human_sender(said.sender)))
+        ]
         # A speaker's name holds no colon, since Graphiti reads a speaker up to the first colon.
-        return [(f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by) for by, text in spoken]
-    executions = [execution for execution in run.tools or [] if is_evidence(execution)]
-    return [
-        (_tool_line(execution, settings), f"{execution.tool_name} {_digest(execution)}", speaker(None))
-        for execution in executions
-    ]
+        return [
+            (index, f"{by.name}: {one_line(_clean(text, settings.max_episode_chars))}", None, by)
+            for index, by, raw in spoken
+            if (text := _without_reply_fallback(raw) if recalled else raw)
+        ]
+    executions = (execution for execution in run.tools or [] if is_evidence(execution))
+    items = []
+    # Apply the recall filter after numbering: omitted results still occupy their original cursor slots.
+    for index, execution in enumerate(executions):
+        if index < start or (recalled and execution.tool_name != KNOWLEDGE_SEARCH_TOOL_NAME):
+            continue
+        result = _observed(execution, independent_only=recalled)
+        if recalled and not result:
+            continue
+        call = execution.tool_name if recalled else f"{execution.tool_name} {_digest(execution)}"
+        line = _tool_line(execution, result, settings, include_arguments=not recalled)
+        items.append((index, line, call, speaker(None)))
+    return items
 
 
 def _episode(
@@ -305,11 +360,17 @@ def _episode(
     )
 
 
-def _tool_line(execution: ToolExecution, settings: KnowledgeGraphIngestConfig) -> str:
+def _tool_line(
+    execution: ToolExecution,
+    result: str,
+    settings: KnowledgeGraphIngestConfig,
+    *,
+    include_arguments: bool,
+) -> str:
     outcome = "error" if execution.is_error else "result"
-    output = _clean(_observed(execution), settings.max_tool_result_chars)
+    output = _clean(result, settings.max_tool_result_chars)
     # Clipped to half a result, so arguments and result together stay within an episode.
-    arguments = tool_arguments(execution)[: settings.max_tool_result_chars // 2]
+    arguments = tool_arguments(execution)[: settings.max_tool_result_chars // 2] if include_arguments else ""
     return f"call {execution.tool_name}({arguments}) {outcome}: {output}"
 
 

@@ -22,6 +22,7 @@ from mindroom.history.request_messages import build_resume_request, replayed_his
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.llm.request_context import RequestAttribution
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
+from mindroom.memory.recall import reauthorize_paused_recall
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
@@ -333,6 +334,7 @@ class ResumeRunner:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""
         build = self.build
+        paused = reauthorize_paused_recall(paused, build, self.config, self.runtime_paths, self.execution_identity)
         native = restore_native_history(
             build.spec.model,
             persisted_run=paused,

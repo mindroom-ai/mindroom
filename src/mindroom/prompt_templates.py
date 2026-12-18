@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "openai_compat_identity",
+    "prompt_template_field_names",
     "render_prompt_template",
     "validate_prompt_template_fields",
 ]
@@ -74,7 +75,7 @@ def _parse_prompt_template(template: str) -> tuple[tuple[str, str | None, str | 
     return parsed_parts
 
 
-def _prompt_template_field_names(template: str) -> frozenset[str]:
+def prompt_template_field_names(template: str) -> frozenset[str]:
     """Return exact placeholder names used by one MindRoom prompt template."""
     return frozenset(field_name for _, field_name, _, _ in _parse_prompt_template(template) if field_name is not None)
 
@@ -119,7 +120,7 @@ def validate_prompt_template_fields(prompt_name: str, prompt_text: str) -> None:
         return
 
     try:
-        field_names = _prompt_template_field_names(prompt_text)
+        field_names = prompt_template_field_names(prompt_text)
     except _PromptTemplateError as exc:
         msg = f"Invalid prompt placeholder syntax for prompt override {prompt_name}: {exc}"
         raise ValueError(msg) from exc

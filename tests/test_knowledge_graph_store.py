@@ -40,6 +40,7 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.graph_recall_policy import _graph_recall_candidates
 from mindroom.knowledge_graph import clients as clients_module
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.async_support import run_on_loop
@@ -56,6 +57,7 @@ from mindroom.knowledge_graph.store import (
     _MergedEntities,
 )
 from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
+from mindroom.memory.file_backend import RECALL_SEARCH_LIMIT
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -127,7 +129,7 @@ async def _seed_fact(
     *,
     fact: str,
     source_description: str,
-    valid_at: datetime,
+    valid_at: datetime | None,
     invalid_at: datetime | None = None,
     seen: int = 1,
 ) -> str:
@@ -140,6 +142,7 @@ async def _seed_fact(
     async def seed(graphiti: Graphiti) -> str:
         driver = graphiti.driver
         embedder = graphiti.embedder
+        observed_at = valid_at or JAN
         episodes = [
             EpisodicNode(
                 name="episode",
@@ -147,7 +150,7 @@ async def _seed_fact(
                 source=EpisodeType.text,
                 source_description=source_description if seen == 1 else f"{source_description} #{index}",
                 content=fact,
-                valid_at=valid_at + timedelta(days=index),
+                valid_at=observed_at + timedelta(days=index),
             )
             for index in range(seen)
         ]
@@ -165,7 +168,7 @@ async def _seed_fact(
             fact=fact,
             group_id=scope.graph_name,
             episodes=[episode.uuid for episode in episodes],
-            created_at=valid_at,
+            created_at=observed_at,
             valid_at=valid_at,
             invalid_at=invalid_at,
         )
@@ -199,6 +202,72 @@ async def test_search_facts_returns_validity_and_sources(store: GraphitiStore) -
     ]
     # Each scope is its own graph, so a search in one never returns another's facts.
     assert await store.search_facts(BETA, "Alice Project Atlas", limit=5) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lexical", [True, False], ids=["lexical-only", "vector-only"])
+async def test_automatic_recall_finds_current_fact_below_the_historical_cutoff(
+    store: GraphitiStore,
+    lexical: bool,
+) -> None:
+    """Both native searches must filter ended facts before ranking an ongoing fact with a known end."""
+    config, paths = store._config_provider(), store._runtime_paths
+    scope = graph_scope("mind", config, paths, None)
+    original = "Alice leads Project Atlas"
+    for _ in range(RECALL_SEARCH_LIMIT):
+        await _seed_fact(store, scope, fact=original, source_description="old", valid_at=JAN, invalid_at=MAR)
+    current = "Alice now leads Project Atlas from the observatory."
+    future_end = MAR + timedelta(days=1)
+    await _seed_fact(store, scope, fact=current, source_description="new", valid_at=MAR, invalid_at=future_end)
+    vectors = [[-1.0] * 32] if lexical else await _HashEmbedder().aembed([original], purpose="query")
+    query = original if lexical else "nonmatchingterm"
+
+    with (
+        patch.object(_HashEmbedder, "aembed", return_value=vectors),
+        patch.object(store_module, "_runtime_store", lambda: store),
+        patch.object(store_module, "datetime", create=True) as clock,
+    ):
+        clock.now.return_value = MAR
+        historical = await store.search_facts(scope, query, RECALL_SEARCH_LIMIT)
+        candidates, notice, _ = await _graph_recall_candidates(query, "mind", config, paths, None)
+
+    assert [fact.fact for fact in historical] == [original] * RECALL_SEARCH_LIMIT
+    assert all(fact.invalid_at == MAR for fact in historical)
+    assert not notice
+    assert [candidate.item for candidate in candidates] == [current]
+    assert "valid 2026-03-09 until 2026-03-10" in candidates[0].text
+
+
+@pytest.mark.asyncio
+async def test_automatic_recall_uses_a_half_open_validity_interval(store: GraphitiStore) -> None:
+    """Neither not-yet-valid nor ended facts are current, and missing bounds impose no restriction."""
+    config, paths = store._config_provider(), store._runtime_paths
+    scope = graph_scope("mind", config, paths, None)
+    later = MAR + timedelta(seconds=1)
+    windows = [
+        ("starts now", MAR, None),
+        ("starts later", later, None),
+        ("ends now", JAN, MAR),
+        ("already ended", JAN, MAR - timedelta(seconds=1)),
+        ("open start", None, later),
+        ("both open", None, None),
+    ]
+    for label, start, end in windows:
+        await _seed_fact(
+            store,
+            scope,
+            fact=f"Atlas: {label}",
+            source_description="conversation: Atlas",
+            valid_at=start,
+            invalid_at=end,
+        )
+
+    with patch.object(store_module, "datetime", create=True) as clock:
+        clock.now.return_value = MAR
+        current = await store.search_facts(scope, "Atlas", len(windows), current_only=True)
+
+    assert {fact.fact for fact in current} == {"Atlas: starts now", "Atlas: open start", "Atlas: both open"}
+    clock.now.assert_called_once_with(UTC)
 
 
 @pytest.mark.asyncio

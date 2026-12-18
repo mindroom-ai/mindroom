@@ -60,6 +60,8 @@ from mindroom.history.types import (
     PreparedHistoryState,
     ResolvedReplayPlan,
 )
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -1760,6 +1762,11 @@ def test_user_text_matching_structured_prompt_shape_is_still_wrapped() -> None:
     )
 
 
+def _with_attachment_annotation(body: str, annotation: str) -> str:
+    block = render_enrichment_block([EnrichmentItem(key="attachments", text=annotation, persist=False)])
+    return f"{body}\n{block}"
+
+
 def test_fallback_thread_history_keeps_attachment_ids_without_inline_media(tmp_path: Path) -> None:
     """History attachments remain addressable without replaying their payloads."""
     image_path = tmp_path / "car.jpg"
@@ -1800,7 +1807,7 @@ def test_fallback_thread_history_keeps_attachment_ids_without_inline_media(tmp_p
     assert history_with_media.role == "user"
     assert history_with_media.content == render_msg_tag(
         sender="@alice:localhost",
-        body='look at this\n[attachments: att_car (image, "car.jpg")]',
+        body=_with_attachment_annotation("look at this", '[attachments: att_car (image, "car.jpg")]'),
         event_id="$img",
     )
     assert not history_with_media.images
@@ -1846,7 +1853,7 @@ def test_fallback_thread_history_maps_raw_media_events_to_attachment_ids(tmp_pat
 
     assert messages[0].content == render_msg_tag(
         sender="@alice:localhost",
-        body=f'photo.png\n[attachments: {attachment_id} (image, "photo.png")]',
+        body=_with_attachment_annotation("photo.png", f'[attachments: {attachment_id} (image, "photo.png")]'),
         event_id="$raw-img",
     )
     assert not messages[0].images
@@ -1944,11 +1951,17 @@ def test_fallback_thread_history_delimits_agent_audio_caption(tmp_path: Path) ->
     assert [message.role for message in messages] == ["user", "user", "user"]
     assert [_own_thread_message_text(message) for message in messages[:2]] == [
         "The lab closes at 7:41 PM",
-        '[audio message: Lab results "timing"]\n[attachments: att_voice (audio, "voice.ogg")]',
+        _with_attachment_annotation(
+            '[audio message: Lab results "timing"]',
+            '[attachments: att_voice (audio, "voice.ogg")]',
+        ),
     ]
     assert messages[1].content == render_msg_tag(
         sender="@mindroom_team:localhost",
-        body='[audio message: Lab results "timing"]\n[attachments: att_voice (audio, "voice.ogg")]',
+        body=_with_attachment_annotation(
+            '[audio message: Lab results "timing"]',
+            '[attachments: att_voice (audio, "voice.ogg")]',
+        ),
         event_id="$voice",
         sent_by_you=True,
     )
@@ -2014,11 +2027,14 @@ def test_fallback_thread_history_names_agent_media_by_attachment_id(tmp_path: Pa
     assert messages[0].role == "user"
     assert messages[0].content == render_msg_tag(
         sender="@mindroom_team:localhost",
-        body='here is the report\n[attachments: att_report (file, "report.pdf")]',
+        body=_with_attachment_annotation("here is the report", '[attachments: att_report (file, "report.pdf")]'),
         event_id="$agent-file",
         sent_by_you=True,
     )
-    assert _own_thread_message_text(messages[0]) == 'here is the report\n[attachments: att_report (file, "report.pdf")]'
+    assert _own_thread_message_text(messages[0]) == _with_attachment_annotation(
+        "here is the report",
+        '[attachments: att_report (file, "report.pdf")]',
+    )
     assert not messages[0].files
 
 
@@ -2102,7 +2118,7 @@ def test_fallback_thread_history_drops_cross_thread_attachments(tmp_path: Path) 
 
     assert messages[0].content == render_msg_tag(
         sender="@alice:localhost",
-        body='see files\n[attachments: att_in_thread (file, "in-thread.txt")]',
+        body=_with_attachment_annotation("see files", '[attachments: att_in_thread (file, "in-thread.txt")]'),
         event_id="$in-thread",
     )
     assert not messages[0].files
@@ -2140,7 +2156,7 @@ def test_fallback_thread_history_matches_thread_root_attachments(tmp_path: Path)
 
     assert messages[0].content == render_msg_tag(
         sender="@alice:localhost",
-        body='root image\n[attachments: att_root (image, "root.png")]',
+        body=_with_attachment_annotation("root image", '[attachments: att_root (image, "root.png")]'),
         event_id="$root",
     )
     assert not messages[0].images
@@ -2187,7 +2203,7 @@ def test_fallback_thread_history_renders_cross_room_fork_parent_attachments(tmp_
 
     assert messages[0].content == render_msg_tag(
         sender="@alice:localhost",
-        body='source image\n[attachments: att_src (image, "src.png")]',
+        body=_with_attachment_annotation("source image", '[attachments: att_src (image, "src.png")]'),
         event_id="$src_img",
     )
     assert messages[1].content == render_msg_tag(

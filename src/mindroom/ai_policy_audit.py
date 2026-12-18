@@ -18,7 +18,13 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
+from mindroom.config.resolution import (
+    memory_backend,
+    memory_reranker,
+    memory_search,
+    recalls_knowledge_graph,
+    team_uses_mem0,
+)
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.history.policy import static_compaction_fallbacks
 from mindroom.matrix_identifiers import authored_rooms_match
@@ -468,19 +474,28 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     backends = {memory_backend(config, name) for name in config.agents}
     if memory.auto_flush.enabled and "file" in backends:
         yield _Site("memory.auto_flush.extractor.model", "memory", memory.auto_flush.extractor.model)
-    uses_mem0 = "mem0" in (backends or {memory.backend}) or any(team_uses_mem0(config, name) for name in config.teams)
+    uses_mem0 = "mem0" in (backends or {memory_backend(config, None)}) or any(
+        team_uses_mem0(config, name) for name in config.teams
+    )
     graph = bool(config.knowledge_graph_agents())
     if semantic_embedder_configured(config):
         yield _Site("memory.embedder", "embedding", embedder)
     if uses_mem0:
         yield _Site("memory.llm", "memory", mem0_llm)
     yield from _scoped_mem0_sites(config, embedder, mem0_llm)
+    graph_readers = [name for name in config.agents if recalls_knowledge_graph(config, name)]
+    for name in graph_readers:
+        if _has_zone(config, name) and memory_backend(config, name) != "mem0":
+            yield _Site(f"{_agent_site(name)}.memory.embedder", "embedding", embedder, owner=name)
     yield _Site("knowledge_graph.model", "memory", config.knowledge_graph.model if graph else None)
     for name, base in config.knowledge_bases.items():
         if base.mode == "semantic":
             yield _Site(f"knowledge_bases.{name}.chunk_context_model", "memory", base.chunk_context_model)
+    pooled_rerank = [name for name in graph_readers if memory_reranker(config, name) is not None]
     if (rerank := config.reranker) and (
-        any(
+        pooled_rerank
+        # Explicit knowledge search can rerank the semantic file overlay independently of pooled recall.
+        or any(
             memory_backend(config, name) == "file" and memory_search(config, name).mode == "semantic"
             for name in config.agents
         )
@@ -489,7 +504,13 @@ def _memory_sites(config: Config) -> Iterator[_Site]:
     ):
         model = rerank.model if isinstance(rerank, KnowledgeRerankerConfig) else rerank.provider
         host = rerank.url if rerank.provider == "cohere" else None
-        yield _Site("reranker", "rerank", _Target(model, rerank.provider, rerank.tags, host))
+        target = _Target(model, rerank.provider, rerank.tags, host)
+        yield _Site("reranker", "rerank", target)
+        yield from (
+            _Site(f"{_agent_site(name)}.reranker", "rerank", target, owner=name)
+            for name in pooled_rerank
+            if _has_zone(config, name)
+        )
 
 
 def _speech(site: str, service: SpeechServiceConfig, *, owner: str | None = None) -> _Site:

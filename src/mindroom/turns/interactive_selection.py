@@ -24,6 +24,7 @@ from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import response_lifecycle_reservation_context
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.run_metadata_keys import INTERACTIVE_SELECTION_RUN_METADATA_KEY
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 
@@ -387,7 +388,10 @@ class InteractiveSelections:
                         source_event_id=source_event_id,
                         selected_value=selection.selected_value,
                     ),
-                    matrix_run_metadata=self.deps.turn_store.build_run_metadata(selection_handled_turn),
+                    matrix_run_metadata={
+                        **(self.deps.turn_store.build_run_metadata(selection_handled_turn) or {}),
+                        INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
+                    },
                     prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                         target=response_target,
                         source_event_ids=selection_handled_turn.source_event_ids,

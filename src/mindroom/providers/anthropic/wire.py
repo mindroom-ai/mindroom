@@ -133,6 +133,17 @@ class FormattedConversation:
     messages: list[dict[str, Any]]
     system: tuple[str, ...]
 
+    def needs_manual_thinking_omitted(self) -> bool:
+        """A manual tool continuation must start its last assistant turn with thinking."""
+        if len(self.messages) < 2:
+            return False
+        assistant, user = self.messages[-2:]
+        return (
+            assistant["role"] == "assistant"
+            and _answers_tool_calls(user)
+            and assistant["content"][0]["type"] not in _THINKING_BLOCK_TYPES
+        )
+
 
 def format_claude_messages(
     messages: Sequence[Message],

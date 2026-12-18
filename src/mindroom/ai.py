@@ -66,7 +66,7 @@ from mindroom.hooks.enrichment import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
@@ -74,6 +74,7 @@ from mindroom.llm.request_context import RequestAttribution, bind_llm_request_lo
 from mindroom.llm.runs import EMPTY_PROVIDER_CALLS, RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
+from mindroom.memory.contracts import RecallContext
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import (
     MemoryPromptParts,
@@ -81,7 +82,7 @@ from mindroom.memory.functions import (
     conversation_entrypoint_preamble,
     memory_capabilities,
 )
-from mindroom.memory.prompting import strip_user_turn_time_prefix
+from mindroom.memory.recall import reauthorize_paused_recall, recall_batches, turn_recall_sources
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import (
     NO_OWNER_EFFECTS,
@@ -139,10 +140,15 @@ from mindroom.tool_system.events import (
     StreamingToolTracker,
     append_stream_text,
 )
-from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    current_plugins,
+    detached_tool_scope,
+    tool_runtime_context,
+)
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.usage.turn import with_prior_usage
+from mindroom.user_turn_time import strip_user_turn_time_prefix
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -166,6 +172,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, ToolExecution
     from mindroom.llm.usage import Decoded
     from mindroom.media_inputs import MediaInputs
+    from mindroom.memory.contracts import RecallBatch
     from mindroom.owner_run_options import OwnerRunEffects
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
@@ -259,6 +266,7 @@ class _PreparedAgentRun:
     cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
     media: MediaInputs
+    recall_sources: frozenset[str]
 
     @property
     def prompt_text(self) -> str:
@@ -772,6 +780,13 @@ class _TurnRunContinuation:
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends as ``resume_from_session``'s does."""
         prepared = self.run_context.prepared_run
+        paused = reauthorize_paused_recall(
+            paused,
+            prepared.build,
+            self.run_context.config,
+            self.run_context.runtime_paths,
+            self.run_context.turn.execution_identity,
+        )
         return resume_from_session(
             self.spec,
             paused,
@@ -918,6 +933,8 @@ async def _prepare_turn_memory(
     config: Config,
     runtime_paths: RuntimePaths,
     conversation: ConversationRef | None,
+    *,
+    scoped_recall: Sequence[RecallBatch] = (),
 ) -> MemoryPromptParts:
     """Recall memories for a configured agent turn; personas and minimal turns recall none automatically."""
     if ctx.worker_sandbox is not None or ctx.persona is not None or ctx.agent_mode == "minimal":
@@ -929,6 +946,7 @@ async def _prepare_turn_memory(
         runtime_paths,
         execution_identity=ctx.execution_identity,
         conversation=conversation,
+        **({"scoped_recall": scoped_recall} if scoped_recall else {}),
     )
 
 
@@ -996,6 +1014,30 @@ async def _turn_model_and_provider(
         execution_identity=ctx.execution_identity,
     )
     return runtime_model, provider, None
+
+
+async def _prompt_branch_overlap(
+    ctx: ResponseTurnContext,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    backend: str,
+    *,
+    reuse_build: bool,
+    scoped_recall: bool,
+) -> tuple[bool, str | None]:
+    """Only overlap memory and agent build when neither needs the build's work or policy."""
+    if scoped_recall:
+        return False, "scoped_recall_tool_policy"
+    if backend != "file":
+        return backend == "mem0", None
+    if reuse_build or await asyncio.to_thread(
+        agent_build_can_overlap_file_memory,
+        ctx.entity_label,
+        config,
+        runtime_paths.storage_root,
+    ):
+        return True, None
+    return False, "default_workspace_scaffold_pending"
 
 
 @timed("system_prompt_assembly")
@@ -1073,17 +1115,15 @@ async def _prepare_agent_and_prompt(
 
     memory_backend = agent_memory_backend(config, agent_name)
     memory_conversation = _memory_conversation(ctx, config, runtime_paths, scope_context, provider=provider)
-    parallel_branches = memory_backend == "mem0"
-    serial_reason: str | None = None
-    if memory_backend == "file":
-        parallel_branches = reusable_build is not None or await asyncio.to_thread(
-            agent_build_can_overlap_file_memory,
-            agent_name,
-            config,
-            runtime_paths.storage_root,
-        )
-        if not parallel_branches:
-            serial_reason = "default_workspace_scaffold_pending"
+    recall_sources = turn_recall_sources(ctx, config, runtime_paths)
+    parallel_branches, serial_reason = await _prompt_branch_overlap(
+        ctx,
+        config,
+        runtime_paths,
+        memory_backend,
+        reuse_build=reusable_build is not None,
+        scoped_recall=bool(recall_sources),
+    )
     if pipeline_timing is not None:
         pipeline_timing.note(
             prompt_branches_parallel=parallel_branches,
@@ -1091,7 +1131,20 @@ async def _prepare_agent_and_prompt(
             prompt_branches_serial_reason=serial_reason,
         )
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
-    if parallel_branches:
+    if recall_sources:
+        runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
+        prompt_parts = await _prepare_turn_memory(
+            ctx,
+            config,
+            runtime_paths,
+            memory_conversation,
+            scoped_recall=await recall_batches(
+                ctx.prompt,
+                recall_sources,
+                RecallContext(build, config, runtime_paths, ctx.execution_identity),
+            ),
+        )
+    elif parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
             "system_prompt_assembly.memory_agent_join",
@@ -1147,6 +1200,20 @@ async def _prepare_agent_and_prompt(
             ),
             {},
         )
+    recall = render_transient_context((prompt_parts.recall_context,))
+    recall_messages = (
+        (
+            Message(
+                role="user",
+                content=recall,
+                is_turn_context=True,
+                ephemeral=bool(prompt_parts.recall_scopes) or not prompt_parts.recall_sources,
+                meta=MessageMeta(recall_scopes=prompt_parts.recall_scopes),
+            ),
+        )
+        if recall
+        else ()
+    )
     prepared_execution = await prepare_agent_execution_context(
         ctx,
         scope_context=scope_context,
@@ -1156,6 +1223,7 @@ async def _prepare_agent_and_prompt(
         prompt=current_turn_prompt,
         transient_context_messages=(
             *owner_effects.context_messages(),
+            *recall_messages,
             *transient_turn_messages(ctx, transient_turn_context),
         ),
         thread_history=ctx.thread_history,
@@ -1202,7 +1270,9 @@ async def _prepare_agent_and_prompt(
     logger.debug(
         "Prepared agent full prompt",
         agent=agent_name,
-        full_prompt=render_prepared_messages_text(turn.in_request_order()),
+        full_prompt=render_prepared_messages_text(
+            [message for message in turn.in_request_order() if not message.meta.recall_scopes],
+        ),
     )
     return _PreparedAgentRun(
         build=build,
@@ -1216,6 +1286,12 @@ async def _prepare_agent_and_prompt(
         cli_context=cli_context,
         memory_copy=memory_conversation.snapshot if memory_conversation is not None else None,
         media=prepared_execution.media,
+        # Check the locally built recall, not caller-provided runtime messages with similar metadata.
+        recall_sources=(
+            prompt_parts.recall_sources
+            if any(message.id == injected.id for injected in recall_messages for message in turn.transient)
+            else frozenset()
+        ),
     )
 
 
@@ -1228,7 +1304,7 @@ async def _prepare_agent_run_context(
     runtime_paths: RuntimePaths,
     config: Config,
     scope_context: ScopeSessionContext | None,
-    turn_recorder: TurnRecorder,
+    run: TurnRunState,
     on_model_resolved: Callable[[str], None] | None = None,
     model_call_budget: ModelCallBudget | None = None,
     loop_control: TurnLoopControl | None = None,
@@ -1252,6 +1328,9 @@ async def _prepare_agent_run_context(
         reusable.spec.model_functions.get("start_goal"),
     ):
         reusable = None
+    prompt_meta = EMPTY_META if run.record.prompt_folded else ctx.prompt_meta
+    if continuation.active_prompt_is_notice and ctx.agent_mode == "standard":
+        prompt_meta = replace(prompt_meta, synthetic_prompt=True)
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
@@ -1259,7 +1338,7 @@ async def _prepare_agent_run_context(
         live_vision=ctx.live_vision
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
-        prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
+        prompt_meta=prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
         current_prompt_is_structured=continuation.active_current_prompt_is_structured,
@@ -1309,6 +1388,7 @@ async def _prepare_agent_run_context(
     )
     if build.surface.mode == "minimal":
         metadata = dict(metadata or {}) | {"agent_mode": "minimal"}
+    run.recall_sources |= prepared_run.recall_sources
     metadata.pop(GOAL_START_INVOCATION_METADATA_KEY, None)
     if proposal and is_goal_start(build.spec.model_functions.get("start_goal")):
         metadata[GOAL_START_INVOCATION_METADATA_KEY] = ctx.goal_start_invocation
@@ -1318,11 +1398,11 @@ async def _prepare_agent_run_context(
         session_id=session_id,
         prepared_run=prepared_run,
         owner_effects=owner_effects,
-        metadata=metadata,
+        metadata=run.stamp_recall(metadata),
         request_template=request_template,
         config=config,
         runtime_paths=runtime_paths,
-        turn_recorder=turn_recorder,
+        turn_recorder=run.record,
         model_call_budget=model_call_budget,
         loop_control=loop_control,
     )
@@ -1802,7 +1882,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 runtime_paths=runtime_paths,
                 config=config,
                 scope_context=run.scope_context,
-                turn_recorder=run.record,
+                run=run,
                 on_model_resolved=sinks.on_model_resolved,
                 model_call_budget=run.model_call_budget,
                 continuation_count=run.continuation_count,

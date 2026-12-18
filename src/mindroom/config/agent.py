@@ -29,7 +29,7 @@ from mindroom.config.contacts import ContactsConfig  # noqa: TC001
 from mindroom.config.knowledge import KnowledgeGitConfig  # noqa: TC001
 from mindroom.config.legacy_fields import reject_legacy_agent_fields
 from mindroom.config.listening import ListenConfig  # noqa: TC001
-from mindroom.config.memory import AgentMemorySearchConfig, MemoryBackend  # noqa: TC001
+from mindroom.config.memory import AgentMemorySearchConfig, MemoryBackend, MemoryReader  # noqa: TC001
 from mindroom.config.mid_turn import MidTurnConfig  # noqa: TC001
 from mindroom.config.models import (
     CompactionOverrideConfig,
@@ -412,9 +412,13 @@ class AgentConfig(BaseModel):
     )
     memory_backend: MemoryBackend | None = Field(
         default=None,
+        description="Memory writer override; inherits memory.backend when omitted",
+    )
+    memory_recall: list[MemoryReader] | None = Field(
+        default=None,
         description=(
-            "Memory backend override for this agent ('mem0', 'file', 'none', or 'plugin:<name>'); "
-            "inherits memory.backend when omitted"
+            "Ordered automatic recall override. Inherits memory.recall unless this agent overrides its writer, "
+            "in which case omitted recall uses that writer's default"
         ),
     )
     memory_search: AgentMemorySearchConfig | None = Field(

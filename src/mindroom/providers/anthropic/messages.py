@@ -641,7 +641,9 @@ class ClaudeProvider:
             raise ValueError(msg)
         replay = request.native_compaction
         route = replay.route if replay is not None else None
-        manual_thinking = (settings.effective_thinking() or {}).get("type") == "enabled"
+        manual_thinking = (settings.effective_thinking() or {}).get("type") == "enabled" and not (
+            overrides.omit_thinking_setting
+        )
         projected, replays_checkpoint = native_replay_messages_for_route(
             request.messages,
             route=route,
@@ -666,6 +668,12 @@ class ClaudeProvider:
             earlier_thinking=earlier_thinking,
             provider=self.identity.provider,
         )
+        if manual_thinking and conversation.needs_manual_thinking_omitted():
+            # Legacy manual mode cannot continue a tool exchange after its thinking was stripped. Send the
+            # canonical exchange without the setting; legacy manual-capable models default to no thinking.
+            manual_thinking = False
+            request = replace(request, overrides=replace(overrides, omit_thinking_setting=True))
+            params = self._request_params(request, output_format, strict_tools=strict_tools)
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
             body["tools"] = tools

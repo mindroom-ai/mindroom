@@ -27,7 +27,8 @@ With [`rerank`](#searching-file-memory), on by default with an `openai_decisions
 ## Choosing a Backend
 
 Set the global backend with `memory.backend` (default `mem0`), and override it for one agent with `agents.<name>.memory_backend`.
-Either field accepts `mem0`, `file`, `none`, or `plugin:<name>`; for example, `memory.backend: plugin:notes` selects `notes` by default, and `memory_backend: file` under one agent keeps that agent on file memory.
+Either field accepts `mem0`, `file`, `none` (no writer), or `plugin:<name>`.
+The writer also supplies ordinary recall unless you configure [automatic recall sources](#automatic-graph-recall).
 A plugin selector is the exact name in the manifest of an enabled plugin that supplies a [memory backend](plugins.md#memory-backends).
 Switching backends does not move existing memories or make the new backend search the old one.
 `memory: none` is shorthand for `memory: {backend: none}`.
@@ -48,12 +49,51 @@ agents:
     memory_backend: none
 ```
 
-With `none`, the agent gets no memories in its prompt, stores none after its turns, and does not receive the `memory` tool.
+With `none`, the agent has no memory writer and does not receive the `memory` tool. It can still receive [automatic graph recall](#automatic-graph-recall) if configured.
 Credential-like values are removed on a best-effort basis before conversation text reaches memory automatically, through `mem0`, a plugin backend, auto-flush, a team's `MEMORY.md`, or a voice-call transcript sent to `mem0`; the transcript file itself is kept as spoken.
 What an agent writes itself, with the `memory` tool or in a [dreaming](#dreaming) run, is stored as written.
 Conversation history is separate and stays in the session; see [History & Compaction](configuration/history.md).
-Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
+Ordinary memory matches retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted. [Automatic recall that includes graph facts](#automatic-graph-recall) is an exception.
 OpenClaw-compatible agents use this same backend selection.
+
+## Automatic Graph Recall
+
+`memory.recall` is an optional ordered list of automatic recall sources: `file`, `mem0`, and `knowledge_graph`.
+When omitted, MindRoom recalls from the writer as usual; `none` has no ordinary recall.
+An explicit list includes the selected built-in writer if there is one, cannot read from another memory backend, and cannot repeat sources or be used with a plugin writer.
+Use `backend: none` with `recall: [knowledge_graph]` to recall the graph without writable memory, or select a writer and recall from both as shown below.
+In the dashboard, use **Memory Writer** and **Automatic Recall** to make these choices independently.
+Switching to a plugin writer removes unsupported explicit recall lists for that writer, including on agents and personal-agent settings that inherit it.
+Switching back does not restore those lists.
+Every agent that recalls from the graph must also have [`knowledge_graph: true`](knowledge-graph.md#enable-it), directly or through agent defaults, and the graph needs a configured model.
+
+```yaml
+knowledge_graph:
+  model: default
+agents:
+  researcher:
+    display_name: Researcher
+    knowledge_graph: true
+    memory_backend: file
+    memory_recall: [file, knowledge_graph]
+```
+
+**Everyone who can use a shared agent can receive facts from its shared graph, including facts from other users' conversations and tool results.**
+Use a [private agent](configuration/agents.md#private-instances) when requesters' evidence must stay separate.
+On ordinary agent turns, MindRoom selects a small set of current facts and memory matches together, with sources.
+`memory.search.mode` and `memory.search.rerank` also apply to this pool, including graph-only recall. The `include` and `exclude` globs filter file-memory indexing, not graph facts.
+MindRoom sends the pool to the configured reranker once, and only in semantic mode under the [file-memory reranking rules](#searching-file-memory): `rerank: true` enables it, unset enables it for `openai_decisions` and `typesafe`, and `rerank: false` disables it.
+Graph recall does not run on narrowed, minimal, persona, or team turns, or when graph search needs tool approval.
+Plugin hooks that gate tool calls or can transform tool results can also block implicit graph reads, even if the hooks are intended for unrelated tools.
+If an unrelated tool pauses the turn for approval, the selected evidence resumes with it only if the turn can still read the same graph.
+The whole pool sent with graph facts, including any writer matches, is omitted from completed session history and compaction summaries.
+When a turn uses graph recall, MindRoom keeps independent human statements as conversation evidence, including trusted voice transcripts and authenticated handoffs of a person's messages.
+Managed bot accounts, including retired accounts still recorded by MindRoom, and forwarded, moved, or reconstructed text whose human authorship isn't established are left out.
+List third-party bots in [`bot_accounts`](authorization.md#bot-accounts) to exclude them too. Unlisted bot accounts whose messages carry no recognized agent-authored marker can look like people. Display names and aliases do not establish authorship.
+Opt-in [LLM request logging](deployment/operational-log-events.md#debug-logging) (`debug.log_llm_requests`) still records the raw pool sent to the provider; protect those logs as sensitive data.
+Use `knowledge_graph` or `search_knowledge_base` for explicit graph lookups, including past facts; the `memory` tool still only searches or changes the selected writer's records and is unavailable with graph-only recall.
+
+**Downgrading:** Do not run an older MindRoom version that lacks automatic graph recall on session data that used it. Paused recall context and turns not yet ingested rely on the new readers. Restore a matching pre-opt-in backup of your config and state together instead.
 
 ## Memory Scopes
 
@@ -68,7 +108,8 @@ Each team fact is kept once: a team fact one member changes or deletes with the 
 An agent's memory reads cover its own scope and the scopes of the configured teams it belongs to, searched through the agent's own backend.
 A team's replies do not get automatic recall; with built-in memory, its team scope is filled from the conversations it answers, and its members recall it in their own replies.
 
-A configured team picks one backend from the members' effective backends, including inherited values:
+A configured team picks one backend from its members' effective writers, including inherited values.
+Automatic recall sources do not affect team memory.
 
 - All members use `file`: the team uses file memory.
 - All members use `none`: team memory is disabled.
@@ -90,7 +131,7 @@ The `mem0` and `chromadb` extras install on first use unless `MINDROOM_NO_AUTO_I
 
 `memory.embedder` sets the embedding model used by Mem0, semantic file-memory search, and [knowledge bases](knowledge.md#embedder-configuration).
 Mem0 supports the `openai` (default), `ollama`, `huggingface`, and `sentence_transformers` providers; semantic file memory and knowledge bases support [their own set](knowledge.md#embedder-configuration), which has `vertex_ai` instead of `huggingface`.
-Config load rejects `vertex_ai` if the global backend or an effective agent backend is `mem0`, or if effective backends include both `file` and `none`, since a team mixing those backends uses Mem0.
+Config load rejects `vertex_ai` if the default or any effective agent writer is Mem0, or if agents mix `file` and no writer (including graph-only agents), since a team mixing those writers uses Mem0.
 Selecting a plugin backend does not itself use MindRoom's configured embedder.
 
 | Field | Default | Description |

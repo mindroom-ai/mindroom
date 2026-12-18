@@ -67,6 +67,11 @@ class EntityNames:
     entries: dict[str, KnownEntity]
     # The agent or entry each agent Matrix ID and each listed alias stands for, in lower case.
     linked: dict[str, KnownEntity]
+    nonhuman_ids: frozenset[str]
+
+    def is_human_sender(self, sender: str | None) -> bool:
+        """Identify a human candidate by its attributed account, independent of display labels or aliases."""
+        return bool(sender and sender.startswith("@") and ":" in sender and sender not in self.nonhuman_ids)
 
     def speaker(self, sender: str | None, display_names: Mapping[str, str], own_agent: str) -> KnownEntity:
         """Return who said a message: the graph's own agent when ``sender`` is None, another agent, or a person.
@@ -147,4 +152,5 @@ def entity_names(config: Config, agent_keys: Mapping[str, str]) -> EntityNames:
         agents,
         entries,
         by_id | {matrix_id.casefold(): agents[key] for matrix_id, key in agent_keys.items()},
+        frozenset((*agent_keys, *config.bot_accounts)),
     )

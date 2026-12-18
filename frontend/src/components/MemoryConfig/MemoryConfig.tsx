@@ -5,7 +5,11 @@ import type {
   Config as MindRoomConfig,
   MemorySearchMode,
 } from "@/types/config";
-import { MemoryBackendSelect } from "@/components/MemoryBackendSelect";
+import {
+  AutomaticRecallSelect,
+  MemoryBackendSelect,
+  describeRecall,
+} from "@/components/MemoryBackendSelect";
 import { EditorPanel } from "@/components/shared/EditorPanel";
 import { FieldGroup } from "@/components/shared/FieldGroup";
 import { ParsedInput } from "@/components/shared/ParsedInput";
@@ -39,6 +43,7 @@ type MemorySettings = MindRoomConfig["memory"];
 /** MemoryConfig keys this page renders by hand; More settings shows the rest. */
 const MEMORY_EDITOR_FIELDS = [
   "backend",
+  "recall",
   "embedder",
   "search",
   "auto_flush",
@@ -303,8 +308,8 @@ export function MemoryConfig() {
       <div className="space-y-6">
         <div className="space-y-2">
           <p className="text-sm text-muted-foreground">
-            Configure the embedder for agent memory storage and retrieval. You
-            can also choose the memory backend and auto-flush behavior.
+            Choose where agents write memories and which sources they recall
+            before replying.
           </p>
         </div>
 
@@ -314,7 +319,19 @@ export function MemoryConfig() {
             value={memory.backend ?? "mem0"}
             onValidationChange={setMemoryBackendInvalid}
             onChange={(backend) =>
-              updateMemoryConfig({ ...(config?.memory ?? memory), backend })
+              updateMemoryConfig({
+                ...(config?.memory ?? memory),
+                backend,
+              })
+            }
+          />
+
+          <AutomaticRecallSelect
+            id="memory-recall"
+            writer={memory.backend ?? "mem0"}
+            value={memory.recall}
+            onChange={(recall) =>
+              updateMemoryConfig({ ...(config?.memory ?? memory), recall })
             }
           />
 
@@ -346,7 +363,7 @@ export function MemoryConfig() {
 
           <FieldGroup
             label="Embedding Model"
-            helperText="The model used to generate embeddings for memory storage"
+            helperText="Used by semantic memory and the Knowledge Graph. The Knowledge Graph uses it even without a memory writer."
             required
             htmlFor="model"
           >
@@ -722,9 +739,15 @@ export function MemoryConfig() {
           <h3 className="text-sm font-medium mb-3">Current Configuration</h3>
           <div className="space-y-2 text-sm">
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Backend:</span>
+              <span className="text-muted-foreground">Writer:</span>
               <span className="font-mono text-foreground">
                 {memory.backend || "mem0"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Automatic recall:</span>
+              <span className="text-foreground">
+                {describeRecall(memory.backend ?? "mem0", memory.recall)}
               </span>
             </div>
             {memory.embedder.config.credentials_service && (

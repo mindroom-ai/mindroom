@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import accumulate
 from typing import TYPE_CHECKING, Literal
@@ -13,8 +15,12 @@ from mindroom.config.knowledge_graph import KNOWLEDGE_GRAPH_SOURCE_ID, Knowledge
 from mindroom.config.main import Config
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.knowledge.read_protocol import SearchHit
-from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.history.conversation_text import own_thread_message
+from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
+from mindroom.knowledge.read_protocol import SOURCE_PATH_KEY, SearchHit
+from mindroom.knowledge.refresh_worker import _refresh_knowledge_binding
+from mindroom.knowledge.search import FILE_MEMORY_SOURCE_ID, AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.knowledge.utils import _resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge_graph.episodes import (
     RUN_DONE,
     RenderedEpisode,
@@ -27,11 +33,21 @@ from mindroom.knowledge_graph.names import entity_names
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.run_metadata_keys import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    HOOK_SOURCE_RUN_METADATA_KEY,
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
+    RECALL_SOURCES_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.store import LoggedRun
 from mindroom.tool_system.registry import builtin_tool_registry
+from tests.knowledge_test_support import patch_vector_store  # noqa: F401
+from tests.runtime_fixture_helpers import bind_runtime_paths
+from tests.runtime_fixture_helpers import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from mindroom.knowledge_graph.store import EpisodeKind
 
 ROOM = "!room:example.test"
@@ -95,6 +111,8 @@ def _render(
     episode_kind: EpisodeKind,
     settings: KnowledgeGraphIngestConfig = SETTINGS,
     thread_kind: _ThreadKind = "conversation",
+    *,
+    first_run_offset: int = 0,
 ) -> list[RenderedEpisode]:
     return render_episodes(
         _logged(runs),
@@ -104,6 +122,7 @@ def _render(
         settings=settings,
         names=NAMES,
         display_names=newest_display_names(_logged(runs)),
+        first_run_offset=first_run_offset,
     )
 
 
@@ -130,6 +149,91 @@ def test_conversation_run_renders_speakers_and_a_separate_tool_episode() -> None
     assert tool_results.source_description.startswith(f"tool_results: room {ROOM} thread {THREAD}; calls: get_issue ")
     assert conversation.reference_time == datetime.fromtimestamp(1_760_000_000, UTC)
     assert [item.progress for item in rendered] == [(1, RUN_DONE)] * 2
+
+
+def test_ordinary_replies_are_evidence_only_in_their_original_turn() -> None:
+    """A stored reply is evidence; Matrix context copies add none, even without a visible original run."""
+    original = _run("original")
+    follow_up = _run("follow-up", prompt="The launch team is ready.", answer="I'll notify them.")
+    follow_up.messages[:0] = [
+        own_thread_message(render_msg_tag(sender="@mindroom_mind:example.test", body=body, sent_by_you=True))
+        for body in ("Atlas ships Friday.", "A post without a stored turn.")
+    ]
+
+    [conversation] = _render([original, follow_up], "conversation")
+
+    assert conversation.episode.body.splitlines() == [
+        "alice: When does Atlas ship?",
+        "Mind: Atlas ships Friday.",
+        "alice: The launch team is ready.",
+        "Mind: I'll notify them.",
+    ]
+
+
+def test_recalled_turn_keeps_only_human_conversation_and_no_generic_tool_results() -> None:
+    """A recalled turn's model prose, other agents' posts, and even plain calculator results are not evidence."""
+    run = _run(
+        "recalled",
+        prompt="<messages>"
+        + render_msg_tag(sender="@alice:example.test", body="The crew arrived.")
+        + render_msg_tag(sender="@mindroom_research:example.test", body="Other model's prose.")
+        + "</messages>",
+        tools=[_tool("calculate", '{"result": 5}', a=2, b=3)],
+    )
+    run.messages.insert(
+        0,
+        own_thread_message(render_msg_tag(sender="@mindroom_mind:example.test", body="Own copy.", sent_by_you=True)),
+    )
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
+
+    [conversation] = _render([run], "conversation")
+    assert conversation.episode.body == "alice: The crew arrived."
+    assert _render([run], "tool_results") == []
+
+
+@pytest.mark.parametrize("recalled", [False, True])
+def test_configured_bot_is_not_a_human_speaker_in_recalled_evidence(recalled: bool) -> None:
+    """Use the configured account ID, not a person link or its shared display name."""
+    bot = "@external-bot:example.test"
+    config = Config.model_validate(
+        {
+            "agents": {"mind": {"display_name": "Mind"}},
+            "bot_accounts": [bot],
+            "knowledge_graph": {"aliases": {"Operator": [bot]}},
+        },
+    )
+    run = _run("mixed", answer="")
+    run.messages = [
+        Message(role="user", content=render_msg_tag(sender=bot, body="The bot found a lens.")),
+        Message(role="user", content=render_msg_tag(sender="@alice:example.test", body="I brought a mirror.")),
+    ]
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"] if recalled else []}
+    [episode] = render_episodes(
+        _logged([run]),
+        thread_kind="conversation",
+        episode_kind="conversation",
+        agent_name="mind",
+        settings=SETTINGS,
+        names=entity_names(config, {}),
+        display_names={bot: "Operator", "@alice:example.test": "Operator"},
+    )
+    assert ("The bot found a lens." in episode.episode.body) is not recalled
+    assert "I brought a mirror." in episode.episode.body
+
+
+def test_recalled_selection_keeps_other_human_context() -> None:
+    """Only the selected prompt is excluded; other speakers in the same stored run supply evidence."""
+    run = _run("selection", prompt="The user selected: Review")
+    context = render_msg_tag(sender="@bob:example.test", body="Door is open.")
+    run.messages.insert(0, Message(role="user", content=context))
+    run.metadata = {
+        **(run.metadata or {}),
+        RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"],
+        INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
+    }
+
+    [conversation] = _render([run], "conversation")
+    assert conversation.episode.body == "bob: Door is open."
 
 
 def test_no_tools_draft_runs_are_not_graph_evidence() -> None:
@@ -542,25 +646,93 @@ class _Index:
         return [self.hit]
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.asyncio
-async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not() -> None:
-    """The documents a knowledge search finds feed the graph, but the graph facts it returns beside them do not."""
-    docs = KnowledgeSource(
-        KnowledgeSourceDescription("docs", "Runbooks."),
-        _Index(SearchHit(content="Bob runs the Atlas launch.", name="atlas.md")),
+@pytest.mark.usefixtures("patch_vector_store")
+async def test_knowledge_search_documents_are_evidence_but_its_graph_facts_are_not(
+    tmp_path: Path,
+    use_async: bool,
+) -> None:
+    """Real overlay hits remain searchable, but aren't independent document evidence after graph recall."""
+    paths = make_runtime_paths(tmp_path)
+    base_id = "file_memory_docs"
+    docs = tmp_path / "docs"
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"mind": {"display_name": "Mind", "knowledge_bases": [base_id]}},
+                "knowledge_bases": {base_id: {"path": str(docs), "watch": False}},
+                "memory": {"backend": "file", "search": {"mode": "semantic"}},
+            },
+        ),
+        paths,
     )
-    graph = KnowledgeSource(
+    overlay = resolve_agent_file_memory_knowledge("mind", config, paths, execution_identity=None)
+    assert overlay is not None
+    relative_path = "memory/notes.md"
+    document = "Bob runs the Atlas launch."
+    memory = "The Atlas launch moved to June."
+    graph_fact = "Alice leads Project Atlas."
+    for root, text in ((docs, document), (overlay.root, f"- [id=m_20260110090000_aaaa1111] {memory}")):
+        file = root / relative_path
+        file.parent.mkdir(parents=True)
+        file.write_text(text + "\n", encoding="utf-8")
+    for base in (base_id, overlay.base_id):
+        assert (await _refresh_knowledge_binding(base, config=overlay.config, runtime_paths=paths)).published
+    resolution = (
+        await resolve_agent_knowledge_access_async("mind", config, paths)
+        if use_async
+        else _resolve_agent_knowledge_access("mind", config, paths)
+    )
+    knowledge = resolution.knowledge
+    assert knowledge is not None
+    overlay_source = next(source for source in knowledge.sources if source.description.base_id == overlay.base_id)
+    graph_source = KnowledgeSource(
         KnowledgeSourceDescription(KNOWLEDGE_GRAPH_SOURCE_ID, "Facts."),
-        _Index(SearchHit(content="- Alice leads Project Atlas", meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID})),
+        _Index(SearchHit(content=graph_fact, meta_data={"source": KNOWLEDGE_GRAPH_SOURCE_ID})),
     )
-    search = AgentKnowledge(sources=(docs, graph)).search_function(memory_search_available=False)
-    result = await search.entrypoint(query="Atlas")
-    run = _run("r1", tools=[_tool("search_knowledge_base", result, query="Atlas")])
+    mixed = replace(knowledge, sources=(*knowledge.sources, graph_source))
+    memory_only = AgentKnowledge(sources=(overlay_source,))
+    result = await mixed.search_function(memory_search_available=False).entrypoint(query="Atlas")
+    only_result = await memory_only.search_function(memory_search_available=False).entrypoint(query="Atlas")
+    graph_only = AgentKnowledge(sources=(graph_source,)).search_function(memory_search_available=False)
+    run = _run(
+        "r1",
+        tools=[
+            _tool("search_knowledge_base", only_result, query="Memory by itself"),
+            _tool("search_knowledge_base", result, query="Model-authored search"),
+            _tool("search_knowledge_base", await graph_only.entrypoint(query="Atlas"), query="No documents"),
+        ],
+    )
+    [ordinary] = _render([run], "tool_results")
+    assert document in ordinary.episode.body
+    assert ordinary.episode.body.count(memory) == 2
+    assert graph_fact not in ordinary.episode.body
+    assert "Model-authored search" in ordinary.episode.body
+    assert "No documents" not in ordinary.episode.body
 
-    _, tool_results = (item.episode for item in _episodes([run], "conversation"))
+    run.metadata = {**(run.metadata or {}), RECALL_SOURCES_RUN_METADATA_KEY: ["knowledge_graph"]}
+    [strict] = _render([run], "tool_results")
+    assert document in strict.episode.body
+    assert memory not in strict.episode.body
+    assert graph_fact not in strict.episode.body
+    assert "Model-authored search" not in strict.episode.body
+    source_description = f"tool_results: room {ROOM} thread {THREAD}; calls: search_knowledge_base"
+    assert strict.episode.source_description == source_description
+    assert [strict] == render_episodes(
+        _logged([run]),
+        thread_kind="conversation",
+        episode_kind="tool_results",
+        agent_name="mind",
+        settings=SETTINGS,
+        names=NAMES,
+        display_names={},
+        first_run_offset=1,
+    )
 
-    assert "Bob runs the Atlas launch." in tool_results.body
-    assert "Alice leads Project Atlas" not in tool_results.body
+    hits = json.loads(result)
+    assert {hit["meta_data"][SOURCE_PATH_KEY] for hit in hits if "name" in hit} == {relative_path}
+    assert [hit["meta_data"].get("source") for hit in hits] == [None, FILE_MEMORY_SOURCE_ID, KNOWLEDGE_GRAPH_SOURCE_ID]
 
 
 def test_no_knowledge_graph_function_is_evidence() -> None:
@@ -696,15 +868,19 @@ def test_a_split_run_resumes_without_loss_after_the_cap_changes() -> None:
     """Progress counts the run's results covered, so pieces cut at a new size resume where the old ones stopped."""
     run = _run("r1", tools=[_tool(f"fetch_{index}", "x" * 340 + f" result {index}") for index in range(8)])
 
-    def pieces(cap: int) -> list[RenderedEpisode]:
+    def pieces(cap: int, *, offset: int = 0) -> list[RenderedEpisode]:
         return _render(
             [run],
             "tool_results",
             KnowledgeGraphIngestConfig(max_episode_chars=cap, max_tool_result_chars=400),
+            first_run_offset=offset,
         )
 
     first = pieces(1000)[0]
-    resumed = [piece for piece in pieces(2000) if piece.progress > first.progress]
+    _, offset = first.progress
+    assert 0 < offset < 8
+    resumed = pieces(2000, offset=offset)
 
-    covered = first.episode.body + "".join(piece.episode.body for piece in resumed)
-    assert all(f"result {index}" in covered for index in range(8))
+    covered = [line.rsplit(" result ", 1)[1] for piece in [first, *resumed] for line in piece.episode.body.splitlines()]
+    assert covered == [str(index) for index in range(8)]
+    assert resumed[-1].progress == (1, RUN_DONE)

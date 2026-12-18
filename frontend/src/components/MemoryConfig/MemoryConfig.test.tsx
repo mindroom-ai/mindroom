@@ -56,7 +56,7 @@ describe("MemoryConfig", () => {
 
     expect(screen.getByText("Memory Configuration")).toBeInTheDocument();
     expect(
-      screen.getByText(/Configure the embedder for agent memory/),
+      screen.getByText(/Choose where agents write memories/),
     ).toBeInTheDocument();
   });
 
@@ -225,11 +225,11 @@ describe("MemoryConfig", () => {
         embedder: { config: { model: "custom" } },
       },
     });
-    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByLabelText(/Memory Writer/));
     fireEvent.click(screen.getByRole("option", { name: "File (markdown)" }));
     expect(input).not.toBeInTheDocument();
     expect(screen.getByLabelText("Auto Flush")).toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByLabelText(/Memory Writer/));
     fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
     const draft = screen.getByLabelText("Memory plugin name");
     expect(draft).toHaveValue("");
@@ -239,10 +239,68 @@ describe("MemoryConfig", () => {
     expect(screen.queryByLabelText("Auto Flush")).not.toBeInTheDocument();
   });
 
+  it("saves and reopens File + Graph, then keeps Graph when disabling the writer", async () => {
+    const { useConfigStore: store } = await vi.importActual<
+      typeof import("@/store/configStore")
+    >("@/store/configStore");
+    const agents = {
+      researcher: {
+        display_name: "Researcher",
+        role: "Research",
+        knowledge_graph: true,
+      },
+    };
+    const config = {
+      agents,
+      models: {},
+      router: { model: "default" },
+      memory: { ...mockConfig.memory!, backend: "file" as const },
+    };
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      committedGeneration: 1,
+    });
+    (useConfigStore as any).mockImplementation(() => store());
+    const editor = render(<MemoryConfig />);
+    fireEvent.click(screen.getByLabelText("Automatic Recall"));
+    fireEvent.click(
+      screen.getByRole("option", { name: "Include Knowledge Graph" }),
+    );
+    vi.mocked(fetch).mockResolvedValueOnce(new Response());
+    fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+    await waitFor(() => expect(store.getState().isDirty).toBe(false));
+    const saved = store.getState().loadedConfig!;
+    expect(saved).toMatchObject({
+      agents,
+      memory: { backend: "file", recall: ["file", "knowledge_graph"] },
+    });
+    editor.unmount();
+    store.setState({ config: saved });
+    render(<MemoryConfig />);
+    expect(screen.getByLabelText(/Memory Writer/)).toHaveTextContent("File");
+    expect(screen.getByLabelText("Automatic Recall")).toHaveTextContent(
+      "Include Knowledge Graph",
+    );
+    fireEvent.click(screen.getByLabelText(/Memory Writer/));
+    fireEvent.click(screen.getByRole("option", { name: "No writer" }));
+    expect(store.getState().config?.memory).toMatchObject({
+      backend: "none",
+      recall: ["knowledge_graph"],
+    });
+    expect(screen.getByText("Sources: Knowledge Graph")).toBeVisible();
+    expect(
+      screen.getByText(/Knowledge Graph.*even without a memory writer/),
+    ).toBeVisible();
+    expect(screen.getByLabelText(/Embedding Model/)).toHaveValue(
+      mockConfig.memory!.embedder.config.model,
+    );
+  });
+
   it("keeps incomplete and invalid names local until corrected or replaced", () => {
     mockStore({ memory: { ...mockConfig.memory!, backend: "none" } });
     const { rerender } = render(<MemoryConfig />);
-    fireEvent.click(screen.getByLabelText(/Memory Backend/));
+    fireEvent.click(screen.getByLabelText(/Memory Writer/));
     fireEvent.click(screen.getByRole("option", { name: "Plugin" }));
     const input = screen.getByLabelText("Memory plugin name");
     for (const value of ["", "Notes", " notes", "notes.py", "__headless__"]) {
@@ -270,7 +328,7 @@ describe("MemoryConfig", () => {
     expect(backendSelect).toBeInTheDocument();
     fireEvent.click(backendSelect!);
 
-    const disabledOption = await screen.findByText("Disabled (stateless)");
+    const disabledOption = await screen.findByText("No writer");
     fireEvent.click(disabledOption);
 
     await waitFor(() => {
@@ -581,28 +639,38 @@ describe("MemoryConfig", () => {
     expect(input).toHaveDisplayValue("300");
   });
 
-  it("enables auto flush and entrypoint search from their selects", async () => {
-    mockStore({
-      memory: { backend: "file", embedder: mockConfig.memory!.embedder },
-    });
-    render(<MemoryConfig />);
+  it.each([
+    { recall: undefined },
+    { recall: ["file", "knowledge_graph"] as const },
+  ])(
+    "enables auto flush and entrypoint search for the File writer with recall %j",
+    async ({ recall }) => {
+      mockStore({
+        memory: {
+          backend: "file",
+          recall: recall && [...recall],
+          embedder: mockConfig.memory!.embedder,
+        },
+      });
+      render(<MemoryConfig />);
 
-    fireEvent.click(document.getElementById("auto-flush-enabled")!);
-    fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
-    expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        auto_flush: expect.objectContaining({ enabled: true }),
-      }),
-    );
+      fireEvent.click(document.getElementById("auto-flush-enabled")!);
+      fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
+      expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          auto_flush: expect.objectContaining({ enabled: true }),
+        }),
+      );
 
-    fireEvent.click(document.getElementById("memory-search-entrypoint")!);
-    fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
-    expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        search: expect.objectContaining({ include_entrypoint: true }),
-      }),
-    );
-  });
+      fireEvent.click(document.getElementById("memory-search-entrypoint")!);
+      fireEvent.click(await screen.findByRole("option", { name: "Enabled" }));
+      expect(mockUpdateMemoryConfig).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          search: expect.objectContaining({ include_entrypoint: true }),
+        }),
+      );
+    },
+  );
 
   it("updates search include patterns without touching other search settings", async () => {
     mockStore({

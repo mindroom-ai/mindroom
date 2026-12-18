@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, UNSET, MessageMeta
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -27,6 +27,7 @@ logger = get_logger(__name__)
 
 COMPACTION_STATUS_KEY = "compaction_status"
 CONTEXT_GAUGE_KEY = "context_budget"
+_TOOL_CALL_FIELDS = frozenset({"id", "type", "function", "call_id", "namespace"})
 
 
 def stable_serialize(value: object) -> str:
@@ -113,6 +114,39 @@ def is_standing_turn_context(message: Message) -> bool:
     return message.is_turn_context and not is_consumable_runtime_event(message)
 
 
+def without_scoped_recall(
+    messages: Sequence[Message],
+    allowed_scopes: Mapping[str, str] | None = None,
+) -> Iterator[Message]:
+    """Omit unretained recall and rebuild dependent replies from their visible history."""
+    invalidated = False
+    allowed = allowed_scopes or {}
+    for message in messages:
+        scopes = message.meta.recall_scopes
+        if scopes and (not isinstance(scopes, tuple) or any(allowed.get(source) != scope for source, scope in scopes)):
+            invalidated = True
+        elif invalidated and message.role == "assistant":
+            # Once evidence leaves the prefix, no wire may reconstruct it from opaque or private model state.
+            # Keep the visible reply and tool exchange, including the IDs needed to associate calls and results.
+            yield replace(
+                message,
+                reasoning_content=None,
+                redacted_reasoning_content=None,
+                provider_data=None,
+                tool_calls=(
+                    [
+                        {key: value for key, value in call.items() if key in _TOOL_CALL_FIELDS}
+                        for call in message.tool_calls
+                    ]
+                    if message.tool_calls is not None
+                    else None
+                ),
+                meta=replace(message.meta, native_compaction=UNSET),
+            )
+        else:
+            yield message
+
+
 def included_in_summary_input(message: Message) -> bool:
     """Return whether portable compaction should read this message."""
     if message.ephemeral:
@@ -191,7 +225,7 @@ class Message:
     created_at: int = field(default_factory=_now)
     from_history: bool = False
     is_turn_context: bool = False
-    # Standing owner instructions are reconstructed from journal authority, never serialized or replayed.
+    # Not replayed into later turns. Only scoped graph recall may be stored for resuming its own paused turn.
     ephemeral: bool = False
     # An otherwise model-only prompt augmentation should not enter the next turn's history.
     history_content: str | None = field(default=None, repr=False)
@@ -343,6 +377,7 @@ class Message:
             created_at=created_at if isinstance(created_at, int) else _now(),
             from_history=data.get("from_history", False),
             is_turn_context=not data.get("add_to_agent_memory", True),
+            ephemeral=bool(meta.recall_scopes),
         )
 
 
@@ -499,4 +534,5 @@ __all__ = [
     "tool_result_view",
     "wake_prompt_event",
     "with_joined_system",
+    "without_scoped_recall",
 ]

@@ -1283,7 +1283,7 @@ async def test_recall_reranker_failure_matches_hybrid_recall(
     hybrid = await build_memory_prompt_parts("Tell me about the shed", "general", config)
     config.memory.search.rerank = True
     _configure_reranker(monkeypatch, config, _COHERE, reranker)
-    monkeypatch.setattr(file_backend_module, "_RECALL_RERANK_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(file_backend_module, "RECALL_DEADLINE_SECONDS", 0.05)
 
     reranked = await build_memory_prompt_parts("Tell me about the shed", "general", config)
 
@@ -1320,7 +1320,7 @@ async def test_a_stuck_reranker_build_holds_up_no_recall(config: Config, monkeyp
         return _StubReranker([0.9, 0.4])
 
     monkeypatch.setattr(rerank_module, "_create_reranker", stuck_build)
-    monkeypatch.setattr(file_backend_module, "_RECALL_RERANK_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(file_backend_module, "RECALL_DEADLINE_SECONDS", 0.05)
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
     try:
         for _turn in range(2):

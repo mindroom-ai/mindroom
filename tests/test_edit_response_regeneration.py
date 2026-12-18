@@ -33,6 +33,7 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.run_metadata_keys import (
+    INTERACTIVE_SELECTION_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY,
 )
@@ -2462,6 +2463,7 @@ async def test_on_reaction_tracks_response_event_id(tmp_path: Path) -> None:
         assert request.matrix_run_metadata == {
             MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$reaction:example.com"],
             MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$question:example.com"],
+            INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
             "requester_id": "@user:example.com",
         }
 
@@ -2639,6 +2641,7 @@ async def test_on_message_routes_interactive_text_selection_through_turn_ingress
     assert request.matrix_run_metadata == {
         MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: ["$selection:example.com"],
         MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY: ["$question:example.com"],
+        INTERACTIVE_SELECTION_RUN_METADATA_KEY: True,
         "requester_id": "@user:example.com",
     }
     assert await bot._turn_store.is_handled(room.room_id, "$question:example.com")
