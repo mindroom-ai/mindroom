@@ -11685,7 +11685,7 @@ def main(args):
 - There is no limit on the number of items.
   The run's `max_concurrent`, 16 unless `workflow_write(action="start", ...)` was given another number, is how many agent and tool calls of the run work at the same time; the others wait `queued` and start in the order they were made.
   A call that waits for an approval keeps its concurrency place until it finishes, so queued calls wait for a free place.
-  A queued call has started nothing: when the run is cancelled it never starts, and after a restart the next attempt runs it.
+  Cancelling a run does not dispatch its queued calls.
   An agent that kept working over a restart goes on at once, so for that time the run may work on more calls than its limit.
   `foreach(items, fn, max_concurrent=4)` and `parallel(fns, max_concurrent=4)` hold one fan-out to fewer.
   The script itself works on at most 256 items of one fan-out at a time, whatever the limit.
@@ -11769,6 +11769,10 @@ A restart of MindRoom, a plugin reload, a worker configuration change, or a lost
 The run's job stays `running`, and within about a minute of the interruption, or of MindRoom's start, the run gets its next attempt, which replays the script as a resume does.
 A write that finished before the interruption is not made again, and neither is a write whose end is unknown: that call is `indeterminate`, as described above.
 A run whose script had already returned its report ends with that report and gets no new attempt.
+
+The rules below describe ordinary recovery, which can retry queued calls.
+When a live amendment protects earlier calls, the next attempt retries a queued call only if it can prove the work did not start and queueing the call had no effect.
+If queueing drained session mail, withdrew unread mail from the call it replaced, or may have had an effect, the next attempt keeps the `interrupted` outcome instead of rerunning the call.
 
 - The next attempt starts once the requester's access to the agent in the run's room is confirmed; while MindRoom cannot check it yet, for example because the agent's bot has not synced or room membership is still loading after a start, the run waits `starting`.
   Every attempt is checked in this way when it starts, the first one of a run and one that `workflow_write(action="resume", ...)` asked for included.

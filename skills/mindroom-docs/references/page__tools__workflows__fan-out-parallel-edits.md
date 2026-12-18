@@ -27,7 +27,7 @@ def main(args):
 - There is no limit on the number of items.
   The run's `max_concurrent`, 16 unless `workflow_write(action="start", ...)` was given another number, is how many agent and tool calls of the run work at the same time; the others wait `queued` and start in the order they were made.
   A call that waits for an approval keeps its concurrency place until it finishes, so queued calls wait for a free place.
-  A queued call has started nothing: when the run is cancelled it never starts, and after a restart the next attempt runs it.
+  Cancelling a run does not dispatch its queued calls.
   An agent that kept working over a restart goes on at once, so for that time the run may work on more calls than its limit.
   `foreach(items, fn, max_concurrent=4)` and `parallel(fns, max_concurrent=4)` hold one fan-out to fewer.
   The script itself works on at most 256 items of one fan-out at a time, whatever the limit.
