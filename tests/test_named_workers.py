@@ -21,6 +21,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
 from mindroom.custom_tools.terminal import TerminalTools
@@ -45,7 +46,6 @@ from mindroom.tool_system.worker_routing import (
     resolve_worker_target,
 )
 from mindroom.workers import named as named_module
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.models import WorkerHandle, WorkerSandboxConfig, WorkerSpec
 from mindroom.workers.named import (

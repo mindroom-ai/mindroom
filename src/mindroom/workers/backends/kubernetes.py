@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.credentials.manager import get_runtime_credentials_manager, sync_shared_credentials_to_worker
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
@@ -20,13 +21,7 @@ from mindroom.tool_system.worker_routing import (
     worker_id_for_key,
     worker_log_id,
 )
-from mindroom.workers.backend import (
-    WorkerBackendError,
-    effective_idle_status,
-    filter_and_sort_worker_handles,
-    mirrored_credential_services,
-)
-from mindroom.workers.backend_kinds import WorkerBackendKind
+from mindroom.workers.backend import effective_idle_status, filter_and_sort_worker_handles, mirrored_credential_services
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,

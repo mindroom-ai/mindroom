@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, get_args
 
 from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
@@ -72,7 +73,6 @@ from mindroom.tool_system.tool_environment import (
 )
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolReceiptText
 from mindroom.tool_system.tool_schema import closed_parameters
-from mindroom.workers.backend_kinds import scratch_workers_enabled
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:

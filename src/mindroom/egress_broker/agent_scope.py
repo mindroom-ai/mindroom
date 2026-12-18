@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.egress_broker.env import EGRESS_TOOL_NAME, egress_broker_serves_workers
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.workers.backend import WorkerBackendError
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config

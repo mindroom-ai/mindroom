@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import agent_policy, agent_tool_facts, expanded_tool_names
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.declarations import is_ai_service_tool
@@ -19,7 +20,6 @@ from mindroom.tool_system.settings import (
     resolve_tool_settings,
     validate_authored_tool_entry_overrides,
 )
-from mindroom.workers.backend_kinds import scratch_workers_enabled
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 
 if TYPE_CHECKING:

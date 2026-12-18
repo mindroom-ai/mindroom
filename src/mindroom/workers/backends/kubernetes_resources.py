@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import httpx
 
 from mindroom import constants
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, config_relative_path, runtime_paths_with_storage_root
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
@@ -49,7 +50,7 @@ from mindroom.tool_system.worker_routing import (
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import WorkerStartTimeoutError
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.workers.models import WorkerMaintenanceResult
 
 if TYPE_CHECKING:
@@ -14,7 +15,6 @@ __all__ = [
     "RetiringWorkerBackend",
     "WorkerBackend",
     "WorkerBackendDefaults",
-    "WorkerBackendError",
     "WorkerBackendShuttingDownError",
     "WorkerStartTimeoutError",
     "begin_worker_backend_shutdown",
@@ -24,10 +24,6 @@ __all__ = [
     "mirrored_credential_services",
     "worker_startup_timeout_seconds",
 ]
-
-
-class WorkerBackendError(RuntimeError):
-    """Raised when a worker backend cannot satisfy a request."""
 
 
 class WorkerBackendShuttingDownError(WorkerBackendError):

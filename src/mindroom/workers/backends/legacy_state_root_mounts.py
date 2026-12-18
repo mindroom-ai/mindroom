@@ -6,9 +6,8 @@ import json
 import time
 from typing import TYPE_CHECKING
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.logging_config import get_logger
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker, kubernetes
 from mindroom.workers.backends._lifecycle import mark_worker_idle
 from mindroom.workers.backends.docker_config import LABEL_STORAGE_LAYOUT, LABEL_STORAGE_LAYOUT_VALUE

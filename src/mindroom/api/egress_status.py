@@ -20,6 +20,7 @@ from mindroom.config.egress_broker import (
     GitHubRepositoryAccess,
 )
 from mindroom.config.egress_presets import EGRESS_PRESETS
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.egress_broker.key_access import egress_key_access, service_key_refusal
@@ -47,7 +48,6 @@ from mindroom.egress_broker.user_services import (
 from mindroom.logging_config import get_logger
 from mindroom.oauth.service import oauth_provider_service_account_configured
 from mindroom.requester_identity import resolve_human_requester_alias
-from mindroom.workers.backend import WorkerBackendError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping

@@ -40,6 +40,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.resolution import agent_policy, agent_tool_facts, memory_plugin_selectors
 from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,
     load_yaml_config_source_with_digests,
@@ -60,7 +61,6 @@ from mindroom.tool_system.settings import (
     offered_functions,
     validate_authored_tool_entry_overrides,
 )
-from mindroom.workers.backend_kinds import scratch_workers_enabled
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, Union, cast, get_args, get
 import pydantic
 
 from mindroom import yaml_io
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import kubernetes_worker_storage_subpath_prefix, runtime_env_values
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.private_storage.private_instance_identity_store import (
@@ -31,7 +32,6 @@ from mindroom.runtime_env_policy import (
     credentials_encryption_key_value,
 )
 from mindroom.tool_system.worker_routing import resolved_worker_key_scope
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends._config_helpers import (
     read_bool_env,
     read_env,

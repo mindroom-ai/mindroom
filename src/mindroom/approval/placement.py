@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.workers.backend_kinds import requests_dedicated_worker, scratch_workers_enabled
+from mindroom.workers.backend_kinds import requests_dedicated_worker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

@@ -14,13 +14,13 @@ from urllib.parse import urlsplit
 
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.agent_cli_launchers import local_agent_cli_bin_dir
+from mindroom.config.worker_backend import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tools import shell as shell_tool
-from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 if TYPE_CHECKING:

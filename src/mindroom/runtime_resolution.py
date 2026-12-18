@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from yaml import YAMLError
 
 from mindroom.config.resolution import agent_knowledge_base_ids, agent_policy
+from mindroom.config.worker_backend import scratch_workers_enabled, worker_backend_kind
 from mindroom.constants import (
     RuntimePaths,
     config_relative_path,
@@ -33,7 +34,6 @@ from mindroom.tool_system.worker_routing import (
     shared_storage_root,
     written_by_other_workers,
 )
-from mindroom.workers.backend_kinds import scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.placements import ThreadWorkerPlacement, placement_for_session
 from mindroom.workspaces import (
     ResolvedAgentWorkspace,

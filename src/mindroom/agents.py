@@ -39,6 +39,7 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
+from mindroom.config.worker_backend import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
@@ -122,12 +123,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import (
-    WorkerBackendKind,
-    scratch_workers_enabled,
-    worker_backend_kind,
-    worker_mounts_agent_workspace,
-)
+from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
 from mindroom.workers.named import shell_offers_named_workers
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
 

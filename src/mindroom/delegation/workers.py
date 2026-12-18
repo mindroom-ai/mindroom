@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, TypeIs
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import create_background_task
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -16,13 +22,8 @@ from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import (
-    WorkerBackendKind,
-    requests_dedicated_worker,
-    scratch_workers_enabled,
-    worker_backend_kind,
-)
+from mindroom.workers.backend import RetiringWorkerBackend
+from mindroom.workers.backend_kinds import requests_dedicated_worker
 from mindroom.workers.backends.kubernetes_config import (
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,

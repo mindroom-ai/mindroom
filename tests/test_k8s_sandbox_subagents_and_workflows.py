@@ -33,6 +33,7 @@ from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig, ToolConfigEntry
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, resolve_runtime_paths, write_startup_manifest
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
@@ -99,7 +100,6 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.turn_model import TurnModel
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend

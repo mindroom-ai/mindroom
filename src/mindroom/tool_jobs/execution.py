@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -82,7 +83,6 @@ from mindroom.tool_system.tool_function import (
 )
 from mindroom.tool_system.tool_hooks import mask_given_secret_text, owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect
-from mindroom.workers.backend_kinds import scratch_workers_enabled
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence

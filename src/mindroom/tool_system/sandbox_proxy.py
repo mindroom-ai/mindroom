@@ -21,6 +21,12 @@ import httpx
 
 from mindroom.ai_policy import narrowed_ai_policy
 from mindroom.browser.call_limit import browser_request_budget_seconds
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.constants import (
     EXECUTION_ENV_TOOL_NAMES,
     RETAINED_MEDIA_MAX_BYTES,
@@ -78,8 +84,6 @@ from mindroom.tool_system.worker_routing import (
     serialize_tool_execution_identity,
 )
 from mindroom.trafilatura_call_limit import trafilatura_request_budget_seconds
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
 from mindroom.workers.models import (
     SANDBOX_ALLOWED_TOOLKITS,
     ProgressSink,

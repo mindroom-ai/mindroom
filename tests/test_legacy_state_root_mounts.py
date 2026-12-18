@@ -9,9 +9,9 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config import ConfigException
 
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.orchestrator import main
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import legacy_state_root_mounts
 from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts

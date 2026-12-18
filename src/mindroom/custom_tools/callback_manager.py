@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.callbacks.script import build_callback_script, prune_orphaned_callback_scripts, write_callback_script
 from mindroom.config.validation import non_empty_stripped
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import DEFAULT_MINDROOM_URL
 from mindroom.custom_tools.external_trigger_context import (
     ExternalTriggerContextError,
@@ -29,7 +30,6 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import shared_storage_root
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.runtime import worker_visible_storage_root
 
 if TYPE_CHECKING:

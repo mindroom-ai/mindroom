@@ -6,6 +6,7 @@ from copy import copy
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.config.models import EffectiveToolConfig
+from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
@@ -15,7 +16,6 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy, current_tool
 from mindroom.tool_system.settings import safe_tool_init_override_fields
 from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.toolkits import configure_toolkit_functions
-from mindroom.workers.backend_kinds import scratch_workers_enabled
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

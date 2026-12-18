@@ -24,6 +24,12 @@ from typing import TYPE_CHECKING
 
 from mindroom.background_tasks import create_background_task
 from mindroom.config.resolution import agent_policy
+from mindroom.config.worker_backend import (
+    WorkerBackendError,
+    WorkerBackendKind,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.resources import current_response_resources
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
@@ -34,8 +40,7 @@ from mindroom.tool_system.worker_routing import (
     resolved_worker_key_scope,
     worker_log_id,
 )
-from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
+from mindroom.workers.backend import RetiringWorkerBackend
 from mindroom.workers.backends.kubernetes_config import (
     NAMED_WORKERS_MAX_ENV,
     configured_named_workers_max,

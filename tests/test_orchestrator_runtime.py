@@ -55,6 +55,7 @@ from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.matrix import EventJournalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig, RouterConfig
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
     RuntimePaths,
@@ -123,7 +124,6 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion, run_sync_tool_entrypoint
 from mindroom.tool_system.worker_routing import resolve_worker_key
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.models import ConfiguredWorkerBackend, WorkerSpec
 from mindroom.workflow_runs.limits import WorkflowLimits
