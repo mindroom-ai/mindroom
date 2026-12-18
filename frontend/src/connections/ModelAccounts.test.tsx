@@ -47,6 +47,13 @@ const pending = (expiresIn = 900): ModelAccountChallenge => ({
 const json = <A extends ModelAccount>(
   value: ModelAccountsResponse<A> | ModelAccountChallenge,
 ) => new Response(JSON.stringify(value));
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 const requests = () =>
   vi.mocked(fetch).mock.calls.filter(([url]) => url === path);
 const refreshPath = `${path}/codex/refresh`;
@@ -236,6 +243,90 @@ it("checks allowance only when the connected personal card is visible and aborts
   await act(async () => rerender(personalModels(false)));
   expect(init?.signal?.aborted).toBe(true);
 });
+
+it("waits for the re-entry list before checking allowance again", async () => {
+  account = connected;
+  refresh = () => new Response(JSON.stringify(connected));
+  const { rerender } = await act(async () => render(personalModels()));
+  expect(requests()).toHaveLength(1);
+  expect(refreshes()).toHaveLength(1);
+  await act(async () => rerender(personalModels(false)));
+
+  const reentry = deferredResponse();
+  read = () => reentry.promise;
+  await act(async () => rerender(personalModels()));
+  expect(requests()).toHaveLength(2);
+  expect(refreshes()).toHaveLength(1);
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Checking model accounts",
+  );
+
+  await act(async () => reentry.resolve(json({ accounts: [connected] })));
+  expect(refreshes().map(([, init]) => init?.body)).toEqual([
+    '{"force":false}',
+    '{"force":false}',
+  ]);
+  expect(refreshes()[1][1]?.signal?.aborted).toBe(false);
+});
+
+it.each(["empty", "older"] as const)(
+  "keeps live allowance when Show usage returns an %s quota snapshot",
+  async (snapshot) => {
+    const now = new Date("2030-01-15T12:00:00Z");
+    vi.setSystemTime(now);
+    const reading = {
+      label: "5-hour window",
+      remaining_percent: 68,
+      resets_at: new Date(+now + 60_000).toISOString(),
+    };
+    const live = {
+      ...connected,
+      allowance: { windows: [reading], limits_observed_at: now.toISOString() },
+    };
+    const empty = { windows: [], limits_observed_at: null };
+    const quota =
+      snapshot === "empty"
+        ? empty
+        : {
+            windows: [{ ...reading, remaining_percent: 42 }],
+            limits_observed_at: new Date(+now - 60_000).toISOString(),
+          };
+    const report: ModelAccountUsage = {
+      ...quota,
+      connection: null,
+      reported_tokens_7d: 4321,
+      incomplete: false,
+    };
+
+    account = { ...connected, allowance: empty };
+    const liveResponse = deferredResponse();
+    const usageResponse = deferredResponse();
+    refresh = () => liveResponse.promise;
+    await show();
+    expect(refreshes()).toHaveLength(1);
+    vi.mocked(fetch).mockImplementationOnce((url, init) => {
+      expect(url).toBe(`${path}/codex/usage`);
+      expect(init?.method).toBe("GET");
+      return usageResponse.promise;
+    });
+
+    if (snapshot === "empty") await click("Show usage");
+    await act(async () =>
+      liveResponse.resolve(new Response(JSON.stringify(live))),
+    );
+    const meter = () =>
+      screen.getByRole("progressbar", { name: reading.label });
+    expect(meter()).toHaveValue(68);
+    if (snapshot === "older") await click("Show usage");
+    expect(button("Loading usage…")).toBeDisabled();
+
+    await act(async () =>
+      usageResponse.resolve(new Response(JSON.stringify([report]))),
+    );
+    expect(meter()).toHaveValue(68);
+    expect(screen.getByText(`${(4321).toLocaleString()} tokens`)).toBeVisible();
+  },
+);
 
 it.each([404, 405, 204])(
   "manual refresh handles HTTP %i without guessing from its message",
