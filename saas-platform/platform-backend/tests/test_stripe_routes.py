@@ -56,6 +56,11 @@ class TestStripeRoutesEndpoints:
         """Mock Stripe client."""
         with patch("backend.routes.stripe_routes.stripe") as mock:
             mock.api_key = "sk_test_mock"
+            mock.StripeError = stripe.StripeError
+            mock.IdempotencyError = stripe.IdempotencyError
+            mock.checkout.Session.retrieve.return_value = Mock(
+                status="open", url="https://checkout.stripe.com/pay/cs_test_123"
+            )
             yield mock
 
     @pytest.fixture
@@ -85,10 +90,6 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
-
             # Make request
             response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
 
@@ -156,34 +157,17 @@ class TestStripeRoutesEndpoints:
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test creating checkout for new customer."""
-        # Setup - no existing customer
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": None})
+        binding = mock_supabase.table().select().eq().single()
+        binding.execute.side_effect = [
+            Mock(data={"stripe_customer_id": None}),
+            Mock(data={"stripe_customer_id": "cus_new_123"}),
+        ]
+        mock_stripe.Customer.create.return_value = Mock(id="cus_new_123")
 
-        # Mock pricing functions
-        with (
-            patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
-            patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
-        ):
-            # Mock customer creation
-            mock_customer = Mock()
-            mock_customer.id = "cus_new_123"
-            mock_stripe.Customer.create.return_value = mock_customer
+        response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
 
-            # Mock checkout session
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
-
-            # Mock update
-            mock_supabase.table().update().eq().execute.return_value = Mock()
-
-            # Make request
-            response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
-
-            # Verify
-            assert response.status_code == 200
-            data = response.json()
-            assert data["url"] == "https://checkout.stripe.com/pay/cs_test_123"
+        assert response.status_code == 200
+        assert mock_stripe.checkout.Session.create.call_args.kwargs["customer"] == "cus_new_123"
 
     def test_checkout_uses_single_flat_price(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
@@ -199,10 +183,6 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_checkout_session = Mock()
-            mock_checkout_session.url = "https://checkout.stripe.com/pay/cs_test_123"
-            mock_stripe.checkout.Session.create.return_value = mock_checkout_session
-
             response = client.post("/stripe/checkout", json={"tier": "pro", "billing_cycle": "monthly"})
 
             # Verify
@@ -234,7 +214,6 @@ class TestStripeRoutesEndpoints:
             data={"stripe_customer_id": "cus_test_123"}
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = history
-        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
         with (
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
@@ -260,7 +239,6 @@ class TestStripeRoutesEndpoints:
     ) -> None:
         mock_supabase.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": "cus_1"})
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
-        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
         response = client.post("/stripe/checkout", json={"tier": tier, "billing_cycle": cycle})
 
@@ -303,7 +281,6 @@ class TestStripeRoutesEndpoints:
             _subscription("sub_existing", status, "price_test_123")
         ]
         mock_stripe.billing_portal.Session.create.return_value = Mock(url="https://billing.stripe.com/session/x")
-        mock_stripe.checkout.Session.create.return_value = Mock(url="https://checkout.stripe.com/pay/cs_test_123")
 
         with patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"):
             response = client.post("/stripe/checkout", json={"tier": "hobby", "billing_cycle": "monthly"})
@@ -490,7 +467,7 @@ class TestStripeRoutesEndpoints:
             patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"),
             patch("backend.routes.stripe_routes.is_trial_enabled_for_plan", return_value=False),
         ):
-            mock_stripe.checkout.Session.create.side_effect = Exception("Checkout error")
+            mock_stripe.checkout.Session.create.side_effect = stripe.APIConnectionError("Checkout error")
 
             # Make request
             response = client.post("/stripe/checkout", json={"tier": "byok", "billing_cycle": "monthly"})
