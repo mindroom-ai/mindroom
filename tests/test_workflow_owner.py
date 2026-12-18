@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -21,9 +22,14 @@ from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
+from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import engine as engine_module
+from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
@@ -492,3 +498,93 @@ async def test_attempt_after_an_interruption_starts_with_the_limits_the_agent_ha
     limits = stack.scripts.limits[-1]
     assert limits is not None
     assert limits.max_tool_calls_per_minute == 7
+
+
+@pytest.mark.asyncio
+async def test_owner_can_steer_once_without_changing_earlier_inbox_reads(stack: WorkflowStack) -> None:
+    """Owner mail uses the existing inbox and retry receipt without editing earlier reads."""
+    await _started(stack)
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+    waiting = await stack.submit("@1", "inbox", {"wait_seconds": 30})
+    assert waiting.state is WorkflowNodeState.WAITING
+    send = {"action": "steer", "run_id": stack.run_id, "message": "add a benchmark", "call_id": "one-steer"}
+
+    first = json.loads(await stack.call("workflow_write", **send))
+    assert json.loads(await stack.call("workflow_write", **send)) == first
+    assert first["delivered"] == 1
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+    received = (await stack.settled(waiting)).result["messages"]
+    assert [(msg["from"], msg["origin"], msg["text"]) for msg in received] == [("owner", "owner", "add a benchmark")]
+    assert (await stack.result("@2", "inbox", {}))["messages"] == []
+    assert visible_messages(stack.store, stack.run_id, stack.store.nodes(stack.run_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStack) -> None:
+    """Only the same direct Matrix agent and requester in the exact conversation may intervene."""
+    await _started(stack)
+    ctx = stack.context
+    other_contexts = [
+        replace(ctx, target=replace(ctx.target, room_id="!other:example.org")),
+        replace(ctx, target=replace(ctx.target, resolved_thread_id="$different-thread")),
+        replace(ctx, requester_id="@other:example.org"),
+        replace(ctx, agent_name="other"),
+        replace(ctx, parent_turn_id="a normal delegate"),
+        replace(ctx, turn_restrictions=TurnRestrictions(no_tools=True)),
+        replace(ctx, tool_function_filter=lambda _: True),
+        replace(ctx, target=replace(ctx.target, session_id=DETACHED_SESSION_ID)),
+    ]
+    for action, arguments in [("amend", {"source": SCRIPT, "reason": "edit"}), ("steer", {"message": "instruction"})]:
+        for other in other_contexts:
+            with pytest.raises(CallFailed, match=r"same conversation|No workflow run"):
+                await stack.call("workflow_write", action=action, run_id=stack.run_id, context=other, **arguments)
+        with cli_dispatch_scope(), pytest.raises(CallFailed, match="same conversation"):
+            await stack.call("workflow_write", action=action, run_id=stack.run_id, **arguments)
+    assert stack.store.amendments(stack.run_id) == []
+    assert (await stack.result("@0", "inbox", {}))["messages"] == []
+
+
+@pytest.mark.asyncio
+async def test_amendment_admission_deduplicates_a_path_and_overtakes_on_report(stack: WorkflowStack) -> None:
+    """One concurrent edit wins, retries use the stored receipt, and reporting ends admission."""
+    first = await _started(stack)
+    path = stack.context.agent_workspace_root(create=True) / "amend.py"
+    path.write_text(SCRIPT)
+    send = {"action": "amend", "run_id": stack.run_id, "reason": "benchmark", "path": path.name}
+    one, two = await asyncio.gather(
+        stack.call("workflow_write", **send, call_id="path"),
+        stack.call("workflow_write", **send, call_id="competing"),
+        return_exceptions=True,
+    )
+    successes = [
+        (call_id, result) for call_id, result in [("path", one), ("competing", two)] if isinstance(result, str)
+    ]
+    [(winner, queued)] = successes
+    errors = [result for result in [one, two] if isinstance(result, CallFailed)]
+    [conflict] = errors
+    assert "already queued" in str(conflict)
+    path.unlink()
+    assert await stack.call("workflow_write", **send, call_id=winner) == queued
+
+    # A failing report is not a cut, and the report immediately disallows controls even before process exit.
+    await nodes.finish(stack.engine, stack.attempt, result=None, error="original failed")
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "overtaken"
+    assert json.loads(await stack.call("workflow_write", **send, call_id=winner))["status"] == "overtaken"
+    with pytest.raises(CallFailed, match="no longer accepting"):
+        await stack.call("workflow_write", action="steer", run_id=stack.run_id, message="too late")
+    await stack.end_attempt(ScriptRunState.FAILED)
+    assert (await _ended_job(stack, first["job_id"])).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_sdk_without_live_handoff_support_keeps_running(stack: WorkflowStack) -> None:
+    """A worker that predates the continuation header does not receive an offer it cannot understand."""
+    first = await _started(stack)
+    await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="new SDK needed")
+    assert await stack.result("@0", "tool", _A) == "appended"
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "rejected"
+    assert "worker SDK" in (decision.detail or "")
+    await stack.finish_attempt(result="original")
+    assert (await _ended_job(stack, first["job_id"])).status == "completed"

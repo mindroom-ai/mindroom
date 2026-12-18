@@ -3566,6 +3566,7 @@ visibility = [
 [[modules]]
 path = "mindroom.api.workflow_gateway"
 depends_on = [
+    "mindroom.workflow_runs.amendments",
     "mindroom.bounded_bytes",
     "mindroom.json_utils",
     "mindroom.workflow_runs.engine",
@@ -4186,6 +4187,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.workflow"
 depends_on = [
+    "mindroom.workflow_constants",
     "mindroom.agent_cli.workflow_bridge",
     "mindroom.script_sdk",
     "mindroom.script_runs.launch_contract",
@@ -4289,6 +4291,7 @@ expose = [
     "nested_owner_parent",
     "new_workflow_run_id",
     "validated_workflow_run_id",
+    "Amendment",
 ]
 
 [[modules]]
@@ -4298,7 +4301,7 @@ visibility = ["mindroom.workflow_runs.store", "mindroom.workflow_runs.peers"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.postgres_backend"]
-expose = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+expose = ["AMENDMENT_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
 [[modules]]
 path = "mindroom.workflow_runs.store"
@@ -4339,6 +4342,7 @@ expose = [
     "is_sandboxed_workflow_request",
     "open_workflow_run_store",
     "workflow_store_read_errors",
+    "require_live_control",
 ]
 
 [[modules]]
@@ -4554,6 +4558,7 @@ expose = [
     "visible_messages",
     "visible_messages_with_omitted",
     "withdraw_unread",
+    "steer",
 ]
 
 [[modules]]
@@ -4626,8 +4631,29 @@ expose = [
 ]
 
 [[modules]]
+path = "mindroom.workflow_runs.amendments"
+depends_on = [
+    "mindroom.workflow_constants",
+    "mindroom.background_tasks",
+    "mindroom.script_runs.broker",
+    "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.replay",
+    "mindroom.workflow_runs.store",
+]
+visibility = ["mindroom.api.workflow_gateway", "mindroom.workflow_runs.nodes"]
+
+[[interfaces]]
+from = ["mindroom.workflow_runs.amendments"]
+expose = [
+    "AmendmentApplied", "AmendmentOffer", "AmendmentRejected", "boundary", "complete", "fail_recovery",
+    "recover_call", "reject", "replay", "require_new_call", "require_recovered", "require_running",
+    "verify_continuation", "wire_digest",
+]
+
+[[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.workflow_runs.amendments",
     "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
@@ -4655,7 +4681,6 @@ depends_on = [
 from = ["mindroom.workflow_runs.nodes"]
 expose = [
     "admit",
-    "append_log",
     "finish",
     "node_by_id",
     "node_receipt",
@@ -4664,11 +4689,12 @@ expose = [
     "resolve_source",
     "run_info",
     "saved_source",
-    "set_status",
     "settle_from_handle",
     "sleep_remaining",
     "start_gated",
     "submit_node",
+    "invalid_request",
+    "write_progress",
 ]
 
 [[modules]]
@@ -4822,6 +4848,11 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.custom_tools.workflow"
 depends_on = [
+    "mindroom.dispatch_source",
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.invocation",
+    "mindroom.turn_origin",
     "mindroom.background_tasks",
     "mindroom.budgets.limits",
     "mindroom.budgets.run_budget",

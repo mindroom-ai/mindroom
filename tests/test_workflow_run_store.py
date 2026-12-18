@@ -1287,10 +1287,16 @@ def test_v7_migration_backfills_workflow_settlement_revision(open_store: OpenSto
     with closing(sqlite3.connect(path)) as connection, connection:
         if "settlement_revision" in {row[1] for row in connection.execute("PRAGMA table_info(workflow_runs)")}:
             connection.execute("ALTER TABLE workflow_runs DROP COLUMN settlement_revision")
+        connection.execute("ALTER TABLE workflow_runs DROP COLUMN revision")
+        connection.execute("ALTER TABLE workflow_nodes DROP COLUMN wire_digest")
+        connection.execute("ALTER TABLE workflow_nodes DROP COLUMN protected")
+        connection.execute("DROP TABLE workflow_amendments")
         connection.execute("UPDATE workflow_schema SET version = 7")
 
     reopened = open_store(path)
-    assert _schema_version(path) == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION
+    assert reopened.amendments(run.run_id) == []
+    assert all(node.wire_digest is None and not node.protected for node in reopened.nodes(run.run_id))
     assert reopened.get_run(run.run_id) == run
     assert reopened.settlement_revision(run.run_id) == 2
     assert reopened.settlement_revision(_RUN_B) == reopened.settlement_revision(_RUN_C) == 0
@@ -1358,7 +1364,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 8
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 9
 
     calls: list[str] = []
 
@@ -1683,6 +1689,7 @@ def test_v1_to_v2_migration_adds_attempt_column_and_scopes_log_queries(open_stor
         assert "attempt" not in cols
         for run, line in ((_run(_RUN_A, attempt=1), "legacy attempt 1"), (_run(_RUN_B, attempt=2), "legacy multi")):
             values = store_module._run_values(run, postgres=False)
+            values.pop("revision")  # The version-one schema predates amendments.
             store_module._insert(conn, "INSERT INTO workflow_runs", values)
             conn.execute(
                 "INSERT INTO workflow_log (run_id, created_at, text) VALUES (?, ?, ?)",

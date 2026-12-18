@@ -2492,6 +2492,8 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
         "max_cost_usd",
         "rerun",
         "description",
+        "message",
+        "reason",
     }
     assert functions["workflow_write"].parameters["required"] == ["action"]
 

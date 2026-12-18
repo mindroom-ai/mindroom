@@ -32,7 +32,12 @@ from mindroom.reply_presentation import (
     with_display_body,
     with_trailing_note,
 )
-from mindroom.tool_system.events import ToolTraceEntry, deserialize_tool_trace, serialize_tool_trace
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    deserialize_tool_trace,
+    format_tool_combined,
+    serialize_tool_trace,
+)
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
@@ -494,3 +499,23 @@ def test_codec_round_trips_ai_run_and_decodes_legacy_json_without_ai_run() -> No
     assert continued_by(presentation, "span-2").ai_run == provisional
     assert after_restart(presentation).ai_run == provisional
     assert after_restart(Presentation(ai_run=provisional)).ai_run is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("workflow_write", {"action": "amend", "source": "opaque-text", "reason": "opaque-text"}),
+        ("workflow_write", {"action": "steer", "message": "opaque-text"}),
+        ("workflow_read", {"action": "get", "messages": True}),
+        ("call_tool", {"name": "workflow.workflow_write", "arguments": {"action": "steer", "message": "opaque-text"}}),
+    ],
+)
+def test_live_workflow_control_survives_trace_restore_without_private_previews(
+    tool: str,
+    arguments: dict[str, object],
+) -> None:
+    """Both fresh and restored presentation entries omit private workflow arguments and receipts."""
+    _, entry = format_tool_combined(tool, arguments, "opaque-text")
+    persisted = serialize_tool_trace([entry], include_internal=True)
+    assert "opaque-text" not in json.dumps(persisted)
+    assert deserialize_tool_trace(persisted)[0].public_previews() == (None, None)

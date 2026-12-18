@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import ScriptResourceProfileName
+    from mindroom.workflow_runs.amendments import Validation
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]
@@ -218,6 +219,8 @@ class WorkflowEngine:
         # The attempts this engine started, each with the epoch its run got when it began: all it may ever write
         # with. No other attempt is served: one an earlier primary left is a leftover process.
         self.launched: dict[str, int] = {}
+        self.validations: dict[str, Validation] = {}
+        self.failed_replays: dict[str, str] = {}
         self.closed = False
         self.shutting_down = False
         self._runs: dict[str, _RunState] = {}
@@ -1251,6 +1254,8 @@ class WorkflowEngine:
                     if not written.cancelled() and written.exception() is None:
                         self._clear_stop_intent(written.result())
                         self.launched.pop(attempt, None)
+                        self.validations.pop(run.run_id, None)
+                        self.failed_replays.pop(run.run_id, None)
                         self._wake_run_nodes(run.run_id)
                         if (
                             written.result().state in TERMINAL_RUN_STATES
@@ -1475,6 +1480,7 @@ class WorkflowEngine:
                 expected_epoch,
                 when=TERMINAL_RUN_STATES,
                 rerun=rerun_keys,
+                clear_prefix=True,
                 max_active=limits.max_concurrent_runs,
                 state=WorkflowRunState.STARTING,
                 source=text,

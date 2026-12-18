@@ -19,7 +19,8 @@ import threading
 import traceback
 import types
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ from mindroom.script_runs.transport import (
     warn_gateway_retry,
 )
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
+from mindroom.workflow_constants import WORKFLOW_INITIAL_CONTINUATION
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -217,8 +219,43 @@ class _Lane:
     branch_label: str | None = None
 
 
+class _GatewayExit(SystemExit):
+    """The gateway stopped the entire attempt, not just an SDK lane or a candidate."""
+
+
+class _Rejected(SystemExit):
+    """Cancel the candidate's lanes and restore the parked original."""
+
+
+class _HandedOff(BaseException):
+    """Unwind the old continuation under its original, now fenced revision."""
+
+
+@dataclass(slots=True)
+class _Continuation:
+    revision: str | None
+    filename: str
+    args: object
+    decision: Future[bool] | None = None
+    successor: _Continuation | None = None
+    outcome: Future[None] = field(default_factory=Future)
+
+    @property
+    def validating(self) -> bool:
+        return self.decision is not None and not self.decision.done()
+
+    @property
+    def header(self) -> str:
+        return f"v:{self.revision}" if self.validating else self.revision or WORKFLOW_INITIAL_CONTINUATION
+
+
+def _continuation_headers(continuation: _Continuation | None) -> dict[str, str]:
+    return {} if continuation is None else {"X-Workflow-Continuation": continuation.header}
+
+
 class _Local(threading.local):
     lane: _Lane | None = None
+    continuation: _Continuation | None = None
     # The enclosing fan-out whose admission place this thread holds, given up while its call waits.
     lanes: _Lanes | None = None
     parked: bool = False
@@ -281,7 +318,8 @@ class _Gateway:
         wait: int | None = None,
         initial_handshake: bool = False,
     ) -> object:
-        headers = None if state is None else {"X-Workflow-State": state}
+        headers = {} if state is None else {"X-Workflow-State": state}
+        continuation = _local.continuation
         faults = 0
         diagnosis: str | None = None
         retry = (
@@ -295,11 +333,8 @@ class _Gateway:
                 self._raise_if_stopped()
                 if (remaining := retry.remaining) <= 0:
                     self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
-            path = f"{self._prefix}/{route}"
-            if wait is not None:
-                # Probe for a receipt without spending the reconnect deadline on a healthy long poll.
-                poll_wait = wait if diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS else 0
-                path += f"?wait={poll_wait}"
+            path = self._poll_path(route, wait, healthy=diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS)
+            headers.update(_continuation_headers(continuation))
             try:
                 result = self._transport.request_json(
                     method,
@@ -309,6 +344,11 @@ class _Gateway:
                     timeout_seconds=min(probe_timeout, remaining),
                 )
             except GatewayHTTPError as exc:
+                if self._handoff(exc, continuation):
+                    # Time spent validating is working time, not a lost gateway connection.
+                    retry = GatewayRetryBudget()
+                    diagnosis = None
+                    continue
                 # A plain 500 that repeats is a fault of MindRoom, not a restart: any other 5xx says to try again.
                 faults = faults + 1 if exc.status == 500 else 0
                 if exc.status < 500 or faults > _MAX_SERVER_FAULTS:
@@ -332,9 +372,31 @@ class _Gateway:
                 self._next_warning_at = warn_gateway_retry(diagnosis, self._next_warning_at)
             retry.pause(self._stopped.wait)
 
+    def _poll_path(self, route: str, wait: int | None, *, healthy: bool) -> str:
+        # Probe rather than spending the reconnect deadline on a healthy long poll.
+        path = f"{self._prefix}/{route}"
+        return path if wait is None else f"{path}?wait={wait if healthy else 0}"
+
+    def _handoff(self, exc: GatewayHTTPError, continuation: _Continuation | None) -> bool:
+        if exc.status != 412 or continuation is None:
+            return False
+        detail = (exc.payload or {}).get("detail")
+        if not isinstance(detail, dict):
+            return False
+        match detail.get("amendment"):
+            case "offer":
+                _validate_amendment(self, continuation, str(detail["revision"]), str(detail["source"]))
+            case "applied" if continuation.decision is not None:
+                continuation.decision.set_result(True)
+            case "rejected":
+                raise _Rejected
+            case _:
+                return False
+        return True
+
     def _raise_if_stopped(self) -> None:
         if (code := self._exit_code) is not None:
-            raise SystemExit(code)
+            raise _GatewayExit(code)
 
     def _stop(self, route: str, diagnosis: str, *, initial_handshake: bool) -> Never:
         """Fence all lanes and report the terminal failure once, under the retry lock."""
@@ -351,7 +413,7 @@ class _Gateway:
         print(terminal, file=sys.stderr, flush=True)
         # Also end stdout with this diagnostic, even if user code left an unfinished line there.
         print(f"\n{terminal}", flush=True)
-        raise SystemExit(self._exit_code)
+        raise _GatewayExit(self._exit_code)
 
     def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
         return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
@@ -391,7 +453,7 @@ class _Gateway:
 def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
     """Turn a refusal into what the script should see; a superseded attempt must stop acting."""
     if exc.status == 409:
-        return SystemExit(WORKFLOW_SUPERSEDED_EXIT_CODE)
+        return _GatewayExit(WORKFLOW_SUPERSEDED_EXIT_CODE)
     details = exc.payload or {}
     if exc.status == 413:
         raw_size = details.get("bytes")
@@ -868,12 +930,16 @@ def _fan_out(
     positional = items is not None and any(member.startswith("p") for member in names)
     args: dict[str, object] = {"op": op, "positional": True} if positional else {"op": op}
     group_label = str(name) if name is not None else lane.branch_label
-    _submit_group(key, args, lane, members, label=group_label or None)
+    evidence = _stable_inputs(items) if items is not None else {}
+    if max_concurrent is not None:
+        evidence["max_concurrent"] = max_concurrent
+    _submit_group(key, args, lane, members, label=group_label or None, evidence=evidence)
     if not calls:
         return []
     active = min(len(calls), max_concurrent or _MAX_ACTIVE_LANES, _MAX_ACTIVE_LANES)
     lanes = _Lanes(threading.Semaphore(active), [None] * len(calls), _local.lanes, len(calls), len(calls))
     threads: list[threading.Thread] = []
+    continuation = _local.continuation
     try:
         for position, call in enumerate(calls):
             # Waits for a lane to end, or to wait for a person/peer, so 1,000 items are never 1,000 threads at work.
@@ -885,7 +951,9 @@ def _fan_out(
                 lanes.unstarted -= 1
                 lanes.working += 1
             work = (position, call, _Lane(members[position], phase=lane.phase, branch_label=branch_labels[position]))
-            threads.append(threading.Thread(target=lanes.run, args=work, daemon=True))
+            threads.append(
+                threading.Thread(target=lanes.run, args=work, kwargs={"continuation": continuation}, daemon=True),
+            )
             threads[-1].start()
         for thread in threads:
             thread.join()
@@ -947,9 +1015,16 @@ class _Lanes:
                 self.parent_state = "held"
                 _lanes_cond.notify_all()
 
-    def run(self, position: int, call: Callable[[], object], lane: _Lane) -> None:
+    def run(
+        self,
+        position: int,
+        call: Callable[[], object],
+        lane: _Lane,
+        *,
+        continuation: _Continuation | None = None,
+    ) -> None:
         """Run one call in *lane* on this thread, and keep its result or its failure under its position."""
-        _local.lane, _local.lanes, _local.parked = lane, self, False
+        _local.lane, _local.lanes, _local.parked, _local.continuation = lane, self, False, continuation
         try:
             self.results[position] = call()
         except SystemExit as error:
@@ -1284,6 +1359,15 @@ class state:  # noqa: N801 - public SDK namespace.
         return None if expected_version is None else cast("dict[str, object]", result)
 
 
+def _stable_inputs(value: object) -> dict[str, object]:
+    """Record stable group inputs without imposing JSON serialization on ordinary Python values."""
+    try:
+        stable = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return {"opaque_inputs": True}
+    return {"inputs": hashlib.sha256(stable.encode()).hexdigest()}
+
+
 def _submit_group(
     key: str,
     args: dict[str, object],
@@ -1291,8 +1375,15 @@ def _submit_group(
     members: list[str],
     *,
     label: str | None = None,
+    evidence: dict[str, object] | None = None,
 ) -> None:
-    meta: dict[str, object] = {"cached": True, "phase": lane.phase, "members": members, "label": label}
+    meta: dict[str, object] = {
+        "cached": True,
+        "phase": lane.phase,
+        "members": members,
+        "label": label,
+        **(evidence or {}),
+    }
     group = _gateway().submit(
         key,
         "group",
@@ -1332,7 +1423,13 @@ def run(name: str, args: object = None) -> object:
     raw, sha256 = _gateway().source(name, key=planned_key)
     key = _next_key()
     child_path = f"{lane.path}/{key.rpartition('@')[2]}:run"
-    _submit_group(key, {"op": "run", "name": name, "source_sha256": sha256}, lane, [child_path])
+    _submit_group(
+        key,
+        {"op": "run", "name": name, "source_sha256": sha256},
+        lane,
+        [child_path],
+        evidence=_stable_inputs(args),
+    )
     module_name = f"__workflow_run_{name}_{child_path}__"
     saved_lane = _local.lane
     try:
@@ -1344,23 +1441,77 @@ def run(name: str, args: object = None) -> object:
         sys.modules.pop(module_name, None)
 
 
-def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
-    """Load the script as the module `__workflow__`, call its `main(args)` and report what it returned or raised.
-
-    MindRoom's launcher calls this once per attempt; a script never does.
-    """
-    gateway = _gateway()
+def _execute_main(gateway: _Gateway, source: bytes, script: _Continuation) -> None:
+    """Load pristine arguments and a root lane bound to this continuation, including during cleanup."""
+    previous, _local.continuation = _local.continuation, script
+    module_name = "__workflow__" if script.decision is None else f"__workflow_amend_{script.revision}__"
     try:
-        main = _load_main(Path(source_path).read_bytes(), source_path, "__workflow__")
-        args = gateway.run_info(fresh_attempt=fresh_attempt)["args"]
+        main = _load_main(source, script.filename, module_name)
         _local.lane = _Lane("")
         try:
-            result = main(args)
+            result = main(deepcopy(script.args))
         finally:
             _local.lane = None
         gateway.finish(result=result)
-    except Exception:
+    except (_GatewayExit, _HandedOff, _Rejected):
+        raise
+    except BaseException as error:
+        if script.validating:
+            gateway.finish(error="Candidate failed before validation completed.")
+        if not isinstance(error, Exception) or script.successor is not None:
+            raise
         text = traceback.format_exc()
         sys.stderr.write(text)
         gateway.finish(error=text.encode()[-_ERROR_BYTES:].decode(errors="ignore"))
         raise SystemExit(1) from None
+    finally:
+        _local.continuation = previous
+        sys.modules.pop(module_name, None)
+
+
+def _validate_amendment(gateway: _Gateway, original: _Continuation, revision: str, source: str) -> None:
+    """Park the root while a candidate replays; no two continuations can dispatch SDK effects."""
+    decision: Future[bool] = Future()
+    script = _Continuation(revision, original.filename, original.args, decision)
+
+    def candidate() -> None:
+        try:
+            _execute_main(gateway, source.encode(), script)
+        except _Rejected:
+            decision.set_result(False)
+        except BaseException as error:
+            if not decision.done():
+                decision.set_exception(error)
+            else:
+                script.outcome.set_exception(error)
+        else:
+            script.outcome.set_result(None)
+
+    threading.Thread(target=candidate, name="workflow-amendment", daemon=True).start()
+    if decision.result():
+        original.successor = script
+        raise _HandedOff
+
+
+def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
+    """Load the script, call its `main(args)` and report what it returned or raised.
+
+    MindRoom's launcher calls this once per attempt; a script never does.
+    """
+    gateway = _gateway()
+    info = gateway.run_info(fresh_attempt=fresh_attempt)
+    revision = info.get("revision")
+    script = _Continuation(revision if isinstance(revision, str) else None, source_path, info["args"])
+    try:
+        _execute_main(gateway, Path(source_path).read_bytes(), script)
+    except BaseException:
+        if script.successor is None:
+            raise
+    # Join each retired continuation, without leaving a chain of parked candidate threads.
+    while script.successor is not None:
+        script = script.successor
+        try:
+            script.outcome.result()
+        except BaseException:
+            if script.successor is None:
+                raise

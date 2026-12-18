@@ -32,6 +32,7 @@ from mindroom.workflow_runs.models import (
     NESTED_CALLER_OWNER_PREFIX,
     SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
+    Amendment,
     DispatchHandle,
     WorkflowNode,
     WorkflowNodeState,
@@ -40,7 +41,12 @@ from mindroom.workflow_runs.models import (
     nested_owner_parent,
     validated_workflow_run_id,
 )
-from mindroom.workflow_runs.postgres_backend import PostgresBackend, PostgresConnection, PostgresSchemaError
+from mindroom.workflow_runs.postgres_backend import (
+    AMENDMENT_SCHEMA,
+    PostgresBackend,
+    PostgresConnection,
+    PostgresSchemaError,
+)
 from mindroom.workflow_runs.replay import DIRTY_DIGEST, parent_group, result_digest, split_key
 
 if TYPE_CHECKING:
@@ -71,6 +77,7 @@ __all__ = [
     "open_workflow_run_store",
     "owned_run",
     "redact_json_text",
+    "require_live_control",
     "sum_usage",
     "workflow_store_read_errors",
 ]
@@ -118,7 +125,7 @@ _NOT_FAN_OUT = "members_json = 'null'"
 # What a stamp may change on a node: never its identity, its generation, or its outcome.
 _NODE_STAMP_FIELDS = frozenset(
     {"state", "waiting_on", "handle", "attempt", "stale", "label", "name", "phase", "members"}
-    | {"session_key", "cached", "started_at", "links"},
+    | {"session_key", "cached", "started_at", "links", "wire_digest"},
 )
 _HEADLESS_ROOMS = "headless:%"
 _TERMINAL_STATE_VALUES = tuple(sorted(TERMINAL_RUN_STATES))
@@ -396,6 +403,7 @@ class WorkflowRunStore:
         max_active: int | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         kept_delivery: dict[str, object] | None = None,
+        clear_prefix: bool = False,
         **changes: object,
     ) -> WorkflowRun:
         """Write the named fields of one run for the holder of *epoch*, and return the stored run.
@@ -444,6 +452,7 @@ class WorkflowRunStore:
                 kept = None if run.job_id else _retained_claim(kept_delivery or run.outcome_text())
                 edits["claims"] = dict.fromkeys(run.claims) | {run.owner: kept, taker: None}
             _require_slot(connection, run, max_active)
+            _update_amendments(connection, run, edits, clear_prefix=clear_prefix)
             if rerun_keys:
                 if isinstance(connection, PostgresConnection):
                     connection.execute(
@@ -460,6 +469,120 @@ class WorkflowRunStore:
             return self._committing_admission(updated, changed_owner=taker is not None)
 
         return self.write(update, changed=run_id)
+
+    def amendments(self, run_id: str, limit: int = 10) -> list[Amendment]:
+        """Read the most recent proposal receipts without loading source."""
+        with self.read_connection() as connection:
+            rows = connection.execute(
+                f"SELECT {_AMENDMENT_FIELDS} FROM workflow_amendments WHERE run_id = ? "  # noqa: S608
+                "ORDER BY created_at DESC LIMIT ?",
+                (run_id, limit),
+            ).fetchall()
+        return [_amendment(row) for row in rows]
+
+    def amendment(self, run_id: str, proposal_id: str) -> Amendment | None:
+        """Read a single deduplicated receipt without reopening its source file."""
+        with self.read_connection() as connection:
+            return _select_amendment(connection, run_id, proposal_id)
+
+    def propose_amendment(self, run_id: str, proposal: Amendment, source: str, *, available: bool) -> Amendment:
+        """Queue one candidate, or return the original receipt of a redelivered call."""
+
+        def queue(connection: WorkflowConnection) -> Amendment:
+            if (prior := _select_amendment(connection, run_id, proposal.id)) is not None:
+                return prior
+            require_live_control(connection, run_id, proposal.epoch if available else None)
+            if connection.execute(_PENDING_AMENDMENT, (run_id,)).fetchone() is not None:
+                msg = "An amendment is already queued for this run."
+                raise WorkflowRunStoreError(msg)
+            _insert(
+                connection,
+                "INSERT INTO workflow_amendments",
+                asdict(proposal)
+                | {
+                    "run_id": run_id,
+                    "source": source,
+                    "created_at": utc_timestamp(),
+                },
+            )
+            _append_log(connection, run_id, "Workflow amendment queued.")
+            return proposal
+
+        return self.write(queue, run_id=run_id, changed=run_id)
+
+    def pending_amendment(self, run_id: str) -> tuple[Amendment, str] | None:
+        """Read the one outstanding proposal, including the bytes needed by the worker."""
+        with self.read_connection() as connection:
+            row = connection.execute(_PENDING_AMENDMENT, (run_id,)).fetchone()
+        return None if row is None else (_amendment(row), row["source"])
+
+    def decide_amendment(
+        self,
+        run: WorkflowRun,
+        proposal_id: str,
+        status: str,
+        detail: str | None = None,
+    ) -> None:
+        """Start validation, or settle it once and atomically publish the accepted source and its fence."""
+
+        def decide(connection: WorkflowConnection) -> None:
+            require_live_control(connection, run.run_id, run.epoch)
+            pending = connection.execute(_PENDING_AMENDMENT, (run.run_id,)).fetchone()
+            if pending is None or pending["id"] != proposal_id:
+                raise SupersededAttemptError(run.run_id)
+            if status == "validating":
+                connection.execute(
+                    "UPDATE workflow_amendments SET status = ?, epoch = ? WHERE run_id = ? AND id = ?",
+                    (status, run.epoch, run.run_id, proposal_id),
+                )
+                return
+            if status == "applied":
+                if pending["status"] != "validating" or pending["epoch"] != run.epoch:
+                    raise SupersededAttemptError(run.run_id)
+                _write_run(
+                    connection,
+                    run,
+                    {
+                        "revision": proposal_id,
+                        "source": pending["source"],
+                        "source_digest": pending["to_digest"],
+                        "previous_source_digest": run.source_digest,
+                    },
+                )
+                connection.execute(
+                    "UPDATE workflow_nodes SET protected = 1 WHERE run_id = ? AND attempt = ? AND stale = 0 "
+                    "AND wire_digest IS NOT NULL",
+                    (run.run_id, run.attempt),
+                )
+            connection.execute(
+                "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND id = ?",
+                (status, detail, run.run_id, proposal_id),
+            )
+            _append_log(connection, run.run_id, f"Workflow amendment {status}.")
+
+        self.write(decide, run_id=run.run_id, changed=run.run_id)
+
+    def reuse_protected(self, run: WorkflowRun, node: WorkflowNode) -> None:
+        """Restamp an accepted prefix node and its display-only nested run groups, without changing outcomes."""
+
+        def reuse(connection: WorkflowConnection) -> None:
+            _fenced(connection, run.run_id, run.epoch)
+            connection.execute(
+                "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? "
+                "AND (key = ? OR (lane = ? AND kind = 'group' AND wire_digest IS NULL))",
+                (run.attempt, run.run_id, node.key, node.key),
+            )
+
+        self.write(reuse, run_id=run.run_id, changed=run.run_id)
+
+    def next_protected(self, run: WorkflowRun) -> int | None:
+        """Name a protected call not yet replayed by this attempt, without reading its payload."""
+        with self.read_connection() as connection:
+            row = connection.execute(
+                "SELECT seq FROM workflow_nodes WHERE run_id = ? AND protected = 1 AND attempt != ? LIMIT 1",
+                (run.run_id, run.attempt),
+            ).fetchone()
+        return None if row is None else int(row["seq"])
 
     def note_budget_stop(
         self,
@@ -1062,11 +1185,7 @@ class WorkflowRunStore:
 
         def append(connection: WorkflowConnection) -> None:
             _fenced(connection, run_id, epoch)
-            connection.execute(
-                "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
-                "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
-                (utc_timestamp(), text.encode() if self.is_postgres else text, run_id),
-            )
+            _append_log(connection, run_id, text)
 
         self.write(append, run_id=run_id, changed=run_id)
 
@@ -1726,7 +1845,12 @@ def _node_from_row(row: WorkflowRow) -> WorkflowNode:
     values = _record_fields(row, skip={"light_request_json", "has_event_link", "sandboxed"})
     if isinstance(label := values["label"], bytes):
         values["label"] = label.decode()
-    values.update(state=WorkflowNodeState(values["state"]), stale=bool(values["stale"]), cached=bool(values["cached"]))
+    values.update(
+        state=WorkflowNodeState(values["state"]),
+        stale=bool(values["stale"]),
+        cached=bool(values["cached"]),
+        protected=bool(values["protected"]),
+    )
     if values["handle"] is not None:
         values["handle"] = DispatchHandle(**values["handle"])
     if values["members"] is not None:
@@ -1777,6 +1901,78 @@ def _write_run(connection: WorkflowConnection, run: WorkflowRun, changes: dict[s
             (*values.values(), run.run_id),
         )
     return run
+
+
+_AMENDMENT_FIELDS = ", ".join(field.name for field in fields(Amendment))
+_PENDING_AMENDMENT = "SELECT * FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL"
+
+
+def _amendment(row: WorkflowRow) -> Amendment:
+    return Amendment(**{key: row[key] for key in _AMENDMENT_FIELDS.split(", ")})
+
+
+def _select_amendment(connection: WorkflowConnection, run_id: str, proposal_id: str) -> Amendment | None:
+    row = connection.execute(
+        f"SELECT {_AMENDMENT_FIELDS} FROM workflow_amendments WHERE run_id = ? AND id = ?",  # noqa: S608
+        (run_id, proposal_id),
+    ).fetchone()
+    return None if row is None else _amendment(row)
+
+
+def _update_amendments(
+    connection: WorkflowConnection,
+    run: WorkflowRun,
+    edits: dict[str, object],
+    *,
+    clear_prefix: bool,
+) -> None:
+    if clear_prefix and run.revision is not None:
+        connection.execute("UPDATE workflow_nodes SET protected = 0 WHERE run_id = ? AND protected = 1", (run.run_id,))
+        edits["revision"] = None
+    if edits.get("finished_at") is not None or edits.get("state") in TERMINAL_RUN_STATES:
+        _close_amendments(connection, run.run_id)
+    elif edits.get("state") is WorkflowRunState.STARTING:
+        _close_amendments(connection, run.run_id, retry=True)
+
+
+def _close_amendments(connection: WorkflowConnection, run_id: str, *, retry: bool = False) -> None:
+    if retry:
+        status, detail = "rejected", "Validation was interrupted; resubmit the amendment."
+        tail = " AND status = 'validating'"
+    else:
+        status, detail = "overtaken", "The run stopped or reported before the amendment could apply."
+        tail = ""
+    changed = connection.execute(
+        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL "  # noqa: S608 - Constant predicate.
+        "WHERE run_id = ? AND source IS NOT NULL" + tail,
+        (status, detail, run_id),
+    )
+    if changed.rowcount:
+        _append_log(connection, run_id, f"Workflow amendment {status}.")
+
+
+def require_live_control(connection: WorkflowConnection, run_id: str, epoch: int | None) -> None:
+    """Check liveness and report under the transaction's run lock, after deduplication."""
+    row = connection.execute(
+        "SELECT epoch, state, finished_at, parent_run_id FROM workflow_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if (
+        row is None
+        or row["epoch"] != epoch
+        or row["state"] not in SERVED_RUN_STATES
+        or (row["finished_at"] is not None or row["parent_run_id"] is not None)
+    ):
+        msg = "This workflow is no longer accepting live controls."
+        raise WorkflowRunStoreError(msg)
+
+
+def _append_log(connection: WorkflowConnection, run_id: str, text: str) -> None:
+    connection.execute(
+        "INSERT INTO workflow_log (run_id, attempt, created_at, text) "
+        "SELECT run_id, attempt, ?, ? FROM workflow_runs WHERE run_id = ?",
+        (utc_timestamp(), text.encode() if isinstance(connection, PostgresConnection) else text, run_id),
+    )
 
 
 def _fenced(connection: WorkflowConnection, run_id: str, epoch: int) -> None:
@@ -1834,7 +2030,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             """
             UPDATE workflow_nodes n SET digest = ? WHERE run_id = ?
-            AND state != 'indeterminate' AND digest != '' AND attempt < ?
+            AND state != 'indeterminate' AND digest != '' AND attempt < ? AND protected = 0
             AND EXISTS (
                 SELECT 1 FROM unnest(?::text[], ?::bigint[]) AS g(lane, idx)
                 WHERE (n.lane = g.lane AND n.idx > g.idx)
@@ -1851,7 +2047,7 @@ def _forget_after(connection: WorkflowConnection, run_id: str, key: str, attempt
         connection.execute(
             "UPDATE workflow_nodes SET digest = :dirty WHERE run_id = :run "
             "AND state != 'indeterminate' AND digest != '' "
-            "AND attempt < :attempt "
+            "AND attempt < :attempt AND protected = 0 "
             "AND ((lane = :lane AND idx > :idx) "
             "OR (substr(lane, 1, :size + 1) = :lane || '/' AND CAST(substr(lane, :size + 2) AS INTEGER) > :idx))",
             {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
@@ -2206,6 +2402,25 @@ def _add_run_settlement_revision(connection: sqlite3.Connection) -> None:
         )
 
 
+# LEGACY_COMPAT: Requests written before the independent replay identity.
+# Legacy format: No revision fence, protected prefix, or raw SDK request digest in SQLite v8 or PostgreSQL v3.
+# Last legacy release: v2026.12.550; the new writer records evidence on SDK admission.
+# Handling: Migrate eagerly; leave past digests absent so amendments fail closed without request evidence.
+# Coverage: tests/test_workflow_run_store.py::test_v7_migration_backfills_workflow_settlement_revision
+# and tests/test_workflow_postgres.py::test_workflow_store_upgrades_and_backfills_settlement_revision.
+def _add_amendments(connection: sqlite3.Connection) -> None:
+    runs = {row["name"] for row in connection.execute("PRAGMA table_info(workflow_runs)")}
+    nodes = {row["name"] for row in connection.execute("PRAGMA table_info(workflow_nodes)")}
+    if "revision" not in runs:
+        connection.execute("ALTER TABLE workflow_runs ADD COLUMN revision TEXT")
+    if "wire_digest" not in nodes:
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN wire_digest TEXT")
+    if "protected" not in nodes:
+        connection.execute("ALTER TABLE workflow_nodes ADD COLUMN protected INTEGER NOT NULL DEFAULT 0")
+    for statement in AMENDMENT_SCHEMA:
+        connection.execute(statement)
+
+
 # Each entry upgrades the database by one schema version; the stored version is how many have run.
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _create_schema,
@@ -2216,5 +2431,6 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None] | None, ...] = (
     _add_state_version,
     _add_run_budget_stop,
     _add_run_settlement_revision,
+    _add_amendments,
 )
 SCHEMA_VERSION = len(_MIGRATIONS)

@@ -26,6 +26,7 @@ __all__ = [
     "SERVED_RUN_STATES",
     "TERMINAL_RUN_STATES",
     "UNSETTLED_NODE_STATES",
+    "Amendment",
     "DispatchHandle",
     "NodeReceipt",
     "NodeRequest",
@@ -165,6 +166,8 @@ class WorkflowRun:
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     description: str | None = None
     status_text: str | None = None
+    revision: str | None = None
+    """The accepted continuation of this invocation, independent of its attempt epoch."""
     budget_stop: BudgetStatus | None = None
     """Binding decision facts for this managed invocation, never the receiving caller's headroom."""
 
@@ -205,6 +208,8 @@ class WorkflowNode:
     idx: int
     digest: str
     request: dict[str, object]
+    wire_digest: str | None = None
+    protected: bool = False
     generation: int = 1
     state: WorkflowNodeState = WorkflowNodeState.QUEUED
     waiting_on: str | None = None
@@ -243,6 +248,20 @@ def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
         if node.state is WorkflowNodeState.WAITING and node.waiting_on not in ("peer", "timer"):
             status = WorkflowRunState.WAITING
     return status.value
+
+
+@dataclass(frozen=True, slots=True)
+class Amendment:
+    """One proposal and its receipt; only a pending proposal retains candidate bytes."""
+
+    id: str
+    epoch: int
+    author: str
+    reason: str
+    from_digest: str
+    to_digest: str
+    status: str = "queued"
+    detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

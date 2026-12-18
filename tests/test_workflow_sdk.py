@@ -1045,7 +1045,9 @@ def test_foreach_lanes_are_keyed_by_item_value(gateway: FakeWorkflowGateway, sdk
     a, b = _item("a"), _item("b")
     [group] = gateway.nodes_of_kind("group")
     assert (group["key"], group["args"]) == ("@0", {"op": "foreach"})
-    assert group["meta"] == {"cached": True, "phase": "Research", "members": [f"/0:{b}", f"/0:{a}", f"/0:{b}#2"]}
+    assert group["meta"]["members"] == [f"/0:{b}", f"/0:{a}", f"/0:{b}#2"]
+    assert group["meta"]["phase"] == "Research"
+    assert group["meta"]["cached"] is True
     agents = {node["key"]: node["meta"] for node in gateway.nodes_of_kind("agent")}
     assert sorted(agents) == sorted([f"/0:{b}@0", f"/0:{a}@0", f"/0:{b}#2@0"])
     # A lane starts in the phase of the call that opened it, and the next call of the root lane follows the group.
@@ -1120,7 +1122,11 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     named, unnamed = f"{outer}/1:p0", f"{outer}/1:p1"
     leaves = [f"{named}/0:{_item(part)}" for part in parts]
     other = f"{unnamed}/0:{_item(False)}"
-    assert {node["key"]: node["meta"] for node in gateway.nodes_of_kind("group")} == {
+    groups = {node["key"]: dict(node["meta"]) for node in gateway.nodes_of_kind("group")}
+    for key, items in [("@0", [batch]), (f"{named}@0", parts), (f"{unnamed}@0", [False])]:
+        stable = json.dumps(items, sort_keys=True, separators=(",", ":"))
+        assert groups[key].pop("inputs") == hashlib.sha256(stable.encode()).hexdigest()
+    assert groups == {
         "@0": {"cached": True, "members": [outer]},
         f"{outer}@1": {"cached": True, "members": [named, unnamed], "label": "Batch"},
         f"{named}@0": {"cached": True, "members": leaves, "label": "collect parts"},

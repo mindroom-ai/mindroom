@@ -481,7 +481,7 @@ async def test_changed_call_after_a_script_edit_logs_nothing(stack: WorkflowStac
 async def test_old_attempt_is_refused_after_resume(stack: WorkflowStack) -> None:
     """Only the run's current attempt is served, so a leftover process of the earlier one cannot act."""
     old = stack.attempt
-    await nodes_module.set_status(stack.engine, old, "First attempt")
+    await nodes_module.write_progress(stack.engine, old, "First attempt", status=True)
     await stack.end_attempt(ScriptRunState.FAILED)
     assert stack.store.get_run(stack.run_id).status_text == "First attempt"
 
@@ -1068,25 +1068,30 @@ async def test_settle_held_across_two_takeovers_marks_nothing_of_the_later_attem
 
 
 @pytest.mark.asyncio
-async def test_report_held_across_a_takeover_is_refused_and_the_next_attempts_report_stays(
+async def test_report_and_stop_serialize_at_the_durable_write(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A report is written with the epoch its attempt began with: the attempt that follows keeps its own."""
-    old = stack.attempt
+    """A report holding admission finishes its write before a stop can take the run."""
+    attempt = stack.attempt
     held = HeldWrite(stack.store, "update_run", monkeypatch, when=lambda *_args, **changes: "result" in changes)
-    late = asyncio.create_task(nodes_module.finish(stack.engine, old, result="the first report", error=None))
+    report = asyncio.create_task(nodes_module.finish(stack.engine, attempt, result="reported", error=None))
     await held.reached()
-    await _replayed(stack)
-    await nodes_module.finish(stack.engine, stack.attempt, result="the second report", error=None)
 
-    await held.release()
+    async def stop() -> WorkflowRun:
+        return await stack.engine.cancel(stack.run_id, reason="Stopped by the owner.")
+
+    stopping = asyncio.create_task(stop())
+    try:
+        assert stack.engine.condition(stack.run_id).locked()
+        assert not stopping.done()
+    finally:
+        await held.release()
+    await report
+    ended = await stopping
+    assert (ended.state, ended.result) == (WorkflowRunState.CANCELLED, "reported")
     with pytest.raises(SupersededAttemptError):
-        await late
-    await stack.end_attempt(ScriptRunState.EXITED)
-
-    run = stack.store.get_run(stack.run_id)
-    assert (run.state, run.attempt, run.result) == (WorkflowRunState.COMPLETED, 2, "the second report")
+        await nodes_module.finish(stack.engine, attempt, result="stale", error=None)
 
 
 @pytest.mark.asyncio

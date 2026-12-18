@@ -1904,7 +1904,7 @@ async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack:
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         await asyncio.gather(
-            nodes_module.append_log(stack.engine, stack.attempt, "The tide is in."),
+            nodes_module.write_progress(stack.engine, stack.attempt, "The tide is in.", status=False),
             *(stack.submit("@0", "tool", _APPEND) for _ in range(2)),
         )
         ticks_while_waiting = ticks

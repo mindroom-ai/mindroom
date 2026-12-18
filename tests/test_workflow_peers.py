@@ -2122,7 +2122,9 @@ agents:
         with store.write_transaction() as conn:
             for seq, (key, name) in enumerate([("@0", "backend"), ("@1", "frontend"), ("@2", "integrator")], start=1):
                 conn.execute(
-                    "INSERT INTO workflow_nodes VALUES "
+                    "INSERT INTO workflow_nodes (run_id, key, seq, kind, lane, idx, digest, request_json, generation, "
+                    "attempt, state, waiting_on, handle_json, stale, label, name, phase, members_json, session_key, "
+                    "cached, started_at, ended_at, result_json, result_file, error_json, links_json) VALUES "
                     "(?, ?, ?, 'agent', '', ?, 'd', '{}', 1, 1, 'running', NULL, '{}', 0, ?, ?, NULL, '[]', NULL, 0, "
                     "'2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', ?, NULL, '{}', '{}')",
                     (run_id, key, seq, seq, name, name, json.dumps("ok")),

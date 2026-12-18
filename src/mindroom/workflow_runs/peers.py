@@ -20,6 +20,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunStoreError,
     is_sandboxed_workflow_request,
     redact_json_text,
+    require_live_control,
 )
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ __all__ = [
     "send",
     "session_turn_message",
     "set_state",
+    "steer",
     "valid_wait_seconds",
     "visible_messages",
     "visible_messages_with_omitted",
@@ -129,7 +131,7 @@ def _unread_query(
         else "SELECT value FROM json_each(recipient_keys_json)"
     )
     q = (
-        "SELECT seq, sender_name, text, created_at FROM workflow_messages m "  # noqa: S608 - fixed dialect fragments
+        "SELECT seq, sender_key, sender_name, text, created_at FROM workflow_messages m "  # noqa: S608 - fixed dialect fragments
         "WHERE run_id = ? AND withdrawn = 0 AND seq > COALESCE(("
         "  SELECT seq FROM workflow_cursors WHERE run_id = ? AND reader_key = ? AND reader_generation = ?"
         f"), 0) AND recipient_name {in_names} "
@@ -174,7 +176,24 @@ def _all_state_rows(conn: WorkflowConnection, run_id: str) -> dict[str, object]:
     return {r["key"]: json.loads(r["value_json"]) for r in conn.execute(q, (run_id,)).fetchall()}
 
 
-def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, to: str, text: str) -> dict[str, object]:
+_OWNER_SENDER = NodeRef("!owner", 1, "owner")
+
+
+def steer(store: WorkflowRunStore, run_id: str, *, op_id: str, text: str, epoch: int | None) -> dict[str, object]:
+    """Deliver authenticated owner mail to the same inbox that receives script peers."""
+    return send(store, run_id, op_id=op_id, sender=_OWNER_SENDER, to="script", text=text, owner_epoch=epoch)
+
+
+def send(
+    store: WorkflowRunStore,
+    run_id: str,
+    *,
+    op_id: str,
+    sender: NodeRef,
+    to: str,
+    text: str,
+    owner_epoch: int | None = None,
+) -> dict[str, object]:
     """Send one message in one transaction keyed by *op_id*; freeze `*` recipients at send time."""
     if not to:
         msg = "Recipient 'to' must be a non-empty peer name, '*', or 'script'."
@@ -183,6 +202,8 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
     _check_size(raw_text)
 
     def _effect(conn: WorkflowConnection) -> dict[str, object]:
+        if sender == _OWNER_SENDER:
+            require_live_control(conn, run_id, owner_epoch)
         pg = isinstance(conn, PostgresConnection)
         frozen, delivered = None, 1
         if to != "script":
@@ -234,7 +255,12 @@ def send(store: WorkflowRunStore, run_id: str, *, op_id: str, sender: NodeRef, t
 
 
 def _message_payload(row: WorkflowRow) -> dict[str, str]:
-    return {"from": row["sender_name"], "text": _message_text(row), "sent_at": row["created_at"]}
+    return {
+        "from": row["sender_name"],
+        "text": _message_text(row),
+        "sent_at": row["created_at"],
+        **({"origin": "owner"} if row["sender_key"] == _OWNER_SENDER.key else {}),
+    }
 
 
 def _message_text(row: WorkflowRow, *, truncated: bool = False) -> str:
