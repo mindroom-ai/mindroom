@@ -4657,7 +4657,7 @@ visibility = ["mindroom.api.workflow_gateway", "mindroom.workflow_runs.nodes"]
 [[interfaces]]
 from = ["mindroom.workflow_runs.amendments"]
 expose = [
-    "AmendmentControl", "cross", "reject", "verify_continuation",
+    "AmendmentControl", "cross", "settle", "verify_continuation",
 ]
 
 [[modules]]

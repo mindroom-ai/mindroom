@@ -413,7 +413,13 @@ class WorkflowEngine:
             state.places = _Places(max(1, run.max_concurrent), epoch=run.epoch)
         return state.places
 
-    def spawn[T](self, owner: str | None, work: Coroutine[None, None, T]) -> asyncio.Task[T]:
+    def spawn[T](
+        self,
+        owner: str | None,
+        work: Coroutine[None, None, T],
+        *,
+        finishing: bool = False,
+    ) -> asyncio.Task[T]:
         """Start *work* as the engine's own task, stopped when *owner* ends or the engine closes (`None` for admissions)."""
         bucket = self._admissions if owner is None else self._state(owner).tasks
         # In no script's tool call, whatever starts it: a task started as a tool call ends is not inside that call.
@@ -421,9 +427,12 @@ class WorkflowEngine:
         context.run(CALLING_NODE.set, None)
         task = asyncio.create_task(work, name=f"workflow:{owner or 'admissions'}", context=context)
         bucket.add(task)
+        if finishing:
+            self._finishing.add(task)
 
         def done(finished: asyncio.Task[T]) -> None:
             bucket.discard(finished)
+            self._finishing.discard(finished)
             if owner is not None:
                 self._gc(owner)
 
@@ -894,14 +903,18 @@ class WorkflowEngine:
             return None
         return NO_ACCESS if access == "revoked" else with_derived_turn_restrictions(access, run.turn_restrictions)
 
-    def has_live_control_access(self, run: WorkflowRun) -> bool:
-        """Check the initiating owner's current access before offering or transferring live authority."""
+    def live_control_refusal(self, run: WorkflowRun) -> Callable[[], str | None]:
+        """Resolve membership on-loop, then check only published configuration at store admission."""
+        unavailable = "The workflow owner's access is unavailable."
         access = self.authorize(run)
-        return (
-            access is not None
-            and not isinstance(access, str)
-            and not access.turn_restrictions.no_tools
-            and room_turn_offers(access.current_config, run.agent_name, "workflow", include_code_mode_only=False)
+        if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
+            return lambda: unavailable
+        config = access.current_config
+        return lambda: (
+            None
+            if room_turn_offers(config, run.agent_name, "workflow", include_code_mode_only=False)
+            and access.current_config is config
+            else unavailable
         )
 
     def admit(

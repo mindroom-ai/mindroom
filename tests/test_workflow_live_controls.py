@@ -880,12 +880,13 @@ def main(args):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tail", ["ask", "saved", "return"])
-async def test_shutdown_during_offer_persistence(  # noqa: PLR0915 - ordered persistence and worker restarts
-    local_stack: LocalWorkflowStack,
+async def test_shutdown_during_offer_persistence(  # noqa: C901, PLR0915 - ordered persistence, close and restart
+    parity_stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     tail: str,
 ) -> None:
     """An offer blocked on disk grants no new work during drain; only a current report can finish."""
+    local_stack = parity_stack
     reached, release = _hold_tool(local_stack, line="test")
     response: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     submit = nodes.submit_node
@@ -930,9 +931,14 @@ async def test_shutdown_during_offer_persistence(  # noqa: PLR0915 - ordered per
         proposal = await _amend(local_stack, run_id, source='def main(args):\n    return "edit"\n', reason="review")
     finally:
         release.set()
+    closing = None
     try:
         await hold.reached()
-        local_stack.engine.begin_shutdown()
+        if tail == "return":
+            closing = asyncio.create_task(local_stack.engine.close())
+            await local_stack.until(lambda: local_stack.engine.closed)
+        else:
+            local_stack.engine.begin_shutdown()
     finally:
         await hold.release()
     if tail != "return":
@@ -945,7 +951,10 @@ async def test_shutdown_during_offer_persistence(  # noqa: PLR0915 - ordered per
         assert pending is not None
         assert pending.status == "validating"
     else:
-        await local_stack.until(lambda: local_stack.store.get_run(run_id).finished_at is not None)
+        assert closing is not None
+        await asyncio.wait_for(closing, timeout=SETTLE_TIMEOUT_SECONDS)
+        assert local_stack.store.get_run(run_id).finished_at is not None
+        assert not any(task.get_name() == f"workflow:{run_id}" for task in asyncio.all_tasks())
 
     await local_stack.restart()
     await local_stack.next_primary()

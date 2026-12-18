@@ -14,7 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Never, cast
 from uuid import NAMESPACE_OID, uuid5
 
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.faults import hold
@@ -269,7 +269,7 @@ async def _request_route(
         run = await _served_run(engine, attempt, run_id)
         candidate = amendments.verify_continuation(engine, run, continuation)
         if candidate is not None and candidate.prefix.failure is not None:
-            await amendments.reject(engine, run, candidate, candidate.prefix.failure)
+            await amendments.settle(engine, run, candidate, candidate.prefix.failure)
         yield run, candidate
 
 
@@ -368,7 +368,7 @@ async def saved_source(
             validate_workflow_name(name)
         except ValueError as exc:
             if candidate is not None:
-                await amendments.reject(engine, run, candidate, "Candidate requested an invalid saved workflow name.")
+                await amendments.settle(engine, run, candidate, "Candidate requested an invalid saved workflow name.")
             raise WorkflowRunStoreError(str(exc)) from exc
         if candidate is None or key in prefix.entries:
             pin = await asyncio.to_thread(_source_pin, engine.store, run, name, saved, sha256, exact=exact)
@@ -376,7 +376,7 @@ async def saved_source(
                 return pin
         if candidate is not None:
             detail = "Candidate changed or could not read an original saved workflow."
-            await amendments.reject(engine, run, candidate, detail)
+            await amendments.settle(engine, run, candidate, detail)
         if protected and saved is not None:
             _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
         if exact:
@@ -497,7 +497,7 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
         if entry is None:
             await amendments.cross(engine, run, candidate, cut=key if root else None)
         elif saved is None or saved.generation != entry.node.generation:
-            await amendments.reject(engine, run, candidate, "An original outcome is unavailable.")
+            await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
     protected = saved is not None and bool(saved.protected)
     if saved is not None and (strict or protected) and prefix.out_of_order(saved, strict=strict):
         await _changed_replay(engine, run, saved, prefix, candidate)
@@ -508,7 +508,7 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
         members = _members(request.meta) if request.kind == "group" else None
     except WorkflowRunStoreError:
         if candidate is not None:
-            await amendments.reject(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+            await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
         if protected and saved is not None:
             _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
         raise
@@ -600,7 +600,7 @@ async def _changed_replay(
     candidate: amendments.Validation | None,
 ) -> Never:
     if candidate is not None:
-        await amendments.reject(engine, run, candidate, f"Candidate changed original call n{saved.seq}.")
+        await amendments.settle(engine, run, candidate, f"Candidate changed original call n{saved.seq}.")
     _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
 
 
@@ -1540,7 +1540,7 @@ async def result_delivery(
         assert candidate is not None
         assert candidate.prefix.seen(node)
         if not complete:
-            await amendments.reject(engine, run, candidate, f"Original result of n{node.seq} is unavailable.")
+            await amendments.settle(engine, run, candidate, f"Original result of n{node.seq} is unavailable.")
         candidate.prefix.deliver(node)
 
 
@@ -1552,7 +1552,7 @@ async def _proved_node(
 ) -> WorkflowNode:
     saved = await run_blocking_until_complete(engine.store.node_by_id, run.run_id, node_id)
     if candidate is not None and (saved is None or not candidate.prefix.seen(saved)):
-        await amendments.reject(engine, run, candidate, "Candidate requested an unverified result.")
+        await amendments.settle(engine, run, candidate, "Candidate requested an unverified result.")
     if saved is None:
         msg = f"Run {run.run_id} has no call {node_id}."
         raise LookupError(msg)
@@ -1563,7 +1563,7 @@ async def invalid_request(engine: WorkflowEngine, attempt: ScriptRunRecord, cont
     """A malformed validation request cannot be caught and turned into a successful validation."""
     async with _request_route(engine, attempt, continuation) as (run, candidate):
         if candidate is not None:
-            await amendments.reject(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+            await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
 
 
 async def write_progress(
@@ -1615,7 +1615,11 @@ async def finish(
     continuation: str | None = None,
 ) -> None:
     """Report under the admission lock, keeping budget cancellation outside that lock."""
-    await asyncio.shield(engine.spawn(None, _finish(engine, attempt, result, error, continuation)))
+    if engine.closed:
+        msg = "The workflow gateway is shutting down."
+        raise ScriptRuntimeUnavailableError(msg)
+    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation), finishing=True)
+    await wait_for_future_until_complete(report)
 
 
 async def _finish(
@@ -1630,7 +1634,7 @@ async def _finish(
     async with _request_route(engine, attempt, continuation) as (run, candidate):
         if candidate is not None:
             if error is not None:
-                await amendments.reject(engine, run, candidate, "Candidate raised an error before validation finished.")
+                await amendments.settle(engine, run, candidate, "Candidate raised an error before validation finished.")
             await amendments.cross(engine, run, candidate, cut=cut, report=True)
         if run.finished_at is not None:
             return  # An acknowledgement can be lost even though the report committed.
@@ -1641,7 +1645,8 @@ async def _finish(
             await amendments.cross(engine, run, cut=cut, report=True, compatible=continuation is not None)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
-            engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))
+            if not engine.closed:
+                engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))
             return
         if await engine.defer_budget_stop(run):
             raise ScriptRuntimeUnavailableError(_STOPPING)

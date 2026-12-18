@@ -531,37 +531,33 @@ class WorkflowRunStore:
             row = _pending_amendment(connection, run_id, "id")
         return None if row is None else row["id"]
 
-    def decide_amendment(  # noqa: C901 - One transaction owns every proposal decision.
+    def decide_amendment(
         self,
         run: WorkflowRun,
         proposal_id: str,
         status: str,
-        detail: str | None = None,
+        admit: Callable[[], str | None],
         *,
         offered: Sequence[WorkflowNode] = (),
-        admit_transfer: Callable[[], None] | None = None,
-    ) -> tuple[str, list[WorkflowNode]] | None:
+    ) -> tuple[str, list[WorkflowNode]] | str | None:
         """Persist an exact cut or settle its proposal under the same run fence."""
 
-        def decide(connection: WorkflowConnection) -> tuple[str, list[WorkflowNode]] | None:
-            refusal = detail
+        def decide(connection: WorkflowConnection) -> tuple[str, list[WorkflowNode]] | str | None:
             require_live_control(connection, run.run_id, run.epoch)
             pending = _pending_amendment(connection, run.run_id, "*")
             if pending is None or pending["id"] != proposal_id:
                 prior = _select_amendment(connection, run.run_id, proposal_id)
-                if prior is not None and prior.status == status:  # A decision can outlive its acknowledgement.
-                    return None
+                if prior is not None and prior.status in (status, "rejected"):
+                    return prior.status  # A decision can outlive its acknowledgement.
                 raise SupersededAttemptError(run.run_id)
-            if status == "validating":
-                if pending["status"] == "queued" and detail is None:
-                    return _offer_cut(connection, run, pending)
-                if pending["status"] == "validating":
-                    refusal = _VALIDATION_INTERRUPTED
-            elif status == "applied":
-                if pending["status"] != "validating" or pending["epoch"] != run.epoch:
-                    raise SupersededAttemptError(run.run_id)
-                assert admit_transfer is not None
-                admit_transfer()  # Final admission, including every transaction retry.
+            if status == "applied" and (pending["status"] != "validating" or pending["epoch"] != run.epoch):
+                raise SupersededAttemptError(run.run_id)
+            interrupted = status == pending["status"] == "validating"
+            refusal = _VALIDATION_INTERRUPTED if interrupted else admit()  # Re-admit on each transaction retry.
+            if status == "validating" and refusal is None:
+                return _offer_cut(connection, run, pending)
+            decision = "rejected" if refusal is not None else status
+            if decision == "applied":
                 _write_run(
                     connection,
                     run,
@@ -572,12 +568,12 @@ class WorkflowRunStore:
                         "previous_source_digest": run.source_digest,
                     },
                 )
-            elif status == "rejected":
+            elif decision == "rejected":
                 for protection in (NodeProtection.NONE, NodeProtection.RECOVERING):
                     seqs = [n.seq for n in offered if n.protected is protection]
                     _set_protection(connection, run.run_id, seqs, protection)
-            _close_amendments(connection, run.run_id, "rejected" if status == "validating" else status, refusal)
-            return None
+            _close_amendments(connection, run.run_id, decision, refusal)
+            return decision
 
         return self.write(decide, run_id=run.run_id, changed=run.run_id)
 

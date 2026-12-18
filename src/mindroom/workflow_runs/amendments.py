@@ -19,9 +19,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
 
-__all__ = ["AmendmentControl", "Validation", "cross", "reject", "verify_continuation"]
-
-_OWNER_UNAVAILABLE = "The workflow owner's access is unavailable."
+__all__ = ["AmendmentControl", "Validation", "cross", "settle", "verify_continuation"]
 
 
 class AmendmentControl(Exception):  # noqa: N818 - A normal gateway control response.
@@ -76,7 +74,11 @@ def verify_continuation(engine: WorkflowEngine, run: WorkflowRun, token: str | N
     return None
 
 
-async def cross(  # noqa: C901 - One ordering point for work, reports, parking and transfer.
+def _incompatible() -> str:
+    return "This worker SDK cannot validate an amendment."
+
+
+async def cross(
     engine: WorkflowEngine,
     run: WorkflowRun,
     candidate: Validation | None = None,
@@ -92,11 +94,10 @@ async def cross(  # noqa: C901 - One ordering point for work, reports, parking a
         pending = await run_blocking_until_complete(engine.store.pending_amendment, run_id)
         if pending is not None and not engine.shutting_down:
             _require_current(engine, run)
-            detail = None if engine.has_live_control_access(run) else _OWNER_UNAVAILABLE
-            if not compatible:
-                detail = "This worker SDK cannot validate an amendment."
-            offer = await run_blocking_until_complete(engine.store.decide_amendment, run, pending, "validating", detail)
-            if offer is not None:
+            authorize = engine.live_control_refusal(run) if compatible else _incompatible
+            decide = engine.store.decide_amendment
+            offer = await run_blocking_until_complete(decide, run, pending, "validating", authorize)
+            if isinstance(offer, tuple):
                 source, rows = offer
                 engine.validations[run_id] = Validation(pending, source, cut, Prefix.load(rows))
             _require_current(engine, run)
@@ -105,12 +106,10 @@ async def cross(  # noqa: C901 - One ordering point for work, reports, parking a
     _require_open(engine.shutdown_signal)
     if candidate is not None:
         if cut is None:
-            await reject(engine, run, candidate, "Candidate added a call inside an original group.")
+            await settle(engine, run, candidate, "Candidate added a call inside an original group.")
         if (missing := candidate.prefix.omitted(require_delivery=True)) is not None:
-            await reject(engine, run, candidate, f"Candidate did not replay original call n{missing.seq}.")
-        if not engine.has_live_control_access(run):
-            await reject(engine, run, candidate, _OWNER_UNAVAILABLE)
-        await _settle(engine, run, candidate, None)
+            await settle(engine, run, candidate, f"Candidate did not replay original call n{missing.seq}.")
+        await settle(engine, run, candidate, None)
     if (active := engine.validations.get(run.run_id)) is not None:
         if cut == active.cut:
             raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
@@ -118,25 +117,20 @@ async def cross(  # noqa: C901 - One ordering point for work, reports, parking a
         raise WorkflowRunStoreError(msg)
 
 
-async def reject(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str) -> Never:
-    """Restore the original's protections, retaining a refusal even when its write needs retrying."""
-    await _settle(engine, run, candidate, detail)
-
-
-async def _settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str | None) -> Never:
+async def settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str | None) -> Never:
+    """Transfer authority or restore the original's protections, retaining any refusal across retries."""
     _require_open(engine.shutdown_signal)
     prefix = candidate.prefix
     prefix.failure = prefix.failure or detail
-    status = "rejected" if prefix.failure is not None else "applied"
-    settle = partial(
-        engine.store.decide_amendment,
-        run,
-        candidate.revision,
-        status,
-        prefix.failure,
-        offered=[entry.node for entry in prefix.entries.values()] if prefix.failure is not None else (),
-        admit_transfer=partial(_require_open, engine.shutdown_signal),
-    )
-    await run_blocking_until_complete(settle)
+    refusal = engine.live_control_refusal(run) if prefix.failure is None else lambda: prefix.failure
+
+    def admit() -> str | None:
+        detail = refusal()
+        _require_open(engine.shutdown_signal)
+        return detail
+
+    commit = partial(engine.store.decide_amendment, offered=[entry.node for entry in prefix.entries.values()])
+    decision = await run_blocking_until_complete(commit, run, candidate.revision, "applied", admit)
+    assert isinstance(decision, str)
     engine.validations.pop(run.run_id, None)
-    raise AmendmentControl(status)
+    raise AmendmentControl(decision)

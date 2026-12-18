@@ -493,8 +493,8 @@ async def test_recovery_records_the_source_of_the_amended_attempt(stack: Workflo
     """A watcher with a pre-amendment snapshot still records the source that just ran."""
     original = stack.store.get_run(stack.run_id)
     proposal = _queue_amendment(stack)
-    stack.store.decide_amendment(original, proposal.id, "validating")
-    stack.store.decide_amendment(original, proposal.id, "applied", admit_transfer=lambda: None)
+    stack.store.decide_amendment(original, proposal.id, "validating", lambda: None)
+    stack.store.decide_amendment(original, proposal.id, "applied", lambda: None)
     await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=RUNTIME_RESTARTED)
 
     starting = await stack.engine.settle(original, replay=True)

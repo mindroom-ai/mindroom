@@ -2344,7 +2344,7 @@ def test_only_the_offered_cut_changes_protection(
         "def main(args): return None",
         available=True,
     )
-    offer = store.decide_amendment(run, proposal.id, "validating")
+    offer = store.decide_amendment(run, proposal.id, "validating", lambda: None)
     assert offer is not None
     source, cut = offer
     assert source.startswith("def main")
@@ -2358,7 +2358,7 @@ def test_only_the_offered_cut_changes_protection(
         store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
     else:
         for _ in range(2):
-            store.decide_amendment(run, proposal.id, status, offered=cut, admit_transfer=lambda: None)
+            store.decide_amendment(run, proposal.id, status, lambda: None, offered=cut)
     [decision] = store.amendments(run.run_id)
     expected = protections if status == "rejected" else [NodeProtection.SEALED] * 3
     assert [row.protected for row in store.nodes(run.run_id)] == [*expected, NodeProtection.NONE]
@@ -2384,7 +2384,7 @@ def test_transfer_retry_admits_again_after_rollback(
         "def main(args): return None",
         available=True,
     )
-    store.decide_amendment(run, proposal.id, "validating")
+    store.decide_amendment(run, proposal.id, "validating", lambda: None)
     write = store_module._write_run
     shutdown = threading.Event()
     admissions: list[bool] = []
@@ -2402,7 +2402,7 @@ def test_transfer_retry_admits_again_after_rollback(
 
     monkeypatch.setattr(store_module, "_write_run", roll_back)
     with pytest.raises(SupersededAttemptError, match="shutdown"):
-        store.decide_amendment(run, proposal.id, "applied", admit_transfer=admit)
+        store.decide_amendment(run, proposal.id, "applied", admit)
     assert admissions == [False, True]
     assert store.get_run(run.run_id).revision is None
     [decision] = store.amendments(run.run_id)

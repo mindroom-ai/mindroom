@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
+from psycopg.errors import SerializationFailure
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.models import ToolConfigEntry
@@ -32,7 +34,7 @@ from mindroom.workflow_runs import amendments, nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import visible_messages
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -43,9 +45,12 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from pathlib import Path
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.tool_jobs.runtime import BackgroundJob
+    from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
     from mindroom.workflow_runs.replay import Outcome
+    from mindroom.workflow_runs.store import WorkflowConnection
 
 SCRIPT = "def main(args):\n    return 'counted'\n"
 _A = tool_args("counter", "append", line="a")
@@ -659,33 +664,123 @@ async def test_stop_intent_refuses_new_controls_while_revocation_waits(
         await stopping
 
 
+@pytest_asyncio.fixture
+async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[WorkflowStack]:
+    """Use the normal owner and engine with either real backend."""
+    with workflow_stack(tmp_path, database=workflow_database, extra_tools=("workflow",)) as stack:
+        await stack.start(SCRIPT)
+        try:
+            yield stack
+        finally:
+            await stack.engine.close()
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_at", ["offer", "commit"])
-async def test_amendment_requires_direct_workflow_after_reload(stack: WorkflowStack, reload_at: str) -> None:
-    """Code Mode still permits the current workflow to report, but cannot authorize replacement code."""
-    await _started(stack)
+@pytest.mark.parametrize(
+    ("workflow_database", "reload_at"),
+    [("sqlite", "offer"), ("postgres", "offer"), ("sqlite", "commit"), ("postgres", "retry"), ("sqlite", "admitted")],
+    indirect=["workflow_database"],
+)
+async def test_amendment_requires_direct_workflow_after_reload(  # noqa: PLR0915 - durable offer, retry and report
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_at: str,
+) -> None:
+    """Reload before admission wins and restores the offered cut; an admitted transfer still wins."""
+    stack = reload_stack
+    resolve_owner, loop_thread = stack.engine.owner_access, threading.get_ident()
+
+    def loop_access(run: WorkflowRun) -> ResumeAccess:
+        assert threading.get_ident() == loop_thread
+        return resolve_owner(run)
+
+    monkeypatch.setattr(stack.engine, "owner_access", loop_access)
     attempt = stack.attempt
     original = WORKFLOW_INITIAL_CONTINUATION
+    read = NodeRequest("@0", "value", {"op": "now"}, {})
+    await nodes.submit_node(stack.engine, attempt, read, continuation=original)
     proposal = json.loads(
         await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
     )
-    assert proposal["status"] == "queued"
-    if reload_at == "commit":
+    revision = proposal["id"]
+    if reload_at != "offer":
         with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
             await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
-    stack.context.config.agents[stack.context.agent_name].tools = [
-        "counter",
-        "code_mode",
-        ToolConfigEntry(name="workflow", defer="code_mode"),
-    ]
-    if reload_at == "commit":
-        with pytest.raises(amendments.AmendmentControl, match=r"^rejected$"):
-            await nodes.finish(stack.engine, attempt, result="amended", error=None, continuation=f"v:{proposal['id']}")
-    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
-    assert _run(stack).result == "original"
-    assert _run(stack).revision is None
+        await nodes.submit_node(stack.engine, attempt, read, continuation=f"v:{revision}")
+    config = stack.context.config
+    if reload_at in ("admitted", "retry"):
+        write = store_module._write_run
+        rolled_back = False
+
+        def maybe_retry(db: WorkflowConnection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
+            nonlocal rolled_back
+            updated = write(db, run, changes)
+            if reload_at == "retry" and changes.get("revision") == revision and not rolled_back:
+                rolled_back = True
+                raise SerializationFailure
+            return updated
+
+        monkeypatch.setattr(store_module, "_write_run", maybe_retry)
+        hold = HeldWrite(
+            store_module,
+            "_write_run",
+            monkeypatch,
+            lambda _, __, changes: changes.get("revision") == revision,
+        )
+    else:
+        status = "validating" if reload_at == "offer" else "applied"
+        hold = HeldWrite(stack.store, "decide_amendment", monkeypatch, lambda *args, **_kwargs: args[2] == status)
+    if reload_at != "commit":
+        stack.context = replace(stack.context, config_provider=lambda: config)
+    report = asyncio.create_task(
+        nodes.finish(
+            stack.engine,
+            attempt,
+            result="original" if reload_at == "offer" else "amended",
+            error=None,
+            continuation=original if reload_at == "offer" else f"v:{revision}",
+        ),
+    )
+    try:
+        await hold.reached()
+        if reload_at != "commit":
+            config = config.model_copy(deep=True)  # Production publishes a new config instance.
+        config.agents[stack.context.agent_name].tools = [
+            "counter",
+            "code_mode",
+            ToolConfigEntry(name="workflow", defer="code_mode"),
+        ]
+    finally:
+        await hold.release()
+    if reload_at == "offer":
+        await report
+    else:
+        outcome = "applied" if reload_at == "admitted" else "rejected"
+        with pytest.raises(amendments.AmendmentControl, match=f"^{outcome}$"):
+            await report
+        current = revision if reload_at == "admitted" else original
+        await nodes.finish(stack.engine, attempt, result="current", error=None, continuation=current)
+    accepted = reload_at == "admitted"
     [decision] = stack.store.amendments(stack.run_id)
-    assert decision.status == "rejected"
+    [node] = stack.store.nodes(stack.run_id)
+    assert (_run(stack).revision, decision.status, node.protected) == (
+        (revision, "applied", NodeProtection.SEALED) if accepted else (None, "rejected", NodeProtection.NONE)
+    )
+    assert _run(stack).result == ("original" if reload_at == "offer" else "current")
+
+
+@pytest.mark.asyncio
+async def test_close_drains_report_before_its_first_task_step(stack: WorkflowStack) -> None:
+    """Close is already runnable when finish registers its task, and a disconnected waiter cannot undo the report."""
+    await _started(stack)
+    attempt = stack.attempt
+    report = asyncio.create_task(nodes.finish(stack.engine, attempt, result="current", error=None))
+    asyncio.get_running_loop().call_soon(report.cancel)
+    closing = asyncio.create_task(stack.engine.close())
+    with pytest.raises(asyncio.CancelledError):
+        await report
+    await asyncio.wait_for(closing, timeout=SETTLE_TIMEOUT_SECONDS)
+    assert _run(stack).result == "current"
 
 
 @pytest.mark.asyncio

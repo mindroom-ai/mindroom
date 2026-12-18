@@ -809,7 +809,7 @@ def _require_live_owner(engine: WorkflowEngine, context: ToolRuntimeContext, run
         or call is None
         or (call.function.registered_toolkit, call.function.name) != ("workflow", _WORKFLOW_WRITE)
         or call.context.session_id != identity.session_id
-        or not engine.has_live_control_access(run)
+        or engine.live_control_refusal(run)() is not None
     ):
         msg = "Live workflow controls require the direct owner in the same conversation with current workflow access."
         raise WorkflowRunStoreError(msg)
