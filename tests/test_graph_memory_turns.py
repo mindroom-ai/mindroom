@@ -177,9 +177,7 @@ async def test_split_graph_retries_keep_each_sources_original_admission(
 
 
 @pytest.mark.asyncio
-async def test_graph_learns_a_persons_reply_to_visible_automation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_graph_learns_human_reply_to_automation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An automated root does not make the whole conversation ineligible evidence."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("Report"), answer("OK")]})
     _enable_matrix_graph(turn)
