@@ -7,10 +7,9 @@ import json
 from typing import TYPE_CHECKING
 
 import pytest
+from fastapi.responses import JSONResponse
 
-from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.workflow_runs import amendments, nodes
 from mindroom.workflow_runs.models import WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -20,8 +19,8 @@ from tests.tool_job_helpers import wait_for_status
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.script_runs.models import ScriptRunRecord
-    from mindroom.workflow_runs.engine import WorkflowEngine
+    from starlette.types import Receive, Scope, Send
+
     from tests.test_workflow_local_integration import LocalWorkflowStack
 
 pytestmark = pytest.mark.skipif(
@@ -258,37 +257,101 @@ def main(args):
 
 
 @pytest.mark.asyncio
-async def test_offer_and_applied_ack_retries_keep_the_same_continuation(
+@pytest.mark.parametrize("saved_review", [False, True], ids=["node", "saved-source"])
+async def test_amendment_precedes_explicit_rerun_of_root_call(
+    local_stack: LocalWorkflowStack,
+    saved_review: bool,
+) -> None:
+    """A cached result joins the prefix but an older row cannot stand in for a new dispatch or source refresh."""
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_test() -> None:
+        if local_stack.counting_tool.lines[-1] == "test":
+            reached.set()
+            await release.wait()
+
+    prefix = """\
+from mindroom.workflow import run, tool
+
+
+def main(args):
+    tool("counter", "append", cached=False, line="test")
+    tool("counter", "append", line="reusable")
+"""
+    review = 'tool("counter", "append", line="old review")'
+    workspace = local_stack.context.agent_workspace_root(create=True)
+    child_source = f"from mindroom.workflow import tool\n\ndef main(args):\n    {review}\n"
+    if saved_review:
+        save_source(workspace, "review", child_source)
+    original = prefix + ('    run("review")\n' if saved_review else f"    {review}\n")
+    handle = await _start_job(local_stack, original)
+    run_id = local_stack.run_id
+    await wait_for_status(local_stack.jobs, handle["job_id"], "completed")
+    old_review = local_stack.store.get_node(run_id, "@2")
+    assert old_review is not None
+    if saved_review:
+        (workspace / "workflows" / "review.py").write_text(child_source.replace("old review", "refreshed review"))
+
+    local_stack.counting_tool.after_effect = hold_test
+    resumed = json.loads(
+        await local_stack.call("workflow_write", action="resume", run_id=run_id, rerun=[f"n{old_review.seq}"]),
+    )
+    try:
+        await local_stack.until(reached.is_set)
+        marked = local_stack.store.get_node(run_id, "@2")
+        assert marked is not None
+        assert (marked.attempt, marked.stale, marked.digest) == (1, False, "")
+        receipt = json.loads(
+            await local_stack.call(
+                "workflow_write",
+                action="amend",
+                run_id=run_id,
+                reason="Benchmark before review",
+                source=prefix + '    tool("counter", "append", line="benchmark")\n    return "amended review"\n',
+            ),
+        )
+        assert receipt["status"] == "queued"
+    finally:
+        release.set()
+
+    await wait_for_status(local_stack.jobs, resumed["job_id"], "completed")
+    done = local_stack.store.get_run(run_id)
+    assert (done.attempt, done.result, done.revision) == (2, "amended review", receipt["id"])
+    assert local_stack.counting_tool.lines == ["test", "reusable", "old review", "test", "benchmark"]
+    reused = local_stack.store.get_node(run_id, "@1")
+    assert reused is not None
+    assert (reused.protected, reused.cached, reused.generation) == (True, True, 1)
+    assert local_stack.store.get_source(run_id, done.attempt, "review") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_reply", ["offer", "applied"])
+async def test_truncated_amendment_reply_keeps_the_same_continuation(
     local_stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
+    lost_reply: str,
 ) -> None:
-    """Losing both control replies still accepts the proposal once, including at a successful return."""
+    """Disconnect after sending the real 412 headers and part of the control reply body."""
     reached, release = asyncio.Event(), asyncio.Event()
-    dropped: set[type[Exception]] = set()
-    finish = nodes.finish
+    dropped = False
+    respond = JSONResponse.__call__
 
-    async def drop_once(
-        engine: WorkflowEngine,
-        attempt: ScriptRunRecord,
-        *,
-        result: object,
-        error: str | None,
-        continuation: str | None = None,
-    ) -> None:
-        try:
-            await finish(engine, attempt, result=result, error=error, continuation=continuation)
-        except (amendments.AmendmentOffer, amendments.AmendmentApplied) as response:
-            if type(response) in dropped:
-                raise
-            dropped.add(type(response))
-            msg = "Gateway lost the response."
-            raise ScriptRuntimeUnavailableError(msg) from response
+    async def truncate_once(response: JSONResponse, scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal dropped
+        if not dropped and response.status_code == 412:
+            body = bytes(response.body)
+            if json.loads(body)["detail"]["amendment"] == lost_reply:
+                dropped = True
+                await send({"type": "http.response.start", "status": 412, "headers": response.raw_headers})
+                await send({"type": "http.response.body", "body": body[: len(body) // 2], "more_body": True})
+                return  # The server closes the unfinished response, leaving the content length unsatisfied.
+        await respond(response, scope, receive, send)
 
     async def hold() -> None:
         reached.set()
         await release.wait()
 
-    monkeypatch.setattr(nodes, "finish", drop_once)
+    monkeypatch.setattr(JSONResponse, "__call__", truncate_once)
     local_stack.counting_tool.after_effect = hold
     source = 'from mindroom.workflow import tool\n\ndef main(args):\n    tool("counter", "append", cached=False, line="test")\n    return "old"\n'
     run = await local_stack.start(source)
@@ -303,9 +366,12 @@ async def test_offer_and_applied_ack_retries_keep_the_same_continuation(
         )
     finally:
         release.set()
-    done = await local_stack.engine.wait(run.run_id)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        done = await local_stack.engine.wait(run.run_id)
+    assert dropped
     assert (done.result, done.attempt, done.script_run_id) == ("new", 1, run.script_run_id)
-    assert dropped == {amendments.AmendmentOffer, amendments.AmendmentApplied}
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert (decision.status, done.revision) == ("applied", decision.id)
     assert local_stack.counting_tool.lines == ["test"]
 
 

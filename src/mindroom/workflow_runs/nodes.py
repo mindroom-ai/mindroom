@@ -295,13 +295,16 @@ async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, 
     return await engine.scripts.resolve_source(context, source=source, path=path, create_workspace=name is None)
 
 
+def _same_attempt(run: WorkflowRun, saved: WorkflowNode | None) -> bool:
+    return saved is not None and saved.attempt == run.attempt and not saved.stale
+
+
 def _pinned_saved_source(
     store: WorkflowRunStore,
     run: WorkflowRun,
     name: str,
-    key: str | None,
+    saved: WorkflowNode | None,
 ) -> tuple[bytes, str] | None:
-    saved = store.get_node(run.run_id, key) if key is not None else None
     if (
         saved is not None
         and saved.kind == "group"
@@ -318,6 +321,21 @@ def _pinned_saved_source(
             if pinned is not None:
                 return pinned
     return store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
+
+
+def _reuse_saved_source(
+    run: WorkflowRun,
+    saved: WorkflowNode | None,
+    name: str,
+    pinned: tuple[bytes, str] | None,
+) -> bool:
+    """Tell whether the SDK's planned run() group will reuse its row rather than start a new generation."""
+    if _same_attempt(run, saved):
+        return True
+    if pinned is None:
+        return False
+    digest = node_digest("group", {"op": "run", "name": name, "source_sha256": pinned[1]})
+    return decide(saved, digest, cached=True) != "run"
 
 
 async def saved_source(
@@ -353,6 +371,7 @@ async def _saved_source(
             raise WorkflowRunStoreError(str(exc)) from exc
         if candidate is not None:
             return await _validation_source(engine, run, candidate, name, key, saved)
+        amendments.require_unparked(engine, run, "source", key)
         if detail := engine.failed_replays.get(run_id):
             raise WorkflowRunStoreError(detail)
         if run.revision is not None:
@@ -361,12 +380,10 @@ async def _saved_source(
                     return pinned
                 amendments.fail_recovery(engine, run, f"Cannot read protected saved workflow n{saved.seq}.")
             await amendments.require_new_call(engine, run, key)
-        if key is not None and not split_key(key)[0] and (saved is None or saved.stale):
+        pinned = await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, saved)
+        if key is not None and not split_key(key)[0] and not _reuse_saved_source(run, saved, name, pinned):
             await amendments.boundary(engine, run, "source", key, compatible=continuation is not None)
-        elif run_id in engine.validations:
-            msg = "The original continuation is parked while its amendment is validated."
-            raise WorkflowRunStoreError(msg)
-        return await _snapshot_saved_source(engine, run, name, key)
+        return pinned if pinned is not None else await _snapshot_saved_source(engine, run, name)
 
 
 async def _validation_source(
@@ -417,10 +434,7 @@ async def _snapshot_saved_source(
     engine: WorkflowEngine,
     run: WorkflowRun,
     name: str,
-    key: str | None,
 ) -> tuple[bytes, str]:
-    if (existing := await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, key)) is not None:
-        return existing
     context = engine.authorize(run)
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -469,6 +483,7 @@ async def admit(
         amendments.require_running(engine, current)
         if (candidate := amendments.verify_continuation(engine, current, continuation)) is not None:
             return await amendments.replay(engine, current, candidate, request)
+        amendments.require_unparked(engine, current, "node", request.key)
         if detail := engine.failed_replays.get(current.run_id):
             raise WorkflowRunStoreError(detail)
         saved = await run_blocking_until_complete(engine.store.get_node, current.run_id, request.key)
@@ -477,12 +492,7 @@ async def admit(
             and (replayed := await amendments.recover_call(engine, current, saved, request)) is not None
         ):
             return replayed
-        if not split_key(request.key)[0] and (saved is None or saved.stale):
-            await amendments.boundary(engine, current, "node", request.key, compatible=continuation is not None)
-        elif current.run_id in engine.validations:
-            msg = "The original continuation is parked while its amendment is validated."
-            raise WorkflowRunStoreError(msg)
-        result = await _admit_gated(engine, current, attempt, request, saved)
+        result = await _admit_gated(engine, current, attempt, request, saved, continuation=continuation)
         if result.state not in LIVE_NODE_STATES and current.state is WorkflowRunState.WAITING:
             await engine.restate(asked_run.run_id)
         engine.wake_node(asked_run.run_id, result.id)
@@ -496,6 +506,8 @@ async def _admit_gated(
     attempt: ScriptRunRecord,
     request: NodeRequest,
     saved: WorkflowNode | None,
+    *,
+    continuation: str | None,
 ) -> NodeReceipt:
     """Decide and save one call for the attempt that began with *epoch*, which every write here names."""
     epoch = run.epoch
@@ -506,18 +518,33 @@ async def _admit_gated(
     )
     digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
     members = _members(request.meta) if request.kind == "group" else None
-    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members, saved)
+    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, digest, members, saved)
     if reused is not None:
         return reused
+    if not split_key(request.key)[0]:
+        await amendments.boundary(engine, run, "node", request.key, compatible=continuation is not None)
+    lineage_reran = turn_ctx is not None and any(not turn.cached for turn in turn_ctx.earlier)
+    # A completed, cacheable row that did not hit here has a changed digest.
+    if (
+        previous is not None
+        and request.meta.get("cached") is not False
+        and not lineage_reran
+        and run.source_digest == run.previous_source_digest
+    ):
+        await asyncio.to_thread(
+            engine.store.append_log,
+            run.run_id,
+            epoch,
+            _CHANGED_WITHOUT_EDIT.format(seq=previous.seq),
+        )
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
 
 
-async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the saved node and digest
+async def _resolve_saved(  # noqa: C901 - replay decisions share the saved node and digest
     engine: WorkflowEngine,
     run: WorkflowRun,
     epoch: int,
     request: NodeRequest,
-    turn_ctx: _TurnContext | None,
     digest: str,
     members: tuple[str, ...] | None,
     saved: WorkflowNode | None,
@@ -525,7 +552,7 @@ async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the sa
     """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
     if saved is None:
         return None, None, None
-    if saved.attempt == run.attempt and not saved.stale:
+    if _same_attempt(run, saved):
         return saved, None, receipt(await asked(engine, run, saved, epoch))
     if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
         # This wait never started. Replay must pass admission again, not attach to a question or timer.
@@ -545,8 +572,7 @@ async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the sa
             saved = replace(saved, label=_attempt_label(saved, request.meta))
         live, handle = await reconcile(engine, run, saved, epoch), saved.handle
         saved = cast("WorkflowNode", await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key))
-    cached = request.meta.get("cached") is not False
-    action = decide(saved, digest, cached=cached)
+    action = decide(saved, digest, cached=request.meta.get("cached") is not False)
     if action != "run":
         return saved, None, await _reuse_saved(engine, run, epoch, saved, request, members, action)
     if live and saved.kind == "ask":
@@ -556,20 +582,6 @@ async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the sa
         raise ScriptRuntimeUnavailableError(_STOPPING)
     marked = saved.digest in ("", DIRTY_DIGEST)
     previous = saved if saved.state is WorkflowNodeState.COMPLETED and not marked else None
-    lineage_reran = turn_ctx is not None and any(not turn.cached for turn in turn_ctx.earlier)
-    if (
-        previous is not None
-        and previous.digest != digest
-        and cached
-        and not lineage_reran
-        and run.source_digest == run.previous_source_digest
-    ):
-        await asyncio.to_thread(
-            engine.store.append_log,
-            run.run_id,
-            epoch,
-            _CHANGED_WITHOUT_EDIT.format(seq=previous.seq),
-        )
     return saved, previous, None
 
 
@@ -1605,14 +1617,12 @@ async def _finish(
         amendments.require_running(engine, run)
         reason = await engine.budget_stop_for_report(run)
         if reason is None:
+            amendments.require_unparked(engine, run, "finish" if error is None else "error")
             if error is None:
                 if detail := engine.failed_replays.get(run_id):
                     raise WorkflowRunStoreError(detail)
                 await amendments.require_recovered(engine, run)
                 await amendments.boundary(engine, run, "finish", compatible=continuation is not None)
-            elif run_id in engine.validations:
-                msg = "The original continuation is parked while its amendment is validated."
-                raise WorkflowRunStoreError(msg)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
             engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))

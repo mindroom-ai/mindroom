@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Never
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
-from mindroom.workflow_constants import WORKFLOW_INITIAL_CONTINUATION
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, SERVED_RUN_STATES
 from mindroom.workflow_runs.replay import node_digest, parent_group, receipt, split_key
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
@@ -31,6 +31,7 @@ __all__ = [
     "require_new_call",
     "require_recovered",
     "require_running",
+    "require_unparked",
     "verify_continuation",
     "wire_digest",
 ]
@@ -108,6 +109,15 @@ def verify_continuation(
     return None
 
 
+def require_unparked(engine: WorkflowEngine, run: WorkflowRun, kind: str, key: str | None = None) -> None:
+    """Re-offer the parked cut on retry and refuse other original writes during validation."""
+    if (active := engine.validations.get(run.run_id)) is not None:
+        if active.boundary == (kind, key):
+            raise AmendmentOffer(active.revision, active.source)
+        msg = "The original continuation is parked while its amendment is validated."
+        raise WorkflowRunStoreError(msg)
+
+
 async def boundary(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -116,12 +126,7 @@ async def boundary(
     *,
     compatible: bool,
 ) -> None:
-    """Offer one queued proposal at a quiescent root cut, including retries of that cut."""
-    if (active := engine.validations.get(run.run_id)) is not None:
-        if active.boundary == (kind, key):
-            raise AmendmentOffer(active.revision, active.source)
-        msg = "The original continuation is parked while its amendment is validated."
-        raise WorkflowRunStoreError(msg)
+    """Offer one queued proposal at a quiescent root cut of an unparked continuation."""
     pending = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id)
     if pending is None:
         return

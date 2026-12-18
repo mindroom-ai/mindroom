@@ -31,6 +31,7 @@ from mindroom.script_runs.launch_contract import (
     RUN_ID_ENV,
     WORKFLOW_FINISH_ACK_LOST_EXIT_CODE,
     WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
+    WORKFLOW_INITIAL_CONTINUATION,
     WORKFLOW_SUPERSEDED_EXIT_CODE,
 )
 from mindroom.script_runs.transport import (
@@ -42,7 +43,6 @@ from mindroom.script_runs.transport import (
     warn_gateway_retry,
 )
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
-from mindroom.workflow_constants import WORKFLOW_INITIAL_CONTINUATION
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -349,11 +349,15 @@ class _Gateway:
                     retry = GatewayRetryBudget()
                     diagnosis = None
                     continue
-                # A plain 500 that repeats is a fault of MindRoom, not a restart: any other 5xx says to try again.
+                # A disconnect can leave the status intact but lose the control reply. Repeat the boundary.
+                unreadable_control = exc.status == 412 and continuation is not None
+                # A plain 500 that repeats is a fault of MindRoom, not a restart; other 5xx are retryable.
                 faults = faults + 1 if exc.status == 500 else 0
-                if exc.status < 500 or faults > _MAX_SERVER_FAULTS:
+                if (exc.status < 500 and not unreadable_control) or faults > _MAX_SERVER_FAULTS:
                     raise _refusal(exc, route=route) from None
-                diagnosis = f"HTTP {exc.status}"
+                diagnosis = (
+                    "Unreadable workflow amendment response (HTTP 412)" if unreadable_control else f"HTTP {exc.status}"
+                )
             except GatewayTransportError as exc:
                 faults = 0
                 diagnosis = str(exc)
@@ -380,15 +384,12 @@ class _Gateway:
     def _handoff(self, exc: GatewayHTTPError, continuation: _Continuation | None) -> bool:
         if exc.status != 412 or continuation is None:
             return False
-        detail = (exc.payload or {}).get("detail")
-        if not isinstance(detail, dict):
-            return False
-        match detail.get("amendment"):
-            case "offer":
-                _validate_amendment(self, continuation, str(detail["revision"]), str(detail["source"]))
-            case "applied" if continuation.decision is not None:
+        match (exc.payload or {}).get("detail"):
+            case {"amendment": "offer", "revision": str(revision), "source": str(source)}:
+                _validate_amendment(self, continuation, revision, source)
+            case {"amendment": "applied"} if continuation.decision is not None:
                 continuation.decision.set_result(True)
-            case "rejected":
+            case {"amendment": "rejected"}:
                 raise _Rejected
             case _:
                 return False

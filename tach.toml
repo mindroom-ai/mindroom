@@ -4187,7 +4187,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.workflow"
 depends_on = [
-    "mindroom.workflow_constants",
     "mindroom.agent_cli.workflow_bridge",
     "mindroom.script_sdk",
     "mindroom.script_runs.launch_contract",
@@ -4633,9 +4632,9 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.amendments"
 depends_on = [
-    "mindroom.workflow_constants",
     "mindroom.background_tasks",
     "mindroom.script_runs.broker",
+    "mindroom.script_runs.launch_contract",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.store",
@@ -4646,7 +4645,7 @@ visibility = ["mindroom.api.workflow_gateway", "mindroom.workflow_runs.nodes"]
 from = ["mindroom.workflow_runs.amendments"]
 expose = [
     "AmendmentApplied", "AmendmentOffer", "AmendmentRejected", "boundary", "complete", "fail_recovery",
-    "recover_call", "reject", "replay", "require_new_call", "require_recovered", "require_running",
+    "recover_call", "reject", "replay", "require_new_call", "require_recovered", "require_running", "require_unparked",
     "verify_continuation", "wire_digest",
 ]
 

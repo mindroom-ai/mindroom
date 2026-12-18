@@ -154,7 +154,7 @@ class ToolTraceEntry:
 
     def public_previews(self) -> tuple[str | None, str | None]:
         """Return previews for outbound traces without modifying the reply's internal entry."""
-        args = _tool_args(self.call) if self.tool_name == "call_tool" and self.call is not None else {}
+        args = _tool_args(self.call) if self.call is not None else None
         if _hide_public_previews(self.tool_name, args):
             return None, None
         return self.args_preview, self.result_preview
@@ -1434,16 +1434,14 @@ def _private_workflow_call(tool_name: str | None, tool_args: dict[str, object]) 
             return False
 
 
-def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object]) -> bool:
+def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object] | None) -> bool:
     # Bounded preview text cannot establish a deferred target when the full call is missing or malformed.
-    name = _preview_target(tool_name, tool_args)
+    name = _preview_target(tool_name, tool_args or {})
     return (
         (tool_name == "call_tool" and name is None)
         or name in _PREVIEW_SAFE_ARG_VALUES
-        or _private_workflow_call(
-            tool_name,
-            tool_args,
-        )
+        # Workflow preview producers already omit private arguments and results before saving the trace.
+        or (tool_args is not None and _private_workflow_call(tool_name, tool_args))
     )
 
 

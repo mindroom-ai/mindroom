@@ -7,6 +7,7 @@ import json
 import pytest
 
 from mindroom.delivery_gateway import _with_note
+from mindroom.llm.events import ReportedCall
 from mindroom.matrix_content_keys import STREAM_STATUS_CANCELLED, STREAM_STATUS_COMPLETED, STREAM_STATUS_ERROR
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
@@ -36,6 +37,8 @@ from mindroom.tool_system.events import (
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
+    format_tool_completed_event,
+    format_tool_started_event,
     serialize_tool_trace,
 )
 from mindroom.turn_restrictions import (
@@ -516,6 +519,22 @@ def test_live_workflow_control_survives_trace_restore_without_private_previews(
 ) -> None:
     """Both fresh and restored presentation entries omit private workflow arguments and receipts."""
     _, entry = format_tool_combined(tool, arguments, "opaque-text")
+    live = format_tool_completed_event(ReportedCall("private-call", tool, arguments, result="opaque-text"))
+    assert live.public_previews() == (None, None)
     persisted = serialize_tool_trace([entry], include_internal=True)
     assert "opaque-text" not in json.dumps(persisted)
     assert deserialize_tool_trace(persisted)[0].public_previews() == (None, None)
+
+
+def test_public_workflow_cancel_previews_survive_trace_restore() -> None:
+    """A safe workflow action keeps its run ID and result both live and after decoding."""
+    args = {"action": "cancel", "run_id": "wf-example"}
+    result = json.dumps({"run_id": "wf-example", "status": "cancelled"})
+    call = ReportedCall("cancel-call", "workflow_write", args, result=result)
+    _, started = format_tool_started_event(call)
+    completed = format_tool_completed_event(call)
+    stored = serialize_tool_trace([started, completed], include_internal=True)
+    fresh = serialize_tool_trace([started, completed])
+    assert fresh == serialize_tool_trace(deserialize_tool_trace(stored))
+    assert fresh[0]["args_preview"] == fresh[1]["args_preview"] == "action=cancel, run_id=wf-example"
+    assert fresh[1]["result_preview"] == result

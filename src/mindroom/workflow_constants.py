@@ -1,4 +1,4 @@
-"""Workflow run receipt, continuation, and local storage conventions."""
+"""Workflow run receipt and local storage conventions."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "JOB_ACKNOWLEDGED_BY_KEY",
-    "WORKFLOW_INITIAL_CONTINUATION",
     "WORKFLOW_PEER_ACK_SEQS",
     "WORKFLOW_PEER_CONTINUED",
     "WORKFLOW_PEER_CONTINUED_ANSWER",
@@ -28,10 +27,6 @@ JOB_ACKNOWLEDGED_BY_KEY = "acknowledged_by_run"
 WORKFLOW_PEER_ACK_SEQS = "workflow_peer_ack_seqs"
 WORKFLOW_PEER_CONTINUED = "workflow_peer_continued"
 WORKFLOW_PEER_CONTINUED_ANSWER = "workflow_peer_continued_answer"
-
-
-# A capable SDK's first revision; older SDKs send no continuation at all.
-WORKFLOW_INITIAL_CONTINUATION = "initial"
 
 
 def workflow_runs_dir(runtime_paths: RuntimePaths) -> Path:
