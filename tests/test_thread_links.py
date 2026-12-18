@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING
-from unittest.mock import ANY
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
-from mindroom.custom_tools.thread_link_access import LinkAccess
+from mindroom.matrix.thread_links import parse_link_marker
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -20,7 +20,10 @@ from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
 if TYPE_CHECKING:
-    from pytest_mock import MockerFixture
+    from collections.abc import AsyncIterator
+    from unittest.mock import AsyncMock, Mock
+
+    import nio
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from tests.support.thread_links import ThreadLinksMatrix
@@ -53,17 +56,26 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
     assert not (await server.tool("link", **target))["changed"]
     first, second = [record[2] for record in server.attempts[-2:]]
     for half, wire in zip((first, second), server.fixture["manualHalves"], strict=True):
-        assert {key: half[key] for key in wire["content"]} == {**wire["content"], "id": first["id"]}
+        assert half == {**wire["content"], "id": first["id"], SUPPRESS_PUSH_KEY: True}
     assert len(bytes.fromhex(first["id"])) == 32
-    assert "$notes" not in json.dumps(first)
-    assert "$planning" not in json.dumps(second)
-    listing = await server.tool()
-    assert listing["coverage"] == "partial"
-    assert listing["links"] == [{"room_id": notes, "thread_id": "$notes"}]
+    assert await server.tool() == {
+        "tool": "thread_links",
+        "status": "ok",
+        "action": "list",
+        "links": [{"room_id": notes, "thread_id": "$notes"}],
+    }
     server.context = replace(server.context, target=MessageTarget.resolve(notes, "$notes", None))
     assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$planning"}]
     assert not (await server.tool("link", room_id=work, thread_id="$planning"))["changed"]
     assert (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
+    for room, marker_type, content in server.attempts[-2:]:
+        assert marker_type == server.fixture["unlink"]["type"]
+        assert content == {
+            **server.fixture["unlink"]["content"],
+            "id": first["id"],
+            "m.relates_to": {"rel_type": "m.reference", "event_id": "$notes" if room == notes else "$planning"},
+            SUPPRESS_PUSH_KEY: True,
+        }
     assert (await server.tool())["links"] == []
     assert not (await server.tool("unlink", room_id=work, thread_id="$planning"))["changed"]
 
@@ -78,174 +90,161 @@ async def test_links_room_v3_event_ids(server: ThreadLinksMatrix) -> None:
     assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": root}]
 
 
-async def test_same_room_list_skips_remote_discovery(server: ThreadLinksMatrix, mocker: MockerFixture) -> None:
-    """A same-room counterpart needs only the focus room's marker page."""
-    work, _ = server.rooms
+async def test_list_reads_only_nominated_peers_including_same_room(server: ThreadLinksMatrix) -> None:
+    """List direct peers once in sorted order, regardless of other joined rooms."""
+    work, notes = server.rooms
+    for i in range(9):
+        server.add_room(f"!before-notes-{i}:example.org").members_synced = False
     await server.message(work, "$planning")
     await server.message(work, "$same-room")
+    await server.message(notes, "$notes")
     assert (await server.tool("link", thread_id="$same-room"))["changed"]
-    discovery = mocker.spy(LinkAccess, "discovery_rooms")
-    scans = mocker.spy(LinkAccess, "recent_markers")
+    first, second = server.fixture["manualHalves"]
+    for half in (first, second, {**first, "event_id": "$duplicate-half"}):
+        await server.ingest(half)
+    relations = cast("Mock", server.context.client.room_get_event_relations)
+    relations.reset_mock()
+    reads = cast("AsyncMock", server.context.client.room_get_state)
+    reads.reset_mock()
+    assert (await server.tool())["links"] == [
+        {"room_id": notes, "thread_id": "$notes"},
+        {"room_id": work, "thread_id": "$same-room"},
+    ]
+    assert sorted(call.args for call in relations.call_args_list) == [
+        (notes, "$notes"),
+        (work, "$planning"),
+        (work, "$same-room"),
+    ]
+    assert {call.args[0] for call in reads.call_args_list} == {work, notes}
+    cast("AsyncMock", server.context.client.room_messages).assert_not_called()
 
-    assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$same-room"}]
-    discovery.assert_not_called()
-    scans.assert_awaited_once_with(ANY, work)
+
+def _join_at(server: ThreadLinksMatrix, room_id: str, timestamp: int) -> None:
+    server.rooms[room_id].history_visibility = "joined"
+    state = room_state_from_room(server.rooms[room_id])
+    next(event for event in state.events if event.get("state_key") == server.context.requester_id)[
+        "origin_server_ts"
+    ] = timestamp
+    server.state_overrides[room_id] = state
 
 
 @pytest.mark.parametrize("visible", [True, False], ids=["visible", "invisible"])
-async def test_focus_unlink_skips_all_discovery(
+@pytest.mark.parametrize("side", ["focus", "peer"])
+async def test_unlink_cancels_by_id_even_from_another_sender(
     server: ThreadLinksMatrix,
-    mocker: MockerFixture,
     visible: bool,
+    side: str,
 ) -> None:
-    """Even an older unlink by another sender cancels the focus marker before discovery."""
+    """Either tombstone cancels the pair, and a focus tombstone prevents looking up the peer."""
     work, notes = server.rooms
-    server.rooms[work].history_visibility = "joined"
-    state = room_state_from_room(server.rooms[work])
-    next(event for event in state.events if event.get("state_key") == server.context.requester_id)[
-        "origin_server_ts"
-    ] = 50
-    server.state_overrides[work] = state
+    room = work if side == "focus" else notes
+    _join_at(server, room, 50)
     await server.message(work, "$planning")
     await server.message(notes, "$notes")
     first, second = server.fixture["manualHalves"]
     await server.ingest(first)
     await server.ingest(second)
+    assert (await server.tool())["links"]
     unlink = server.fixture["unlink"]
     await server.ingest(
         {
             **unlink,
-            "room_id": work,
+            "room_id": room,
             "origin_server_ts": 200 if visible else 20,
-            "content": {**unlink["content"], "m.relates_to": first["content"]["m.relates_to"]},
+            "content": {
+                **unlink["content"],
+                "m.relates_to": (first if side == "focus" else second)["content"]["m.relates_to"],
+            },
         },
     )
-    discovery = mocker.spy(LinkAccess, "discovery_rooms")
-    scans = mocker.spy(LinkAccess, "recent_markers")
-
+    relations = cast("Mock", server.context.client.room_get_event_relations)
+    relations.reset_mock()
     assert (await server.tool())["links"] == []
-    discovery.assert_not_called()
-    scans.assert_not_called()
+    expected = [(work, "$planning")] if side == "focus" else [(work, "$planning"), (notes, "$notes")]
+    assert [call.args for call in relations.call_args_list] == expected
+    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == []
 
 
-@pytest.mark.parametrize("local_scan", ["no-match", "same-room-match", "timeout", "error"])
-async def test_unresolved_links_scan_remote_rooms_after_local_scan(
-    server: ThreadLinksMatrix,
-    monkeypatch: pytest.MonkeyPatch,
-    local_scan: str,
-) -> None:
-    """An unresolved ID still triggers remote discovery, even if the local page failed."""
-    work, notes = server.rooms
-    await server.message(work, "$planning")
-    await server.message(notes, "$notes")
-    for event in server.fixture["manualHalves"]:
-        await server.ingest(event)
-    expected = [{"room_id": notes, "thread_id": "$notes"}]
-    if local_scan == "same-room-match":
-        await server.message(work, "$same-room")
-        assert (await server.tool("link", thread_id="$same-room"))["changed"]
-        expected.append({"room_id": work, "thread_id": "$same-room"})
-
-    calls: list[str] = []
-    scan = LinkAccess.recent_markers
-    discover = LinkAccess.discovery_rooms
-
-    async def recent_markers(access: LinkAccess, room_id: str) -> list[dict[str, object]]:
-        calls.append(room_id)
-        if room_id == work and local_scan == "timeout":
-            raise TimeoutError
-        if room_id == work and local_scan == "error":
-            msg = "Local marker read failed"
-            raise OSError(msg)
-        return await scan(access, room_id)
-
-    async def discovery_rooms(access: LinkAccess, *, limit: int) -> list[str]:
-        calls.append("discover")
-        return await discover(access, limit=limit)
-
-    monkeypatch.setattr(LinkAccess, "recent_markers", recent_markers)
-    monkeypatch.setattr(LinkAccess, "discovery_rooms", discovery_rooms)
-    assert (await server.tool())["links"] == expected
-    assert calls == [work, "discover", notes]
-
-
-async def test_discovery_invalidation_survives_peer_verification(server: ThreadLinksMatrix) -> None:
-    """A second candidate ID cannot resurrect a three-endpoint ID on the same peer."""
-    work, notes = server.rooms
-    third = "!third:example.org"
-    server.add_room(third)
-    for room, root in ((work, "$planning"), (notes, "$notes"), (third, "$third"), (work, "$same-room")):
-        await server.message(room, root)
-    first, second = server.fixture["manualHalves"]
-    for half in (first, second):
-        await server.ingest(half)
-    await server.ingest(
-        {
-            **second,
-            "room_id": third,
-            "event_id": "$third-half",
-            "content": {**second["content"], "m.relates_to": {"rel_type": "m.reference", "event_id": "$third"}},
-        },
-    )
-
-    # The second ID nominates the notes peer, but its unlink is only seen in the relation read.
-    other_id = "a" * 64
-    for half in (first, second, server.fixture["unlink"]):
-        event_id = f"{half['event_id']}-other-id"
-        await server.ingest({**half, "event_id": event_id, "content": {**half["content"], "id": other_id}})
-        if half["content"]["op"] == "unlink":
-            server.hidden_history_events.add(event_id)
-
-    # Reusing the invalidated ID under a different sender must not invalidate that sender's link.
-    sender = "@another:example.org"
-    await server.ingest({**first, "sender": sender, "event_id": "$other-sender-focus"})
-    await server.ingest(
-        {
-            **first,
-            "sender": sender,
-            "event_id": "$other-sender-peer",
-            "content": {**first["content"], "m.relates_to": {"rel_type": "m.reference", "event_id": "$same-room"}},
-        },
-    )
-    assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$same-room"}]
-
-
-@pytest.mark.parametrize(
-    "damage",
-    ["none", "wrong-sender", "redacted", "foreign-selector", "acting-requester", "unlinked"],
-)
-async def test_fixture_pairing_ignores_message_bodies_and_incomplete_markers(
-    server: ThreadLinksMatrix,
-    damage: str,
-) -> None:
-    """Only valid, complete, uncanceled pairs are visible."""
+@pytest.mark.parametrize("stamped", [False, True])
+async def test_fixture_requires_both_unredacted_halves(server: ThreadLinksMatrix, stamped: bool) -> None:
+    """Accept the delivery stamps, but not pasted URLs, a lone half, or a redacted marker."""
     work, notes = server.rooms
     await server.message(work, "$planning", f"See https://matrix.to/#/{notes}/$notes")
     await server.message(notes, "$notes", f"See https://matrix.to/#/{work}/$planning")
     assert (await server.tool())["links"] == []
     first, other = server.fixture["manualHalves"]
+    if stamped:
+        first = server.fixture["restrictionStamp"]
+        other["content"]["id"] = first["content"]["id"]
     await server.ingest(first)
     assert (await server.tool())["links"] == []
-    if damage == "wrong-sender":
-        other["sender"] = "@another:example.org"
-    elif damage == "redacted":
-        other["unsigned"] = {"redacted_because": {}}
-    elif damage == "foreign-selector":
-        other["content"]["room_id"] = work
-    elif damage == "acting-requester":
-        other["content"][ACTING_REQUESTER_KEY] = server.context.requester_id
     await server.ingest(other)
-    if damage == "unlinked":
-        # The newer page can omit the tombstone; local relation reads must still check it.
-        unlink = server.fixture["unlink"]
-        server.hidden_history_events.add(unlink["event_id"])
-        await server.ingest(unlink)
-    assert (await server.tool())["links"] == ([{"room_id": notes, "thread_id": "$notes"}] if damage == "none" else [])
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": "$notes"}]
+    server.events[notes, other["event_id"]]["unsigned"] = {
+        "redacted_because": {"sender": other["sender"], "content": {}},
+    }
+    assert (await server.tool())["links"] == []
+
+
+@pytest.mark.parametrize("case", ["senderMismatch", "wrongPeer", "conflictingPeers", "invisibleConflict"])
+async def test_fixture_unpaired_markers_are_not_links(server: ThreadLinksMatrix, case: str) -> None:
+    """Even an invisible conflicting declaration invalidates its sender's otherwise reciprocal pair."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    if case == "invisibleConflict":
+        _join_at(server, work, 50)
+        markers = server.fixture["unpaired"]["conflictingPeers"]
+        markers[1]["origin_server_ts"] = 20
+    else:
+        markers = server.fixture["unpaired"][case]
+    for event in markers:
+        assert parse_link_marker(event["content"]) is not None
+        await server.ingest(event)
+    assert (await server.tool())["links"] == []
+    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == []
+
+
+@pytest.mark.parametrize("case", ["legacyV1", "unlinkWithPeer", "linkMissingPeer", "extraKey"])
+async def test_rejects_invalid_fixture_wire_content(server: ThreadLinksMatrix, case: str) -> None:
+    """Reject old versions and wire shapes with missing or unexpected selectors or keys."""
+    assert parse_link_marker(server.fixture["rejected"][case]["content"]) is None
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("v", 2.0),
+        ("v", "2"),
+        ("v", True),
+        ("peer_room_id", "#notes:example.org"),
+        ("peer_thread_id", "notes"),
+        ("id", "A" * 64),
+        ("id", "a" * 63),
+        (ACTING_REQUESTER_KEY, "@casey:example.org"),
+    ],
+)
+async def test_rejects_invalid_link_fields(server: ThreadLinksMatrix, key: str, value: object) -> None:
+    """Validate the exact version, concrete selectors, opaque ID, and delivery stamp allowlist."""
+    valid = server.fixture["manualHalves"][0]["content"]
+    assert parse_link_marker({**valid, key: value}) is None
+
+
+async def test_ignores_self_link_markers(server: ThreadLinksMatrix) -> None:
+    """A self-link is not a valid declaration and cannot interfere with a genuine pair."""
+    work, notes = server.rooms
+    await server.message(work, "$planning")
+    await server.message(notes, "$notes")
+    self_link = server.fixture["rejected"]["selfLink"]
+    await server.ingest(self_link)
+    for half in server.fixture["manualHalves"]:
+        await server.ingest({**half, "content": {**half["content"], "id": self_link["content"]["id"]}})
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": "$notes"}]
 
 
 @pytest.mark.parametrize(
     "denial",
-    ["requester-left", "new-reader", "old-root", "old-marker", "encrypted", "unknown", "contact"],
+    ["requester-left", "new-reader", "old-root", "old-marker", "encrypted", "unknown", "contact", "public-output"],
 )
 async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksMatrix, denial: str) -> None:
     """Neither roots nor old markers can be disclosed by a targeted or broad list."""
@@ -281,6 +280,8 @@ async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksM
         )
     elif denial == "unknown":
         state.events = []
+    elif denial == "public-output":
+        server.rooms[work].history_visibility = "world_readable"
     else:
         record = ContactRecord(
             id="example-contact",
@@ -302,6 +303,9 @@ async def test_cross_room_list_withholds_inaccessible_links(server: ThreadLinksM
     assert not (await server.tool()).get("links")
     targeted = await server.tool(**target)
     assert not targeted.get("links")
+    if denial != "old-marker":
+        assert targeted["status"] == "error"
+        assert targeted["message"] == "No accessible current thread or distinct counterpart."
     assert "$notes" not in json.dumps(targeted)
 
 
@@ -324,22 +328,44 @@ async def test_unlink_does_not_mirror_a_marker_hidden_from_its_local_audience(se
     assert (await server.tool())["links"] == []
 
 
-async def test_truncated_marker_relations_do_not_prove_an_active_pair(server: ThreadLinksMatrix) -> None:
-    """Fail closed when the capped local snapshot cannot establish absence of a tombstone."""
+@pytest.mark.parametrize("side", ["focus", "peer"])
+@pytest.mark.parametrize("failure", ["at-limit", "timeout"])
+async def test_unverified_relations_fail_closed(server: ThreadLinksMatrix, side: str, failure: str) -> None:
+    """Fail on an unverified focus; omit an unverified peer without dropping the other links."""
     work, notes = server.rooms
     await server.message(work, "$planning")
+    await server.message(work, "$same-room")
     await server.message(notes, "$notes")
+    assert (await server.tool("link", thread_id="$same-room"))["changed"]
     first, second = server.fixture["manualHalves"]
-    await server.ingest(server.fixture["unlink"])
     await server.ingest(first)
     await server.ingest(second)
-    # A relation page cannot be treated as complete even if it includes both link halves.
-    for index in range(99):
-        await server.ingest({**second, "event_id": f"$extra-{index}"})
-    target = {"room_id": notes, "thread_id": "$notes"}
-    assert (await server.tool(**target))["links"] == []
-    assert (await server.tool("link", **target))["status"] == "error"
-    assert server.attempts == []
+    expected = [{"room_id": work, "thread_id": "$same-room"}]
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": "$notes"}, *expected]
+    room_id, event_id = (work, "$planning") if side == "focus" else (notes, "$notes")
+    if failure == "at-limit":
+        marker, count = (first, 98) if side == "focus" else (second, 99)
+        for index in range(count):
+            await server.ingest({**marker, "event_id": f"$extra-{index}"})
+    else:
+
+        async def relations(room: str, root: str, **kwargs: object) -> AsyncIterator[nio.Event]:
+            if (room, root) == (room_id, event_id):
+                raise TimeoutError
+            async for event in server.relations(room, root, **kwargs):
+                yield event
+
+        cast("Mock", server.context.client.room_get_event_relations).side_effect = relations
+    result = await server.tool()
+    if side == "focus":
+        assert result["status"] == "error"
+        assert result["message"] == "Could not verify this thread's link records."
+        assert "links" not in result
+    else:
+        assert result["status"] == "ok"
+        assert result["links"] == expected
+    assert (await server.tool("link", room_id=notes, thread_id="$notes"))["status"] == "error"
+    assert len(server.attempts) == 2
 
 
 async def test_link_writes_reserve_unlinks_within_raw_relation_limit(server: ThreadLinksMatrix) -> None:
@@ -348,7 +374,7 @@ async def test_link_writes_reserve_unlinks_within_raw_relation_limit(server: Thr
     for root in ("$planning", "$first", "$second", "$third"):
         await server.message(work, root)
     marker = server.fixture["manualHalves"][0]
-    for i in range(96):
+    for i in range(95):
         await server.ingest({**marker, "event_id": f"$malformed-{i}", "content": {**marker["content"], "v": 0}})
     for root in ("$first", "$second"):
         assert (await server.tool("link", thread_id=root))["changed"]
@@ -357,32 +383,11 @@ async def test_link_writes_reserve_unlinks_within_raw_relation_limit(server: Thr
     assert not (await server.tool("link", thread_id="$first"))["changed"]
     for root in ("$first", "$second"):
         assert (await server.tool("unlink", thread_id=root))["changed"]
-    assert not (await server.tool("unlink", thread_id="$second"))["changed"]  # Exactly 100, still complete.
-
-
-async def test_discovery_stops_at_one_window_but_targeted_list_checks_both_roots(server: ThreadLinksMatrix) -> None:
-    """Do not seek further rooms when the first eight lazy candidates fail live audience checks."""
-    work, notes = server.rooms
-    reader = "@reader:example.org"
-    for room_id, root in ((work, "$planning"), (notes, "$notes")):
-        server.rooms[room_id].add_member(reader, "Reader", None)
-        await server.message(room_id, root)
-    for half in server.fixture["manualHalves"]:
-        await server.ingest(half)
-    expected = await server.tool()
-    assert expected["links"] == [{"room_id": notes, "thread_id": "$notes"}]
-    for i in range(9):
-        server.add_room(f"!unreadable-{i}:example.org").members_synced = False
-    assert await server.tool() == expected
-    for i in range(8):
-        server.add_room(f"!before-notes-{i}:example.org").members_synced = False
-    assert await server.tool() == {**expected, "links": []}
-    assert "next_room_page" not in expected
-    assert (await server.tool(room_id=notes, thread_id="$notes"))["links"] == expected["links"]
+    assert not (await server.tool("unlink", thread_id="$second"))["changed"]  # Exactly 99, still complete.
 
 
 @pytest.mark.parametrize("joined", [True, False])
-async def test_cross_room_discovery_checks_live_audience_with_lazy_membership(
+async def test_cross_room_list_checks_live_audience_with_lazy_membership(
     server: ThreadLinksMatrix,
     joined: bool,
 ) -> None:

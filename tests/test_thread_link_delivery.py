@@ -12,7 +12,6 @@ from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.file_locks import file_lock_is_held
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
@@ -63,11 +62,16 @@ async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     assert [(room, kind) for room, kind, _ in markers] == [(work, _MARKER), (dest, _MARKER)]
     first, second = [content for _, _, content in markers]
     assert first["id"] == second["id"]
-    for half, local_root in ((first, "$planning"), (second, root)):
-        assert half["op"] == "link"
-        assert half[SUPPRESS_PUSH_KEY] is True
-        assert half[TURN_RESTRICTIONS_KEY] == outgoing[TURN_RESTRICTIONS_KEY]
-        assert half["m.relates_to"] == {"rel_type": "m.reference", "event_id": local_root}
+    stamp = server.fixture["restrictionStamp"]["content"]
+    for half, local_root, peer_room, peer_root in ((first, "$planning", dest, root), (second, root, work, "$planning")):
+        assert half == {
+            **stamp,
+            "id": first["id"],
+            "peer_room_id": peer_room,
+            "peer_thread_id": peer_root,
+            "m.relates_to": {"rel_type": "m.reference", "event_id": local_root},
+            TURN_RESTRICTIONS_KEY: outgoing[TURN_RESTRICTIONS_KEY],
+        }
     assert (await server.tool())["links"] == [{"room_id": dest, "thread_id": root}]
     assert not (await server.tool("link", room_id=dest, thread_id=root))["changed"]
     assert (await _message(server, action="send", room_id=dest, thread_id=root, message="Update"))["status"] == "ok"
