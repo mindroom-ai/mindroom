@@ -92,7 +92,7 @@ spec:
                           while True:
                               query = urlencode({"labelSelector": SELECTOR, "limit": 100, "continue": cursor})
                               page = request(f"{path}?{query}", accept=METADATA)
-                              for item in page["items"]:
+                              for item in page["items"] or ():
                                   metadata = item["metadata"]
                                   if metadata.get("labels", {}).get("mindroom.ai/off-cluster-scratch") != "true":
                                       continue

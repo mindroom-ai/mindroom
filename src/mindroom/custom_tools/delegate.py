@@ -203,7 +203,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         properties["title"] = {"type": "string", "description": properties["title"]["description"]}
         parameters = closed_parameters(self.run_subagent, {**function.parameters, "properties": properties})
         parameters["required"] = [*parameters["required"], "title"]
-        return replace(function, description=description, parameters=parameters)
+        # Pass explicit placement values, including hidden mount options, to admission unchanged.
+        placement = {"dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}
+        literal = function.literal_arguments | placement if self._scratch_workers else function.literal_arguments
+        return replace(function, description=description, parameters=parameters, literal_arguments=literal)
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""

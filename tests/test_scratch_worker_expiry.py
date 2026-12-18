@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import yaml
 
 
@@ -28,8 +29,9 @@ def test_expiry_runs_outside_the_full_worker_namespace() -> None:
     assert pod["containers"][0]["args"][-1] == worker_namespace
 
 
-def test_expiry_reaps_each_old_scratch_object_with_a_uid_fence(tmp_path: Path) -> None:
-    """A disappeared primary and a missing Deployment do not prevent independent cleanup."""
+@pytest.mark.parametrize("listing", ["mixed", "empty-namespace", "secret-only"])
+def test_expiry_reaps_each_old_scratch_object_with_a_uid_fence(tmp_path: Path, listing: str) -> None:
+    """A missing Deployment, including a null metadata list, does not prevent independent cleanup."""
     _, role, _, job = yaml.safe_load_all(Path("cluster/k8s/scratch-workers/expiry.yaml").read_text())
     assert role["kind"] == "Role"
     assert role["metadata"]["namespace"] == "mindroom-scratch"
@@ -57,6 +59,13 @@ def test_expiry_reaps_each_old_scratch_object_with_a_uid_fence(tmp_path: Path) -
         query = parse_qs(urlsplit(path).query)
         assert query["labelSelector"] == ["mindroom.ai/off-cluster-scratch=true"]
         assert "PartialObjectMetadataList" in accept
+        if listing != "mixed":
+            # Kubernetes v1.37 returns null items when there are no matching objects.
+            return {
+                "items": [object_metadata("orphan-secret", "00")]
+                if listing == "secret-only" and "/secrets?" in path
+                else None,
+            }
         if "/secrets?" in path and not query.get("continue"):
             return {"metadata": {"continue": "next"}, "items": [object_metadata("other-secret", "00", marked=False)]}
         return {
@@ -71,8 +80,14 @@ def test_expiry_reaps_each_old_scratch_object_with_a_uid_fence(tmp_path: Path) -
 
     sweep = runpy.run_path(str(script))["sweep"]
     assert sweep(request, "mindroom-scratch", datetime(2026, 1, 1, 4, tzinfo=UTC))
-    assert deleted == [
-        (["deployments", "old-deploy"], {"uid": "uid-old-deploy"}),
-        (["services", "orphan-svc"], {"uid": "uid-orphan-svc"}),
-        (["secrets", "orphan-secret"], {"uid": "uid-orphan-secret"}),
-    ]
+    secret = (["secrets", "orphan-secret"], {"uid": "uid-orphan-secret"})
+    expected = {
+        "mixed": [
+            (["deployments", "old-deploy"], {"uid": "uid-old-deploy"}),
+            (["services", "orphan-svc"], {"uid": "uid-orphan-svc"}),
+            secret,
+        ],
+        "empty-namespace": [],
+        "secret-only": [secret],
+    }
+    assert deleted == expected[listing]

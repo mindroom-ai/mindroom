@@ -114,8 +114,10 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     default_delegation_executor,
     direct_failure_text,
+    respond,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
@@ -2404,3 +2406,34 @@ async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools
     assert not {"run_unsandboxed_shell_command", "view_file", "run_subagent"} & set(build.spec.functions)
     with pytest.raises(RuntimeError, match="requires an active sandbox placement"):
         await run.entrypoint(args="pwd")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount_dir", ["none", "null", None], ids=["none-string", "null-string", "json-null"])
+async def test_off_cluster_model_delegation_does_not_coerce_mount_requests_to_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_dir: str | None,
+) -> None:
+    """Only an actual JSON null leaves placement unspecified for a local child."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(paths)
+    cfg.agents["leader"].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    entity_ids(cfg, paths)
+    parent = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", task="Check status", mount_dir=mount_dir)), answer("Done")],
+    )
+    child = ScriptedModel([answer("Child finished")])
+    parent_session = "parent"
+    ScriptedAgents({"leader": child}, by_session={parent_session: parent}).install(monkeypatch)
+
+    await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=_identity(session_id=parent_session))
+
+    [result] = [message for message in parent.requests[-1].messages if message.role == "tool"]
+    if mount_dir is None:
+        assert len(child.requests) == 1
+        assert "Child finished" in str(result.content)
+    else:
+        assert not child.requests
+        assert "Off-cluster workers require empty scratch" in str(result.content)
