@@ -528,7 +528,13 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             """Only the hybrid primary shell can keep a call, and only without a placement request."""
             return self._primary_local_execution and (
                 function_name == "run_unsandboxed_shell_command"
-                or all(arguments.get(name) is None for name in _WORKER_PLACEMENT_ARGUMENTS)
+                or (
+                    all(arguments.get(name) is None for name in _WORKER_SELECTORS)
+                    and all(
+                        (flag := arguments.get(name)) is None or (self._scratch_workers and flag is False)
+                        for name in _WORKER_FLAGS
+                    )
+                )
             )
 
         @property

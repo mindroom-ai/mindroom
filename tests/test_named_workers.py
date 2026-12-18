@@ -2298,8 +2298,13 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
     context = replace(_tool_context(scratch_paths, config=config), config_provider=lambda: live_config)
     with tool_runtime_context(context):
         async with execution_resources(response=True):
-            local = await run(args="pwd")
-            assert str(local).startswith("/")
+            for flags in (
+                {},
+                {"sandbox": False},
+                {"mount_read_only": False},
+                {"sandbox": False, "mount_read_only": False},
+            ):
+                assert await run(args="printf local", **flags) == "local"
             first = await run(args="echo abc > mark", worker="build", resource_profile="large")
             again = await run(args="cat mark", worker="build")
             assert first == "[worker: build, started]\n"
@@ -2316,12 +2321,17 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             child_run = _offered_entrypoint(child, "run_shell_command")
             placement = DedicatedWorkerPlacement("a" * 32, "large", WorkerSandboxConfig())
             with dedicated_worker_placement(_identity().session_id, placement):
-                separate_scratch = await child_run(args="test ! -e mark && printf separate")
+                separate_scratch = await child_run(args="test ! -e mark && printf separate", sandbox=False)
             assert separate_scratch == "separate"
             for kwargs in (
                 {"worker": "bad/worker"},
                 {"worker": "build", "sandbox": False},
                 {"worker": "build", "mount_dir": "repo"},
+                {"sandbox": 0, "mount_read_only": False},
+                {"sandbox": False, "mount_read_only": "false"},
+                {"sandbox": True, "mount_read_only": False},
+                {"sandbox": False, "mount_read_only": True},
+                {"sandbox": False, "mount_dir": "null"},
             ):
                 with pytest.raises(NamedWorkerError):
                     await run(args="pwd", **kwargs)
@@ -2338,7 +2348,7 @@ async def test_off_cluster_scratch_shell_is_local_unless_named(
             live_config = config.model_copy(deep=True)
             live_config.agents["code"].worker_tools = ["shell"]
             with pytest.raises(NamedWorkerError, match="require explicit local placement"):
-                await run(args="cat mark", worker="build")
+                await run(args="cat mark", worker="build", mount_read_only=False)
     assert len(posts) == 3
     assert posts[0][0] == posts[1][0] != posts[2][0]
     assert all(request["sandbox"] and not request["execution_env"] for _, request in posts)
@@ -2364,7 +2374,7 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
     posts = _route_through(monkeypatch, backend)
     model = ScriptedModel(
         [
-            calls(tool_call("run_shell_command", "named", args="printf local", worker=worker)),
+            calls(tool_call("run_shell_command", "named", args="printf local", worker=worker, mount_read_only=False)),
             calls(tool_call("run_shell_command", "invalid", args="printf local", worker=" Null ")),
             calls(tool_call("run_shell_command", "local", args="printf local", worker=None)),
             answer("done"),
@@ -2396,7 +2406,8 @@ async def test_off_cluster_scratch_model_services_are_local_only(
     shell, config = _scratch_shell(scratch_paths, named_workers=named_workers)
     actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
     posts = _route_through(monkeypatch, backend)
-    steps = [calls(tool_call("run_shell_command", "local", args=["sleep", "30"], kill_after=30, service=True))]
+    flags = {"sandbox": False, "mount_read_only": False} if named_workers else {}
+    steps = [calls(tool_call("run_shell_command", "local", args=["sleep", "30"], kill_after=30, service=True, **flags))]
     if named_workers:
         steps.append(calls(tool_call("run_shell_command", "named", args="true", worker="null", service=True)))
     model = ScriptedModel([*steps, answer("done")])
