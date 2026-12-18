@@ -245,10 +245,16 @@ class WorkflowEngine:
         """Bind a newly reserved workflow in its caller's context."""
         self._budgets.bind(run, budget, standalone=standalone)
 
-    async def ensure_run_budget(self, run: WorkflowRun, *, defer_pending: bool = False) -> bool:
-        """Restore missing workflow scopes, returning false if a pending restore was deferred."""
+    async def ensure_run_budget(
+        self,
+        run: WorkflowRun,
+        *,
+        defer_pending: bool = False,
+        defer_busy: bool = False,
+    ) -> bool:
+        """Restore missing scopes, returning false on deferral. Only maintenance opts out of waiting for the lock."""
         try:
-            await self._budgets.ensure(run)
+            await self._budgets.ensure(run, defer_busy=defer_busy)
         except DelegationPendingError:
             if not defer_pending:
                 raise

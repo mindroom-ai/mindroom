@@ -1200,13 +1200,13 @@ async def test_recovery_waits_for_reload_before_starting_a_nested_run(
     release_launch = asyncio.Event()
     ensure_budget = stack.engine.ensure_run_budget
 
-    async def pause_child_launch(run: WorkflowRun, *, defer_pending: bool = False) -> bool:
+    async def pause_child_launch(run: WorkflowRun, *, defer_pending: bool = False, defer_busy: bool = False) -> bool:
         if run.parent_run_id is not None and not launch_entered.done():
             task = asyncio.current_task()
             assert task is not None
             launch_entered.set_result(task)
             await release_launch.wait()
-        return await ensure_budget(run, defer_pending=defer_pending)
+        return await ensure_budget(run, defer_pending=defer_pending, defer_busy=defer_busy)
 
     in_flight = launch_order != "recovery-launch"
     with monkeypatch.context() as patch:

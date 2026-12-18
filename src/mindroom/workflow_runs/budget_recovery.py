@@ -104,7 +104,7 @@ class BudgetRecovery:
     def _stopped(self, run: WorkflowRun) -> bool:
         return self.engine.closed or self.engine.is_stopping(run.run_id) or run.state in TERMINAL_RUN_STATES
 
-    async def ensure(self, run: WorkflowRun) -> None:
+    async def ensure(self, run: WorkflowRun, *, defer_busy: bool = False) -> None:
         """On the first admission, restore the outermost missing scope and its live descendants."""
         if run.run_id in self.bindings or (
             run.max_cost_usd is None
@@ -113,6 +113,9 @@ class BudgetRecovery:
             and current_run_cost_budget() is None
         ):
             return
+        if defer_busy and self._lock.locked():
+            msg = "Another workflow budget is being restored."
+            raise DelegationPendingError(msg)
         async with self._lock:
             if run.run_id in self.bindings:
                 return
