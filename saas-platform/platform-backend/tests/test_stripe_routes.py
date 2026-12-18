@@ -44,6 +44,7 @@ class TestStripeRoutesEndpoints:
     ):
         """Teardown cancels any subscription without refund, so a pending account must cancel the deletion first."""
         account_pending_deletion.return_value = True
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(data=[{"deleted_at": "pending"}])
 
         response = client.post(path, json={"tier": "pro", "billing_cycle": "monthly"})
 
@@ -81,8 +82,8 @@ class TestStripeRoutesEndpoints:
     ):
         """Test creating checkout session successfully."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions
@@ -157,10 +158,11 @@ class TestStripeRoutesEndpoints:
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
         """Test creating checkout for new customer."""
-        binding = mock_supabase.table().select().eq().single()
+        binding = mock_supabase.table().select().eq().limit(1)
         binding.execute.side_effect = [
-            Mock(data={"stripe_customer_id": None}),
-            Mock(data={"stripe_customer_id": "cus_new_123"}),
+            Mock(data=[{"stripe_customer_id": None}]),
+            Mock(data=[{"stripe_customer_id": "cus_new_123"}]),
+            Mock(data=[{"stripe_customer_id": "cus_new_123"}]),
         ]
         mock_stripe.Customer.create.return_value = Mock(id="cus_new_123")
 
@@ -174,8 +176,8 @@ class TestStripeRoutesEndpoints:
     ):
         """Test creating checkout for a flat-priced plan."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions
@@ -210,8 +212,8 @@ class TestStripeRoutesEndpoints:
         expects_trial: bool,
     ):
         """A cancelled trial stays in the customer's Stripe history, so checking out again starts without one."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = history
 
@@ -237,7 +239,7 @@ class TestStripeRoutesEndpoints:
         tier: str,
         cycle: str,
     ) -> None:
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(data={"stripe_customer_id": "cus_1"})
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(data=[{"stripe_customer_id": "cus_1"}])
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = []
 
         response = client.post("/stripe/checkout", json={"tier": tier, "billing_cycle": cycle})
@@ -274,8 +276,8 @@ class TestStripeRoutesEndpoints:
         opens_portal: bool,
     ):
         """A subscription Stripe can still bill or resume must be fixed in the portal, not duplicated by a new checkout."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, "price_test_123")
@@ -310,8 +312,8 @@ class TestStripeRoutesEndpoints:
             get_stripe_price_id("pro", "monthly"),
             get_stripe_price_id("pro", "yearly"),
         )
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, hobby)
@@ -380,8 +382,8 @@ class TestStripeRoutesEndpoints:
         opens_confirmation: bool,
     ):
         """A subscriber kept on an old price upgrades like any other, judged by the plan its metadata names."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         metadata = {"tier": metadata_tier, "billing_cycle": "monthly"} if metadata_tier else {}
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
@@ -437,8 +439,8 @@ class TestStripeRoutesEndpoints:
         billing_cycle: str,
     ):
         """An unpaid or cancelling subscription is settled first, and a downgrade would credit a spent AI budget."""
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
         mock_stripe.Subscription.list.return_value.auto_paging_iter.return_value = [
             _subscription("sub_existing", status, get_stripe_price_id(current_tier, "monthly"), **cancel)
@@ -458,8 +460,8 @@ class TestStripeRoutesEndpoints:
     ):
         """Test handling Stripe error during checkout."""
         # Setup
-        mock_supabase.table().select().eq().single().execute.return_value = Mock(
-            data={"stripe_customer_id": "cus_test_123"}
+        mock_supabase.table().select().eq().limit(1).execute.return_value = Mock(
+            data=[{"stripe_customer_id": "cus_test_123"}]
         )
 
         # Mock pricing functions

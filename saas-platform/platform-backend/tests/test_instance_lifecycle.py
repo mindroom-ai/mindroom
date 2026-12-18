@@ -153,6 +153,9 @@ def platform() -> Iterator[Platform]:
         limit_key=AsyncMock(),
         stripe=Mock(api_key=""),
     )
+    platform.stripe.InvalidRequestError = stripe.InvalidRequestError
+    platform.stripe.checkout.Session.list.return_value.auto_paging_iter.return_value = []
+    platform.stripe.checkout.Session.expire.return_value.status = "expired"
     with (
         patch(f"{LIFECYCLE}.ensure_supabase", return_value=db),
         patch("backend.routes.webhooks.ensure_supabase", return_value=db),
@@ -1715,6 +1718,58 @@ def _request_deletion(platform: Platform) -> Any:  # noqa: ANN401
         app.dependency_overrides.clear()
 
 
+def _listed_checkout(platform: Platform, *sessions: Mock) -> Mock:
+    checkout = platform.stripe.checkout.Session
+    checkout.list.return_value.auto_paging_iter.return_value = sessions
+    return checkout
+
+
+def _hosted_session(session_id: str) -> Mock:
+    return Mock(id=session_id, metadata={"mindroom_hosted_checkout_generation": "1"})
+
+
+@pytest.mark.parametrize("late_status", ["active", "incomplete"])
+def test_deletion_drains_old_and_concurrent_hosted_sessions_but_leaves_unrelated_session(
+    platform: Platform, late_status: str
+) -> None:
+    _stripe_lists(platform)
+    early = _hosted_session("cs_early")
+    late = _hosted_session("cs_late")
+    unrelated = Mock(id="cs_other", metadata=None)
+    checkout = _listed_checkout(platform)
+    checkout.list.return_value.auto_paging_iter.side_effect = [(unrelated, early), (unrelated, late)]
+
+    def expire(session_id: str) -> Mock:
+        if session_id == late.id:
+            assert platform.db.rpc_calls[0][0] == "soft_delete_account"
+            raise stripe.InvalidRequestError("Already complete", "session")
+        assert not platform.db.rpc_calls
+        return Mock(status="expired")
+
+    checkout.expire.side_effect = expire
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late")
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", late_status)
+    assert _request_deletion(platform).status_code == 200
+
+    assert checkout.expire.call_args_list == [call(early.id), call(late.id)]
+    assert checkout.list.call_args_list == [call(customer="cus_1", status="open", limit=100)] * 2
+    if late_status == "active":
+        platform.stripe.Subscription.modify.assert_called_once_with(
+            "sub_late", cancel_at_period_end=True, metadata={DELETION_BILLING_MARKER: "none"}
+        )
+    else:
+        platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+
+
+def test_checkout_expiration_outage_aborts_deletion_before_soft_delete(platform: Platform) -> None:
+    _stripe_lists(platform)
+    checkout = _listed_checkout(platform, _hosted_session("cs_open"))
+    checkout.expire.side_effect = stripe.APIConnectionError("Stripe unavailable")
+    assert _request_deletion(platform).status_code == 502
+    assert not platform.db.rpc_calls
+    platform.stripe.Subscription.list.assert_not_called()
+
+
 def test_deletion_request_stops_instances_and_lets_paid_billing_end_with_its_period(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("active"))
     platform.db.tables["instances"].append(_instance("running"))
@@ -1779,6 +1834,48 @@ async def test_account_pending_deletion_stops_instances_during_a_stripe_outage(p
 
 def _cleanup_with_other_tasks_stubbed() -> Any:  # noqa: ANN401
     return patch("backend.tasks.cleanup.cleanup_old_audit_logs", return_value={"audit_logs_deleted": 0})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin_delete", [False, True], ids=["nightly", "admin"])
+@pytest.mark.parametrize("finished", [True, False], ids=["paid", "still-finalizing"])
+async def test_complete_deletion_handles_a_checkout_that_won_the_expiration_race(
+    platform: Platform, admin_delete: bool, finished: bool
+) -> None:
+    _pending_deletion(platform, days_ago=8)
+    _claimable(platform)
+    _stripe_lists(platform)  # The completed session's subscription is not yet listed.
+    checkout = _listed_checkout(platform, _hosted_session("cs_open"), _hosted_session("cs_race"))
+    checkout.expire.side_effect = [Mock(status="expired"), stripe.InvalidRequestError("Already complete", "session")]
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late" if finished else None)
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", "active")
+
+    def cancel(subscription_id: str) -> None:
+        assert subscription_id == "sub_late"
+        assert checkout.expire.call_args_list == [call("cs_open"), call("cs_race")]
+        assert not any(name == "hard_delete_account" for name, _ in platform.db.rpc_calls)
+
+    platform.stripe.Subscription.cancel.side_effect = cancel
+    if admin_delete:
+        with (
+            patch("backend.routes.admin.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.admin.audit_log_entry"),
+            patch.dict(app.dependency_overrides, {verify_admin: lambda: {"user_id": "admin"}}),
+        ):
+            result = TestClient(app).delete(f"/admin/accounts/{ACCOUNT_ID}/complete")
+        assert result.status_code == (200 if finished else 500)
+    else:
+        with _cleanup_with_other_tasks_stubbed():
+            run = await run_cleanup_job()
+        assert run["ok"] is finished
+
+    if finished:
+        platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+        assert not platform.db.tables["accounts"]
+    else:
+        platform.stripe.Subscription.cancel.assert_not_called()
+        assert not any(name == "hard_delete_account" for name, _ in platform.db.rpc_calls)
+        assert platform.db.row("accounts", id=ACCOUNT_ID)["stripe_customer_id"] == "cus_1"
 
 
 @pytest.mark.asyncio
@@ -2339,6 +2436,7 @@ async def test_nightly_run_sets_billing_of_accounts_inside_their_grace_period_to
     _pending_deletion(platform, days_ago=2)
     platform.db.tables["subscriptions"].append(_subscription("active"))
     _stripe_lists(platform, _stripe_sub("sub_stripe_1", "active"), _stripe_sub("sub_unpaid", "incomplete"))
+    checkout = _listed_checkout(platform, _hosted_session("cs_missed"))
 
     with _cleanup_with_other_tasks_stubbed():
         run = await run_cleanup_job()
@@ -2348,8 +2446,29 @@ async def test_nightly_run_sets_billing_of_accounts_inside_their_grace_period_to
     )
     # Also a retry for a cancellation the deletion request could not finish.
     platform.stripe.Subscription.cancel.assert_called_once_with("sub_unpaid")
+    checkout.expire.assert_called_once_with("cs_missed")
     assert platform.db.rpc_calls == []
     assert run["summary"]["accounts"]["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_nightly_retries_checkout_expiration_and_cancels_an_unlisted_first_invoice(platform: Platform) -> None:
+    _pending_deletion(platform, days_ago=2)
+    _stripe_lists(platform)
+    checkout = _listed_checkout(platform, _hosted_session("cs_missed"))
+    checkout.expire.side_effect = [
+        stripe.APIConnectionError("Stripe unavailable"),
+        stripe.InvalidRequestError("Already complete", "session"),
+    ]
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late")
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", "incomplete")
+
+    with _cleanup_with_other_tasks_stubbed():
+        assert not (await run_cleanup_job())["ok"]
+        assert (await run_cleanup_job())["ok"]
+
+    platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+    assert not platform.db.rpc_calls
 
 
 @pytest.mark.asyncio
@@ -2395,6 +2514,7 @@ async def test_nightly_billing_change_leaves_an_account_restored_meanwhile_bille
     assert platform.stripe.Subscription.modify.call_args_list == expected
     # A cancellation cannot be undone, so a restored account never loses a subscription to it.
     platform.stripe.Subscription.cancel.assert_not_called()
+    platform.stripe.checkout.Session.list.assert_not_called()
 
 
 @pytest.mark.asyncio

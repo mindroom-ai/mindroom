@@ -1,7 +1,7 @@
 """Stripe payment and subscription routes."""
 
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from backend.config import PLATFORM_DOMAIN, logger, stripe
 from backend.deps import ensure_supabase, limiter, verify_user
@@ -9,13 +9,19 @@ from backend.entitlements import ENDED_STRIPE_STATUSES
 from backend.models import UrlResponse
 from backend.pricing import get_plan_details, get_stripe_price_id, get_trial_days, is_trial_enabled_for_plan
 from backend.services import provisioner_service
-from backend.services.instance_lifecycle import PENDING_DELETION_BILLING_DETAIL
+from backend.services.instance_lifecycle import (
+    HOSTED_CHECKOUT_GENERATION_KEY,
+    PENDING_DELETION_BILLING_DETAIL,
+    expire_hosted_checkout_session,
+)
 from backend.services.subscription_projection import PermanentEventError, plan_from_price
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+if TYPE_CHECKING:
+    from supabase import Client
+
 router = APIRouter()
-_HOSTED_GENERATION = "mindroom_hosted_checkout_generation"
 _HOSTED_PRICE = "mindroom_hosted_checkout_price"
 _CHECKOUT_CHANGED = "Checkout changed while you were opening it; please try again"
 
@@ -52,7 +58,11 @@ def _hosted_checkout_predecessor(customer_id: str, price_id: str) -> tuple[int, 
     sessions = stripe.checkout.Session.list(customer=customer_id, limit=100).auto_paging_iter()
     # Do not order by created time or Stripe ID: replacements can be issued in the same second.
     generation, predecessor = max(
-        ((int(s.metadata[_HOSTED_GENERATION]), s) for s in sessions if s.metadata and _HOSTED_GENERATION in s.metadata),
+        (
+            (int(s.metadata[HOSTED_CHECKOUT_GENERATION_KEY]), s)
+            for s in sessions
+            if s.metadata and HOSTED_CHECKOUT_GENERATION_KEY in s.metadata
+        ),
         key=lambda entry: entry[0],
         default=(0, None),
     )
@@ -185,12 +195,32 @@ def create_checkout_session(
         raise HTTPException(status_code=500, detail="Failed to create checkout session") from e
 
 
+def _checkout_customer_id(sb: "Client", account_id: str, expected_customer_id: str | None = None) -> str | None:
+    rows = sb.table("accounts").select("stripe_customer_id,deleted_at").eq("id", account_id).limit(1).execute().data
+    if not rows or rows[0].get("deleted_at") is not None:
+        raise HTTPException(status_code=409, detail=PENDING_DELETION_BILLING_DETAIL)
+    customer_id = rows[0].get("stripe_customer_id")
+    if expected_customer_id is not None and customer_id != expected_customer_id:
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+    return customer_id
+
+
+def _open_checkout_url(sb: "Client", account_id: str, customer_id: str, session: stripe.checkout.Session) -> str:
+    if session.status != "open" or not session.url:
+        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
+    try:
+        _checkout_customer_id(sb, account_id, expected_customer_id=customer_id)
+    except HTTPException:
+        # The deletion may have drained Stripe before this request published its session.
+        expire_hosted_checkout_session(session.id)
+        raise
+    return session.url
+
+
 def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
     sb = ensure_supabase()
     account_id = user["account_id"]
-    provisioner_service.refuse_pending_deletion(sb, account_id, PENDING_DELETION_BILLING_DETAIL)
-    binding = sb.table("accounts").select("stripe_customer_id").eq("id", account_id).single()
-    customer_id = (binding.execute().data or {}).get("stripe_customer_id")
+    customer_id = _checkout_customer_id(sb, account_id)
     if not customer_id:
         customer = stripe.Customer.create(
             email=user["email"],
@@ -199,8 +229,8 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
         )
         sb.table("accounts").update({"stripe_customer_id": customer.id}).eq("id", account_id).is_(
             "stripe_customer_id", "null"
-        ).execute()
-        customer_id = (binding.execute().data or {}).get("stripe_customer_id")
+        ).is_("deleted_at", "null").execute()
+        customer_id = _checkout_customer_id(sb, account_id)
         if not customer_id:
             raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
 
@@ -225,12 +255,8 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
         return portal_session.url
 
     if predecessor is not None and predecessor.status not in {"expired", "complete"}:
-        if (
-            predecessor.status == "open"
-            and (predecessor.metadata or {}).get(_HOSTED_PRICE) == price_id
-            and predecessor.url
-        ):
-            return predecessor.url
+        if (predecessor.metadata or {}).get(_HOSTED_PRICE) == price_id:
+            return _open_checkout_url(sb, account_id, customer_id, predecessor)
         raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
 
     generation += 1
@@ -238,7 +264,7 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
         # All workers observing this generation share the key, even for different prices.
         "idempotency_key": f"mindroom-hosted-checkout:{customer_id}:{generation}",
         "customer": customer_id,
-        "metadata": {_HOSTED_GENERATION: str(generation), _HOSTED_PRICE: price_id},
+        "metadata": {HOSTED_CHECKOUT_GENERATION_KEY: str(generation), _HOSTED_PRICE: price_id},
         "line_items": [{"price": price_id, "quantity": 1}],
         "mode": "subscription",
         "success_url": f"https://app.{PLATFORM_DOMAIN}/dashboard?success=true&session_id={{CHECKOUT_SESSION_ID}}",
@@ -259,10 +285,7 @@ def _checkout_url(user: dict, payload: CheckoutRequest, price_id: str) -> str:
 
     created = stripe.checkout.Session.create(**checkout_params)
     # An idempotent replay returns the original POST body even if the session has since closed.
-    session = stripe.checkout.Session.retrieve(created.id)
-    if session.status != "open" or not session.url:
-        raise HTTPException(status_code=409, detail=_CHECKOUT_CHANGED)
-    return session.url
+    return _open_checkout_url(sb, account_id, customer_id, stripe.checkout.Session.retrieve(created.id))
 
 
 @router.post("/stripe/portal", response_model=UrlResponse)

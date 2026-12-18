@@ -74,6 +74,8 @@ from backend.services.subscription_projection import (
 from backend.utils.paging import select_all_pages
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from supabase import Client
 
     from backend.services.provisioner_service import OpenRouterKeyPolicy
@@ -93,6 +95,7 @@ DELETION_BILLING_MARKER = "mindroom_ends_for_account_deletion"
 _NO_EARLIER_END = "none"
 # Teardown cancels every subscription without a refund, so billing changes wait until a deletion is cancelled.
 PENDING_DELETION_BILLING_DETAIL = "Cancel the account deletion before changing billing"
+HOSTED_CHECKOUT_GENERATION_KEY = "mindroom_hosted_checkout_generation"
 # Serializes webhook-triggered and nightly runs for the same subscription within this process.
 _subscription_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -213,7 +216,9 @@ async def reconcile_account_instances(account_id: str) -> list[str]:
     return summary.errors
 
 
-async def end_account_billing_at_period_end(account_id: str) -> list[ScheduledBillingEnd]:
+async def end_account_billing_at_period_end(
+    account_id: str, *, extra_subscription_ids: Iterable[str] = ()
+) -> list[ScheduledBillingEnd]:
     """Let each renewing Stripe subscription of the account's customer end with its paid period, for a deletion.
 
     A subscription the customer already set to end within that period keeps its schedule, and one set to end later
@@ -223,17 +228,16 @@ async def end_account_billing_at_period_end(account_id: str) -> list[ScheduledBi
     recorded. A no-op without a Stripe customer or without Stripe.
     """
     if customer_id := _stripe_customer_id(ensure_supabase(), account_id):
-        return await to_thread.run_sync(_end_customer_billing_at_period_end, customer_id)
+        return await to_thread.run_sync(_end_customer_billing_at_period_end, customer_id, extra_subscription_ids)
     return []
 
 
-async def cancel_unpaid_subscriptions(account_id: str) -> None:
+async def cancel_unpaid_subscriptions(account_id: str, *, extra_subscription_ids: Iterable[str] = ()) -> None:
     """Cancel the account's subscriptions without a paid period (`incomplete`, `paused`), once its deletion is recorded.
 
     A Stripe error propagates; the nightly cleanup repeats this for every account inside its grace period.
     """
-    if customer_id := _stripe_customer_id(ensure_supabase(), account_id):
-        await to_thread.run_sync(_cancel_customer_subscriptions, customer_id, _UNBILLED_STRIPE_STATUSES)
+    await _cancel_stripe_subscriptions(ensure_supabase(), account_id, extra_subscription_ids, _UNBILLED_STRIPE_STATUSES)
 
 
 async def resume_account_billing(account_id: str) -> None:
@@ -273,7 +277,8 @@ async def tear_down_account(account_id: str) -> None:
     without uninstalling them.
     """
     sb = ensure_supabase()
-    await _cancel_stripe_subscriptions(sb, account_id)
+    completed = await expire_hosted_checkout_sessions(account_id)
+    await _cancel_stripe_subscriptions(sb, account_id, extra_subscription_ids=completed)
     for instance in _account_instances(sb, account_id):
         async with _subscription_locks[str(instance["subscription_id"])]:
             await uninstall_instance(instance["instance_id"])
@@ -346,21 +351,60 @@ def _stripe_customer_id(sb: Client, account_id: str) -> str | None:
     return customer_id if customer_id and stripe.api_key else None
 
 
-async def _cancel_stripe_subscriptions(sb: Client, account_id: str) -> None:
-    """Cancel every Stripe subscription of the account's customer that still bills; a no-op without Stripe."""
+def expire_hosted_checkout_session(session_id: str) -> stripe.checkout.Session:
+    """Close a known hosted session, or return its terminal state if another request closed it first."""
+    try:
+        return stripe.checkout.Session.expire(session_id)
+    except stripe.InvalidRequestError:
+        session = stripe.checkout.Session.retrieve(session_id)
+        if session.status not in {"complete", "expired"}:
+            raise
+        return session
+
+
+def _expire_customer_checkout_sessions(customer_id: str) -> list[str]:
+    completed = []
+    sessions = stripe.checkout.Session.list(customer=customer_id, status="open", limit=100).auto_paging_iter()
+    for session in sessions:
+        if HOSTED_CHECKOUT_GENERATION_KEY not in (session.metadata or {}):
+            continue
+        closed = expire_hosted_checkout_session(session.id)
+        if closed.status == "complete":
+            if not (subscription := closed.subscription):
+                msg = "Hosted checkout completed but its Stripe subscription is still finalizing"
+                raise RuntimeError(msg)
+            completed.append(subscription if isinstance(subscription, str) else subscription.id)
+    return completed
+
+
+async def expire_hosted_checkout_sessions(account_id: str) -> list[str]:
+    """Expire the account's hosted checkout links and return subscriptions that won the expiration race."""
+    customer_id = _stripe_customer_id(ensure_supabase(), account_id)
+    return await to_thread.run_sync(_expire_customer_checkout_sessions, customer_id) if customer_id else []
+
+
+async def _cancel_stripe_subscriptions(
+    sb: Client, account_id: str, extra_subscription_ids: Iterable[str], statuses: frozenset[str] | None = None
+) -> None:
     if customer_id := _stripe_customer_id(sb, account_id):
-        await to_thread.run_sync(_cancel_customer_subscriptions, customer_id)
+        await to_thread.run_sync(_cancel_customer_subscriptions, customer_id, extra_subscription_ids, statuses)
 
 
-def _customer_subscriptions(customer_id: str) -> list[Any]:
+def _customer_subscriptions(customer_id: str, extra_subscription_ids: Iterable[str] = ()) -> list[Any]:
     """Return every Stripe subscription of a customer that has not ended."""
     subscriptions = stripe.Subscription.list(customer=customer_id, status="all", limit=100).auto_paging_iter()
-    return [subscription for subscription in subscriptions if subscription.status not in ENDED_STRIPE_STATUSES]
+    by_id = {subscription.id: subscription for subscription in subscriptions}
+    for subscription_id in extra_subscription_ids:
+        if subscription_id not in by_id:
+            by_id[subscription_id] = stripe.Subscription.retrieve(subscription_id)
+    return [subscription for subscription in by_id.values() if subscription.status not in ENDED_STRIPE_STATUSES]
 
 
-def _cancel_customer_subscriptions(customer_id: str, statuses: frozenset[str] | None = None) -> None:
+def _cancel_customer_subscriptions(
+    customer_id: str, extra_subscription_ids: Iterable[str] = (), statuses: frozenset[str] | None = None
+) -> None:
     """Cancel the customer's subscriptions that have not ended, or only those in `statuses`."""
-    for subscription in _customer_subscriptions(customer_id):
+    for subscription in _customer_subscriptions(customer_id, extra_subscription_ids):
         if statuses is None or subscription.status in statuses:
             stripe.Subscription.cancel(subscription.id)
             logger.info("Cancelled Stripe subscription %s of customer %s", subscription.id, customer_id)
@@ -372,10 +416,12 @@ def _current_period_end(subscription: Any) -> int | None:  # noqa: ANN401
     return max(item["current_period_end"] for item in items) if items else None
 
 
-def _end_customer_billing_at_period_end(customer_id: str) -> list[ScheduledBillingEnd]:
+def _end_customer_billing_at_period_end(
+    customer_id: str, extra_subscription_ids: Iterable[str] = ()
+) -> list[ScheduledBillingEnd]:
     scheduled: list[ScheduledBillingEnd] = []
     try:
-        for subscription in _customer_subscriptions(customer_id):
+        for subscription in _customer_subscriptions(customer_id, extra_subscription_ids):
             if subscription.status in _UNBILLED_STRIPE_STATUSES:
                 continue
             chosen_end = subscription.cancel_at

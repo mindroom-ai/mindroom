@@ -6,6 +6,7 @@ import pytest
 import stripe
 from backend.deps import verify_user
 from backend.routes import stripe_routes
+from backend.services import instance_lifecycle
 from fastapi.testclient import TestClient
 from main import app
 
@@ -26,6 +27,7 @@ def hosted_checkout(monkeypatch):
         InvalidRequestError=stripe.InvalidRequestError,
     )
     monkeypatch.setattr(stripe_routes, "stripe", gateway)
+    monkeypatch.setattr(instance_lifecycle, "stripe", gateway)
     gateway.billing_portal.Session.create.return_value = Mock(url="https://billing.stripe.com/test_portal")
     gateway.Subscription.list.return_value.auto_paging_iter.return_value = []
     session_api = gateway.checkout.Session
@@ -139,3 +141,37 @@ def test_first_checkout_uses_the_customer_that_won_the_account_binding(hosted_ch
     assert account["stripe_customer_id"] == "cus_owner"
     assert gateway.Customer.create.call_args.kwargs["idempotency_key"] == "mindroom-customer:owner"
     assert gateway.checkout.Session.create.call_args.kwargs["customer"] == "cus_owner"
+
+
+@pytest.mark.parametrize(("reuse", "hard_delete"), [(False, False), (True, True)])
+def test_checkout_expires_its_link_if_deletion_commits_while_opening_it(hosted_checkout, reuse, hard_delete):
+    checkout, sessions, db, gateway = hosted_checkout
+    if reuse:
+        assert checkout().status_code == 200
+
+    def retrieve_after_deletion(session_id):
+        if hard_delete:
+            db.tables["accounts"].clear()
+        else:
+            db.row("accounts", id="owner")["deleted_at"] = "2026-12-18T00:00:00+00:00"
+        return sessions[session_id]
+
+    gateway.checkout.Session.retrieve.side_effect = retrieve_after_deletion
+    assert checkout().status_code == 409
+    assert sessions["cs_1"].status == "expired"
+    gateway.checkout.Session.create.assert_called_once()
+
+
+def test_first_checkout_does_not_bind_customer_after_soft_delete(hosted_checkout):
+    checkout, _, db, gateway = hosted_checkout
+    account = db.row("accounts", id="owner")
+    account["stripe_customer_id"] = None
+
+    def create_after_deletion(**_):
+        account["deleted_at"] = "2026-12-18T00:00:00+00:00"
+        return Mock(id="cus_late")
+
+    gateway.Customer.create.side_effect = create_after_deletion
+    assert checkout().status_code == 409
+    assert account["stripe_customer_id"] is None
+    gateway.checkout.Session.create.assert_not_called()
