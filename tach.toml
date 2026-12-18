@@ -7504,6 +7504,7 @@ path = "mindroom.memory.turn_recall"
 depends_on = [
     "mindroom.ai_policy",
     "mindroom.approval.tool_approval",
+    "mindroom.authorization",
     "mindroom.knowledge_graph.scope",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
@@ -11906,7 +11907,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turns.facts",
     "mindroom.turn_restrictions",
-    "mindroom.turn_origin",
 ]
 
 [[modules]]
@@ -11964,6 +11964,7 @@ visibility = ["mindroom.turns.ingress"]
 [[modules]]
 path = "mindroom.response_payload_preparation"
 depends_on = [
+    "mindroom.config.resolution",
     "mindroom.turns.facts",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",

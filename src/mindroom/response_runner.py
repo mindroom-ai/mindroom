@@ -1558,6 +1558,10 @@ class ResponseRunner:
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
                 received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
                 carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
+                # The first attempt owns admission. No stamp means it admitted no Graph evidence.
+                original = (turn.ran[turn.attempts[0]] or {}).get(GRAPH_MEMORY_INPUT_KEY)
+                if original is not None and handle.span.kind is rl.SpanKind.REPLAY:
+                    carried[GRAPH_MEMORY_INPUT_KEY] = original
                 request = replace(
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
@@ -3034,8 +3038,12 @@ class ResponseRunner:
     ) -> _LockedTurn:
         """Prepare an admitted agent turn: its model, runtime, effects, and the stream that runs it."""
         config = self.deps.runtime.config
+        handle = current_span()
+        assert handle is not None
+        replay = handle.span.kind is rl.SpanKind.REPLAY
         if (
-            request.original_human_prompts
+            not replay
+            and request.original_human_prompts
             and request.contact is None
             and request.interactive_span_id is None
             and not request.edit_regeneration
@@ -3049,6 +3057,7 @@ class ResponseRunner:
                     **(request.matrix_run_metadata or {}),
                     GRAPH_MEMORY_INPUT_KEY: human_input_record(
                         request.original_human_prompts,
+                        source_count=len(request.prompt_source_event_ids or request.sources.logical_source_event_ids),
                         agent=self.deps.agent_name,
                         requester=request.response_envelope.origin.requester_id,
                         config=config,
@@ -3078,10 +3087,7 @@ class ResponseRunner:
             media=request.media or MediaInputs(),
         )
         session_id = request.response_envelope.target.session_id
-        handle = current_span()
-        assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
-        replay = handle.span.kind is rl.SpanKind.REPLAY
         store = (
             self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
         )

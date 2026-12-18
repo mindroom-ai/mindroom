@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope, allowed_tags, retained_destination
 from mindroom.approval.tool_approval import tool_may_require_approval
+from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -54,7 +55,20 @@ def authorized_recall_scope(  # noqa: PLR0911 - independent fail-closed authorit
         return None
     live = live_runtime_config()
     scope = authorized_graph_memory_scope(agent, config, paths, identity, live)
-    if scope is None:
+    memberships = authority.agent_reply_memberships
+    if (
+        scope is None
+        or memberships is None
+        or (live is None and context is None)
+        or not is_sender_allowed_for_responder(
+            authority.requester_id,
+            agent,
+            context.room_id if context is not None else None,
+            live or config,
+            paths,
+            memberships,
+        )
+    ):
         return None
     for policy in (config,) if live is None or live is config else (config, live):
         with agent_ai_policy_scope(policy, agent):

@@ -95,6 +95,7 @@ async def test_graph_ingestion_crud_and_restart(tmp_path: Path) -> None:  # noqa
         run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
             "graph": scope.graph_name,
             "sender": "@alice:x",
+            "source_count": 1,
             "sources": [["$human", "; ".join(graph_facts)]],
         }
 
@@ -202,6 +203,7 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
             run.metadata[GRAPH_MEMORY_INPUT_KEY] = {
                 "graph": scope.graph_name,
                 "sender": "@alice:x",
+                "source_count": 1,
                 "sources": [[f"${run.run_id}", text]],
             }
         runs[-1].tools = [

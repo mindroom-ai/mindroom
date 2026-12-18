@@ -13,20 +13,31 @@ import pytest
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
+from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.entity_resolution import current_entity_id
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.knowledge_graph import store as graph_store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
+from mindroom.matrix.message_content import MXC_TEXT_MAX_BYTES
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.memory.functions import (
     get_agent_memory,
     list_all_agent_memories,
     search_agent_memories,
 )
+from mindroom.response_sources import Owned
+from mindroom.router.route_event import build_route_content
+from mindroom.run_metadata_keys import GRAPH_MEMORY_INPUT_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.fakes.scripted_model import answer, calls, tool_call
-from tests.response_runner_helpers import _target
+from tests.journal_helpers import admit_dispatch_event
+from tests.response_runner_helpers import _plain_request, _target
+from tests.support.delivery import parsed_route
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_graph_memory_provider import _extraction_result
 from tests.test_knowledge_graph_ingestion import _FakeStore, _no_redactions, _pass, _worker
@@ -36,6 +47,9 @@ from tests.test_reply_endings_characterization import (
     _ROOM,
     _SOURCE,
     _dispatch_room_message,
+    _restart_reply_runtime,
+    _shut_down_after_showing,
+    _streams_then_blocks,
     _turn,
 )
 from tests.test_response_payload_preparation import _held, _preparation, _request
@@ -96,12 +110,141 @@ async def test_new_private_instance_learns_turn_completed_before_first_poll(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["file", "old-graph", "same-graph"])
+async def test_graph_replay_keeps_only_the_original_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prior: str,
+) -> None:
+    """Restarting a reply cannot make a different backend or generation learn the earlier input."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [_streams_then_blocks("Earlier work.", running), answer("Finished")]},
+    )
+    _enable_matrix_graph(turn)
+    config = turn.bot.config
+    if prior == "file":
+        config.agents["general"].memory_backend = "file"
+    text = "I work at Orchard"
+    request = replace(
+        _plain_request(_target()),
+        prompt=text,
+        original_human_prompts=((_SOURCE, text),),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [_SOURCE]},
+    )
+    await _shut_down_after_showing(turn, running, "Earlier work.", request=request)
+    [interrupted] = turn.agent_runs()
+    original_stamp = (interrupted.metadata or {}).get(GRAPH_MEMORY_INPUT_KEY)
+    assert (original_stamp is None) is (prior == "file")
+    config.agents["general"].memory_backend = "graph"
+    if prior == "old-graph":
+        config.knowledge_graph.generation += 1
+    await _restart_reply_runtime(turn)
+    assert await turn.runner.generate_response(request) == Owned()
+    assert turn.agent_runs()[-1].content == "Finished"
+    assert (turn.agent_runs()[-1].metadata or {}).get(GRAPH_MEMORY_INPUT_KEY) == original_stamp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-voice"])
+async def test_graph_learns_authored_sources_of_a_routed_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Graph learns per-source originals, never the rendered prompt of a hidden steward route."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": [answer("OK")]})
+    _enable_matrix_graph(turn)
+    bot = turn.bot
+    steward = current_entity_id(ROUTER_AGENT_NAME, bot.runtime_paths).full_id
+    assert bot.client is not None
+    room = bot.client.rooms[_ROOM]
+    room.add_member(steward, "Router", None)
+    texts = {"$first": "I work at Orchard", "$second": "I play the flute"}
+    transcripts = {"$second": texts["$second"]} if case == "with-voice" else {}
+    for index, (event_id, text) in enumerate(texts.items(), 2):
+        content = _text(turn, text, thread=_SOURCE)
+        del content["m.mentions"]
+        voice = event_id in transcripts
+        if voice:
+            content |= {"msgtype": "m.audio", "body": "clip.ogg", "url": "mxc://localhost/clip"}
+        await _dispatch_room_message(
+            turn,
+            event_id,
+            index,
+            content,
+            kind=EventKind.MEDIA if voice else EventKind.MESSAGE,
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+    if case == "one-revised":
+        await _dispatch_room_message(
+            turn,
+            "$edit",
+            4,
+            {
+                "msgtype": "m.text",
+                "body": "* I work abroad",
+                "m.new_content": {"msgtype": "m.text", "body": "I work abroad"},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$first"},
+            },
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+    body = "Steward's rendered batch prompt"
+    route = build_route_content(
+        entity=bot.matrix_id.full_id,
+        event_ids=list(texts),
+        thread_id=_SOURCE,
+        has_media=bool(transcripts),
+        team_members=None,
+        body=body,
+        prompt_is_structured=True,
+        extra_content={ORIGINAL_SENDER_KEY: _REQUESTER, SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND},
+        source_content={},
+        voice_transcripts=transcripts,
+        max_bytes=MXC_TEXT_MAX_BYTES,
+        provenance=UNRESTRICTED_OUTPUT,
+    )
+    dispatcher = bot._journal_dispatcher
+    await admit_dispatch_event(
+        dispatcher,
+        room,
+        parsed_route(route, sender=steward),
+        EventKind.ROUTE,
+        EventClass.ACTIONABLE,
+    )
+    await dispatcher.drain_once()
+    await drain_coalescing(bot)
+    [request] = turn.models["default"].requests
+    assert body in request.messages[-1].get_content_string()
+    store = _FakeStore()
+    assert await _pass(_worker(bot.config, bot.runtime_paths, store), bot.config, now=time.time() + 5)
+    evidence = {episode.name: episode.body for _, episode, _ in store.episodes}
+    expected = {
+        f"memory_human {event_id}": text
+        for event_id, text in texts.items()
+        if case != "one-revised" or event_id != "$first"
+    }
+    assert evidence.keys() == expected.keys()
+    assert all(text in evidence[name] for name, text in expected.items())
+
+
+@pytest.mark.asyncio
 async def test_graph_ignores_a_queued_edit_but_learns_its_untouched_sibling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pending replacement has the original event ID even though the model reads the revised body."""
-    turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": [answer("OK")]})
+    """An edited save request does not stop Graph from learning a separate assertion in its batch."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=["memory"],
+        scripts={"default": [calls(tool_call("memory", "save", action="add", content="I work abroad")), answer("OK")]},
+    )
     _enable_matrix_graph(turn)
     monkeypatch.setattr(turn.bot._turn_ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
     await _dispatch_room_message(turn, "$first", 2, _text(turn, "I work at Orchard", thread=_SOURCE))
@@ -114,16 +257,18 @@ async def test_graph_ignores_a_queued_edit_but_learns_its_untouched_sibling(
         "$edit",
         3,
         {
-            **_text(turn, "* I work abroad"),
-            "m.new_content": _text(turn, "I work abroad"),
+            **_text(turn, "* Save to memory: I work abroad"),
+            "m.new_content": _text(turn, "Save to memory: I work abroad"),
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$first"},
         },
     )
     await _dispatch_room_message(turn, "$sibling", 4, _text(turn, "I play the flute", thread=_SOURCE))
     await drain_coalescing(turn.bot)
-    [request] = turn.models["default"].requests
-    assert "I work abroad" in request.messages[-1].get_content_string()
+    request, _ = turn.models["default"].requests
+    assert any("Save to memory: I work abroad" in message.get_content_string() for message in request.messages)
     config = turn.bot.config
+    [note] = (await search_agent_memories("I work abroad", "general", config, turn.bot.runtime_paths)).results
+    assert note["memory"] == "I work abroad"
     store = _FakeStore()
     assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $sibling"]

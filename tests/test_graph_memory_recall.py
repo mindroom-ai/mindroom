@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
+from mindroom.api import openai_compat
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -27,11 +30,13 @@ from mindroom.memory.functions import (
 )
 from mindroom.tool_system.plugins import prepare_plugins, publish_plugins
 from tests.access_schema_support import with_responder_access
+from tests.api.conftest import publish_api_config
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.providers.anthropic_family_support import isolated_provider_environment, route_provider, sse_reply
 from tests.providers.golden_support import Wire
 from tests.response_runner_helpers import _target
+from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers
@@ -52,6 +57,89 @@ if TYPE_CHECKING:
     from mindroom.memory.contracts import MemoryCallContext
     from mindroom.memory.shared import MemorySearchOutcome
     from tests.test_reply_endings_characterization import _Turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("revocation", ["waiting-for-session", "during-search"])
+async def test_api_graph_recall_requires_live_responder_grant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str,
+) -> None:
+    """An authenticated request cannot retrieve new facts with a grant revoked by reload."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=["memory"],
+        scripts={"default": [answer("OK")]},
+    )
+    _enable_matrix_graph(turn)
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    with_responder_access(config, "general", users=[_REQUESTER])
+    live = config.model_copy(deep=True)
+    with_responder_access(live, "general", users=["@someone-else:localhost"])
+    app = openai_compat_app(paths)
+    publish_api_config(app, config)
+    monkeypatch.setattr(
+        openai_compat,
+        "_authenticate_request",
+        lambda *_: openai_compat._AuthenticatedCaller("test", _REQUESTER),
+    )
+    note = "Orchard opens at dawn"
+    await add_agent_memory(note, "general", config, paths)
+    original_search = GraphMemoryBackend.search
+    queries: list[str] = []
+
+    async def search(
+        backend: GraphMemoryBackend,
+        ctx: MemoryCallContext,
+        query: str,
+        *,
+        limit: int,
+        editable: bool = False,
+        recall: bool = False,
+    ) -> MemorySearchOutcome:
+        queries.append(query)
+        outcome = await original_search(backend, ctx, query, limit=limit, editable=editable, recall=recall)
+        assert any(hit["memory"] == note for hit in outcome.results)
+        if revocation == "during-search":
+            publish_api_config(app, live)
+        return outcome
+
+    monkeypatch.setattr(GraphMemoryBackend, "search", search)
+    lock = asyncio.Lock()
+    await lock.acquire()
+    waiting = asyncio.Event()
+    acquire = lock.acquire
+
+    async def wait_for_lock() -> bool:
+        waiting.set()
+        return await acquire()
+
+    monkeypatch.setattr(lock, "acquire", wait_for_lock)
+    monkeypatch.setattr(openai_compat, "_openai_completion_lock", lambda **_: lock)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            response = tasks.create_task(
+                client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "general",
+                        "messages": [{"role": "user", "content": "When does Orchard open?"}],
+                    },
+                ),
+            )
+            await waiting.wait()
+            if revocation == "waiting-for-session":
+                publish_api_config(app, live)
+            lock.release()
+        assert response.result().status_code == 200
+    assert len(queries) == (revocation == "during-search")
+    [request] = turn.models["default"].requests
+    assert all(note not in message.get_content_string() for message in request.messages)
 
 
 @pytest.mark.asyncio

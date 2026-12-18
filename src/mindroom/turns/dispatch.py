@@ -1531,13 +1531,6 @@ class TurnDispatcher:
                     routed_revision = list(selected)
                 commit_routed_edit = partial(self._commit_routed_edit, handled_turn, route_ids[0])
             too_large = bool(route_ids and event.source["content"].get(ROUTE_TOO_LARGE_KEY))
-            if (
-                human_route
-                and len(route_ids) == 1
-                and not routed_revision
-                and not dispatch.current_prompt_is_structured
-            ):
-                original_human_prompts = ((route_ids[0], prompt),)
             payload_preparation = (
                 None
                 if action.kind == "reject" and (not route_ids or too_large)
@@ -1552,6 +1545,7 @@ class TurnDispatcher:
                     context_ready_monotonic=context_ready_monotonic,
                     routed_revision=routed_revision,
                     human_route=human_route,
+                    routed_voice_transcripts=event.source.get("content", {}).get(ROUTE_VOICE_TRANSCRIPTS_KEY, {}),
                     commit_routed_edit=commit_routed_edit,
                     on_model_response_selected=on_model_response_selected,
                     select_team_mode=team is not None and team.intent is not TeamIntent.CONFIGURED_TEAM,

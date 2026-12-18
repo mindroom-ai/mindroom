@@ -268,6 +268,7 @@ def render_episodes(
 def human_input_record(
     sources: Sequence[tuple[str, str]],
     *,
+    source_count: int,
     agent: str,
     requester: str,
     config: Config,
@@ -279,6 +280,7 @@ def human_input_record(
     return {
         "graph": graph_scope(agent, config, runtime_paths, identity).graph_name,
         "sender": requester,
+        "source_count": source_count,
         "sources": [
             [event_id, redact_memory_text(strip_matrix_rich_reply_fallback(strip_user_turn_time_prefix(text)))[:cap]]
             for event_id, text in sources
@@ -312,7 +314,7 @@ def render_human_episodes(
             continue
         # A solitary source that led to an explicit mutation is not independent evidence. In a batch,
         # the call cannot identify its source; skip recognizable commands without dropping sibling assertions.
-        if len(sources) == 1 and any(
+        if proof.get("source_count") == 1 and any(
             call.tool_name == "memory" and (call.tool_args or {}).get("action") in ("add", "update", "delete")
             for call in run.tools or ()
         ):

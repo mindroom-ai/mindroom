@@ -151,6 +151,17 @@ class IngressFacts:
         )
 
     @property
+    def is_requester_authored_message(self) -> bool:
+        """Whether a person wrote the input themselves, not a bot acting for them."""
+        return (
+            self.physical_sender_is_human
+            and self.physical_sender == self.run_requester_id
+            and self.origin.intent is TurnIntent.USER_MESSAGE
+            and self.automation_origin is None
+            and not self.acts_for_requester
+        )
+
+    @property
     def router_relay(self) -> bool:
         """Return whether a route relays a human's or a configured bot account's message."""
         return (

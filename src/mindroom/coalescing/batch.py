@@ -30,7 +30,6 @@ from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mod
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
-from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import SourceDisposition, SourceEventMetadata, TurnRecord
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.turns.facts import command_for, source_disposition_for
@@ -554,11 +553,7 @@ def build_prepared_turn(
     human_prompts = tuple(
         (item.event.event_id, source_event_prompts[item.event.event_id])
         for item in ordered_pending_events
-        if item.facts.physical_sender_is_human
-        and item.facts.physical_sender == item.facts.run_requester_id
-        and item.facts.origin.intent == TurnIntent.USER_MESSAGE
-        and item.facts.automation_origin is None
-        and not item.facts.acts_for_requester
+        if item.facts.is_requester_authored_message
         and item.event.event_id not in source_event_revisions
         and not EventInfo.from_event(item.event.source).is_edit
     )
