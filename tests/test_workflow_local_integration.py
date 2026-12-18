@@ -376,6 +376,8 @@ async def _kill_at(
     tmp_path: Path,
     barrier: str,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    source: str = _WRITE_ONCE,
 ) -> tuple[dict[str, str], str]:
     """Run the one-write script, kill the primary while the write stands at *barrier*, and start a new primary.
 
@@ -387,7 +389,7 @@ async def _kill_at(
     if barrier == "before_settle":
         (faults / "before_receipt.release").touch()
     monkeypatch.setenv("MINDROOM_WORKFLOW_FAULT_DIR", str(faults))
-    handle = await _start_job(stack, _WRITE_ONCE)
+    handle = await _start_job(stack, source)
     # The barrier's own mark, never the counter file: the write is certain to have happened when it shows.
     await stack.until((faults / f"{barrier}.reached").exists)
     first = stack.attempt.run_id

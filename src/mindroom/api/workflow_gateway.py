@@ -115,6 +115,8 @@ def _refusals() -> Iterator[None]:
         raise HTTPException(status_code=412, detail=exc.detail) from exc
     except SupersededAttemptError as exc:
         raise HTTPException(status_code=409, detail="superseded") from exc
+    except nodes.SavedSourceMissingError as exc:
+        raise HTTPException(status_code=404, detail={"source": "unpinned-missing", "message": str(exc)}) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except WorkflowRunStoreError as exc:

@@ -4693,6 +4693,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.workflow_runs.nodes"]
 expose = [
+    "SavedSourceMissingError",
     "finish",
     "node_receipt",
     "node_record",

@@ -138,6 +138,10 @@ class WorkflowError(RuntimeError):
         self.cause = cause
 
 
+class _SavedSourceMissingError(WorkflowError):
+    """A lookup missed without consuming a call key, even in validation."""
+
+
 class AgentError(WorkflowError):
     """kind: failed | cancelled | denied | timeout | schema | refused | interrupted | indeterminate."""
 
@@ -375,7 +379,7 @@ class _Gateway:
             retry.pause(self._stopped.wait)
 
     def _raise_refusal(self, error: BaseException, route: str) -> Never:
-        if route != "finish" and isinstance(error, WorkflowError):
+        if route != "finish" and isinstance(error, WorkflowError) and not isinstance(error, _SavedSourceMissingError):
             self._reject_unreadable()
         raise error from None
 
@@ -467,6 +471,10 @@ def _refusal(exc: GatewayHTTPError, *, route: str) -> BaseException:
     if exc.status == 409:
         return _GatewayExit(WORKFLOW_SUPERSEDED_EXIT_CODE)
     details = exc.payload or {}
+    if exc.status == 404 and (route == "nodes" or route.startswith("sources/")):
+        match details.get("detail"):
+            case {"source": "unpinned-missing", "message": str(message)}:
+                return _SavedSourceMissingError(message)
     if exc.status == 413:
         raw_size = details.get("bytes")
         size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else exc.sent_bytes

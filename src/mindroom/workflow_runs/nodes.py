@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
+    "SavedSourceMissingError",
     "finish",
     "invalid_request",
     "node_receipt",
@@ -155,6 +156,10 @@ _EXIT_POLL_SECONDS = (0.05, 0.2, 0.5, 1.0, 2.0, 5.0)
 _TOOL_UNAVAILABLE = "Tool is unavailable"
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 _SHELL_WORKER_KEYS = ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+
+
+class SavedSourceMissingError(LookupError):
+    """An unpinned source lookup missed without admitting the planned call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,8 +352,55 @@ def _source_pin(
     return None if exact else store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
 
 
-def _current_pin(run: WorkflowRun, saved: WorkflowNode | None, sha256: str | None) -> bool:
-    return sha256 is not None and saved is not None and saved.attempt == run.attempt and not saved.stale
+async def _acquire_saved_source(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    name: object,
+    *,
+    saved: WorkflowNode | None,
+    candidate: amendments.Validation | None,
+    protected: bool,
+) -> tuple[bytes, str | None] | None:
+    """Read under the request fence without admitting the key or snapshotting the source."""
+    if not isinstance(name, str):
+        msg = "A saved workflow call needs a name."
+        raise WorkflowRunStoreError(msg)
+    try:
+        validate_workflow_name(name)
+    except ValueError as exc:
+        raise WorkflowRunStoreError(str(exc)) from exc
+    entry = candidate.prefix.entries.get(saved.key) if candidate is not None and saved is not None else None
+    offered = entry is not None and saved is not None and entry.node.generation == saved.generation
+    sha256 = saved_workflow(saved, name)
+    exact = (
+        sha256 is not None
+        and saved is not None
+        and (offered or protected or (saved.attempt == run.attempt and not saved.stale))
+    )
+    pin = await asyncio.to_thread(_source_pin, engine.store, run, name, saved, sha256, exact=exact)
+    deliver = candidate is None or (offered and exact)
+    if pin is not None:
+        if hashlib.sha256(pin[0]).hexdigest() != pin[1]:
+            msg = f"Saved workflow {name!r} failed digest check."
+            raise WorkflowRunStoreError(msg)
+        return pin if deliver else None
+    if exact:
+        msg = f"Pinned saved workflow {name!r} is unavailable."
+        raise WorkflowRunStoreError(msg)
+    context = engine.authorize(run)
+    if context is None:
+        raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
+    if isinstance(context, str):
+        raise WorkflowRunStoreError(context)
+    try:
+        raw = await resolve_source(engine, context, {"name": name})
+    except ValueError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            msg = f"Saved workflow {name!r} not found."
+            raise SavedSourceMissingError(msg) from exc
+        raise WorkflowRunStoreError(str(exc)) from exc
+    # A different candidate call can prove availability, not read new input or transfer by GET.
+    return (raw, None) if candidate is None else None
 
 
 async def saved_source(
@@ -364,49 +416,37 @@ async def saved_source(
         saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key) if key is not None else None
         prefix = candidate.prefix if candidate is not None else await _recovery_prefix(engine, run)
         protected = saved is not None and bool(saved.protected)
-        sha256 = saved_workflow(saved, name)
-        exact = candidate is not None or protected or _current_pin(run, saved, sha256)
         try:
-            validate_workflow_name(name)
-        except ValueError as exc:
-            if candidate is not None:
-                await amendments.settle(engine, run, candidate, "Candidate requested an invalid saved workflow name.")
-            raise WorkflowRunStoreError(str(exc)) from exc
-        if candidate is None or key in prefix.entries:
-            pin = await asyncio.to_thread(_source_pin, engine.store, run, name, saved, sha256, exact=exact)
-            if pin is not None:
-                return pin
-        if candidate is not None:
-            detail = "Candidate changed or could not read an original saved workflow."
-            await amendments.settle(engine, run, candidate, detail)
-        if protected and saved is not None:
+            source = await _acquire_saved_source(
+                engine,
+                run,
+                name,
+                saved=saved,
+                candidate=candidate,
+                protected=protected,
+            )
+        except WorkflowRunStoreError:
+            if candidate is None:
+                if protected and saved is not None and saved_workflow(saved, name) is not None:
+                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+                raise
+            source = None
+        if source is None:
+            assert candidate is not None
+            await amendments.settle(
+                engine,
+                run,
+                candidate,
+                "Candidate changed or could not read an original saved workflow.",
+            )
+        if protected and saved is not None and saved_workflow(saved, name) is None:
             _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
-        if exact:
-            msg = f"Pinned saved workflow {name!r} is unavailable."
-            raise LookupError(msg)
-        return await _snapshot_saved_source(engine, run, name)
+        raw, sha256 = source
+        return (raw, sha256) if sha256 is not None else await _snapshot_saved_source(engine, run, name, raw)
 
 
-async def _snapshot_saved_source(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    name: str,
-) -> tuple[bytes, str]:
-    context = engine.authorize(run)
-    if context is None:
-        raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
-    if isinstance(context, str):
-        raise WorkflowRunStoreError(context)
-    try:
-        raw = await resolve_source(engine, context, {"name": name})
-    except ValueError as exc:
-        missing = isinstance(exc.__cause__, FileNotFoundError)
-        if missing:
-            msg = f"Saved workflow {name!r} not found."
-            raise LookupError(msg) from exc
-        raise WorkflowRunStoreError(str(exc)) from exc
+async def _snapshot_saved_source(engine: WorkflowEngine, run: WorkflowRun, name: str, raw: bytes) -> tuple[bytes, str]:
     await amendments.cross(engine, run)
-    sha256 = hashlib.sha256(raw).hexdigest()
     return await run_blocking_until_complete(
         engine.store.put_source,
         run.run_id,
@@ -414,7 +454,7 @@ async def _snapshot_saved_source(
         run.epoch,
         name,
         raw,
-        sha256,
+        hashlib.sha256(raw).hexdigest(),
     )
 
 
@@ -442,7 +482,6 @@ async def _admit(
         else:
             prefix = candidate.prefix
         saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key)
-        prefix.refresh(saved)
         result = await _admit_call(engine, run, attempt, request, saved, prefix, candidate, continuation)
         if candidate is None:
             prefix.mark(key)
@@ -451,35 +490,6 @@ async def _admit(
             engine.wake_node(run.run_id, result.id)
             engine.condition(run.run_id).notify_all()
         return result
-
-
-async def _request_with_source(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    request: NodeRequest,
-    saved: WorkflowNode | None,
-    *,
-    exact: bool,
-) -> tuple[NodeRequest, str | None]:
-    """Fill a modern run() request with its pinned identity, or defer a new snapshot to dispatch."""
-    args = request.args
-    if request.kind != "group" or args.get("op") != "run" or "source_sha256" in args:
-        return request, None
-    name = args.get("name")
-    if not isinstance(name, str):
-        msg = "A saved workflow call needs a name."
-        raise WorkflowRunStoreError(msg)
-    try:
-        validate_workflow_name(name)
-    except ValueError as exc:
-        raise WorkflowRunStoreError(str(exc)) from exc
-    sha256 = saved_workflow(saved, name)
-    if not exact and not _current_pin(run, saved, sha256):
-        pin = await asyncio.to_thread(_source_pin, engine.store, run, name, saved, sha256, exact=False)
-        sha256 = pin[1] if pin is not None else None
-    if sha256 is None:
-        return request, name
-    return replace(request, args=args | {"source_sha256": sha256}), None
 
 
 async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and reconciliation loop
@@ -495,20 +505,47 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
     strict = candidate is not None
     key = request.key
     root = not split_key(key)[0]
+    protected = saved is not None and bool(saved.protected) and mandatory_history(saved)
+    # A lookup miss does not visit the planned key, even if another call already occupies it.
+    snapshot = None
+    if request.kind == "group" and request.args.get("op") == "run" and "source_sha256" not in request.args:
+        name = request.args.get("name")
+        try:
+            source = await _acquire_saved_source(
+                engine,
+                run,
+                name,
+                saved=saved,
+                candidate=candidate,
+                protected=protected,
+            )
+        except WorkflowRunStoreError:
+            if candidate is not None:
+                await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+            recorded = saved_workflow(saved, name) if isinstance(name, str) else None
+            if protected and saved is not None and recorded is not None:
+                _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+            raise
+        if source is not None:
+            assert isinstance(name, str)
+            raw, sha256 = source
+            if sha256 is None:
+                snapshot = (name, raw)
+            else:
+                request = replace(request, args=request.args | {"source_sha256": sha256})
+    prefix.refresh(saved)
     if candidate is not None:
         entry = prefix.entries.get(key)
         if entry is None:
             await amendments.cross(engine, run, candidate, cut=key if root else None)
         elif saved is None or saved.generation != entry.node.generation:
             await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
-    protected = saved is not None and bool(saved.protected) and mandatory_history(saved)
     if saved is not None and (strict or protected) and prefix.out_of_order(saved, strict=strict):
         await _changed_replay(engine, run, saved, prefix, candidate)
     if not strict and not protected:
         # Even adoption can attach to live work or expose an outcome outside the required history.
         _check_recovery_boundary(prefix, key)
     try:
-        request, needs_source = await _request_with_source(engine, run, request, saved, exact=strict or protected)
         members = _members(request.meta) if request.kind == "group" else None
     except WorkflowRunStoreError:
         if candidate is not None:
@@ -571,8 +608,8 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
     if live and handle is not None:
         await cast("AgentRuntime", engine.agents()).jobs.request_cancel(handle.ref)
         raise ScriptRuntimeUnavailableError(_STOPPING)
-    if needs_source is not None:
-        _, sha256 = await _snapshot_saved_source(engine, run, needs_source)
+    if snapshot is not None:
+        _, sha256 = await _snapshot_saved_source(engine, run, *snapshot)
         request = replace(request, args=request.args | {"source_sha256": sha256})
     if request.kind == "turn" and turn_ctx is None:
         turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, key, request.args)

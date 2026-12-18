@@ -12,12 +12,12 @@ from fastapi.responses import JSONResponse
 
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.shell.supervisor import background_script_supervision_supported
-from mindroom.workflow_runs import nodes, peers
+from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs.interactions import ask_child_question
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_workflow_local_integration import _start_job
+from tests.test_workflow_local_integration import _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
 from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import wait_for_status
@@ -896,10 +896,10 @@ def main(args):
 
 
 @pytest.mark.asyncio
-async def test_prefetch_does_not_admit_a_new_root_group(local_stack: LocalWorkflowStack) -> None:
+async def test_prefetch_does_not_admit_a_new_root_group(parity_stack: LocalWorkflowStack) -> None:
     """Knowing a saved source name and speculating at a key cannot transfer authority."""
-    reached, release = _hold_tool(local_stack, line="test")
-    workspace = local_stack.context.agent_workspace_root(create=True)
+    reached, release = _hold_tool(parity_stack, line="test")
+    workspace = parity_stack.context.agent_workspace_root(create=True)
     save_source(workspace, "sub", "def main(args):\n    return args\n")
     original = """from mindroom.workflow import tool
 
@@ -907,20 +907,25 @@ def main(args):
     tool("counter", "append", cached=False, line="test")
     return "original"
 """
-    run = await local_stack.start(original)
+    run = await parity_stack.start(original)
     try:
-        await local_stack.until(reached.is_set)
+        await parity_stack.until(reached.is_set)
         candidate = original.replace("import tool", "import _gateway, tool").replace(
             '    return "original"',
             '    try:\n        _gateway().source("sub", key="@1")\n    except Exception:\n        pass\n    raise RuntimeError("after prefetch")',
         )
-        await _amend(local_stack, run.run_id, source=candidate, reason="Review")
+        await _amend(parity_stack, run.run_id, source=candidate, reason="Review")
     finally:
         release.set()
-    done = await local_stack.engine.wait(run.run_id)
+    done = await parity_stack.engine.wait(run.run_id)
     assert (done.result, done.revision) == ("original", None)
-    [decision] = local_stack.store.amendments(run.run_id)
-    assert decision.status == "rejected"
+    [decision] = parity_stack.store.amendments(run.run_id)
+    assert (decision.status, decision.detail) == (
+        "rejected",
+        "Candidate changed or could not read an original saved workflow.",
+    )
+    assert parity_stack.store.get_source(run.run_id, 1, "sub") is None
+    assert parity_stack.store.get_node(run.run_id, "@1") is None
 
 
 @pytest.mark.asyncio
@@ -1224,3 +1229,229 @@ def main(args):
         "rejected",
         ["cut"],
     )
+
+
+@pytest.mark.asyncio
+async def test_missing_saved_source_does_not_retry_indeterminate_fallback_write(
+    parity_stack: LocalWorkflowStack,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real lookup failure leaves @0 to report the lost receipt, not to move the write to @1."""
+    stack = parity_stack
+    source = """\
+from mindroom.workflow import ToolError, WorkflowError, run, tool
+
+
+def main(args):
+    try:
+        return run("optional")
+    except WorkflowError:
+        try:
+            return tool("counter", "append", line="fallback")
+        except ToolError as error:
+            return error.kind
+"""
+    handle, _ = await _kill_at(stack, tmp_path, "before_receipt", monkeypatch, source=source)
+    await stack.next_primary()
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+    done, calls = stack.status(stack.run_id)
+    assert (stack.counting_tool.lines, [call.key for call in calls]) == (["fallback"], ["@0"])
+    [call] = calls
+    assert (done.result, done.attempt, call.state, call.generation) == ("indeterminate", 2, "indeterminate", 1)
+    assert all(stack.store.get_source(stack.run_id, n, "optional") is None for n in (1, 2))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["unamended", "queued", "legacy-get", "queued-unreadable"])
+async def test_missing_saved_source_preserves_fallback_ask_across_restarts(
+    parity_stack: LocalWorkflowStack,
+    mode: str,
+) -> None:
+    """Neither a modern lookup nor a GET-first lookup is a replacement for the real waiting ask."""
+    stack = parity_stack
+    unreadable = mode == "queued-unreadable"
+    if unreadable:
+        workspace = stack.context.agent_workspace_root(create=True)
+        (workspace / "workflows").mkdir()
+        (workspace / "workflows" / "optional.py").touch()  # The source reader refuses an empty file.
+    lookup = 'run("optional")' if mode != "legacy-get" else '_gateway().source("optional", key="@0")'
+    source = f"""\
+from mindroom.workflow import WorkflowError, _gateway, ask_user, run
+
+
+def main(args):
+    try:
+        {lookup}
+    except WorkflowError:
+        answer = ask_user("Review?")
+        return ["original", answer]
+    raise AssertionError("the optional file is absent")
+"""
+    stack.show()
+    handle = await _start_job(stack, source)
+    run_id = stack.run_id
+
+    def waiting(attempt: int) -> WorkflowNode | None:
+        node = stack.store.get_node(run_id, "@0")
+        if node is not None and node.attempt == attempt and node.state == "waiting" and "event_id" in node.links:
+            return node
+        return None
+
+    await stack.until(lambda: waiting(1))
+    ask = waiting(1)
+    assert ask is not None
+    proposal = None
+    if mode != "unamended":
+        edited = source.replace('"original"', '"edited"')
+        proposal = await _amend(stack, run_id, source=edited, reason="Review")
+        assert proposal["status"] == "queued"
+
+    for attempt in (2, 3):
+        await stack.restart(kill=True)
+        await stack.next_primary()
+        await stack.until(lambda: waiting(attempt) or stack.store.get_run(run_id).finished_at is not None)  # noqa: B023
+        current = waiting(attempt)
+        assert current is not None, "The absent lookup must not retire the waiting fallback."
+        assert (current.key, current.generation, current.links["event_id"]) == (
+            "@0",
+            ask.generation,
+            ask.links["event_id"],
+        )
+        assert stack.store.get_source(run_id, attempt, "optional") is None
+        assert [item.status for item in stack.store.amendments(run_id)] == (["queued"] if proposal else [])
+
+    assert await stack.engine.answer(run_id, ask.key, ask.generation, "yes")
+    await wait_for_status(stack.jobs, handle["job_id"], "completed")
+    done, [node] = stack.status(run_id)
+    assert (node.key, node.kind, node.generation) == ("@0", "ask", ask.generation)
+    accepted = proposal is not None and not unreadable
+    assert (done.result, done.attempt) == (["edited" if accepted else "original", "yes"], 3)
+    assert done.revision == (proposal["id"] if accepted and proposal else None)
+    assert [item.status for item in stack.store.amendments(run_id)] == (
+        ["rejected" if unreadable else "applied"] if proposal else []
+    )
+    assert all(stack.store.get_source(run_id, n, "optional") is None for n in (1, 2, 3))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", ["present", "missing", "corrupt"])
+async def test_candidate_requires_the_recorded_saved_source_even_without_a_workspace_file(
+    parity_stack: LocalWorkflowStack,
+    pin: str,
+) -> None:
+    """Only absence without a required pin is catchable; an intact pin survives deletion on disk."""
+    stack = parity_stack
+    workspace = stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "review", 'def main(args):\n    return "pinned"\n')
+    reached, release = _hold_tool(stack)
+    source = """\
+from mindroom.workflow import WorkflowError, run, tool
+
+
+def main(args):
+    try:
+        answer = run("review")
+    except WorkflowError:
+        answer = "caught error"
+    tool("counter", "append", line="cut", cached=False)
+    return ["original", answer]
+"""
+    run = await stack.start(source)
+    try:
+        await stack.until(reached.is_set)
+        (workspace / "workflows" / "review.py").unlink()
+        with stack.store.write_transaction(run_id=run.run_id) as db:
+            if pin == "missing":
+                db.execute("DELETE FROM workflow_sources WHERE run_id = ?", (run.run_id,))
+            if pin == "corrupt":
+                db.execute("UPDATE workflow_sources SET source = ? WHERE run_id = ?", (b"damaged", run.run_id))
+        await _amend(stack, run.run_id, source=source.replace('"original"', '"edited"'), reason="Review")
+    finally:
+        release.set()
+    done = await stack.engine.wait(run.run_id)
+    [decision] = stack.store.amendments(run.run_id)
+    if pin == "present":
+        assert decision.status == "applied", decision.detail
+    assert (done.result, decision.status, stack.counting_tool.lines) == (
+        ["edited" if pin == "present" else "original", "pinned"],
+        "applied" if pin == "present" else "rejected",
+        ["cut"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exists", [True, False], ids=["present", "missing"])
+async def test_candidate_saved_source_lookup_before_new_cut(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    exists: bool,
+) -> None:
+    """A present source is reacquired after transfer; an absent source leaves validation in place."""
+    stack = parity_stack
+    workspace = stack.context.agent_workspace_root(create=True)
+    if exists:
+        save_source(workspace, "review", 'def main(args):\n    return "before transfer"\n')
+    reached, release = _hold_tool(stack)
+    source = """\
+from mindroom.workflow import WorkflowError, log, run, tool
+
+
+def main(args):
+    tool("counter", "append", line="test", cached=False)
+    return "original"
+"""
+    candidate = source.replace(
+        '    return "original"',
+        '''    try:
+        return run("review")
+    except WorkflowError:
+        log("fallback while validating")
+        return "fallback"''',
+    )
+    refreshed = b'def main(args):\n    return "after transfer"\n'
+    submit = nodes.submit_node
+    before_retry: list[tuple[bool, bool]] = []
+
+    async def take_over(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        request: NodeRequest,
+        *,
+        continuation: str | None = None,
+    ) -> NodeReceipt:
+        try:
+            return await submit(engine, attempt, request, continuation=continuation)
+        except amendments.AmendmentControl as exc:
+            if request.key == "@1" and exc.detail["amendment"] == "applied":
+                run_id = attempt.workflow_run_id
+                assert run_id is not None
+                before_retry.append(
+                    (
+                        stack.store.get_source(run_id, 1, "review") is None,
+                        stack.store.get_node(run_id, "@1") is None,
+                    ),
+                )
+                if exists:
+                    (workspace / "workflows" / "review.py").write_bytes(refreshed)
+            raise
+
+    monkeypatch.setattr(nodes, "submit_node", take_over)
+    run = await stack.start(source)
+    try:
+        await stack.until(reached.is_set)
+        await _amend(stack, run.run_id, source=candidate, reason="Review")
+    finally:
+        release.set()
+    done = await stack.engine.wait(run.run_id)
+    [decision] = stack.store.amendments(run.run_id)
+    assert (done.result, decision.status, done.revision) == (
+        "after transfer" if exists else "fallback",
+        "applied",
+        decision.id,
+    )
+    assert before_retry == ([(True, True)] if exists else [])
+    assert "fallback while validating" not in stack.store.log(run.run_id)
+    pin = stack.store.get_source(run.run_id, 1, "review")
+    assert (pin[0] if pin else None) == (refreshed if exists else None)
+    assert [node.key for node in stack.store.nodes(run.run_id)] == (["@0", "@1"] if exists else ["@0"])
