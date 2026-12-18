@@ -81,10 +81,12 @@ spec:
 
                   SELECTOR = "mindroom.ai/off-cluster-scratch=true"
                   TTL = "mindroom.ai/scratch-ttl-seconds"
+                  CREATED_AT = "mindroom.ai/created-at"
                   DEFAULT_TTL = 4 * 60 * 60  # Kubernetes named worker maximum age.
                   METADATA = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
 
                   def sweep(request, namespace, now):
+                      now_seconds = now.timestamp()
                       failed = False
                       for group, kind in (("apis/apps/v1", "deployments"), ("api/v1", "services"), ("api/v1", "secrets")):
                           path = f"/{group}/namespaces/{quote(namespace, safe='')}/{kind}"
@@ -96,12 +98,22 @@ spec:
                                   metadata = item["metadata"]
                                   if metadata.get("labels", {}).get("mindroom.ai/off-cluster-scratch") != "true":
                                       continue
+                                  annotations = metadata.get("annotations", {})
                                   try:
-                                      ttl = max(1, int(metadata.get("annotations", {}).get(TTL, DEFAULT_TTL)))
+                                      ttl = max(1, int(annotations.get(TTL, DEFAULT_TTL)))
                                   except ValueError:
                                       ttl = DEFAULT_TTL
-                                  created = datetime.fromisoformat(metadata["creationTimestamp"])
-                                  if (now - created).total_seconds() < ttl:
+                                  created = datetime.fromisoformat(metadata["creationTimestamp"]).timestamp()
+                                  if kind == "deployments" and CREATED_AT in annotations:
+                                      try:
+                                          original = float(annotations[CREATED_AT])
+                                      except ValueError:
+                                          pass
+                                      else:
+                                          # Preserve worker age across replacement without moving the object's deadline later.
+                                          if 0 <= original < created:
+                                              created = original
+                                  if now_seconds - created < ttl:
                                       continue
                                   try:
                                       request(f"{path}/{quote(metadata['name'], safe='')}", body={

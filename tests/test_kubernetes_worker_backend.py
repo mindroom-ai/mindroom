@@ -6395,6 +6395,7 @@ def test_kubernetes_stale_running_worker_is_recreated_after_primary_restart() ->
     assert recovered_handle.last_started_at == 20.0
     assert apps_api.deleted_names == [first_handle.worker_id]
     assert len(apps_api.created_bodies) == 2
+    assert apps_api.created_bodies[-1]["metadata"]["annotations"]["mindroom.ai/created-at"] == "10.0"
 
 
 def test_kubernetes_stale_worker_replacement_is_not_retried() -> None:
