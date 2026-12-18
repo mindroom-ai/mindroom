@@ -167,7 +167,21 @@ async def collect_thread_links(access: LinkAccess, focus: Endpoint, other: Endpo
     if raw_count is None:
         msg = "Could not verify this thread's link records."
         raise ThreadLinkError(msg)
-    if other is None:
+
+    async def verify(peer: Endpoint) -> bool:
+        if await access.root(peer) is not None:
+            remote, count = await _read_local_markers(access, peer)
+            if count is not None:
+                return bool(_active_link_ids(focus, local, peer, remote))
+        msg = "Could not verify the counterpart's link records."
+        raise ThreadLinkError(msg)
+
+    verified: list[Endpoint] = []
+    if other is not None:
+        async with asyncio.timeout(20):
+            if await verify(other):
+                verified.append(other)
+    else:
         canceled = _canceled_ids(local)
         candidates = sorted(
             {
@@ -176,24 +190,18 @@ async def collect_thread_links(access: LinkAccess, focus: Endpoint, other: Endpo
                 if record.visible and (peer := record.marker.peer) is not None and record.marker.id not in canceled
             },
         )
-    else:
-        candidates = [other]
-    verified: list[Endpoint] = []
-    slots = asyncio.Semaphore(8)
+        slots = asyncio.Semaphore(8)
 
-    async def verify(peer: Endpoint) -> None:
-        async with slots:
-            with suppress(*LINK_READ_ERRORS, TimeoutError):
-                async with asyncio.timeout(5):
-                    if await access.root(peer) is None:
-                        return
-                    remote, count = await _read_local_markers(access, peer)
-                    if count is not None and _active_link_ids(focus, local, peer, remote):
-                        verified.append(peer)
+        async def try_peer(peer: Endpoint) -> None:
+            async with slots:
+                with suppress(*LINK_READ_ERRORS, TimeoutError):
+                    async with asyncio.timeout(5):
+                        if await verify(peer):
+                            verified.append(peer)
 
-    with suppress(TimeoutError):
-        async with asyncio.timeout(20):
-            await asyncio.gather(*(verify(peer) for peer in candidates))
+        with suppress(TimeoutError):
+            async with asyncio.timeout(20):
+                await asyncio.gather(*(try_peer(peer) for peer in candidates))
     return [{"room_id": peer.room_id, "thread_id": peer.thread_id} for peer in sorted(verified)]
 
 

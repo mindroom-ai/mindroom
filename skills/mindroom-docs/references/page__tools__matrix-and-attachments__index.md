@@ -138,6 +138,7 @@ Select a counterpart by its root or reply event ID.
 The original human requester must be joined to both unencrypted rooms.
 The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
 An unfiltered list can omit links whose peers cannot be verified.
+A filtered list returns an error if the selected pair cannot be verified.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 

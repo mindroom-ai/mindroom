@@ -65,6 +65,7 @@ async def test_tool_writes_local_halves_once_and_can_unlink_either_way(server: T
         "action": "list",
         "links": [{"room_id": notes, "thread_id": "$notes"}],
     }
+    assert (await server.tool(**target))["links"] == [{"room_id": notes, "thread_id": "$notes"}]
     server.context = replace(server.context, target=MessageTarget.resolve(notes, "$notes", None))
     assert (await server.tool())["links"] == [{"room_id": work, "thread_id": "$planning"}]
     assert not (await server.tool("link", room_id=work, thread_id="$planning"))["changed"]
@@ -332,7 +333,7 @@ async def test_unlink_does_not_mirror_a_marker_hidden_from_its_local_audience(se
 @pytest.mark.parametrize("side", ["focus", "peer"])
 @pytest.mark.parametrize("failure", ["at-limit", "timeout"])
 async def test_unverified_relations_fail_closed(server: ThreadLinksMatrix, side: str, failure: str) -> None:
-    """Fail on an unverified focus; omit an unverified peer without dropping the other links."""
+    """Omit an unverified peer in discovery, but error when it was explicitly selected."""
     work, notes = server.rooms
     await server.message(work, "$planning")
     await server.message(work, "$same-room")
@@ -365,6 +366,17 @@ async def test_unverified_relations_fail_closed(server: ThreadLinksMatrix, side:
     else:
         assert result["status"] == "ok"
         assert result["links"] == expected
+    targeted = await server.tool(room_id=notes, thread_id="$notes")
+    assert targeted == {
+        "tool": "thread_links",
+        "status": "error",
+        "action": "list",
+        "message": (
+            "Could not verify this thread's link records."
+            if side == "focus"
+            else "Could not verify the counterpart's link records."
+        ),
+    }
     assert (await server.tool("link", room_id=notes, thread_id="$notes"))["status"] == "error"
     assert len(server.attempts) == 2
 

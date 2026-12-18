@@ -38,7 +38,8 @@ class ThreadLinksTools(Toolkit):
     ) -> str:
         """List, add, or remove two-way links from this thread. Unencrypted rooms only.
 
-        Lists omit unverifiable peers.
+        Unfiltered lists omit unverifiable peers.
+        Filtered lists return an error if the selected pair cannot be verified.
 
         Args:
             action: List, add, or remove links.
