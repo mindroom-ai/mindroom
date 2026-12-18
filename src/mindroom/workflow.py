@@ -20,6 +20,7 @@ import traceback
 import types
 import urllib.parse
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -329,12 +330,13 @@ class _Gateway:
                 self._raise_if_stopped()
                 if (remaining := retry.remaining) <= 0:
                     self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
-            path = self._poll_path(route, wait, healthy=diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS)
+            healthy = diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS
+            poll = "" if wait is None else f"?wait={wait if healthy else 0}"
             headers.update({} if continuation is None else {"X-Workflow-Continuation": continuation.header})
             try:
                 result = self._transport.request_json(
                     method,
-                    path,
+                    f"{self._prefix}/{route}{poll}",
                     body,
                     headers=headers,
                     timeout_seconds=min(probe_timeout, remaining),
@@ -344,13 +346,14 @@ class _Gateway:
                     # Time spent validating is working time, not a lost gateway connection.
                     retry = GatewayRetryBudget()
                     diagnosis = None
+                    faults = 0
                     continue
                 # A disconnect can leave the status intact but lose the control reply. Repeat the boundary.
                 unreadable_control = exc.status == 412 and continuation is not None
                 # A plain 500 that repeats is a fault of MindRoom, not a restart; other 5xx are retryable.
                 faults = faults + 1 if exc.status == 500 else 0
                 if (exc.status < 500 and not unreadable_control) or faults > _MAX_SERVER_FAULTS:
-                    raise _refusal(exc, route=route) from None
+                    self._raise_refusal(_refusal(exc, route=route), route)
                 diagnosis = (
                     "Unreadable workflow amendment response (HTTP 412)" if unreadable_control else f"HTTP {exc.status}"
                 )
@@ -358,8 +361,7 @@ class _Gateway:
                 faults = 0
                 diagnosis = str(exc)
             except GatewayDecodeError:
-                msg = "MindRoom returned an invalid JSON response."
-                raise WorkflowError(msg) from None
+                self._raise_refusal(WorkflowError("MindRoom returned an invalid JSON response."), route)
             else:
                 with self._retry_lock:
                     self._raise_if_stopped()
@@ -372,10 +374,19 @@ class _Gateway:
                 self._next_warning_at = warn_gateway_retry(diagnosis, self._next_warning_at)
             retry.pause(self._stopped.wait)
 
-    def _poll_path(self, route: str, wait: int | None, *, healthy: bool) -> str:
-        # Probe rather than spending the reconnect deadline on a healthy long poll.
-        path = f"{self._prefix}/{route}"
-        return path if wait is None else f"{path}?wait={wait if healthy else 0}"
+    def _raise_refusal(self, error: BaseException, route: str) -> Never:
+        if route != "finish" and isinstance(error, WorkflowError):
+            self._reject_unreadable()
+        raise error from None
+
+    def _reject_unreadable(self) -> None:
+        """Reject before user code can catch a final retrieval error; a recorded failure is not a read error."""
+        if (active := _local.continuation) is not None and active.validating:
+            with suppress(WorkflowError):
+                self.finish(error="Candidate could not read an original outcome.")
+            # No rejection acknowledgement: stop rather than letting the candidate proceed.
+            with self._retry_lock:
+                self._stop("finish", "could not acknowledge validation rejection", initial_handshake=False)
 
     def _handoff(self, exc: GatewayHTTPError, continuation: _Continuation | None) -> bool:
         if exc.status != 412 or continuation is None:
@@ -415,15 +426,19 @@ class _Gateway:
     def run_info(self, *, fresh_attempt: bool = False) -> dict[str, object]:
         return cast("dict[str, object]", self._request("GET", "run", initial_handshake=fresh_attempt))
 
-    def source(self, name: str, *, key: str) -> tuple[bytes, str]:
+    def source(self, name: str, *, key: str) -> bytes:
         route = f"sources/{urllib.parse.quote(name, safe='')}?{urllib.parse.urlencode({'key': key})}"
         payload = cast("dict[str, object]", self._request("GET", route))
-        raw = base64.b64decode(str(payload["source_b64"]))
-        sha256 = str(payload["sha256"])
-        if hashlib.sha256(raw).hexdigest() != sha256:
-            msg = f"Saved workflow '{name}' failed digest check."
-            raise WorkflowError(msg)
-        return raw, sha256
+        try:
+            raw = base64.b64decode(str(payload["source_b64"]), validate=True)
+            sha256 = str(payload["sha256"])
+            if hashlib.sha256(raw).hexdigest() == sha256:
+                return raw
+        except (KeyError, TypeError, ValueError):
+            pass
+        self._reject_unreadable()
+        msg = f"Saved workflow '{name}' failed digest check."
+        raise WorkflowError(msg)
 
     def submit(self, key: str, kind: str, args: dict[str, object], meta: dict[str, object]) -> dict[str, object]:
         body: dict[str, object] = {"key": key, "kind": kind, "args": args, "meta": meta}
@@ -1438,7 +1453,7 @@ def run(name: str, args: object = None) -> object:
         [child_path],
         evidence=_stable_inputs(args),
     )
-    raw, _ = _gateway().source(name, key=key)
+    raw = _gateway().source(name, key=key)
     module_name = f"__workflow_run_{name}_{child_path}__"
     saved_lane = _local.lane
     try:

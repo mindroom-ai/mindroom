@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
+    from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.script_runs.supervised import ScriptSnapshot
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -112,11 +114,28 @@ class LocalWorkflowStack(WorkflowStack):
 
 @pytest_asyncio.fixture
 async def local_stack(tmp_path: Path) -> AsyncIterator[LocalWorkflowStack]:
-    """A local stack whose gateway listens on a real port, as the child process needs."""
+    """Serve the local worker on a real port and SQLite."""
+    async with _serve_stack(tmp_path) as stack:
+        yield stack
+
+
+@pytest_asyncio.fixture
+async def parity_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase) -> AsyncIterator[LocalWorkflowStack]:
+    """Serve the local worker through the exact same gateway on both databases."""
+    async with _serve_stack(tmp_path, workflow_database) as stack:
+        yield stack
+
+
+@asynccontextmanager
+async def _serve_stack(
+    tmp_path: Path,
+    database: ResolvedStoreDatabase | None = None,
+) -> AsyncIterator[LocalWorkflowStack]:
     with (
         workflow_stack(
             tmp_path,
             stack_type=LocalWorkflowStack,
+            database=database,
             extra_tools=("workflow",),
             process_env={"MINDROOM_SANDBOX_EXECUTION_MODE": "local"},
         ) as stack,

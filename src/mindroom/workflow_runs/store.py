@@ -10,6 +10,7 @@ from collections import OrderedDict, defaultdict
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
+from os import fstat
 from threading import Condition, Lock, local
 from typing import TYPE_CHECKING, Any, cast
 
@@ -50,6 +51,7 @@ from mindroom.workflow_runs.postgres_backend import (
 )
 from mindroom.workflow_runs.replay import (
     DIRTY_DIGEST,
+    has_amendment_proof,
     owns_child_group,
     parent_group,
     result_digest,
@@ -505,7 +507,7 @@ class WorkflowRunStore:
             if (prior := _select_amendment(connection, run_id, proposal.id)) is not None:
                 return prior
             require_live_control(connection, run_id, proposal.epoch if available else None)
-            if connection.execute(_PENDING_AMENDMENT, (run_id,)).fetchone() is not None:
+            if _pending_amendment(connection, run_id, "id") is not None:
                 msg = "An amendment is already queued for this run."
                 raise WorkflowRunStoreError(msg)
             _insert(
@@ -523,35 +525,43 @@ class WorkflowRunStore:
 
         return self.write(queue, run_id=run_id, changed=run_id)
 
-    def pending_amendment(self, run_id: str) -> tuple[Amendment, str] | None:
-        """Read the one outstanding proposal, including the bytes needed by the worker."""
+    def pending_amendment(self, run_id: str) -> str | None:
+        """Read whether a cut needs a transaction without loading a candidate's source."""
         with self.read_connection() as connection:
-            row = connection.execute(_PENDING_AMENDMENT, (run_id,)).fetchone()
-        return None if row is None else (_amendment(row), row["source"])
+            row = _pending_amendment(connection, run_id, "id")
+        return None if row is None else row["id"]
 
-    def decide_amendment(
+    def decide_amendment(  # noqa: C901 - One transaction owns every proposal decision.
         self,
         run: WorkflowRun,
         proposal_id: str,
         status: str,
         detail: str | None = None,
-    ) -> None:
-        """Start validation, or settle it once and atomically publish the accepted source and its fence."""
+        *,
+        offered: Sequence[WorkflowNode] = (),
+        admit_transfer: Callable[[], None] | None = None,
+    ) -> tuple[str, list[WorkflowNode]] | None:
+        """Persist an exact cut or settle its proposal under the same run fence."""
 
-        def decide(connection: WorkflowConnection) -> None:
+        def decide(connection: WorkflowConnection) -> tuple[str, list[WorkflowNode]] | None:
+            refusal = detail
             require_live_control(connection, run.run_id, run.epoch)
-            pending = connection.execute(_PENDING_AMENDMENT, (run.run_id,)).fetchone()
+            pending = _pending_amendment(connection, run.run_id, "*")
             if pending is None or pending["id"] != proposal_id:
+                prior = _select_amendment(connection, run.run_id, proposal_id)
+                if prior is not None and prior.status == status:  # A decision can outlive its acknowledgement.
+                    return None
                 raise SupersededAttemptError(run.run_id)
             if status == "validating":
-                connection.execute(
-                    "UPDATE workflow_amendments SET status = ?, epoch = ? WHERE run_id = ? AND id = ?",
-                    (status, run.epoch, run.run_id, proposal_id),
-                )
-                return
-            if status == "applied":
+                if pending["status"] == "queued" and detail is None:
+                    return _offer_cut(connection, run, pending)
+                if pending["status"] == "validating":
+                    refusal = _VALIDATION_INTERRUPTED
+            elif status == "applied":
                 if pending["status"] != "validating" or pending["epoch"] != run.epoch:
                     raise SupersededAttemptError(run.run_id)
+                assert admit_transfer is not None
+                admit_transfer()  # Final admission, including every transaction retry.
                 _write_run(
                     connection,
                     run,
@@ -562,14 +572,14 @@ class WorkflowRunStore:
                         "previous_source_digest": run.source_digest,
                     },
                 )
-                _protect_transcript(connection, run, NodeProtection.SEALED)
-            connection.execute(
-                "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND id = ?",
-                (status, detail, run.run_id, proposal_id),
-            )
-            _append_log(connection, run.run_id, f"Workflow amendment {status}.")
+            elif status == "rejected":
+                for protection in (NodeProtection.NONE, NodeProtection.RECOVERING):
+                    seqs = [n.seq for n in offered if n.protected is protection]
+                    _set_protection(connection, run.run_id, seqs, protection)
+            _close_amendments(connection, run.run_id, "rejected" if status == "validating" else status, refusal)
+            return None
 
-        self.write(decide, run_id=run.run_id, changed=run.run_id)
+        return self.write(decide, run_id=run.run_id, changed=run.run_id)
 
     def protected_nodes(self, run_id: str) -> list[WorkflowNode]:
         """Read the durable recovery prefix without loading request and result payloads."""
@@ -731,9 +741,9 @@ class WorkflowRunStore:
                     msg = f"Node {node.key} is at generation {saved['generation']}; generation {node.generation} cannot replace it."
                     raise WorkflowRunConflictError(msg)
                 seq = saved["seq"]
-            if saved is not None and withdraw_old_mail and node.kind in ("agent", "turn", "send"):
-                # An admitted replacement supersedes unread mail even if dispatch later refuses it.
-                withdraw_unread(connection, node.run_id, node.key, saved["generation"])
+                if withdraw_old_mail and node.kind in ("agent", "turn", "send"):
+                    # An admitted replacement supersedes unread mail even if dispatch later refuses it.
+                    withdraw_unread(connection, node.run_id, node.key, saved["generation"])
             prepared = node if prepare is None else prepare(connection, node)
             preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, prepared.result)
             stored = replace(
@@ -959,7 +969,7 @@ class WorkflowRunStore:
         return self._write_notifying(run_id, settle)
 
     def result_size(self, node: WorkflowNode) -> int:
-        """Return the encoded result size without opening or fetching a spill body."""
+        """Return the encoded size for ordinary bounded reads, not as amendment evidence."""
         if node.result_file is None:
             return len(_dumps(node.result))
         if self.is_postgres:
@@ -969,12 +979,12 @@ class WorkflowRunStore:
         return (self.directory / node.result_file).stat().st_size
 
     def iter_result_bytes(self, node: WorkflowNode) -> Generator[bytes]:
-        """Yield encoded JSON in bounded chunks, without buffering the complete spill."""
+        """Yield one complete spill in bounded chunks, or fail instead of reporting EOF."""
         if node.result_file is None:
             yield _dumps(node.result).encode()
-        elif self.is_postgres:
-            remaining = self.result_size(node)
-            part = 0
+            return
+        if self.is_postgres:
+            remaining, part = self.result_size(node), 0
             while remaining > 0:
                 # Release the pool slot before yielding to the caller (which may be a slow HTTP client).
                 with self.read_connection() as connection:
@@ -986,14 +996,19 @@ class WorkflowRunStore:
                 if not rows:
                     raise FileNotFoundError(node.result_file)
                 for row in rows:
-                    part = row["part"] + 1
                     remaining -= len(row["payload"])
+                    if row["part"] != part or remaining < 0:
+                        raise FileNotFoundError(node.result_file)
+                    part += 1
                     yield row["payload"]
-            if remaining != 0:
-                raise FileNotFoundError(node.result_file)
         else:
             with (self.directory / node.result_file).open("rb") as file:
-                yield from iter(lambda: file.read(_RESULT_CHUNK_BYTES), b"")
+                remaining = fstat(file.fileno()).st_size
+                while chunk := file.read(_RESULT_CHUNK_BYTES):
+                    remaining -= len(chunk)
+                    yield chunk
+        if remaining != 0:
+            raise FileNotFoundError(node.result_file)
 
     def whole_result(self, node: WorkflowNode) -> object:
         """Return the whole result, fetching the spill when the row only keeps a preview."""
@@ -1922,7 +1937,14 @@ def _write_run(connection: WorkflowConnection, run: WorkflowRun, changes: dict[s
 
 _AMENDMENT_COLUMNS = tuple(field.name for field in fields(Amendment))
 _AMENDMENT_FIELDS = ", ".join(_AMENDMENT_COLUMNS)
-_PENDING_AMENDMENT = "SELECT * FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL"
+_VALIDATION_INTERRUPTED = "Validation was interrupted; resubmit the amendment."
+
+
+def _pending_amendment(connection: WorkflowConnection, run_id: str, columns: str) -> WorkflowRow | None:
+    return connection.execute(
+        f"SELECT {columns} FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL",  # noqa: S608 - Fixed columns.
+        (run_id,),
+    ).fetchone()
 
 
 def _amendment(row: WorkflowRow) -> Amendment:
@@ -1955,20 +1977,15 @@ def _update_amendments(
             "The run stopped or reported before the amendment could apply.",
         )
     elif edits.get("state") is WorkflowRunState.STARTING and not clear_prefix:
-        pending = connection.execute(
-            "SELECT status FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL",
-            (run.run_id,),
-        ).fetchone()
-        if pending is not None:
-            validating = pending["status"] == "validating"
-            _protect_transcript(connection, run, NodeProtection.SEALED if validating else NodeProtection.RECOVERING)
-            if validating:
-                _close_amendments(
-                    connection,
-                    run.run_id,
-                    "rejected",
-                    "Validation was interrupted; resubmit the amendment.",
-                )
+        pending = _pending_amendment(connection, run.run_id, "status")
+        if pending is not None and pending["status"] == "validating":
+            # The offer already sealed its cut; rows outside it are ordinary recovery work.
+            _close_amendments(connection, run.run_id, "rejected", _VALIDATION_INTERRUPTED)
+        elif pending is not None:
+            where = "run_id = ? AND attempt = ? AND stale = 0"
+            rows = _select_node_rows(connection, where, (run.run_id, run.attempt), light=True)
+            seqs = [n.seq for n in sdk_transcript(map(_node_from_row, rows), run.attempt) if not n.protected]
+            _set_protection(connection, run.run_id, seqs, NodeProtection.RECOVERING)
 
 
 def _adopt_display_groups(connection: WorkflowConnection, node: WorkflowNode, attempt: object) -> None:
@@ -1982,24 +1999,51 @@ def _adopt_display_groups(connection: WorkflowConnection, node: WorkflowNode, at
             )
 
 
-def _protect_transcript(connection: WorkflowConnection, run: WorkflowRun, protection: NodeProtection) -> None:
-    """Protect recorded SDK work in the same transaction as the decision or attempt change."""
-    where = "run_id = ? AND attempt = ? AND stale = 0"
-    rows = _select_node_rows(connection, where, (run.run_id, run.attempt), light=True)
-    seqs = [node.seq for node in sdk_transcript(map(_node_from_row, rows), run.attempt)]
+def _offer_cut(
+    connection: WorkflowConnection,
+    run: WorkflowRun,
+    pending: WorkflowRow,
+) -> tuple[str, list[WorkflowNode]] | None:
+    rows = list(map(_node_from_row, _select_node_rows(connection, "run_id = ?", (run.run_id,), light=True)))
+    # Orphan questions from earlier attempts do not have a live caller to join.
+    if any(
+        row.state in LIVE_NODE_STATES
+        and not (row.attempt != run.attempt and row.kind == "ask" and row.state is WorkflowNodeState.WAITING)
+        for row in rows
+    ):
+        return None
+    cut = list(sdk_transcript(rows, run.attempt))
+    if (missing := next((row for row in cut if not has_amendment_proof(row)), None)) is not None:
+        _close_amendments(connection, run.run_id, "rejected", f"Cannot verify the original request of n{missing.seq}.")
+        return None
+    seqs = [n.seq for n in cut if n.protected is not NodeProtection.SEALED]
+    _set_protection(connection, run.run_id, seqs, NodeProtection.SEALED)
+    connection.execute(
+        "UPDATE workflow_amendments SET status = 'validating', epoch = ? WHERE run_id = ? AND id = ?",
+        (run.epoch, run.run_id, pending["id"]),
+    )
+    return pending["source"], cut
+
+
+def _set_protection(
+    connection: WorkflowConnection,
+    run_id: str,
+    seqs: list[int],
+    protection: NodeProtection,
+) -> None:
     if seqs:
         if isinstance(connection, PostgresConnection):
             selection, ids = "SELECT unnest(?::bigint[])", seqs
         else:
             selection, ids = "SELECT value FROM json_each(?)", _dumps(seqs)
         connection.execute(
-            "UPDATE workflow_nodes SET protected = ? WHERE run_id = ? AND protected != ? "  # noqa: S608 - Fixed selectors.
+            "UPDATE workflow_nodes SET protected = ? WHERE run_id = ? "  # noqa: S608 - Fixed selectors.
             f"AND seq IN ({selection})",
-            (int(protection), run.run_id, int(NodeProtection.SEALED), ids),
+            (int(protection), run_id, ids),
         )
 
 
-def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str) -> None:
+def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str | None) -> None:
     changed = connection.execute(
         "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL",
         (status, detail, run_id),

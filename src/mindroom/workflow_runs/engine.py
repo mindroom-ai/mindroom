@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakValueDictionary
 
@@ -231,7 +232,7 @@ class WorkflowEngine:
         self.validations: dict[str, Validation] = {}
         self.replays: dict[str, Prefix] = {}
         self.closed = False
-        self.shutting_down = False
+        self.shutdown_signal = Event()
         self._runs: dict[str, _RunState] = {}
         # Tasks that admit calls: they outlive their requests, and a run's end waits for them, not stops them.
         self._admissions: set[asyncio.Task[Any]] = set()
@@ -1690,11 +1691,16 @@ class WorkflowEngine:
         budget_stop = for_budget and cancelled and (state, error) == (stopped, reason)
         return await self.end_run(run, state, error, budget_stop=budget_stop)
 
+    @property
+    def shutting_down(self) -> bool:
+        """Whether the gateway has started draining."""
+        return self.shutdown_signal.is_set()
+
     def begin_shutdown(self) -> None:
         """Wake receipt readers before the gateway stops; leave live runs for recovery."""
         if self.shutting_down:
             return
-        self.shutting_down = True
+        self.shutdown_signal.set()
         for run_id, node_id in list(self._node_events):
             self.wake_node(run_id, node_id)
 

@@ -304,9 +304,9 @@ async def wait_for_messages(
         return result
 
 
-async def wait_inbox(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, epoch: int, wait: float) -> None:
+async def wait_inbox(engine: WorkflowEngine, node: WorkflowNode, epoch: int, wait: float) -> None:
     """Consume mail and settle the waiting generation together, or leave both unchanged."""
-    run_id = run.run_id
+    run_id = node.run_id
     cond, deadline = engine.condition(run_id), engine.clock() + wait
     async with cond:
         while not engine.is_stopping(run_id, epoch=epoch) and not await engine.run_ended(run_id):

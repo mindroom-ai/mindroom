@@ -494,7 +494,7 @@ async def test_recovery_records_the_source_of_the_amended_attempt(stack: Workflo
     original = stack.store.get_run(stack.run_id)
     proposal = _queue_amendment(stack)
     stack.store.decide_amendment(original, proposal.id, "validating")
-    stack.store.decide_amendment(original, proposal.id, "applied")
+    stack.store.decide_amendment(original, proposal.id, "applied", admit_transfer=lambda: None)
     await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=RUNTIME_RESTARTED)
 
     starting = await stack.engine.settle(original, replay=True)
@@ -1096,7 +1096,7 @@ async def test_settle_held_across_two_takeovers_marks_nothing_of_the_later_attem
 async def test_ordinary_group_cache_hit_cannot_supply_missing_amendment_proof(stack: WorkflowStack) -> None:
     """Ordinary resume may reuse a group whose changed metadata an amendment must not treat as original."""
     stack.context.config.agents[stack.context.agent_name].tools.append(ToolConfigEntry(name="workflow"))
-    meta = {"members": ["/0:p0"], "max_concurrent": 1}
+    meta = {"members": ["/0:p0"], "inputs": "ordered:test-input", "max_concurrent": 1}
     await stack.submit("@0", "group", _FOREACH, meta)
     await stack.result("/0:p0@0", "tool", _A)
     await _resume(stack)

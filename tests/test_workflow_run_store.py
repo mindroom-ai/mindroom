@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
+from psycopg.errors import SerializationFailure
 
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,
@@ -46,6 +47,7 @@ from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
     SupersededAttemptError,
+    WorkflowConnection,
     WorkflowRunConflictError,
     WorkflowRunNotFoundError,
     WorkflowRunStore,
@@ -2317,3 +2319,91 @@ def test_concurrent_peer_receipts_and_node_updates_are_serialized(
     assert len(winners) == 1
     assert _saved(first).label == str(winners[0])
     assert [m["seq"] for m in peers.all_messages(second, run.run_id)] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("status", ["rejected", "interrupted", "applied"])
+def test_only_the_offered_cut_changes_protection(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    status: str,
+) -> None:
+    """A decision restores only pre-offer protection or retains exactly the offered seal across reopening."""
+    path = tmp_path / "workflow-runs.sqlite3"
+    store = open_backend_store(path)
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    protections = [NodeProtection.SEALED, NodeProtection.RECOVERING, NodeProtection.NONE]
+    for i, protection in enumerate(protections):
+        store.put_node(
+            _node(f"@{i}", state=WorkflowNodeState.COMPLETED, protected=protection, wire_digest="wire-v1:test"),
+            run.epoch,
+        )
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    offer = store.decide_amendment(run, proposal.id, "validating")
+    assert offer is not None
+    source, cut = offer
+    assert source.startswith("def main")
+    assert [row.protected for row in cut] == protections
+    assert [row.protected for row in store.nodes(run.run_id)] == [NodeProtection.SEALED] * 3
+    store.put_node(_node("@3", state=WorkflowNodeState.COMPLETED, wire_digest="wire-v1:late"), run.epoch)
+
+    if status == "interrupted":
+        store.close()  # The process lost the offer and its transient Prefix.
+        store = open_backend_store(path)
+        store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    else:
+        for _ in range(2):
+            store.decide_amendment(run, proposal.id, status, offered=cut, admit_transfer=lambda: None)
+    [decision] = store.amendments(run.run_id)
+    expected = protections if status == "rejected" else [NodeProtection.SEALED] * 3
+    assert [row.protected for row in store.nodes(run.run_id)] == [*expected, NodeProtection.NONE]
+    assert decision.status == ("applied" if status == "applied" else "rejected")
+    assert (store.get_run(run.run_id).revision == proposal.id) == (status == "applied")
+    if status == "interrupted":
+        assert "resubmit" in (decision.detail or "")
+
+
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+def test_transfer_retry_admits_again_after_rollback(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rolled-back transaction does not win the shutdown order on a later PostgreSQL retry."""
+    store = open_backend_store(tmp_path / "workflow-runs.sqlite3")
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    proposal = store.propose_amendment(
+        run.run_id,
+        Amendment("proposal", run.epoch, run.owner_user_id, "edit", run.source_digest, "candidate-digest"),
+        "def main(args): return None",
+        available=True,
+    )
+    store.decide_amendment(run, proposal.id, "validating")
+    write = store_module._write_run
+    shutdown = threading.Event()
+    admissions: list[bool] = []
+
+    def admit() -> None:
+        admissions.append(shutdown.is_set())
+        if shutdown.is_set():
+            msg = "shutdown"
+            raise SupersededAttemptError(msg)
+
+    def roll_back(connection: WorkflowConnection, run: WorkflowRun, changes: dict[str, object]) -> WorkflowRun:
+        write(connection, run, changes)
+        shutdown.set()
+        raise SerializationFailure
+
+    monkeypatch.setattr(store_module, "_write_run", roll_back)
+    with pytest.raises(SupersededAttemptError, match="shutdown"):
+        store.decide_amendment(run, proposal.id, "applied", admit_transfer=admit)
+    assert admissions == [False, True]
+    assert store.get_run(run.run_id).revision is None
+    [decision] = store.amendments(run.run_id)
+    assert decision.status == "validating"

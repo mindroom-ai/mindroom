@@ -30,6 +30,7 @@ from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workflow_runs import amendments, nodes
 from mindroom.workflow_runs import engine as engine_module
+from mindroom.workflow_runs import store as store_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import NodeRequest, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import visible_messages
@@ -724,3 +725,64 @@ async def test_shutdown_drains_parked_original_without_accepting_candidate(
     run = _run(stack)
     [decision] = stack.store.amendments(run.run_id)
     assert (run.result, run.revision, decision.status) == ("original", None, "overtaken")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admitted", [False, True], ids=["shutdown-first", "transfer-first"])
+async def test_shutdown_orders_durable_transfer(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    admitted: bool,
+) -> None:
+    """The final transaction admission orders shutdown against transfer, even when the response is lost."""
+    await _started(stack)
+    run = _run(stack)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    new = NodeRequest("@0", "tool", _A, {})
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=run.run_id, source=SCRIPT, reason="cut"),
+    )
+    revision = proposal["id"]
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.submit_node(stack.engine, attempt, new, continuation=original)
+
+    if admitted:
+        # Wait inside the transaction at the first durable mutation, already past final admission.
+        hold = HeldWrite(
+            store_module,
+            "_write_run",
+            monkeypatch,
+            lambda _, __, changes: changes.get("revision") == revision,
+        )
+    else:
+        hold = HeldWrite(stack.store, "decide_amendment", monkeypatch, lambda *args, **_kwargs: args[2] == "applied")
+    crossing = asyncio.create_task(nodes.submit_node(stack.engine, attempt, new, continuation=f"v:{revision}"))
+    try:
+        await hold.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await hold.release()
+
+    if admitted:
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await crossing  # Discard the control reply; the request below is an SDK retry of the same transfer.
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=f"v:{revision}")
+        with pytest.raises(SupersededAttemptError):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=original)
+        with pytest.raises(ScriptRuntimeUnavailableError):
+            await nodes.submit_node(stack.engine, attempt, new, continuation=revision)
+    else:
+        with pytest.raises(ScriptRuntimeUnavailableError):
+            await crossing
+    assert _run(stack).revision == (revision if admitted else None)
+    assert stack.store.nodes(run.run_id) == []
+    assert stack.counting_tool.lines == []
+    current = revision if admitted else original
+    await nodes.finish(stack.engine, attempt, result="current", error=None, continuation=current)
+    settled = _run(stack)
+    await nodes.finish(stack.engine, attempt, result="ignored", error=None, continuation=current)
+    assert (_run(stack).finished_at, _run(stack).result) == (settled.finished_at, "current")
+    [decision] = stack.store.amendments(run.run_id)
+    assert decision.status == ("applied" if admitted else "overtaken")

@@ -10,15 +10,18 @@ from typing import TYPE_CHECKING
 import pytest
 from fastapi.responses import JSONResponse
 
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.interactions import ask_child_question
-from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
+from tests.test_workflow_local_integration import parity_stack as parity_stack  # noqa: PLC0414 - pytest fixture
 from tests.tool_job_helpers import wait_for_status
+from tests.workflow_helpers import HeldWrite
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,7 +29,9 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
-    from mindroom.script_runs.models import ScriptCallRecord
+    from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
+    from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.models import NodeReceipt, NodeRequest
     from tests.test_workflow_local_integration import LocalWorkflowStack
 
 pytestmark = pytest.mark.skipif(
@@ -53,8 +58,8 @@ async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matches", [False, True], ids=["reject-changed-write", "append-before-review"])
-async def test_amend_at_successful_return(local_stack: LocalWorkflowStack, matches: bool) -> None:
-    """The cut at return holds a replacement to the write that actually ran, even with caching disabled."""
+async def test_amend_before_next_root_call(local_stack: LocalWorkflowStack, matches: bool) -> None:
+    """The cut before review holds a replacement to the write that actually ran, even with caching disabled."""
     reached, release = _hold_tool(local_stack)
     original = """\
 from mindroom.workflow import parallel, tool
@@ -454,9 +459,15 @@ async def test_interrupted_validation_cannot_wake_the_candidate(
     await local_stack.until(marker.exists)
     assert [item.status for item in local_stack.store.amendments(run_id)] == ["validating"]
     if crash:
+        # A late row outside the offered cut must never be mistaken for its original history.
+        before = local_stack.store.get_run(run_id)
+        [row] = local_stack.store.nodes(run_id)
+        late = replace(row, key="@1", idx=1, protected=NodeProtection.NONE)
+        local_stack.store.put_node(late, before.epoch)
         await local_stack.restart(kill=True)
         await local_stack.next_primary()
         await wait_for_status(local_stack.jobs, handle["job_id"], "completed")
+        assert [node.key for node in local_stack.store.protected_nodes(run_id)] == ["@0"]
     else:
         await local_stack.call("workflow_write", action="cancel", run_id=run_id)
     run = local_stack.store.get_run(run_id)
@@ -486,13 +497,17 @@ from mindroom.workflow import ask_user, foreach, run, tool
 
 
 def branch(item):
-    tool("counter", "append", cached=False, line=item.name)
+    tool("counter", "append", cached=False, line=item if isinstance(item, str) else item.name)
     return ask_user("Review now?")
 """
     if group == "saved":
         workspace = local_stack.context.agent_workspace_root(create=True)
         save_source(workspace, "sub", steps + "\n\ndef main(args):\n    return branch(args)\n")
-    call = 'foreach([Path("test")], branch)[0]' if group != "saved" else 'run("sub", Path("test"))'
+    call = {
+        "foreach": 'foreach([Path("test")], branch)[0]',
+        "legacy": 'foreach(["test"], branch)[0]',
+        "saved": 'run("sub", Path("test"))',
+    }[group]
     source = steps + f'\n\ndef main(args):\n    return ["original", {call}]\n'
     local_stack.show()
     handle = await _start_job(local_stack, source)
@@ -679,7 +694,7 @@ def main(args):
 @pytest.mark.asyncio
 async def test_second_amendment_keeps_both_prefixes_in_one_attempt(local_stack: LocalWorkflowStack) -> None:
     """A later amendment reuses the original and amended effects, fencing the now obsolete cleanup."""
-    written = {line: asyncio.Event() for line in ("test", "benchmark")}
+    written = {line: asyncio.Event() for line in ("test", "benchmark", "clarify")}
     release = {line: asyncio.Event() for line in written}
 
     async def hold() -> None:
@@ -702,6 +717,7 @@ def main(args):
         """\
     try:
         tool("counter", "append", cached=False, line="benchmark")
+        tool("counter", "append", cached=False, line="clarify")
         tool("counter", "append", line="superseded review")
     finally:
         tool("counter", "append", line="superseded cleanup")
@@ -712,6 +728,7 @@ def main(args):
         '    return "original"',
         """\
     tool("counter", "append", cached=False, line="benchmark")
+    tool("counter", "append", cached=False, line="clarify")
     tool("counter", "append", line="review")
     return "second edit"
 """,
@@ -721,15 +738,25 @@ def main(args):
         await local_stack.call("workflow_write", action="amend", run_id=run.run_id, source=amended, reason="benchmark")
         release["test"].set()
         await local_stack.until(written["benchmark"].is_set)
-        await local_stack.call("workflow_write", action="amend", run_id=run.run_id, source=second, reason="review")
+        changed = second.replace('line="test"', 'line="changed"')
+        await _amend(local_stack, run.run_id, source=changed, reason="reject changed Test")
+        release["benchmark"].set()
+        await local_stack.until(written["clarify"].is_set)
+        assert [n.protected for n in local_stack.store.nodes(run.run_id)] == [NodeProtection.SEALED, 0, 0]
+        await _amend(local_stack, run.run_id, source=second, reason="review")
     finally:
         for gate in release.values():
             gate.set()
     done = await local_stack.engine.wait(run.run_id)
     assert (done.result, done.attempt, done.script_run_id) == ("second edit", run.attempt, run.script_run_id)
-    assert local_stack.counting_tool.lines == ["test", "benchmark", "review"]
-    latest, first = local_stack.store.amendments(run.run_id)
-    assert (first.status, latest.status, latest.from_digest) == ("applied", "applied", first.to_digest)
+    assert local_stack.counting_tool.lines == ["test", "benchmark", "clarify", "review"]
+    latest, rejected, first = local_stack.store.amendments(run.run_id)
+    assert (first.status, rejected.status, latest.status, latest.from_digest) == (
+        "applied",
+        "rejected",
+        "applied",
+        first.to_digest,
+    )
 
 
 @pytest.mark.asyncio
@@ -849,3 +876,261 @@ def main(args):
     [decision] = local_stack.store.amendments(run.run_id)
     assert (decision.status, done.revision) == ("rejected", None)
     assert local_stack.counting_tool.lines == ["test"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["ask", "saved", "return"])
+async def test_shutdown_during_offer_persistence(  # noqa: PLR0915 - ordered persistence and worker restarts
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    tail: str,
+) -> None:
+    """An offer blocked on disk grants no new work during drain; only a current report can finish."""
+    reached, release = _hold_tool(local_stack, line="test")
+    response: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    submit = nodes.submit_node
+
+    async def observe_submit(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        request: NodeRequest,
+        *,
+        continuation: str | None = None,
+    ) -> NodeReceipt:
+        try:
+            result = await submit(engine, attempt, request, continuation=continuation)
+        except ScriptRuntimeUnavailableError:
+            if request.key == "@1" and not response.done():
+                response.set_result("drain")
+            raise
+        if request.key == "@1" and not response.done():
+            response.set_result("admitted")
+        return result
+
+    hold = HeldWrite(
+        local_stack.store,
+        "decide_amendment",
+        monkeypatch,
+        lambda _, __, status, *_args, **_kwargs: status == "validating",
+    )
+    monkeypatch.setattr(nodes, "submit_node", observe_submit)
+    if tail == "saved":
+        workspace = local_stack.context.agent_workspace_root(create=True)
+        save_source(workspace, "review", 'def main(args):\n    return "saved"\n')
+    call = {"ask": 'ask_user("Review?")', "saved": 'run("review")', "return": '"original"'}[tail]
+    local_stack.show()
+    handle = await _start_job(
+        local_stack,
+        f"from mindroom.workflow import ask_user, run, tool\n\n"
+        f'def main(args):\n    tool("counter", "append", cached=False, line="test")\n    return {call}\n',
+    )
+    run_id = handle["run_id"]
+    try:
+        await local_stack.until(reached.is_set)
+        proposal = await _amend(local_stack, run_id, source='def main(args):\n    return "edit"\n', reason="review")
+    finally:
+        release.set()
+    try:
+        await hold.reached()
+        local_stack.engine.begin_shutdown()
+    finally:
+        await hold.release()
+    if tail != "return":
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            assert await response == "drain"
+        [offered] = local_stack.store.nodes(run_id)
+        assert (offered.key, offered.protected) == ("@0", NodeProtection.SEALED)
+        assert local_stack.store.get_source(run_id, 1, "review") is None
+        pending = local_stack.store.amendment(run_id, proposal["id"])
+        assert pending is not None
+        assert pending.status == "validating"
+    else:
+        await local_stack.until(lambda: local_stack.store.get_run(run_id).finished_at is not None)
+
+    await local_stack.restart()
+    await local_stack.next_primary()
+    if tail == "ask":
+
+        def waiting_in(attempt: int) -> bool:
+            ask = local_stack.store.get_node(run_id, "@1")
+            return ask is not None and ask.state == "waiting" and ask.attempt == attempt and "event_id" in ask.links
+
+        await local_stack.until(lambda: waiting_in(2))
+        first_ask = local_stack.store.get_node(run_id, "@1")
+        await local_stack.restart(kill=True)
+        await local_stack.next_primary()
+        await local_stack.until(lambda: waiting_in(3))
+        ask = local_stack.store.get_node(run_id, "@1")
+        assert first_ask is not None
+        assert ask is not None
+        assert (ask.generation, ask.links["event_id"]) == (first_ask.generation, first_ask.links["event_id"])
+        assert await local_stack.engine.answer(run_id, ask.key, ask.generation, "yes")
+    done = await local_stack.engine.wait(run_id)
+    [decision] = local_stack.store.amendments(run_id)
+    assert (done.result, done.attempt, done.revision, decision.status) == {
+        "ask": ("yes", 3, None, "rejected"),
+        "saved": ("saved", 2, None, "rejected"),
+        "return": ("original", 1, None, "overtaken"),
+    }[tail]
+    assert local_stack.counting_tool.lines == ["test"]
+    if tail != "return":
+        assert "resubmit" in (decision.detail or "")
+
+
+_SPILL = """\
+from mindroom.workflow import ToolError, WorkflowError, parallel, tool
+
+
+def read():
+    try:
+        return len(tool("counter", "text", size=8388672, cached=False))
+    except WorkflowError:
+        return -1
+
+
+def handle_failure():
+    try:
+        tool("counter", "fail", cached=False)
+    except ToolError:
+        return "recorded failure"
+
+
+def main(args):
+    replayed = parallel([read, handle_failure])
+    tool("counter", "append", line="cut", cached=False)
+    return ["original", replayed]
+"""
+
+
+def _damage_spill(stack: LocalWorkflowStack, node: WorkflowNode, *, missing: bool) -> None:
+    assert node.result_file is not None
+    if not stack.store.is_postgres:
+        file = stack.store.directory / node.result_file
+        if missing:
+            file.unlink()
+        else:
+            with file.open("r+b") as output:
+                output.write(b"!")
+        return
+    with stack.store.write_transaction(run_id=node.run_id) as db:
+        change = (
+            "DELETE FROM workflow_result_chunks"
+            if missing
+            else "UPDATE workflow_result_chunks SET payload = set_byte(payload, 0, 33)"
+        )
+        db.execute(
+            f"{change} WHERE run_id = ? AND seq = ? AND generation = ? AND part = 0",
+            (node.run_id, node.seq, node.generation),
+        )
+    assert node.result_size_bytes == stack.store.result_size(node) == 8388674
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["skipped", "missing", "malformed", "retry"])
+async def test_amendment_spill_delivery(
+    parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+) -> None:
+    """Only complete delivery and successful SDK decode cover a spill, even if a branch handles the error."""
+    stack = parity_stack
+    reached, release = _hold_tool(stack, line="cut")
+    run = await stack.start(_SPILL)
+    reads: list[str | None] = []
+    record = nodes.node_record
+
+    async def retry_read(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        node_id: str,
+        *,
+        continuation: str | None = None,
+    ) -> WorkflowNode:
+        reads.append(continuation)
+        if delivery == "retry" and len(reads) == 1:
+            msg = "Retry the delivery."
+            raise ScriptRuntimeUnavailableError(msg)
+        return await record(engine, attempt, node_id, continuation=continuation)
+
+    try:
+        await stack.until(reached.is_set)
+        [spill] = [node for node in stack.store.nodes(run.run_id) if node.result_file is not None]
+        if delivery in ("retry", "missing"):
+            monkeypatch.setattr(nodes, "node_record", retry_read)
+        if delivery in ("missing", "malformed"):
+            _damage_spill(stack, spill, missing=delivery == "missing")
+        candidate = _SPILL.replace('"original"', '"candidate"')
+        if delivery == "skipped":
+            # Simulate a client that admits the receipt but never GETs its spilled body.
+            candidate = "import mindroom.workflow as sdk\n" + candidate.replace(
+                "    replayed = parallel",
+                '    sdk._gateway().result = lambda node_id: "not read"\n    replayed = parallel',
+            )
+        if delivery != "skipped":
+            take_over = '    tool("counter", "append", line="new")\n    return ["candidate"'
+            candidate = candidate.replace('    return ["candidate"', take_over)
+        await _amend(stack, run.run_id, source=candidate, reason="delivery")
+    finally:
+        release.set()
+    done = await stack.engine.wait(run.run_id)
+    [decision] = stack.store.amendments(run.run_id)
+    accepted = delivery == "retry"
+    assert (done.result, decision.status, stack.counting_tool.lines) == (
+        ["candidate" if accepted else "original", [8388672, "recorded failure"]],
+        "applied" if accepted else "rejected",
+        ["cut", "new"] if accepted else ["cut"],
+    )
+    if delivery in ("retry", "missing"):
+        assert set(reads) == {f"v:{decision.id}"}
+    if accepted:
+        assert len(reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_candidate_cannot_catch_source_digest_failure_and_report(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The source reply is checked by the SDK, even for a saved group with no recorded descendants."""
+    workspace = local_stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "review", 'def main(args):\n    return "pinned"\n')
+    saved_source = nodes.saved_source
+
+    async def damaged_pin(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        name: str,
+        *,
+        key: str | None = None,
+        continuation: str | None = None,
+    ) -> tuple[bytes, str]:
+        raw, digest = await saved_source(engine, attempt, name, key=key, continuation=continuation)
+        return (raw + b"\n", digest) if continuation and continuation.startswith("v:") else (raw, digest)
+
+    monkeypatch.setattr(nodes, "saved_source", damaged_pin)
+    reached, release = _hold_tool(local_stack)
+    source = """\
+from mindroom.workflow import WorkflowError, run, tool
+
+
+def main(args):
+    try:
+        answer = run("review")
+    except WorkflowError:
+        answer = "caught error"
+    tool("counter", "append", line="cut", cached=False)
+    return ["original", answer]
+"""
+    run = await local_stack.start(source)
+    try:
+        await local_stack.until(reached.is_set)
+        await _amend(local_stack, run.run_id, source=source.replace('"original"', '"candidate"'), reason="review")
+    finally:
+        release.set()
+    done = await local_stack.engine.wait(run.run_id)
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert (done.result, decision.status, local_stack.counting_tool.lines) == (
+        ["original", "pinned"],
+        "rejected",
+        ["cut"],
+    )

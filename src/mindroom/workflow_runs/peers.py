@@ -438,7 +438,7 @@ def valid_wait_seconds(value: object) -> float:
 _SCRIPT_READER = NodeRef("script", 1, "script")
 
 
-def _script_effect(conn: WorkflowConnection, node: WorkflowNode, wait: float) -> object:
+def _script_effect(conn: WorkflowConnection, node: WorkflowNode) -> object:
     run_id, args = node.run_id, node.request
     if node.kind == "send":
         return _send(
@@ -449,6 +449,8 @@ def _script_effect(conn: WorkflowConnection, node: WorkflowNode, wait: float) ->
             text=str(args.get("text") or ""),
         )
     if node.kind == "inbox":
+        raw = args.get("wait_seconds")
+        wait = 0 if raw is None else valid_wait_seconds(raw)
         return _read_reply(conn, run_id, _SCRIPT_READER, ("script",), record_empty=wait <= 0)
     op, key = args.get("op"), str(args.get("key") or "")
     if op in ("get", "get_versioned"):
@@ -477,8 +479,7 @@ def prepare_script_peer(conn: WorkflowConnection, node: WorkflowNode) -> Workflo
     if (prior := _saved_reply(conn, node.run_id, op_id)) is not _SKIP:
         return replace(node, result=prior, ended_at=node.started_at, wire_digest=None)
     try:
-        raw = node.request.get("wait_seconds") if node.kind == "inbox" else None
-        value = _script_effect(conn, node, 0 if raw is None else valid_wait_seconds(raw))
+        value = _script_effect(conn, node)
     except WorkflowRunStoreError as exc:
         return replace(
             node,

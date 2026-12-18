@@ -178,7 +178,7 @@ async def test_script_peer_effect_and_outcome_commit_together(
 
         async def execute() -> None:
             if delayed:
-                await interactions_module.wait_inbox(stack.engine, run, waiting, run.epoch, 60)
+                await interactions_module.wait_inbox(stack.engine, waiting, run.epoch, 60)
             else:
                 await stack.submit("@0", kind, request)
 
@@ -301,7 +301,7 @@ async def test_waiting_inbox_reconciliation(
                 run.epoch,
                 state=WorkflowNodeState.CANCELLED,
             )
-            await interactions_module.wait_inbox(stack.engine, run, node, run.epoch, 60)
+            await interactions_module.wait_inbox(stack.engine, node, run.epoch, 60)
         with closing(WorkflowRunStore.from_database(workflow_database, sqlite_path=stack.store.database_path)) as read:
             persisted = read.get_node(run.run_id, node.key)
             assert persisted is not None

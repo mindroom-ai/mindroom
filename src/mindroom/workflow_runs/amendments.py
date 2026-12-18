@@ -9,24 +9,17 @@ from typing import TYPE_CHECKING, Never
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, SERVED_RUN_STATES, WorkflowNodeState
-from mindroom.workflow_runs.replay import Prefix, has_amendment_proof, sdk_transcript
+from mindroom.workflow_runs.models import SERVED_RUN_STATES
+from mindroom.workflow_runs.replay import Prefix
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
+    from threading import Event
+
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
 
-__all__ = [
-    "AmendmentControl",
-    "Validation",
-    "boundary",
-    "complete",
-    "reject",
-    "require_running",
-    "verify_continuation",
-]
-
+__all__ = ["AmendmentControl", "Validation", "cross", "reject", "verify_continuation"]
 
 _OWNER_UNAVAILABLE = "The workflow owner's access is unavailable."
 
@@ -41,7 +34,7 @@ class AmendmentControl(Exception):  # noqa: N818 - A normal gateway control resp
 
 @dataclass(slots=True)
 class Validation:
-    """The offered cut and the node IDs confirmed by this candidate, guarded by the run condition."""
+    """The offered cut and the candidate's proof, guarded by the run condition."""
 
     revision: str
     source: str
@@ -49,11 +42,7 @@ class Validation:
     prefix: Prefix
 
 
-def require_running(engine: WorkflowEngine, run: WorkflowRun, *, reporting: bool = False) -> None:
-    """Fence new work but let an unstopped continuation report during the gateway drain."""
-    if engine.closed or (engine.shutting_down and not reporting):
-        msg = "The workflow gateway is shutting down."
-        raise ScriptRuntimeUnavailableError(msg)
+def _require_current(engine: WorkflowEngine, run: WorkflowRun) -> None:
     if (
         run.state not in SERVED_RUN_STATES
         or run.finished_at is not None
@@ -62,91 +51,92 @@ def require_running(engine: WorkflowEngine, run: WorkflowRun, *, reporting: bool
         raise SupersededAttemptError(run.run_id)
 
 
-def verify_continuation(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    token: str | None,
-    write: str | None,
-) -> Validation | None:
-    """Only the live revision or its outstanding candidate may make SDK requests."""
+def _require_open(shutdown: Event) -> None:
+    if shutdown.is_set():
+        msg = "The workflow gateway is shutting down."
+        raise ScriptRuntimeUnavailableError(msg)
+
+
+def verify_continuation(engine: WorkflowEngine, run: WorkflowRun, token: str | None) -> Validation | None:
+    """Route the current revision or its candidate, including a lost transfer acknowledgement."""
+    current = engine.validations.get(run.run_id)
+    if current is not None and current.revision == run.revision:
+        # The commit won, even if its caller never saw the return from the store.
+        engine.validations.pop(run.run_id)
+        current = None
     if token is not None and token.startswith("v:"):
-        require_running(engine, run)
-        revision = token[2:]
-        if revision == run.revision:
-            # Also the answer to a request whose acknowledgement was lost after commit.
+        if token[2:] == run.revision:
             raise AmendmentControl("applied")  # noqa: EM101 - Protocol action, not an error message.
-        current = engine.validations.get(run.run_id)
-        if current is not None and current.revision == revision:
+        _require_current(engine, run)
+        if current is not None and token[2:] == current.revision:
             return current
         raise AmendmentControl("rejected")  # noqa: EM101 - Protocol action, not an error message.
     if (None if token == WORKFLOW_INITIAL_CONTINUATION else token) != run.revision:
         raise SupersededAttemptError(run.run_id)
-    if write is not None and not engine.shutting_down and (active := engine.validations.get(run.run_id)) is not None:
-        require_running(engine, run)
-        if active.cut == write:
-            raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
-        msg = "The original continuation is parked while its amendment is validated."
-        raise WorkflowRunStoreError(msg)
     return None
 
 
-async def boundary(
+async def cross(  # noqa: C901 - One ordering point for work, reports, parking and transfer.
     engine: WorkflowEngine,
     run: WorkflowRun,
-    cut: str,
+    candidate: Validation | None = None,
     *,
-    compatible: bool,
+    cut: str | None = None,
+    report: bool = False,
+    compatible: bool = True,
 ) -> None:
-    """Offer one queued proposal at a quiescent root cut of an unparked continuation."""
-    pending = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id)
-    if pending is None or engine.shutting_down:
-        return
-    proposal, source = pending
-    decide = partial(engine.store.decide_amendment, run, proposal.id)
-    if not compatible:
-        await run_blocking_until_complete(decide, "rejected", "This worker SDK cannot validate an amendment.")
-        return
-    if proposal.status == "validating":
-        await run_blocking_until_complete(decide, "rejected", "Validation was interrupted; resubmit the amendment.")
-        return
-    if not engine.has_live_control_access(run):
-        await run_blocking_until_complete(decide, "rejected", _OWNER_UNAVAILABLE)
-        return
-    rows = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, include_stale=True, light=True))
-    if engine.shutting_down or any(
-        row.state in LIVE_NODE_STATES
-        and not (row.attempt != run.attempt and row.kind == "ask" and row.state is WorkflowNodeState.WAITING)
-        for row in rows
-    ):
-        # Orphan question cards have no effect in flight; live child work is still fenced by its parent call.
-        return
-    prefix = list(sdk_transcript(rows, run.attempt))
-    if (missing := next((row for row in prefix if not has_amendment_proof(row)), None)) is not None:
-        await run_blocking_until_complete(decide, "rejected", f"Cannot verify the original request of n{missing.seq}.")
-        return
-    # Publish the offer on the shielded admission task, so a disconnected HTTP request cannot lose the cut.
-    await run_blocking_until_complete(decide, "validating")
-    if not engine.shutting_down:
-        engine.validations[run.run_id] = Validation(proposal.id, source, cut, Prefix.load(prefix))
-        raise AmendmentControl("offer", revision=proposal.id, source=source)  # noqa: EM101 - Protocol action, not an error message.
+    """Admit a write under the run condition, offering only at a new root call or successful return."""
+    _require_current(engine, run)
+    run_id = run.run_id
+    if candidate is None and cut is not None and not engine.shutting_down and run_id not in engine.validations:
+        pending = await run_blocking_until_complete(engine.store.pending_amendment, run_id)
+        if pending is not None and not engine.shutting_down:
+            _require_current(engine, run)
+            detail = None if engine.has_live_control_access(run) else _OWNER_UNAVAILABLE
+            if not compatible:
+                detail = "This worker SDK cannot validate an amendment."
+            offer = await run_blocking_until_complete(engine.store.decide_amendment, run, pending, "validating", detail)
+            if offer is not None:
+                source, rows = offer
+                engine.validations[run_id] = Validation(pending, source, cut, Prefix.load(rows))
+            _require_current(engine, run)
+    if report and candidate is None and engine.shutting_down:
+        return  # The current report can overtake queued or validating work until actual revocation.
+    _require_open(engine.shutdown_signal)
+    if candidate is not None:
+        if cut is None:
+            await reject(engine, run, candidate, "Candidate added a call inside an original group.")
+        if (missing := candidate.prefix.omitted(require_delivery=True)) is not None:
+            await reject(engine, run, candidate, f"Candidate did not replay original call n{missing.seq}.")
+        if not engine.has_live_control_access(run):
+            await reject(engine, run, candidate, _OWNER_UNAVAILABLE)
+        await _settle(engine, run, candidate, None)
+    if (active := engine.validations.get(run.run_id)) is not None:
+        if cut == active.cut:
+            raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
+        msg = "The original continuation is parked while its amendment is validated."
+        raise WorkflowRunStoreError(msg)
 
 
 async def reject(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str) -> Never:
-    """Make a mismatch sticky even if candidate code catches the gateway refusal."""
-    try:
-        await run_blocking_until_complete(engine.store.decide_amendment, run, candidate.revision, "rejected", detail)
-    finally:
-        engine.validations.pop(run.run_id, None)
-    raise AmendmentControl("rejected")  # noqa: EM101 - Protocol action, not an error message.
+    """Restore the original's protections, retaining a refusal even when its write needs retrying."""
+    await _settle(engine, run, candidate, detail)
 
 
-async def complete(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation) -> Never:
-    """Commit the revision before its first new operation, never as a second invocation."""
-    require_running(engine, run)
-    if (missing := candidate.prefix.omitted()) is not None:
-        await reject(engine, run, candidate, f"Candidate omitted original call n{missing.seq}.")
-    if not engine.has_live_control_access(run):
-        await reject(engine, run, candidate, _OWNER_UNAVAILABLE)
-    await run_blocking_until_complete(engine.store.decide_amendment, run, candidate.revision, "applied")
+async def _settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str | None) -> Never:
+    _require_open(engine.shutdown_signal)
+    prefix = candidate.prefix
+    prefix.failure = prefix.failure or detail
+    status = "rejected" if prefix.failure is not None else "applied"
+    settle = partial(
+        engine.store.decide_amendment,
+        run,
+        candidate.revision,
+        status,
+        prefix.failure,
+        offered=[entry.node for entry in prefix.entries.values()] if prefix.failure is not None else (),
+        admit_transfer=partial(_require_open, engine.shutdown_signal),
+    )
+    await run_blocking_until_complete(settle)
     engine.validations.pop(run.run_id, None)
-    raise AmendmentControl("applied")  # noqa: EM101 - Protocol action, not an error message.
+    raise AmendmentControl(status)

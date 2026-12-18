@@ -180,6 +180,7 @@ def ordinary_digest(request: NodeRequest, saved: WorkflowNode | None) -> str:
 class _Entry:
     node: WorkflowNode
     seen: bool = False
+    delivered: bool = False
     joined: bool = False
 
 
@@ -218,9 +219,19 @@ class Prefix:
         entry = self.entries.get(node.key)
         return entry is not None and entry.seen and entry.node.generation == node.generation
 
-    def omitted(self, key: str | None = None) -> WorkflowNode | None:
-        """Return the first unvisited call before crossing a root boundary."""
-        return next((entry.node for entry in self.entries.values() if not entry.seen and entry.node.key != key), None)
+    def deliver(self, node: WorkflowNode) -> None:
+        """Cover an admitted result only after streaming its full body."""
+        assert self.seen(node)
+        self.entries[node.key].delivered = True
+
+    def omitted(self, key: str | None = None, *, require_delivery: bool = False) -> WorkflowNode | None:
+        """Return the first call without sufficient coverage for this crossing."""
+        for entry in self.entries.values():
+            node = entry.node
+            spilled = require_delivery and node.state is WorkflowNodeState.COMPLETED and node.result_file is not None
+            if node.key != key and (not entry.seen or (spilled and not entry.delivered)):
+                return node
+        return None
 
     def closed_parent(self, key: str) -> WorkflowNode | None:
         """Find an enclosing group proven joined, including by a subsequent call in its parent's lane."""
@@ -290,6 +301,10 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
         return "run"
     live = saved.state in LIVE_NODE_STATES
     current = saved.attempt == attempt and not saved.stale
+    unstarted_wait = saved.state is WorkflowNodeState.QUEUED and saved.kind in ATTEMPT_DURABLE_WAITS
+    if not strict and saved.protected is NodeProtection.RECOVERING and (saved.error == INTERRUPTED or unstarted_wait):
+        # Work proved unstarted is outside the cut and can be replaced without relaxing proof of effects.
+        return "run"
     if strict or saved.protected:
         proof = saved.wire_digest
         if strict or saved.protected is NodeProtection.SEALED:
@@ -306,15 +321,11 @@ def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across 
                 return "mismatch"
         elif wire is None or proof not in (wire, _UNPROVEN + wire):
             return "mismatch"
-        if saved.error == INTERRUPTED or (
-            saved.state is WorkflowNodeState.QUEUED and saved.kind in ATTEMPT_DURABLE_WAITS
-        ):
-            return "run"
         if not live:
             return "recorded"
     if current:
         return "current"
-    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
+    if unstarted_wait:
         return "run"
     if live and not reconciled:
         return "reconcile"

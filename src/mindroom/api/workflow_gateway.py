@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from starlette.concurrency import iterate_in_threadpool
 
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.json_utils import has_only_finite_numbers
@@ -26,7 +27,9 @@ from mindroom.workflow_runs.models import NodeRequest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncIterator, Iterator
+
+    from mindroom.workflow_runs.models import WorkflowNode
 
 __all__ = [
     "append_log",
@@ -228,6 +231,10 @@ async def node_result(node_id: str, authenticated: _Attempt, continuation: _Cont
     with _refusals():
         node = await nodes.node_record(engine, attempt, node_id, continuation=continuation)
     if node.result_file is not None:
+        if continuation is not None and continuation.startswith("v:"):
+            # No Content-Length: a client must wait for our coverage check before seeing the end of the body.
+            body = _validate_spill(engine, attempt, node, continuation)
+            return StreamingResponse(body, media_type="application/json")
         if engine.store.is_postgres:
             # Starlette iterates the synchronous generator in its thread pool; the size is already in the row.
             return StreamingResponse(
@@ -237,6 +244,23 @@ async def node_result(node_id: str, authenticated: _Attempt, continuation: _Cont
             )
         return FileResponse(engine.store.directory / node.result_file, media_type="application/json")
     return JSONResponse(node.result)
+
+
+async def _validate_spill(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    node: WorkflowNode,
+    continuation: str,
+) -> AsyncIterator[bytes]:
+    try:
+        with closing(engine.store.iter_result_bytes(node)) as parts:
+            async for part in iterate_in_threadpool(parts):
+                yield part
+    except FileNotFoundError:
+        # The body already started; durably reject so the transport retry gets the control response.
+        await nodes.result_delivery(engine, attempt, node, continuation, complete=False)
+        raise
+    await nodes.result_delivery(engine, attempt, node, continuation, complete=True)
 
 
 @router.post("/log")

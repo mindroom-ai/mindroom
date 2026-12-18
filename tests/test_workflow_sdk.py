@@ -10,6 +10,7 @@ import inspect
 import io
 import json
 import threading
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, get_type_hints
 from urllib.error import HTTPError, URLError
@@ -25,7 +26,7 @@ from mindroom.script_runs.launch_contract import (
     WORKFLOW_GATEWAY_UNREACHABLE_EXIT_CODE,
     WORKFLOW_SUPERSEDED_EXIT_CODE,
 )
-from mindroom.script_runs.transport import ScriptGatewayTransport
+from mindroom.script_runs.transport import GatewayHTTPError, ScriptGatewayTransport
 from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
@@ -1572,3 +1573,25 @@ def test_fan_out_of_nothing_returns_nothing_and_still_has_its_group(
     """An empty list is a fan-out too: its group is saved, so a resume sees items that were added since."""
     assert (sdk.foreach([], str), sdk.parallel([])) == ([], [])
     assert [node["meta"]["members"] for node in gateway.nodes_of_kind("group")] == [[], []]  # type: ignore[index]
+
+
+@pytest.mark.usefixtures("in_main", "retry_clock")
+def test_amendment_control_resets_consecutive_server_faults(sdk: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """There can be a full run of retryable faults on either side of a validated handoff."""
+    client = sdk._gateway()
+    decision: Future[bool] = Future()
+    script = sdk._Continuation("revision", "candidate.py", None, decision)
+    monkeypatch.setattr(sdk._local, "continuation", script)
+    cap = sdk._MAX_SERVER_FAULTS
+    statuses = iter([*([500] * cap), 412, *([500] * cap), 200])
+
+    def request(*_args: object, **_kwargs: object) -> object:
+        status = next(statuses)
+        if status == 200:
+            return completed("result", id="n1")
+        detail = {"amendment": "applied"} if status == 412 else "fault"
+        raise GatewayHTTPError(status=status, reason="test", payload={"detail": detail}, sent_bytes=0)
+
+    monkeypatch.setattr(client._transport, "request_json", request)
+    assert sdk.tool("test", "read") == "result"
+    assert decision.result() is True

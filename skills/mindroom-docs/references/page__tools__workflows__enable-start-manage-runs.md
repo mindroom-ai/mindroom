@@ -140,7 +140,7 @@ The same worker runs the replacement against the saved outcomes, including failu
 An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
 On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
 An automatic restart does not repeat settled calls while an amendment is pending or in its accepted prefix.
-An interrupted validation may reject the proposal and ask you to resubmit.
+If MindRoom restarts during validation, it rejects the interrupted proposal and asks you to resubmit.
 The replacement cannot take over if past calls cannot be verified, for example on older runs or with opaque Python inputs.
 The replacement runs on a separate thread, so avoid Python features that require the main thread, such as installing signal handlers.
 An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.

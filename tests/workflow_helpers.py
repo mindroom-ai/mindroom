@@ -631,13 +631,13 @@ class HeldWrite:
 
     def __init__(
         self,
-        store: WorkflowRunStore,
+        owner: object,
         name: str,
         monkeypatch: pytest.MonkeyPatch,
         when: Callable[..., bool] = lambda *_args, **_options: True,
     ) -> None:
         self._entered, self._release, self.done = threading.Event(), threading.Event(), threading.Event()
-        write = getattr(store, name)
+        write = getattr(owner, name)
 
         def held(*args: Any, **options: Any) -> object:  # noqa: ANN401
             if self._entered.is_set() or not when(*args, **options):
@@ -649,7 +649,7 @@ class HeldWrite:
             finally:
                 self.done.set()
 
-        monkeypatch.setattr(store, name, held)
+        monkeypatch.setattr(owner, name, held)
 
     @property
     def stands(self) -> bool:
@@ -1306,7 +1306,7 @@ def workflow_stack(
     with registered_toolkit(
         "counter",
         counting_tool.toolkit(),
-        function_names=("append", "fail", "fail_once", "text", "count", "answer"),
+        function_names=("append", "fail", "fail_once", "text", "count", "answer", "keys"),
     ):
         stack = stack_type(tmp_path, counting_tool, **owner_options)
         try:

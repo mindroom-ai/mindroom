@@ -22,7 +22,10 @@ A group receipt alone proves nothing about completion of its branches, including
 A subsequent call on the same lane proves its earlier group returned, so recovery cannot treat that group as open for new branch work.
 Source lookup is a read, not a boundary that can give the replacement authority.
 The original script may therefore continue to do work while a proposal is pending, and a human or peer wait may delay it indefinitely.
-The cut and a competing submission, report or stop must have one order, including when a gateway reply is lost.
+The cut and a competing submission, report, shutdown or stop must have one order, including when a gateway reply is lost.
+Seal exactly the offered SDK rows in the same transaction that changes the proposal from queued to validating, so a restart never has to guess where the worker parked.
+Restore those rows' prior protection on rejection, but retain the seal if validation was interrupted and its transient view was lost.
+A merely queued proposal has no joined cut, so recovery can reattach earlier waits and continue partial groups without downgrading prior seals.
 
 The candidate must reproduce the entire recorded prefix, not just the keys it happens to visit.
 Every lane must agree in order, call identity and multiplicity, including group membership, nested source pins and recorded reads, but concurrent lanes need not arrive in the same wall-clock order.
@@ -32,12 +35,16 @@ A script peer effect and its recorded workflow outcome share one transaction bec
 Session mail is consumed with the turn's claim, not with an unrelated later job or the subsequent model response.
 During validation only the original outcomes are available, including spills and caught errors, with no dispatch, new snapshot, progress publication or peer consumption.
 Missing evidence, a changed or omitted call, an extra branch call or a validation error must not authorize a new effect, even if the script catches an exception.
+Admitting a result reference does not prove delivery: validation needs the complete recorded body for that generation and must discard the candidate if the SDK cannot decode it.
+A recorded call failure is itself an outcome, not a failed retrieval.
 A rejected proposal leaves the original continuation in charge.
 Saved workflows and fan-out branches can observe Python container types, key types, order and object identity, so sorted JSON cannot prove that two inputs are the same.
 Only ordered plain values without aliases can establish this proof.
 Recovery of the same source can use an opaque group's positional identity and each descendant's recorded call without treating the opaque arguments as evidence for different code.
 An ordinary cache hit can carry forward exact proof, but it cannot create proof that the original call did not record.
 Acceptance durably transfers authority to the new source before its first new effect and fences the old continuation, including cleanup code.
+During shutdown an earlier transaction admission may commit the transfer but cannot start the next call, and a transfer still waiting for admission must retry.
+The current continuation can report its result or error until it is revoked, without reoffering a proposal during that drain.
 Automatic recovery must respect the protected prefix, whereas an explicit resume of a stopped run retains its separate rerun contract.
 
 ## Authority and limits
