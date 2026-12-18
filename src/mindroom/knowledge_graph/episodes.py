@@ -93,11 +93,12 @@ _PROSE_FUNCTIONS = (
     "job",
 )
 _MAX_LISTED_CALLS = 20
-# Recognize direct memory instructions in one original, not text the model copied into a tool call.
+# Skip only direct memory instructions; the extractor handles ambiguous prose.
 _MEMORY_COMMAND = re.compile(
     r"(?:@\S+\s+)?(?:(?:can|could|would|will) you\s+)?(?:please[, ]+)?"
     r"(?:remember\b|(?:don['\u2019]t\s+)?forget\b|(?:save|store)\s*:|"
-    r"(?:save|store|add|update|correct|delete|remove)\b[^\n]*\bmemor(?:y|ies)\b)",
+    r"(?:save|store|add|update|correct|delete|remove)\s+"
+    r"(?:(?:(?:a|the|this|that|my|your)\s+)?memor(?:y|ies)\b|(?:this|that)\s+(?:in|to)\s+memory\b))",
     re.IGNORECASE,
 )
 

@@ -245,12 +245,12 @@ async def test_deferred_statement_is_learned_after_explicit_save_and_delete(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tools", [[], ["memory"]], ids=["no-memory-tool", "no-tool-call"])
-async def test_save_requests_do_not_become_evidence_without_a_tool_call(
+async def test_only_assertions_become_evidence_alongside_memory_commands(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tools: list[str],
 ) -> None:
-    """The original message decides whether this is a save request, not the model's choice of tools."""
+    """Direct memory requests are not evidence, even when no memory call runs beside ordinary assertions."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -263,9 +263,11 @@ async def test_save_requests_do_not_become_evidence_without_a_tool_call(
     monkeypatch.setattr(turn.bot._turn_ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
     events = (
         ("$assertion", "Alice remembers visiting Orchard last summer"),
+        ("$status", "Update: The Atlas worker now has 32 GB of memory"),
         ("$remember", "Remember: Alice works at Orchard"),
         ("$please", "Could you please remember that Alice mentors at Orchard?"),
         ("$save", "@General please save this to memory: Alice interviews at Orchard"),
+        ("$correction", "Could you update the memory about Alice to say she works remotely?"),
     )
     for i, (event, text) in enumerate(events, 2):
         await _dispatch_room_message(turn, event, i, _text(turn, text, thread=_SOURCE))
@@ -276,9 +278,9 @@ async def test_save_requests_do_not_become_evidence_without_a_tool_call(
     store = _FakeStore()
     config = turn.bot.config
     assert await _pass(_worker(config, turn.bot.runtime_paths, store), config, now=time.time() + 5)
-    [(_, episode, _)] = store.episodes
-    assert episode.name == "memory_human $assertion"
-    assert "Alice remembers visiting Orchard last summer" in episode.body
+    assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $assertion", "memory_human $status"]
+    assert "Alice remembers visiting Orchard last summer" in store.episodes[0][1].body
+    assert "The Atlas worker now has 32 GB of memory" in store.episodes[1][1].body
 
 
 @pytest.mark.asyncio
