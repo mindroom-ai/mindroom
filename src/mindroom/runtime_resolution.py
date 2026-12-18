@@ -67,7 +67,9 @@ class ResolvedAgentExecution:
         placement = placement_for_session(identity.session_id) if identity is not None else None
         if placement is None and config.agents[self.agent_name].thread_workers:
             if scratch_workers_enabled(paths):
-                msg = f"agents.{self.agent_name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                msg = (
+                    f"agents.{self.agent_name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
+                )
                 raise ValueError(msg)
             thread = ThreadWorkerPlacement.from_identity(identity)
             if thread is not None and worker_backend_kind(paths).dedicated:

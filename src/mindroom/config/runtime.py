@@ -246,9 +246,8 @@ def _validate_runtime_data(
             if scratch_workers_enabled(runtime_paths):
                 msg = f"agents.{name}.thread_workers is incompatible with the scratch-only Kubernetes backend."
                 raise ConfigRuntimeValidationError(msg)
-            if (
-                worker_computer_enabled_for_agent(name, config, runtime_paths)
-                and isinstance(resolve_computer_browser_provider(name, config, runtime_paths, tools=tools), str)
+            if worker_computer_enabled_for_agent(name, config, runtime_paths) and isinstance(
+                resolve_computer_browser_provider(name, config, runtime_paths, tools=tools), str
             ):
                 msg = (
                     f"agents.{name}.thread_workers is incompatible with Computer; disable thread_workers "
