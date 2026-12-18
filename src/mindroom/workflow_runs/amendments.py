@@ -84,7 +84,7 @@ async def cross(
     candidate: Validation | None = None,
     *,
     cut: str | None = None,
-    report: bool = False,
+    drain_safe: bool = False,
     compatible: bool = True,
 ) -> None:
     """Admit a write under the run condition, offering only at a new root call or successful return."""
@@ -101,8 +101,8 @@ async def cross(
                 source, rows = offer
                 engine.validations[run_id] = Validation(pending, source, cut, Prefix.load(rows))
             _require_current(engine, run)
-    if report and candidate is None and engine.shutting_down:
-        return  # The current report can overtake queued or validating work until actual revocation.
+    if drain_safe and candidate is None and engine.shutting_down:
+        return  # Current progress and reports can drain until actual revocation without offering a cut.
     _require_open(engine.shutdown_signal)
     if candidate is not None:
         if cut is None:

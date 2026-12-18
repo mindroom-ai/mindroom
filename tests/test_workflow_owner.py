@@ -1057,6 +1057,11 @@ async def test_shutdown_drains_parked_original_without_accepting_candidate(
         await held.release()
     with pytest.raises(ScriptRuntimeUnavailableError):
         await admission
+    log, status = stack.store.log(stack.run_id), _run(stack).status_text
+    for token in (original, candidate):
+        await nodes.write_progress(stack.engine, attempt, "muted", status=False, continuation=token)
+        await nodes.write_progress(stack.engine, attempt, "muted", status=True, continuation=token)
+    assert (stack.store.log(stack.run_id), _run(stack).status_text) == (log, status)
     with pytest.raises(ScriptRuntimeUnavailableError):
         await nodes.finish(stack.engine, attempt, result="candidate", error=None, continuation=candidate)
     await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)

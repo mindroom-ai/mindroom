@@ -1652,7 +1652,7 @@ async def write_progress(
         if candidate is not None or run_id in engine.validations:
             return
         await _recovery_prefix(engine, run)
-        await amendments.cross(engine, run)
+        await amendments.cross(engine, run, drain_safe=True)
         if status:
             await run_blocking_until_complete(
                 engine.store.set_status,
@@ -1707,14 +1707,14 @@ async def _finish(
         if candidate is not None:
             if error is not None:
                 await amendments.settle(engine, run, candidate, "Candidate raised an error before validation finished.")
-            await amendments.cross(engine, run, candidate, cut=cut, report=True)
+            await amendments.cross(engine, run, candidate, cut=cut)
         if run.finished_at is not None:
             return  # An acknowledgement can be lost even though the report committed.
         reason = await engine.budget_stop_for_report(run)
         if reason is None:
             if error is None:
                 _check_recovery_boundary(await _recovery_prefix(engine, run), None)
-            await amendments.cross(engine, run, cut=cut, report=True, compatible=continuation is not None)
+            await amendments.cross(engine, run, cut=cut, drain_safe=True, compatible=continuation is not None)
             report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
             await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
             if not engine.closed:
