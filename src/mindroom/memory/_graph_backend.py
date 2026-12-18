@@ -19,7 +19,7 @@ from mindroom.tool_system.runtime_context import live_runtime_config
 
 from ._graph_ledger import GraphLedger
 from .contracts import MemoryAddResult, MemoryBackendUnavailableError, MemoryCapabilities, MemoryPolicyError
-from .shared import MemoryEntrypointContext, MemoryNotFoundError, MemorySearchOutcome
+from .shared import MemoryEntrypointContext, MemorySearchOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -45,12 +45,13 @@ def _storage_errors() -> Iterator[None]:
 
 
 def _edge_id(memory_id: str) -> str | None:
-    if memory_id.startswith("gf:"):
-        try:
-            return str(UUID(memory_id[3:]))
-        except ValueError:
-            return None
-    return None
+    if not memory_id.startswith("gf:"):
+        return None
+    edge = memory_id[3:]
+    try:
+        return edge if str(UUID(edge)) == edge else None
+    except ValueError:
+        return None
 
 
 def _fact_result(fact: GraphFact) -> MemoryResult:
@@ -59,17 +60,6 @@ def _fact_result(fact: GraphFact) -> MemoryResult:
         "memory": fact.fact,
         "metadata": {"source": "graph", "observations": [source.description for source in fact.sources]},
     }
-
-
-def _merge(notes: list[MemoryResult], facts: list[GraphFact], *, limit: int) -> list[MemoryResult]:
-    # Hide only literal graph aliases we can also resolve when editing the visible entry.
-    seen = {note["memory"] for note in notes}
-    results = list(notes)
-    for fact in facts:
-        if fact.fact not in seen:
-            results.append(_fact_result(fact))
-            seen.add(fact.fact)
-    return results[:limit]
 
 
 @dataclass(frozen=True)
@@ -121,46 +111,54 @@ class GraphMemoryBackend:
         location = self._location(ctx)
         with _storage_errors():
             notes = await asyncio.to_thread(location.ledger.read, limit, query=query)
-            suppressed = set(await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name))
-        # The note lookup suspended; recheck live scope before making any graph request.
+        remaining = limit - len(notes)
         self._location(ctx)
-        reason = None
-        facts: list[GraphFact] = []
+        if not remaining:
+            return MemorySearchOutcome(self._expose(ctx, location.scope, notes))
         store = knowledge_graph_store()
         if store is None:
-            if notes:
-                ctx.expose(location.scope.graph_name)
-            return MemorySearchOutcome(notes, degraded_reason="graph search is unavailable")
+            return MemorySearchOutcome(
+                self._expose(ctx, location.scope, notes),
+                degraded_reason="graph search is unavailable",
+            )
+        with _storage_errors():
+            suppressed = await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name)
+        self._location(ctx)
+        reason = None
+        facts: list[MemoryResult] = []
         try:
             async with asyncio.timeout(_GRAPH_TIMEOUT_SECONDS):
                 matches = await store.search_facts(
                     location.scope,
                     query,
-                    limit + len(suppressed) + len(notes),
+                    remaining + len(suppressed),
                     current_only=True,
                 )
                 # A correction or forget may have landed while graph search waited on its embedder.
-                suppressed.update(await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name))
-                facts = [fact for fact in matches if fact.uuid not in suppressed]
+                excluded = set(await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name))
+                facts = [_fact_result(fact) for fact in matches if fact.uuid not in excluded][:remaining]
         except AIPolicyError:
             reason = "graph search is blocked by AI policy"
         except Exception:
             reason = "graph search is unavailable"
         self._location(ctx)
-        results = _merge(notes, facts, limit=limit)
-        if results:
-            ctx.expose(location.scope.graph_name)
-        return MemorySearchOutcome(results, degraded_reason=reason)
+        return MemorySearchOutcome(self._expose(ctx, location.scope, notes + facts), degraded_reason=reason)
 
     async def list_all(self, ctx: MemoryCallContext, *, limit: int) -> list[MemoryResult]:
-        """List current memories, excluding suppressed facts before applying the graph limit."""
+        """List notes and current facts as separate records, up to the caller's limit."""
         location = self._location(ctx)
         with _storage_errors():
             notes = await asyncio.to_thread(location.ledger.read, limit)
-            excluded = await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name)
-        facts = await self._current(location.scope, limit + len(notes), CurrentFacts(exclude_uuids=excluded))
+            remaining = limit - len(notes)
+            excluded = (
+                await asyncio.to_thread(location.ledger.suppressed, location.scope.graph_name) if remaining else ()
+            )
         self._location(ctx)
-        return self._expose(ctx, location.scope, _merge(notes, facts, limit=limit))
+        if remaining:
+            facts = await self._current(location.scope, remaining, CurrentFacts(exclude_uuids=excluded))
+            self._location(ctx)
+            notes.extend(map(_fact_result, facts))
+        return self._expose(ctx, location.scope, notes)
 
     async def get(self, ctx: MemoryCallContext, memory_id: str) -> MemoryResult | None:
         """Load an exact note or a current fact by its opaque ID."""
@@ -191,14 +189,6 @@ class GraphMemoryBackend:
         with _storage_errors():
             note = await asyncio.to_thread(location.ledger.get, memory_id)
             fact = None if note is not None else await self._find_fact(location, memory_id)
-            if note is not None:
-                original = note["memory"]
-            elif fact is not None:
-                original = fact.fact
-            else:
-                raise MemoryNotFoundError(memory_id)
-            self._location(ctx)
-            aliases = await self._current(location.scope, None, CurrentFacts(fact_text=original))
             self._location(ctx)
             await run_blocking_until_complete(
                 partial(
@@ -207,7 +197,6 @@ class GraphMemoryBackend:
                     content,
                     graph=location.scope.graph_name,
                     existing_edge=fact.uuid if fact is not None else None,
-                    aliases=tuple(alias.uuid for alias in aliases),
                 ),
             )
 
@@ -223,7 +212,7 @@ class GraphMemoryBackend:
         return facts[0] if facts else None
 
     @staticmethod
-    async def _current(scope: GraphScope, limit: int | None, selection: CurrentFacts) -> list[GraphFact]:
+    async def _current(scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
         store = knowledge_graph_store()
         if store is None:
             raise MemoryBackendUnavailableError

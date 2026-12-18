@@ -48,7 +48,7 @@ class GraphLedger:
     def add(self, content: str) -> bool:
         """Create an exact note, unless that note is already saved."""
         with self._connect(write=True) as db:
-            if db.execute("SELECT 1 FROM notes WHERE content = ?", (content,)).fetchone():
+            if db.execute("SELECT 1 FROM notes WHERE id GLOB 'gn_*' AND content = ?", (content,)).fetchone():
                 return False
             self._put(db, f"gn_{uuid4().hex}", content)
             return True
@@ -86,9 +86,8 @@ class GraphLedger:
         *,
         graph: str,
         existing_edge: str | None,
-        aliases: tuple[str, ...],
     ) -> None:
-        """Atomically edit the visible memory and suppress its learned aliases in the same graph."""
+        """Edit one record and atomically hide its original edge if it was a learned fact."""
         with self._connect(write=True) as db:
             has_note = db.execute("SELECT 1 FROM notes WHERE id = ?", (memory_id,)).fetchone()
             if existing_edge is not None:
@@ -97,7 +96,6 @@ class GraphLedger:
                     raise MemoryNotFoundError(memory_id)
             elif not has_note:
                 raise MemoryNotFoundError(memory_id)
-            db.executemany("INSERT OR IGNORE INTO suppressed VALUES (?, ?)", [(graph, edge) for edge in aliases])
             if content is None:
                 db.execute("DELETE FROM notes WHERE id = ?", (memory_id,))
                 db.execute("DELETE FROM note_search WHERE id = ?", (memory_id,))

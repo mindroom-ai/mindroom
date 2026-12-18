@@ -1173,7 +1173,7 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - ordered build, prompt an
         turn_memory = (
             Message(
                 role="user",
-                content=prompt_parts.transient_turn_context,
+                content=render_transient_context((prompt_parts.transient_turn_context,)),
                 ephemeral=True,
                 is_turn_context=True,
                 meta=MessageMeta(turn_memory_token=prompt_parts.turn_memory_token),

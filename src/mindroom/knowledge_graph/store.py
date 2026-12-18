@@ -180,7 +180,6 @@ class CurrentFacts:
 
     exclude_uuids: tuple[str, ...] = ()
     fact_id: str | None = None
-    fact_text: str | None = None
 
 
 class GraphStore(Protocol):
@@ -199,7 +198,7 @@ class GraphStore(Protocol):
     ) -> list[GraphFact]:
         """Return the scope's facts most relevant to ``query``."""
 
-    async def current_facts(self, scope: GraphScope, limit: int | None, selection: CurrentFacts) -> list[GraphFact]:
+    async def current_facts(self, scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
         """Read current facts without embedding a query or reading entity summaries."""
 
     async def entity(self, scope: GraphScope, name: str) -> _GraphEntity | None:
@@ -620,8 +619,8 @@ class GraphitiStore:
             return []
         return await self._run_scoped(scope, functools.partial(self._search_facts, query, limit, current_only))
 
-    async def current_facts(self, scope: GraphScope, limit: int | None, selection: CurrentFacts) -> list[GraphFact]:
-        """Read current facts from the human-only graph, optionally matching an ID or exact text."""
+    async def current_facts(self, scope: GraphScope, limit: int, selection: CurrentFacts) -> list[GraphFact]:
+        """Read current facts from the human-only graph, optionally matching an edge ID."""
         if not scope.memory:
             return []
         return await self._run_scoped(scope, functools.partial(self._current_facts, limit, selection))
@@ -709,29 +708,24 @@ class GraphitiStore:
         )
         return await _facts(graphiti.driver, results.edges)
 
-    async def _current_facts(self, limit: int | None, selection: CurrentFacts, graphiti: Graphiti) -> list[GraphFact]:
+    async def _current_facts(self, limit: int, selection: CurrentFacts, graphiti: Graphiti) -> list[GraphFact]:
         from graphiti_core.edges import EntityEdge  # noqa: PLC0415
 
         driver = graphiti.driver
         query = """
             MATCH ()-[e:RELATES_TO]->()
             WHERE ($fact_id = '' OR e.uuid = $fact_id) AND NOT e.uuid IN $excluded
-              AND ($any_text OR e.fact = $fact_text)
               AND (e.valid_at IS NULL OR e.valid_at <= $as_of)
               AND (e.invalid_at IS NULL OR e.invalid_at > $as_of)
-            RETURN e.uuid AS uuid ORDER BY e.created_at DESC, e.uuid
+            RETURN e.uuid AS uuid ORDER BY e.created_at DESC, e.uuid LIMIT $limit
             """
-        params: dict[str, object] = {
-            "fact_id": selection.fact_id or "",
-            "excluded": list(selection.exclude_uuids),
-            "any_text": selection.fact_text is None,
-            "fact_text": selection.fact_text or "",
-            "as_of": datetime.now(UTC),
-        }
-        if limit is not None:
-            query += " LIMIT $limit"
-            params["limit"] = limit
-        records, _, _ = await driver.execute_query(query, **params)
+        records, _, _ = await driver.execute_query(
+            query,
+            fact_id=selection.fact_id or "",
+            excluded=list(selection.exclude_uuids),
+            as_of=datetime.now(UTC),
+            limit=limit,
+        )
         ids = [row["uuid"] for row in records]
         if not ids:
             return []

@@ -18147,6 +18147,7 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.history.conversation_text",
     "mindroom.history.session_runs",
+    "mindroom.llm",
     "mindroom.knowledge.search",
     "mindroom.knowledge_graph.store",
     "mindroom.redaction",

@@ -24,6 +24,7 @@ from mindroom.history.session_runs import DELEGATION_SESSION_PREFIX
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import EpisodeInput, EpisodeKind
+from mindroom.llm.runs import RunStatus
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.memory.prompting import redact_memory_text, strip_user_turn_time_prefix
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
@@ -289,6 +290,9 @@ def render_human_episodes(
     """Read positively stamped originals, never model prompts, replies, or tool output."""
     episodes: list[RenderedEpisode] = []
     for seq, run in turns:
+        # Approval can still turn this input into a memory mutation; completed runs get a new sequence.
+        if run.status is not RunStatus.completed:
+            continue
         requester = run_requester(run)
         if requester is None or requester in bot_ids or is_draft_run(run):
             continue
@@ -341,7 +345,7 @@ def _explicit_memory_sources(
     excluded: set[int] = set()
     for call in executions:
         # Deferred invocations are resolved to their real function before the loop records them.
-        if call.tool_name != "memory" or call.result is None or call.is_error or call.confirmed is False:
+        if call.tool_name != "memory":
             continue
         args = call.tool_args or {}
         action = args.get("action")
