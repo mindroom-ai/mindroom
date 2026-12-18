@@ -76,6 +76,8 @@ workflow_read(action="get", run_id=..., nodes="active", messages=False, include_
 workflow_read(action="node", run_id=..., node_id="n4")
 workflow_write(action="start", source=None, path=None, name=None, args=None, title=None, description=None, max_concurrent=16, resource_profile=None, max_cost_usd=None)
 workflow_write(action="cancel", run_id=...)
+workflow_write(action="steer", run_id=..., message=...)
+workflow_write(action="amend", run_id=..., source=None, path=None, reason=...)
 workflow_write(action="resume", run_id=..., source=None, path=None, rerun=None, max_cost_usd=None)
 workflow_write(action="save", run_id=..., name=..., description=None)
 ```
@@ -91,6 +93,7 @@ workflow_write(action="save", run_id=..., name=..., description=None)
   Each returned node includes its phase, attempt, generation and cache status, plus a short result preview when available.
   Pass `include_source=True` to see the run's current script.
   Pass `messages=True` to include the full, uncapped peer message history (`messages`) and shared state (`shared_state`).
+  The `amendments` field, when present, gives recent proposal receipts with their author, reason, source digests, and decision, without returning the proposed source.
   For a run that has ended it also returns `result`: the report, or why the run has none.
   See [Cost](#cost) for `usage`.
 - `action="node"` inspects a single call by its display ID and returns its state, request, result or error, and links.
@@ -117,6 +120,30 @@ Where a call cannot become a background job, such as inside a subagent or a mini
 Cancelling that call cancels its run, unless another call still waits for the same run.
 The same call delivered again finds its own run: it waits for it, or returns the report the run ended with, and runs nothing a second time.
 A run that another call resumed since belongs to that call: the earlier one neither cancels it nor returns its report, and ends with `Run <id> was resumed by another call.`
+
+## Steer Or Amend A Live Run
+
+The agent and requester that own a root run can intervene from its exact room and thread, with current workflow tool access and the usual approval and hook policy.
+These calls return inline; omit `background_after`.
+Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
+
+- `steer` delivers `message` to the script's ordinary `inbox()` with `origin="owner"` without interrupting the script or changing earlier reads.
+  The delivery receipt does not mean that the script read or acted on the instruction.
+- `amend` queues a complete replacement script (`source` or workspace `path`) and a short `reason`, without editing the original file.
+  There can be one pending proposal per run; poll `workflow_read(action="get", run_id=...)` for `applied`, `rejected`, or `overtaken` rather than treating `queued` as acceptance.
+
+For example, queue a replacement that inserts a benchmark before review while the existing tests run.
+Keep the code that leads to the test and all other completed calls the same.
+No checkpoint is needed: validation starts before the next new top-level durable call or a successful return from `main`, never partway through a call, parallel group, or nested workflow.
+An outstanding peer or human wait can delay that boundary indefinitely.
+
+The same worker runs the replacement against the saved outcomes, including failures and uncached calls, without dispatching those calls again.
+An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
+On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
+An automatic restart keeps the accepted prefix; an interrupted validation may reject the proposal and ask you to resubmit.
+An explicit [resume](#resume-a-run) remains the way to rerun past calls deliberately.
+These guarantees cover recorded workflow SDK calls, not file writes, subprocesses, or other side effects done directly in Python.
+
 
 ## What The Script Can Call
 
