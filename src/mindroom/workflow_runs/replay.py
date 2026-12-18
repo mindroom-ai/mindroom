@@ -5,11 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
-from mindroom.workflow_runs.models import LIVE_NODE_STATES, NodeReceipt, WorkflowNode, WorkflowNodeState
+from mindroom.workflow_runs.models import (
+    ATTEMPT_DURABLE_WAITS,
+    LIVE_NODE_STATES,
+    NodeProtection,
+    NodeReceipt,
+    WorkflowNode,
+    WorkflowNodeState,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -25,7 +33,9 @@ __all__ = [
     "OWNER_NOT_READY",
     "RUN_ENDED",
     "TIMED_PREFIX",
+    "Action",
     "Outcome",
+    "Prefix",
     "call_outcome",
     "calling_node",
     "changed",
@@ -35,23 +45,36 @@ __all__ = [
     "may_have_written",
     "nested_key",
     "node_digest",
+    "ordinary_digest",
     "owns_child_group",
     "parent_group",
     "parse_timestamp",
     "receipt",
     "result_digest",
+    "saved_workflow",
     "sdk_transcript",
     "split_key",
     "unless_proven",
     "wire_digest",
 ]
 
-type _Action = Literal["hit", "attach", "raise_indeterminate", "run"]
+type Action = Literal[
+    "hit",
+    "attach",
+    "raise_indeterminate",
+    "run",
+    "current",
+    "identity",
+    "reconcile",
+    "recorded",
+    "mismatch",
+]
 type Outcome = tuple[WorkflowNodeState, object, dict[str, object] | None]
 
 # Written onto earlier-attempt rows after a node that ran, so they rerun without colliding with explicit reruns ('').
 DIRTY_DIGEST = "dirty"
 _UNPROVEN = "unproven:"
+_ORDERED = "ordered:"
 INTERRUPTED: dict[str, object] = {"kind": "interrupted", "message": "The call was interrupted before its tool ran."}
 # How the engine's wait for an agent with a timeout is named, before its job's ID.
 TIMED_PREFIX = "timed:"
@@ -107,14 +130,112 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
     if opaque:
         identity["opaque_inputs"] = True
     digest = node_digest(request.kind, {"args": request.args, "meta": identity})
+    if isinstance(inputs := identity.get("inputs"), str) and inputs.startswith(_ORDERED):
+        digest = _ORDERED + digest
     if opaque or (reused is not None and reused.wire_digest != digest):
         return _UNPROVEN + digest
     return digest
 
 
+def _legacy_group_wire(node: WorkflowNode) -> bool:
+    return (
+        node.kind == "group"
+        and node.request.get("op") in ("run", "foreach")
+        and not (node.wire_digest or "").removeprefix(_UNPROVEN).startswith(_ORDERED)
+    )
+
+
 def has_amendment_proof(node: WorkflowNode) -> bool:
-    """A recovery identity alone cannot authorize replacement code."""
-    return node.wire_digest is not None and not node.wire_digest.startswith(_UNPROVEN)
+    """A joined prefix needs an exact request and a settled, replayable result."""
+    return (
+        node.wire_digest is not None
+        and not node.wire_digest.startswith(_UNPROVEN)
+        and not _legacy_group_wire(node)
+        and node.state not in LIVE_NODE_STATES
+        and node.error != INTERRUPTED
+    )
+
+
+def saved_workflow(node: WorkflowNode | None, name: str) -> str | None:
+    """The exact source identity named by this saved `run()` group, if any."""
+    if (
+        node is not None
+        and node.kind == "group"
+        and node.request.get("op") == "run"
+        and node.request.get("name") == name
+    ):
+        sha256 = node.request.get("source_sha256")
+        return sha256 if isinstance(sha256, str) else None
+    return None
+
+
+def ordinary_digest(request: NodeRequest, saved: WorkflowNode | None) -> str:
+    """Compare a bare tool to its saved owner without resolving today's catalog."""
+    digest = node_digest(request.kind, request.args)
+    if saved is not None and request.kind == "tool" and "toolkit" not in request.args:
+        if saved.kind == "tool" and saved.digest not in ("", DIRTY_DIGEST):
+            bare = {k: v for k, v in saved.request.items() if k != "toolkit"}
+            if node_digest("tool", bare) == digest:
+                return saved.digest
+        elif saved.kind == "agent" and request.args.get("function") == "run_subagent":
+            return node_digest("tool", request.args | {"toolkit": "delegate"})
+    return digest
+
+
+@dataclass(slots=True)
+class _Entry:
+    node: WorkflowNode
+    seen: bool = False
+    joined: bool = False
+
+
+@dataclass(slots=True)
+class Prefix:
+    """A transient view of one protected prefix, in original sequence order."""
+
+    entries: dict[str, _Entry] = field(default_factory=dict)
+    failure: str | None = None
+
+    @classmethod
+    def load(cls, rows: Iterable[WorkflowNode]) -> Prefix:
+        """Load the prefix and infer which groups must already have joined."""
+        entries: dict[str, _Entry] = {}
+        last: dict[str, int] = {}
+        for row in reversed(list(rows)):
+            joined = row.protected is NodeProtection.SEALED or last.get(row.lane, -1) > row.idx
+            entries[row.key] = _Entry(row, joined=joined)
+            last[row.lane] = max(last.get(row.lane, -1), row.idx)
+        return cls(dict(reversed(entries.items())))
+
+    def out_of_order(self, node: WorkflowNode, *, strict: bool) -> bool:
+        """A retry may revisit a proved key, but a lane may not skip earlier recorded calls."""
+        if node.idx == 0 or self.seen(node):
+            return False
+        before = self.entries.get(f"{node.lane}@{node.idx - 1}")
+        return strict if before is None else not before.seen
+
+    def mark(self, key: str) -> None:
+        """Mark an admitted entry, not a source lookup or a speculative result read."""
+        if (entry := self.entries.get(key)) is not None:
+            entry.seen = True
+
+    def seen(self, node: WorkflowNode) -> bool:
+        """Return whether the caller has admitted this exact saved generation."""
+        entry = self.entries.get(node.key)
+        return entry is not None and entry.seen and entry.node.generation == node.generation
+
+    def omitted(self, key: str | None = None) -> WorkflowNode | None:
+        """Return the first unvisited call before crossing a root boundary."""
+        return next((entry.node for entry in self.entries.values() if not entry.seen and entry.node.key != key), None)
+
+    def closed_parent(self, key: str) -> WorkflowNode | None:
+        """Find an enclosing group proven joined, including by a subsequent call in its parent's lane."""
+        lane, _ = split_key(key)
+        while (parent := parent_group(lane)) is not None:
+            if (entry := self.entries.get(parent)) is not None and entry.joined:
+                return entry.node
+            lane = lane.rpartition("/")[0]
+        return None
 
 
 def parse_timestamp(text: str | None, *, utc: bool = False) -> datetime | None:
@@ -159,19 +280,63 @@ def may_have_written(started: bool | None) -> bool:
     return started is not False
 
 
-def decide(saved: WorkflowNode | None, digest: str, *, cached: bool) -> _Action:
-    """Decide what a submitted call does, given the reconciled node from an earlier attempt."""
+def decide(  # noqa: C901, PLR0911, PLR0912 - one outcome classification across replay policies
+    saved: WorkflowNode | None,
+    digest: str | None,
+    *,
+    cached: bool,
+    attempt: int | None = None,
+    wire: str | None = None,
+    members: tuple[str, ...] | None = None,
+    strict: bool = False,
+    reconciled: bool = True,
+) -> Action:
+    """Interpret a node once for ordinary retry/resume, protected recovery or read-only validation."""
     if saved is None:
         return "run"
+    live = saved.state in LIVE_NODE_STATES
+    current = saved.attempt == attempt and not saved.stale
+    if strict or saved.protected:
+        proof = saved.wire_digest
+        exact = proof == wire or proof == _UNPROVEN + (wire or "")
+        legacy = proof is None or _legacy_group_wire(saved)
+        if strict or (saved.protected is NodeProtection.SEALED and not legacy):
+            if not has_amendment_proof(saved) or proof != wire:
+                return "mismatch"
+        elif not exact or proof is None:
+            # LEGACY_COMPAT: Older SDK rows have ordinary identity or unordered group evidence.
+            # Last legacy release: v2026.12.552 (no wire evidence); unreleased prototype (unordered group evidence).
+            # Handling: Same-source recovery can use ordinary identity, without granting amendment proof.
+            # Coverage: tests/test_workflow_replay.py::test_legacy_group_evidence_recovers_but_cannot_prove_a_new_edit.
+            if not legacy:
+                return "mismatch"
+            if digest is None:
+                return "identity"
+            if (digest, members) != (saved.digest, saved.members):
+                return "mismatch"
+        if saved.error == INTERRUPTED or (
+            saved.state is WorkflowNodeState.QUEUED and saved.kind in ATTEMPT_DURABLE_WAITS
+        ):
+            return "run"
+        if not live:
+            return "recorded"
+    if current:
+        return "current"
+    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
+        return "run"
+    if live and not reconciled:
+        return "reconcile"
     if saved.state is WorkflowNodeState.INDETERMINATE:
         return "run" if not saved.digest else "raise_indeterminate"
+    if saved.protected:
+        return "attach"
+    if digest is None:
+        return "identity"
     if saved.digest != digest:
         return "run"
-    if saved.state in LIVE_NODE_STATES:
+    if live:
         return "attach"
-    if saved.state is WorkflowNodeState.COMPLETED and cached:
-        return "hit"
-    return "run"
+    return "hit" if saved.state is WorkflowNodeState.COMPLETED and cached else "run"
 
 
 def calling_node() -> tuple[str, str, int] | None:

@@ -985,14 +985,14 @@ async def test_request_that_was_let_in_before_its_attempt_was_replaced_gets_no_r
 
     Its key may be a call of that attempt already: the old script still gets the refusal, and no receipt of it.
     """
-    old, let_in = stack.attempt, stack.store.get_run(stack.run_id)
+    old = stack.attempt
     await stack.result("@0", "tool", _APPEND)
     await stack.end_attempt(ScriptRunState.FAILED)
     await stack.resume(stack.run_id)
     assert (await stack.submit("@0", "tool", _APPEND)).cached
 
     with pytest.raises(SupersededAttemptError):
-        await nodes_module.admit(stack.engine, let_in, old, NodeRequest("@0", "tool", _APPEND, {}))
+        await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _APPEND, {}))
     # And the engine keeps nothing for the attempt that the run left behind.
     assert list(stack.engine.launched) == [stack.attempt.run_id]
 

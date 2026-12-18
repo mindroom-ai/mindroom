@@ -57,10 +57,11 @@ async def test_amend_at_successful_return(local_stack: LocalWorkflowStack, match
     """The cut at return holds a replacement to the write that actually ran, even with caching disabled."""
     reached, release = _hold_tool(local_stack)
     original = """\
-from mindroom.workflow import tool
+from mindroom.workflow import parallel, tool
 
 def main(args):
     tool("counter", "append", cached=False, line=args.pop("line"))
+    tool("counter", "append", line="review")
     return "original report"
 """
     run = await local_stack.start(original, args={"line": "test"})
@@ -68,8 +69,13 @@ def main(args):
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await reached.wait()
         candidate = original.replace(
-            '    return "original report"',
-            '    tool("counter", "append", line="benchmark")\n    return "review report"',
+            '    tool("counter", "append", line="review")',
+            '    parallel([lambda: tool("counter", "append", line="benchmark"), '
+            'lambda: tool("counter", "append", line="audit")])\n'
+            '    tool("counter", "append", line="review")',
+        ).replace(
+            '"original report"',
+            '"review report"',
         )
         if not matches:
             candidate = candidate.replace('args.pop("line")', '"changed"')
@@ -91,7 +97,9 @@ def main(args):
     )
     assert done.state is WorkflowRunState.COMPLETED
     assert done.result == ("review report" if matches else "original report")
-    assert local_stack.counting_tool.lines == (["test", "benchmark"] if matches else ["test"])
+    first, *checks, last = local_stack.counting_tool.lines
+    assert (first, last) == ("test", "review")
+    assert sorted(checks) == (["audit", "benchmark"] if matches else [])
     status = json.loads(await local_stack.call("workflow_read", action="get", run_id=run.run_id))
     [decision] = status["amendments"]
     assert decision["status"] == ("applied" if matches else "rejected")
@@ -243,7 +251,9 @@ def main(args):
     done = await local_stack.engine.wait(run.run_id)
     assert done.error is None
     expected = [[8_400_000, "appended"], "appended"]
-    assert done.result == ([*expected, "review"] if change == "valid" else expected)
+    assert done.result == ([*expected, "review"] if change == "valid" else expected), local_stack.store.amendments(
+        run.run_id,
+    )
     assert local_stack.counting_tool.lines == ["test", "inspect", "benchmark" if change == "valid" else "old cleanup"]
     assert local_stack.counting_tool.failures == 1
     assert any(node.result_file is not None for node in local_stack.store.nodes(run.run_id))
@@ -606,7 +616,7 @@ def main(args):
     assert done.attempt == 2
     if restart_at != "ordinary":
         opaque = restart_at == "in-flight-opaque"
-        assert done.result == ("original" if opaque else "amended")
+        assert done.result == ("original" if opaque else "amended"), (done.error, local_stack.store.amendments(run_id))
         assert local_stack.counting_tool.lines == (
             ["first", "second", "third"] if opaque else ["first", "second", "third", "benchmark"]
         )
@@ -720,3 +730,86 @@ def main(args):
     assert local_stack.counting_tool.lines == ["test", "benchmark", "review"]
     latest, first = local_stack.store.amendments(run.run_id)
     assert (first.status, latest.status, latest.from_digest) == ("applied", "applied", first.to_digest)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("[1]", "(1,)"),
+        ("{1: 'value'}", "{'1': 'value'}"),
+        ("{'a': 1, 'b': 2}", "{'b': 2, 'a': 1}"),
+        ("[alias, alias]", "[alias, alias]"),
+        (r"'\U0001f600'", r"'\ud83d\ude00'"),
+        ("1", "PretendsInt(1)"),
+    ],
+    ids=["list-tuple", "typed-key", "dict-order", "aliased", "unicode", "subclass"],
+)
+async def test_saved_workflow_input_proof_distinguishes_python_values(
+    local_stack: LocalWorkflowStack,
+    before: str,
+    after: str,
+) -> None:
+    """A saved script can see Python differences even with no descendant SDK operations."""
+    reached, release = _hold_tool(local_stack, line="test")
+    workspace = local_stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "sub", "def main(args):\n    return repr(args)\n")
+    original = f"""\
+from mindroom.workflow import run, tool
+
+class PretendingType(type):
+    def __eq__(self, other):
+        return other is int
+
+class PretendsInt(int, metaclass=PretendingType):
+    def __repr__(self):
+        return "pretender"
+
+def main(args):
+    alias = []
+    shown = run("sub", {before})
+    tool("counter", "append", cached=False, line="test")
+    return ["original", shown]
+"""
+    run = await local_stack.start(original)
+    try:
+        await local_stack.until(reached.is_set)
+        candidate = original.replace(f'run("sub", {before})', f'run("sub", {after})').replace('"original"', '"amended"')
+        await _amend(local_stack, run.run_id, source=candidate, reason="Review")
+    finally:
+        release.set()
+    done = await local_stack.engine.wait(run.run_id)
+    assert done.error is None
+    assert isinstance(done.result, list)
+    assert done.result[0] == "original"
+    assert local_stack.counting_tool.lines == ["test"]
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert decision.status == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_prefetch_does_not_admit_a_new_root_group(local_stack: LocalWorkflowStack) -> None:
+    """Knowing a saved source name and speculating at a key cannot transfer authority."""
+    reached, release = _hold_tool(local_stack, line="test")
+    workspace = local_stack.context.agent_workspace_root(create=True)
+    save_source(workspace, "sub", "def main(args):\n    return args\n")
+    original = """from mindroom.workflow import tool
+
+def main(args):
+    tool("counter", "append", cached=False, line="test")
+    return "original"
+"""
+    run = await local_stack.start(original)
+    try:
+        await local_stack.until(reached.is_set)
+        candidate = original.replace("import tool", "import _gateway, tool").replace(
+            '    return "original"',
+            '    try:\n        _gateway().source("sub", key="@1")\n    except Exception:\n        pass\n    raise RuntimeError("after prefetch")',
+        )
+        await _amend(local_stack, run.run_id, source=candidate, reason="Review")
+    finally:
+        release.set()
+    done = await local_stack.engine.wait(run.run_id)
+    assert (done.result, done.revision) == ("original", None)
+    [decision] = local_stack.store.amendments(run.run_id)
+    assert decision.status == "rejected"

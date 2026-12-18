@@ -15,22 +15,24 @@ import pytest
 import pytest_asyncio
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
+from mindroom.config.models import ToolConfigEntry
 from mindroom.custom_tools.workflow import WorkflowTools
 from mindroom.event_journal.store import ToolJobStore
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.script_runs import manager as manager_module
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import RUNTIME_RESTARTED
 from mindroom.tool_jobs.runtime import call_job_id, legacy_call_job_id
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.turn_restrictions import TurnRestrictions
+from mindroom.workflow_runs import amendments, nodes
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import visible_messages
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import CallFailed, WorkflowStack, set_run, tool_args, workflow_stack
@@ -596,3 +598,66 @@ async def test_sdk_without_live_handoff_support_keeps_running(stack: WorkflowSta
     assert "worker SDK" in (decision.detail or "")
     await stack.finish_attempt(result="original")
     assert (await _ended_job(stack, first["job_id"])).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_stop_intent_refuses_new_controls_while_revocation_waits(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committed receipts survive Stop, but no new work is admitted while revocation is pending."""
+    handle = await _started(stack)
+    reached, release = asyncio.Event(), asyncio.Event()
+    original_revoke = stack.scripts.revoke
+
+    async def revoke(run_id: str, *, reason: str) -> None:
+        reached.set()
+        await release.wait()
+        await original_revoke(run_id, reason=reason)
+
+    monkeypatch.setattr(stack.scripts, "revoke", revoke)
+    control = {"run_id": handle["run_id"], "action": "steer", "message": "next"}
+    committed = await stack.call("workflow_write", **control, call_id="first")
+    attempt = stack.attempt
+    stopping = asyncio.create_task(stack.engine.cancel(stack.run_id, reason="stop"))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        with pytest.raises(CallFailed, match="no longer accepting live controls"):
+            await stack.call("workflow_write", **control, call_id="late")
+        assert await stack.call("workflow_write", **control, call_id="first") == committed
+        with pytest.raises(CallFailed, match="no longer accepting live controls"):
+            await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review")
+        with pytest.raises(SupersededAttemptError):
+            await nodes.submit_node(stack.engine, attempt, NodeRequest("@0", "value", {"op": "now"}, {}))
+    finally:
+        release.set()
+        await stopping
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_at", ["offer", "commit"])
+async def test_amendment_requires_direct_workflow_after_reload(stack: WorkflowStack, reload_at: str) -> None:
+    """Code Mode still permits the current workflow to report, but cannot authorize replacement code."""
+    await _started(stack)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    assert proposal["status"] == "queued"
+    if reload_at == "commit":
+        with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+            await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    stack.context.config.agents[stack.context.agent_name].tools = [
+        "counter",
+        "code_mode",
+        ToolConfigEntry(name="workflow", defer="code_mode"),
+    ]
+    if reload_at == "commit":
+        with pytest.raises(amendments.AmendmentControl, match=r"^rejected$"):
+            await nodes.finish(stack.engine, attempt, result="amended", error=None, continuation=f"v:{proposal['id']}")
+    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    assert _run(stack).result == "original"
+    assert _run(stack).revision is None
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "rejected"

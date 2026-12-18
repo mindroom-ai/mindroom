@@ -38,7 +38,6 @@ from mindroom.tool_jobs.runtime import (
     workflow_job_standing,
 )
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
-from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import (
     current_tool_call,
@@ -782,7 +781,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         return reopened
 
 
-def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
+def _require_live_owner(engine: WorkflowEngine, context: ToolRuntimeContext, run: WorkflowRun) -> None:
     identity = context.execution_identity
     call = current_tool_call()
     if (
@@ -810,7 +809,7 @@ def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
         or call is None
         or (call.function.registered_toolkit, call.function.name) != ("workflow", _WORKFLOW_WRITE)
         or call.context.session_id != identity.session_id
-        or not room_turn_offers(context.current_config, context.agent_name, "workflow", include_code_mode_only=False)
+        or not engine.has_live_control_access(run)
     ):
         msg = "Live workflow controls require the direct owner in the same conversation with current workflow access."
         raise WorkflowRunStoreError(msg)
@@ -833,7 +832,7 @@ def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
 async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
     engine, context = _runtime()
     run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
-    _require_live_owner(context, run)
+    _require_live_owner(engine, context, run)
     op_id = f"owner:{_inline_origin(context)}"
     source, reason = None, ""
     if action == "amend":
@@ -849,11 +848,10 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
         )
     async with (condition := engine.condition(run.run_id)):
         current = await run_blocking_until_complete(_owned, engine.store, context, run_id)
-        _require_live_owner(context, current)
-        if not engine.has_live_control_access(current):
-            msg = "Current access to this workflow is unavailable."
-            raise WorkflowRunStoreError(msg)
-        available = current.epoch == run.epoch and not (engine.is_stopping(run.run_id) or engine.shutting_down)
+        _require_live_owner(engine, context, current)
+        available = current.epoch == run.epoch and not (
+            engine.is_stopping(run.run_id, epoch=current.epoch) or engine.shutting_down
+        )
         if source is None:
             receipt = await run_blocking_until_complete(
                 partial(

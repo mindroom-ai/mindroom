@@ -35,6 +35,7 @@ from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunSta
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN, WORKFLOW_AUTO_RESUME_REASONS
 from mindroom.script_runs.store import ScriptRunNotFoundError
 from mindroom.tool_jobs.resources import ExecutionResources
+from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
@@ -64,7 +65,15 @@ from mindroom.workflow_runs.models import (
     nested_owner_parent,
 )
 from mindroom.workflow_runs.recovery import NO_ACCESS
-from mindroom.workflow_runs.replay import CALLING_NODE, OUT_OF_TIME, OWNER_NOT_READY, RUN_ENDED, TIMED_PREFIX, receipt
+from mindroom.workflow_runs.replay import (
+    CALLING_NODE,
+    OUT_OF_TIME,
+    OWNER_NOT_READY,
+    RUN_ENDED,
+    TIMED_PREFIX,
+    Prefix,
+    receipt,
+)
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -81,7 +90,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import ScriptResourceProfileName
     from mindroom.workflow_runs.amendments import Validation
-    from mindroom.workflow_runs.store import WorkflowRunStore
+    from mindroom.workflow_runs.store import PrepareNode, WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]
 
@@ -220,7 +229,7 @@ class WorkflowEngine:
         # with. No other attempt is served: one an earlier primary left is a leftover process.
         self.launched: dict[str, int] = {}
         self.validations: dict[str, Validation] = {}
-        self.failed_replays: dict[str, str] = {}
+        self.replays: dict[str, Prefix] = {}
         self.closed = False
         self.shutting_down = False
         self._runs: dict[str, _RunState] = {}
@@ -341,9 +350,12 @@ class WorkflowEngine:
     def _record_charge(self, run_id: str, at: float) -> None:
         self._state(run_id).charged_at = at
 
-    def is_stopping(self, run_id: str) -> bool:
-        """Return whether *run_id* is currently shutting down its live nodes."""
-        return (state := self._runs.get(run_id)) is not None and state.stopping
+    def is_stopping(self, run_id: str, *, epoch: int | None = None) -> bool:
+        """Check teardown, or also its irrevocable intent when admitting work for a particular epoch."""
+        state = self._runs.get(run_id)
+        return state is not None and (
+            state.stopping or (epoch is not None and state.stop_intent is not None and state.stop_intent[0] == epoch)
+        )
 
     async def run_ended(self, run_id: str) -> bool:
         """Return whether *run_id* is stopping or already terminal."""
@@ -444,6 +456,7 @@ class WorkflowEngine:
         dispatch: Callable[..., Awaitable[NodeReceipt]],
         *,
         dirty_after: bool = True,
+        prepare: PrepareNode | None = None,
     ) -> NodeReceipt:
         """Start a call that works, an agent's or a tool's, if its run has a place for it, or save it as queued.
 
@@ -451,21 +464,28 @@ class WorkflowEngine:
         order the calls came. The caller holds the run's lock.
         """
         over, places = await self.check_budget(run), self.places_for(run)
-        if not over and not places.waking and len(places.working) < places.limit:
+        ready = not over and not places.waking and len(places.working) < places.limit
+        if not ready or prepare is not None:
+            node = await asyncio.to_thread(
+                self.store.put_node,
+                replace(node, state=WorkflowNodeState.QUEUED),
+                run.epoch,
+                dirty_after=dirty_after,
+                prepare=prepare,
+            )
+        if ready:
             places.working.add(node.key)
             try:
                 return await dispatch(node)
-            except BaseException:
-                # A call whose node names its work by now keeps its place, for the wait that settles it.
+            except BaseException as exc:
                 await run_coroutine_until_complete(
                     self._drop_unclaimed_slot(run.run_id, node.key, run.epoch, generation=node.generation),
                 )
-                raise
-        put = partial(self.store.put_node, replace(node, state=WorkflowNodeState.QUEUED), run.epoch)
-        queued = await asyncio.to_thread(put, dirty_after=dirty_after)
+                if prepare is None or not isinstance(exc, ScriptRuntimeUnavailableError):
+                    raise
         if not over:
-            self.enqueue(run, queued.key, partial(dispatch, queued))
-        return receipt(queued)
+            self.enqueue(run, node.key, partial(dispatch, node))
+        return receipt(node)
 
     def enqueue(self, run: WorkflowRun, key: str, start: Callable[[], Awaitable[object]]) -> None:
         """Append *key* to *run*'s slot queue and pump if capacity is available."""
@@ -812,7 +832,8 @@ class WorkflowEngine:
 
     async def stamp(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
         """Apply a fenced `update_node` off the event loop."""
-        return await self._fenced(self.store.update_node, node, epoch, ignore, **changes)
+        owner = node if "attempt" in changes and changes["attempt"] != node.attempt else None
+        return await self._fenced(self.store.update_node, node, epoch, ignore, display_owner=owner, **changes)
 
     async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
         """Apply a fenced `settle_node` off the event loop."""
@@ -875,7 +896,12 @@ class WorkflowEngine:
     def has_live_control_access(self, run: WorkflowRun) -> bool:
         """Check the initiating owner's current access before offering or transferring live authority."""
         access = self.authorize(run)
-        return access is not None and not isinstance(access, str) and not access.turn_restrictions.no_tools
+        return (
+            access is not None
+            and not isinstance(access, str)
+            and not access.turn_restrictions.no_tools
+            and room_turn_offers(access.current_config, run.agent_name, "workflow", include_code_mode_only=False)
+        )
 
     def admit(
         self,
@@ -1259,7 +1285,7 @@ class WorkflowEngine:
                         self._clear_stop_intent(written.result())
                         self.launched.pop(attempt, None)
                         self.validations.pop(run.run_id, None)
-                        self.failed_replays.pop(run.run_id, None)
+                        self.replays.pop(run.run_id, None)
                         self._wake_run_nodes(run.run_id)
                         if (
                             written.result().state in TERMINAL_RUN_STATES
@@ -1414,12 +1440,12 @@ class WorkflowEngine:
                 )
                 raise WorkflowRunStoreError(msg)
         keys = set()
-        try:
-            for node_id in rerun:
-                node = await run_blocking_until_complete(nodes.node_by_id, self, run_id, str(node_id))
-                keys.add(node.key)
-        except LookupError as exc:
-            raise WorkflowRunStoreError(str(exc)) from exc
+        for node_id in rerun:
+            node = await run_blocking_until_complete(self.store.node_by_id, run_id, str(node_id))
+            if node is None:
+                msg = f"Run {run_id} has no call {node_id}."
+                raise WorkflowRunStoreError(msg)
+            keys.add(node.key)
         if not isinstance(admitted := self.admit(run, caller, limits), tuple):
             raise WorkflowRunStoreError(admitted or OWNER_NOT_READY)
         return frozenset(keys)

@@ -5,10 +5,12 @@ Level: pure (functions with no I/O).
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
-from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState
+from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState
 from mindroom.workflow_runs.replay import (
     DIRTY_DIGEST,
     call_outcome,
@@ -138,3 +140,26 @@ def test_digest_covers_name_and_ignores_key_order() -> None:
     assert digest != node_digest("session", {"prompt": "Check it", "name": "checker", "tools": ["shell"]})
     assert digest != node_digest("agent", {"prompt": "Check it", "name": "checker", "tools": ["shell", "file"]})
     assert node_digest("value", {}) == "9a49f22227188a1075ac17b9a2f8b637ede6532e06eaa1c09bf911d192a26f0a"
+
+
+def test_read_only_policy_replays_the_recorded_failure_not_a_new_effect() -> None:
+    """An exact failed outcome remains a failure, while ordinary resume may deliberately rerun it."""
+    node = replace(_done("@0", "d", attempt=1), state=WorkflowNodeState.FAILED, wire_digest="exact")
+    assert decide(node, "d", cached=False, strict=True, wire="exact") == "recorded"
+    assert decide(node, "d", cached=False, strict=True, wire="changed") == "mismatch"
+    assert decide(replace(node, wire_digest=None), "d", cached=False, strict=True, wire="exact") == "mismatch"
+    assert decide(node, "d", cached=False, attempt=2) == "run"
+    assert decide(node, "changed", cached=False, attempt=1) == "current"
+
+
+def test_legacy_group_evidence_recovers_but_cannot_prove_a_new_edit() -> None:
+    """Do not mistake a legacy sorted-JSON group signature for ordered Python proof."""
+    row = replace(
+        _done("@0", "d", attempt=1),
+        kind="group",
+        request={"op": "run"},
+        wire_digest="legacy",
+        protected=NodeProtection.SEALED,
+    )
+    assert decide(row, "d", cached=True, strict=True, wire="legacy") == "mismatch"
+    assert decide(row, "d", cached=True, wire="ordered:current") == "recorded"

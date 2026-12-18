@@ -1356,11 +1356,24 @@ class state:  # noqa: N801 - public SDK namespace.
 
 def _stable_inputs(value: object) -> dict[str, object]:
     """Record stable group inputs without imposing JSON serialization on ordinary Python values."""
+    seen: set[int] = set()
+
+    def encode(item: object) -> object:
+        kind = type(item)
+        if item is None or kind is bool or kind is int or kind is float or kind is str:
+            return item
+        if not (kind is list or kind is tuple or kind is dict) or id(item) in seen:
+            raise TypeError
+        seen.add(id(item))
+        if type(item) is dict:
+            return ["dict", [[encode(key), encode(value)] for key, value in item.items()]]
+        return [kind.__name__, [encode(value) for value in cast("list[object] | tuple[object, ...]", item)]]
+
     try:
-        stable = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        stable = json.dumps(encode(value), separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode()
     except (TypeError, ValueError, RecursionError):
-        return {"opaque_inputs": True}
-    return {"inputs": hashlib.sha256(stable.encode()).hexdigest()}
+        return {"opaque_inputs": True, "inputs": "ordered:opaque"}
+    return {"inputs": "ordered:" + hashlib.sha256(stable).hexdigest()}
 
 
 def _submit_group(
@@ -1385,6 +1398,8 @@ def _submit_group(
         args,
         {field_name: value for field_name, value in meta.items() if value is not None},
     )
+    if args.get("op") == "run":
+        lane.next_index += 1
     if group["state"] != "completed":
         # The key holds a call that may have run, which no lane of a group there may run again unasked.
         raise _failure(group, ToolError)
@@ -1414,17 +1429,16 @@ def run(name: str, args: object = None) -> object:
     if lane.path.count(":run") >= _MAX_RUN_DEPTH:
         msg = f"Nested run() depth limit ({_MAX_RUN_DEPTH}) exceeded."
         raise WorkflowError(msg)
-    planned_key = f"{lane.path}@{lane.next_index}"
-    raw, sha256 = _gateway().source(name, key=planned_key)
-    key = _next_key()
+    key = f"{lane.path}@{lane.next_index}"
     child_path = f"{lane.path}/{key.rpartition('@')[2]}:run"
     _submit_group(
         key,
-        {"op": "run", "name": name, "source_sha256": sha256},
+        {"op": "run", "name": name},
         lane,
         [child_path],
         evidence=_stable_inputs(args),
     )
+    raw, _ = _gateway().source(name, key=key)
     module_name = f"__workflow_run_{name}_{child_path}__"
     saved_lane = _local.lane
     try:

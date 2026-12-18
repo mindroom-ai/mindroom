@@ -15,7 +15,7 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext
 from mindroom.workflow_runs.answers import MAX_OPTION_BYTES, MAX_OPTIONS, RETRY_SECONDS, show_question
 from mindroom.workflow_runs.graph import node_label
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowNode, WorkflowNodeState, WorkflowRun
-from mindroom.workflow_runs.peers import NodeRef, read_call, valid_wait_seconds
+from mindroom.workflow_runs.peers import NodeRef, finish_inbox, read_call, valid_wait_seconds
 from mindroom.workflow_runs.peers import send as send_peer_message
 from mindroom.workflow_runs.replay import node_digest, result_digest
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
@@ -305,21 +305,24 @@ async def wait_for_messages(
 
 
 async def wait_inbox(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode, epoch: int, wait: float) -> None:
-    """Wait for a script's `inbox()` message call and settle its node when mail arrives or the deadline expires.
-
-    `script_op` already validated *wait*; raising here would leave the node waiting in a background task.
-    """
-    reader = NodeRef("script", 1, "script")
-    read_fn = partial(
-        read_call,
-        engine.store,
-        run.run_id,
-        op_id=f"{node.key}:{node.generation}",
-        reader=reader,
-        names=("script",),
-    )
-    cond, deadline = engine.condition(run.run_id), engine.clock() + wait
+    """Consume mail and settle the waiting generation together, or leave both unchanged."""
+    run_id = run.run_id
+    cond, deadline = engine.condition(run_id), engine.clock() + wait
     async with cond:
-        outcome = await _await_peer_mail(engine, cond, run.run_id, read_fn, wait, deadline)
-    await engine.settle_node(node, epoch, state=WorkflowNodeState.COMPLETED, result=outcome, ignore=True)
-    await engine.notify(run.run_id)
+        while not engine.is_stopping(run_id, epoch=epoch) and not await engine.run_ended(run_id):
+            remaining = deadline - engine.clock()
+            note = f"No message arrived within {wait:g} s." if remaining <= 0 else None
+            with suppress(SupersededAttemptError):
+                if await run_blocking_until_complete(partial(finish_inbox, engine.store, node, epoch, empty_note=note)):
+                    engine.wake_node(run_id, f"n{node.seq}")
+                    cond.notify_all()
+                    return
+                current = await run_blocking_until_complete(engine.store.get_node, run_id, node.key)
+                if (
+                    current is not None
+                    and current.generation == node.generation
+                    and current.state is WorkflowNodeState.WAITING
+                ):
+                    await engine.wait_for_change(cond, remaining)
+                    continue
+            return

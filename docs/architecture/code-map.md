@@ -306,8 +306,8 @@ Matrix sync callback
 | `workflow_constants.py` | Receipt and continuation keys and local workflow storage paths |
 | `workflow_runs/models.py` | Workflow run and node records, their states, dispatch handles, and the run ID |
 | `workflow_runs/store.py` | The SQLite store of workflow runs, nodes, usage entries, and log lines, with versioned migrations, spilled large results, and the epoch that every write of an attempt must name |
-| `workflow_runs/amendments.py` | The read-only replay and continuation fence for a live amendment, including protection of the accepted prefix through automatic recovery |
-| `workflow_runs/replay.py` | Pure replay rules: a call's digest, lane keys, what a submitted call does with the node saved at its key, dirty lanes, and stale nodes |
+| `workflow_runs/amendments.py` | Proposal lifecycle and continuation handoff for live workflow amendments |
+| `workflow_runs/replay.py` | Shared workflow replay decisions, wire and canonical request evidence, and protected prefix coverage |
 | `workflow_runs/engine.py` | The workflow engine: a run's attempts on the script runtime and the one check that admits each, per-run coordination state and concurrency places, working time, ending an attempt or run, and the run's state from its attempt |
 | `workflow_runs/budget_recovery.py` | Workflow agent admission and restart spend floors, including checkpoints whose usage has not settled |
 | `workflow_runs/nodes.py` | Script gateway calls and node dispatch: admitting and replaying saved calls on resume, tool nodes and delegated gates on the broker with their dispatch handles, reconciling unsettled nodes from their handles, and observing script exit after finish |

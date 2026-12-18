@@ -108,19 +108,8 @@ def _refusals() -> Iterator[None]:
     """Answer the engine's refusals with the statuses the SDK acts on: 409 makes a superseded script exit."""
     try:
         yield
-    except amendments.AmendmentOffer as offer:
-        raise HTTPException(
-            status_code=412,
-            detail={
-                "amendment": "offer",
-                "revision": offer.revision,
-                "source": offer.source,
-            },
-        ) from offer
-    except amendments.AmendmentApplied as exc:
-        raise HTTPException(status_code=412, detail={"amendment": "applied"}) from exc
-    except amendments.AmendmentRejected as exc:
-        raise HTTPException(status_code=412, detail={"amendment": "rejected"}) from exc
+    except amendments.AmendmentControl as exc:
+        raise HTTPException(status_code=412, detail=exc.detail) from exc
     except SupersededAttemptError as exc:
         raise HTTPException(status_code=409, detail="superseded") from exc
     except LookupError as exc:

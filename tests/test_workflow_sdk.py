@@ -26,7 +26,7 @@ from mindroom.script_runs.launch_contract import (
     WORKFLOW_SUPERSEDED_EXIT_CODE,
 )
 from mindroom.script_runs.transport import ScriptGatewayTransport
-from mindroom.workflow_runs.replay import node_digest, result_digest
+from mindroom.workflow_runs.replay import node_digest
 from tests.workflow_helpers import TOKEN, FakeWorkflowGateway, completed, failed, sdk_env
 
 if TYPE_CHECKING:
@@ -1135,10 +1135,15 @@ def test_labels_follow_immediate_lanes_in_nested_fan_outs(gateway: FakeWorkflowG
     leaves = [f"{named}/0:{_item(part)}" for part in parts]
     other = f"{unnamed}/0:{_item(False)}"
     assert {node["key"]: node["meta"] for node in gateway.nodes_of_kind("group")} == {
-        "@0": {"cached": True, "members": [outer], "inputs": result_digest([batch])},
+        "@0": {"cached": True, "members": [outer], "inputs": sdk._stable_inputs([batch])["inputs"]},
         f"{outer}@1": {"cached": True, "members": [named, unnamed], "label": "Batch"},
-        f"{named}@0": {"cached": True, "members": leaves, "label": "collect parts", "inputs": result_digest(parts)},
-        f"{unnamed}@0": {"cached": True, "members": [other], "inputs": result_digest([False])},
+        f"{named}@0": {
+            "cached": True,
+            "members": leaves,
+            "label": "collect parts",
+            "inputs": sdk._stable_inputs(parts)["inputs"],
+        },
+        f"{unnamed}@0": {"cached": True, "members": [other], "inputs": sdk._stable_inputs([False])["inputs"]},
     }
     tools = gateway.nodes_of_kind("tool")
     labels = {node["key"]: cast("dict[str, object]", node["meta"]).get("label") for node in tools}

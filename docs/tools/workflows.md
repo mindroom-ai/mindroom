@@ -123,7 +123,8 @@ A run that another call resumed since belongs to that call: the earlier one neit
 
 ## Steer Or Amend A Live Run
 
-The agent and requester that own a root run can intervene from its exact room and thread, with current workflow tool access and the usual approval and hook policy.
+The agent and requester that own a root run can intervene from its exact room and thread, with current direct workflow tool access and the usual approval and hook policy.
+An interactive approval card for either action can expose the submitted arguments to the room, even though the workflow progress card does not.
 These calls return inline; omit `background_after`.
 Headless sessions, unattended or indirect calls, delegated children, and restricted turns cannot use them.
 

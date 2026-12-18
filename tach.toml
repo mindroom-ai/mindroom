@@ -4337,12 +4337,14 @@ expose = [
     "owned_run",
     "redact_json_text",
     "sum_usage",
+    "PrepareNode",
     "WorkflowConnection",
     "WorkflowRow",
     "is_sandboxed_workflow_request",
     "open_workflow_run_store",
     "workflow_store_read_errors",
     "require_live_control",
+    "withdraw_unread",
 ]
 
 [[modules]]
@@ -4358,7 +4360,9 @@ expose = [
     "NO_AGENTS",
     "OUT_OF_TIME",
     "OWNER_NOT_READY",
+    "Action",
     "Outcome",
+    "Prefix",
     "RUN_ENDED",
     "TIMED_PREFIX",
     "call_outcome",
@@ -4370,6 +4374,8 @@ expose = [
     "may_have_written",
     "nested_key",
     "node_digest",
+    "ordinary_digest",
+    "saved_workflow",
     "owns_child_group",
     "parent_group",
     "parse_timestamp",
@@ -4555,14 +4561,14 @@ expose = [
     "peek_unread",
     "peer_op_id",
     "read_call",
-    "script_op",
+    "finish_inbox",
+    "prepare_script_peer",
     "send",
     "session_turn_message",
     "set_state",
     "valid_wait_seconds",
     "visible_messages",
     "visible_messages_with_omitted",
-    "withdraw_unread",
     "steer",
 ]
 
@@ -4651,9 +4657,8 @@ visibility = ["mindroom.api.workflow_gateway", "mindroom.workflow_runs.nodes"]
 [[interfaces]]
 from = ["mindroom.workflow_runs.amendments"]
 expose = [
-    "AmendmentApplied", "AmendmentOffer", "AmendmentRejected", "boundary", "complete", "fail_recovery",
-    "recover_call", "reject", "replay", "require_new_call", "require_recovered", "require_running", "require_unparked",
-    "require_replay_ok", "verify_continuation",
+    "AmendmentControl", "boundary", "complete", "reject",
+    "require_running", "verify_continuation",
 ]
 
 [[modules]]
@@ -4686,9 +4691,7 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.workflow_runs.nodes"]
 expose = [
-    "admit",
     "finish",
-    "node_by_id",
     "node_receipt",
     "node_record",
     "reconcile",
@@ -4748,6 +4751,7 @@ depends_on = [
     "mindroom.script_runs.broker",
     "mindroom.script_runs.launch_contract",
     "mindroom.script_runs.manager",
+    "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
 ]
@@ -4856,7 +4860,6 @@ path = "mindroom.custom_tools.workflow"
 depends_on = [
     "mindroom.dispatch_source",
     "mindroom.tool_system.agent_tool_calls",
-    "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.invocation",
     "mindroom.turn_origin",
     "mindroom.background_tasks",

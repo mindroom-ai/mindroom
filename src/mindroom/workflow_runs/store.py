@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 __all__ = [
     "SCHEMA_VERSION",
     "InvocationCost",
+    "PrepareNode",
     "SupersededAttemptError",
     "UsageSummary",
     "UsageTotals",
@@ -87,6 +88,7 @@ __all__ = [
     "redact_json_text",
     "require_live_control",
     "sum_usage",
+    "withdraw_unread",
     "workflow_store_read_errors",
 ]
 
@@ -199,6 +201,9 @@ class WorkflowRunWorker:
     resource_profile: str | None
     sandbox_json: str | None
     created_at: str
+
+
+type PrepareNode = Callable[[WorkflowConnection, WorkflowNode], WorkflowNode]
 
 
 class WorkflowRunStoreError(ValueError):
@@ -566,37 +571,9 @@ class WorkflowRunStore:
 
         self.write(decide, run_id=run.run_id, changed=run.run_id)
 
-    def reuse_protected(self, run: WorkflowRun, node: WorkflowNode) -> None:
-        """Restamp a protected SDK node and its display-only nested run groups, without changing outcomes."""
-
-        def reuse(connection: WorkflowConnection) -> None:
-            _fenced(connection, run.run_id, run.epoch)
-            keys = [node.key]
-            if node.kind != "group":
-                where = "run_id = ? AND lane = ? AND kind = 'group'"
-                rows = _select_node_rows(connection, where, (run.run_id, node.key), light=True)
-                keys.extend(
-                    group.key
-                    for group in map(_node_from_row, rows)
-                    if "child_run_id" in group.links and owns_child_group(node, group)
-                )
-            for key in keys:
-                connection.execute(
-                    "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? AND key = ?",
-                    (run.attempt, run.run_id, key),
-                )
-
-        self.write(reuse, run_id=run.run_id, changed=run.run_id)
-
-    def next_protected(self, run: WorkflowRun, *, except_key: str = "") -> int | None:
-        """Name a protected call not yet replayed by this attempt, without reading its payload."""
-        with self.read_connection() as connection:
-            row = connection.execute(
-                "SELECT seq FROM workflow_nodes WHERE run_id = ? AND protected != 0 AND attempt != ? AND key != ? "
-                "ORDER BY seq LIMIT 1",
-                (run.run_id, run.attempt, except_key),
-            ).fetchone()
-        return None if row is None else int(row["seq"])
+    def protected_nodes(self, run_id: str) -> list[WorkflowNode]:
+        """Read the durable recovery prefix without loading request and result payloads."""
+        return self._select_nodes("run_id = ? AND protected != 0", (run_id,), light=True)
 
     def note_budget_stop(
         self,
@@ -712,12 +689,21 @@ class WorkflowRunStore:
         write: Callable[[WorkflowConnection], tuple[T, _SettlementListener | None]],
     ) -> T:
         """Fire the listener captured by the fenced write only after commit."""
-        result, settled = self.write(write, run_id=run_id, changed=run_id)
+        result, settled = self.write(write, run_id=run_id)
+        if result and self.on_change is not None:
+            self.on_change(run_id)
         if settled is not None:
             settled()
         return result
 
-    def put_node(self, node: WorkflowNode, epoch: int, *, dirty_after: bool = False) -> WorkflowNode:
+    def put_node(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        dirty_after: bool = False,
+        prepare: PrepareNode | None = None,
+    ) -> WorkflowNode:
         """Claim a new key, or the next generation of a saved one, for the holder of *epoch*; return the node as stored.
 
         A new key gets the run's next sequence number and a saved one keeps its own.
@@ -744,9 +730,15 @@ class WorkflowRunStore:
                     msg = f"Node {node.key} is at generation {saved['generation']}; generation {node.generation} cannot replace it."
                     raise WorkflowRunConflictError(msg)
                 seq = saved["seq"]
-            preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, node.result)
+            prepared = node if prepare is None else prepare(connection, node)
+            if saved is not None and (
+                (node.kind in ("agent", "turn") and prepared.state in LIVE_NODE_STATES)
+                or (node.kind == "send" and prepared.state is WorkflowNodeState.COMPLETED)
+            ):
+                withdraw_unread(connection, node.run_id, node.key, saved["generation"])
+            preview, result_file, spill = self._prepare_result(node.run_id, seq, node.generation, prepared.result)
             stored = replace(
-                node,
+                prepared,
                 seq=seq,
                 result=preview,
                 result_file=result_file,
@@ -754,8 +746,8 @@ class WorkflowRunStore:
             )
             _put_node(connection, stored)
             _write_spill(connection, stored.run_id, stored.seq, stored.generation, spill)
-            settled = node.state in _ENDED_NODE_STATES and node.members is None
-            _count_progress(connection, node.run_id, node.state, settled=settled)
+            settled = stored.state in _ENDED_NODE_STATES and stored.members is None
+            _count_progress(connection, node.run_id, stored.state, settled=settled)
             if dirty_after:
                 _forget_after(connection, node.run_id, node.key, node.attempt)
             return stored, self._settlement_listener(node.run_id) if settled else None
@@ -778,6 +770,7 @@ class WorkflowRunStore:
         epoch: int,
         *,
         dirty_after: bool = False,
+        display_owner: WorkflowNode | None = None,
         **changes: object,
     ) -> bool:
         """Stamp fields on *generation* of a node for the holder of *epoch*; false when the node has moved on.
@@ -806,8 +799,11 @@ class WorkflowRunStore:
                 if row is None:
                     return False
                 _forget_after(connection, run_id, key, row["attempt"])
-                return True
-            return updated.rowcount == 1
+            elif updated.rowcount != 1:
+                return False
+            if display_owner is not None and display_owner.kind != "group":
+                _adopt_display_groups(connection, display_owner, changes["attempt"])
+            return True
 
         return self.write(stamp, run_id=run_id, changed=run_id)
 
@@ -904,11 +900,13 @@ class WorkflowRunStore:
         error: dict[str, object] | None = None,
         links: Mapping[str, str] | None = None,
         dirty_after: bool = False,
+        waiting_result: Callable[[WorkflowConnection], object | None] | None = None,
     ) -> bool:
         """Record how *generation* of a node ended, for the holder of *epoch*; false when it moved on or has an outcome.
 
         An unsettled node takes any end, and an `indeterminate` one takes the proven outcome of a late receipt.
         Nonempty *links* augment the saved links, taking precedence on shared keys.
+        A waiting result may consume local mail and must return None if there is nothing to settle yet.
         """
         if state not in _ENDED_NODE_STATES:
             msg = f"A node settles into an ended state, not {state}."
@@ -927,7 +925,12 @@ class WorkflowRunStore:
             proven = saved["state"] == WorkflowNodeState.INDETERMINATE and state is not WorkflowNodeState.INDETERMINATE
             if saved["state"] in _ENDED_NODE_STATES and not proven:
                 return False, None
-            preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, result)
+            value = result
+            if waiting_result is not None and (
+                saved["state"] != WorkflowNodeState.WAITING or (value := waiting_result(connection)) is None
+            ):
+                return False, None
+            preview, result_file, spill = self._prepare_result(run_id, saved["seq"], generation, value)
             projection = ""
             if pg:
                 merged = json.loads(saved["links_json"]) if links else None
@@ -1413,9 +1416,9 @@ class WorkflowRunStore:
             rows = connection.execute(query, bound).fetchall()
         return [_run_from_row(row) for row in rows]
 
-    def _select_nodes(self, where: str, params: tuple[object, ...]) -> list[WorkflowNode]:
+    def _select_nodes(self, where: str, params: tuple[object, ...], *, light: bool = False) -> list[WorkflowNode]:
         with self.read_connection() as connection:
-            rows = _select_node_rows(connection, where, params)
+            rows = _select_node_rows(connection, where, params, light=light)
         return [_node_from_row(row) for row in rows]
 
     def _cache_get[K, V](self, cache: OrderedDict[K, V], key: K | None) -> V | None:
@@ -1969,6 +1972,17 @@ def _update_amendments(
                 )
 
 
+def _adopt_display_groups(connection: WorkflowConnection, node: WorkflowNode, attempt: object) -> None:
+    where = "run_id = ? AND lane = ? AND kind = 'group'"
+    rows = _select_node_rows(connection, where, (node.run_id, node.key), light=True)
+    for group in map(_node_from_row, rows):
+        if "child_run_id" in group.links and owns_child_group(node, group):
+            connection.execute(
+                "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? AND key = ?",
+                (attempt, node.run_id, group.key),
+            )
+
+
 def _protect_transcript(connection: WorkflowConnection, run: WorkflowRun, protection: NodeProtection) -> None:
     """Protect recorded SDK work in the same transaction as the decision or attempt change."""
     where = "run_id = ? AND attempt = ? AND stale = 0"
@@ -1993,6 +2007,15 @@ def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, 
     )
     if changed.rowcount:
         _append_log(connection, run_id, f"Workflow amendment {status}.")
+
+
+def withdraw_unread(connection: WorkflowConnection, run_id: str, sender_key: str, generation: int) -> int:
+    """Withdraw an old generation's unread mail when its replacement is recorded."""
+    return connection.execute(
+        "UPDATE workflow_messages SET withdrawn = 1 "
+        "WHERE run_id = ? AND sender_key = ? AND sender_generation = ? AND withdrawn = 0 AND was_read = 0",
+        (run_id, sender_key, generation),
+    ).rowcount
 
 
 def require_live_control(connection: WorkflowConnection, run_id: str, epoch: int | None) -> None:

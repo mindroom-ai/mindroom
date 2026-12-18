@@ -20,6 +20,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.config.models import ToolConfigEntry
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState, utc_timestamp
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, RUNTIME_RESTARTED
@@ -1094,6 +1095,7 @@ async def test_settle_held_across_two_takeovers_marks_nothing_of_the_later_attem
 @pytest.mark.asyncio
 async def test_ordinary_group_cache_hit_cannot_supply_missing_amendment_proof(stack: WorkflowStack) -> None:
     """Ordinary resume may reuse a group whose changed metadata an amendment must not treat as original."""
+    stack.context.config.agents[stack.context.agent_name].tools.append(ToolConfigEntry(name="workflow"))
     meta = {"members": ["/0:p0"], "max_concurrent": 1}
     await stack.submit("@0", "group", _FOREACH, meta)
     await stack.result("/0:p0@0", "tool", _A)
@@ -1177,7 +1179,7 @@ async def test_call_and_stop_of_an_attempt_that_the_run_moved_on_from_reach_no_l
     current = stack.store.get_run(stack.run_id)
 
     with pytest.raises(SupersededAttemptError):
-        await nodes_module.admit(stack.engine, asked, old, NodeRequest("@0", "tool", _A, {}))
+        await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _A, {}))
     out_of_time = {"reason": "Out of time.", "state": WorkflowRunState.INTERRUPTED, "epoch": asked.epoch}
     stopped = await stack.engine.cancel(stack.run_id, **out_of_time)
 

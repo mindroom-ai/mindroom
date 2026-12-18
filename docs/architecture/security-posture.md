@@ -300,7 +300,9 @@ Live steering and amendment require the initiating requester and agent in the ex
 Detached, delegated, indirect, unattended, and restricted callers cannot borrow the run's grants.
 An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
 This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
-Room workflow progress and tool previews do not include proposed source, the reason, or owner mail.
+Room workflow progress and tool trace previews do not include proposed source, the reason, or owner mail.
+Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
+A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](../tools/workflows.md#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.

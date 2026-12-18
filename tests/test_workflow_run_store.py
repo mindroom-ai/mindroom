@@ -1290,7 +1290,7 @@ def test_queued_amendment_protects_sdk_calls_without_a_revision(open_backend_sto
     ]
 
 
-def test_reuse_protected_only_restamps_current_child_groups(open_backend_store: OpenStore, tmp_path: Path) -> None:
+def test_adopting_node_only_restamps_current_child_groups(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """A recovered SDK tool keeps its own display group, not a group from a prior rerun."""
     store = open_backend_store(tmp_path / "w.sqlite3")
     run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=3))
@@ -1309,7 +1309,16 @@ def test_reuse_protected_only_restamps_current_child_groups(open_backend_store: 
             ),
             run.epoch,
         )
-    store.reuse_protected(run, parent)
+    assert store.update_node(
+        run.run_id,
+        parent.key,
+        parent.generation,
+        run.epoch,
+        display_owner=parent,
+        attempt=run.attempt,
+        stale=False,
+        cached=True,
+    )
     assert [(node.attempt, node.stale, node.cached) for node in store.nodes(run.run_id, include_stale=True)] == [
         (3, False, True),
         (1, True, False),
@@ -2079,27 +2088,31 @@ def test_script_state_receipts_distinguish_edited_requests(
     tmp_path: Path,
     op: str,
 ) -> None:
-    """Without a saved node, the same request retries once, but edited arguments get a distinct receipt."""
+    """Edited versioned requests do not adopt legacy orphan receipts."""
     store = open_backend_store(tmp_path / "workflow.sqlite3")
-    store.reserve_run(_run())
-    call: dict[str, object] = {"op": op, "key": "phase", "value": "draft", "expected_version": 0}
-    edited = call | {"value": "ready", "expected_version": 1}
-    first = True, {"key": "phase", "saved": True, "version": 1}
-    second = True, {"key": "phase", "saved": True, "version": 2}
-    for args, expected in ((call, first), (edited, second), (dict(reversed(tuple(call.items()))), first)):
-        node = _node(kind="state", request=args, digest=node_digest("state", args))
-        assert peers.script_op(store, node) == expected
-    assert peers.all_state(store, _RUN_A) == {"phase": "ready"}
+    run, _ = store.reserve_run(_run())
+    call: dict[str, object] = {"op": op, "key": "phase", "value": "ready", "expected_version": 0}
+    with store.write_transaction(run_id=run.run_id) as conn:
+        conn.execute(
+            "INSERT INTO workflow_peer_calls VALUES (?, ?, ?)",
+            (run.run_id, "@0:1:earlier", '{"saved":false}'),
+        )
+    node = store.put_node(
+        _node(kind="state", request=call, digest=node_digest("state", call), state=WorkflowNodeState.COMPLETED),
+        run.epoch,
+        prepare=peers.prepare_script_peer,
+    )
+    assert node.result == {"key": "phase", "saved": True, "version": 1}
+    assert peers.all_state(store, run.run_id) == {"phase": "ready"}
 
 
 def test_script_set_versioned_requires_expected_version(open_store: OpenStore, tmp_path: Path) -> None:
     """A versioned write without a precondition must not turn into an unconditional write."""
     store = open_store(tmp_path / "workflow.sqlite3")
-    store.reserve_run(_run())
+    run, _ = store.reserve_run(_run())
     args: dict[str, object] = {"op": "set_versioned", "key": "phase", "value": "draft"}
-    node = _node(kind="state", request=args, digest=node_digest("state", args))
-    with pytest.raises(WorkflowRunStoreError, match=r"expected_version is required for set_versioned\."):
-        peers.script_op(store, node)
+    node = store.put_node(_node(kind="state", request=args), run.epoch, prepare=peers.prepare_script_peer)
+    assert node.error == {"kind": "failed", "message": "expected_version is required for set_versioned."}
     assert peers.all_state(store, _RUN_A) == {}
 
 
@@ -2178,7 +2191,10 @@ def test_worker_sources_questions_and_nested_usage(open_backend_store: OpenStore
     assert _saved(store) == replacement
 
 
-def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, tmp_path: Path) -> None:
+def test_peer_routing_receipts_and_session_turns(  # noqa: PLR0915 - peer routing lifecycle
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+) -> None:
     """Frozen broadcast, self filtering, durable turn cursors, delivery and graph projections agree across stores."""
     store, other = (open_backend_store(tmp_path / "workflow.sqlite3") for _ in range(2))
     run, _ = store.reserve_run(_run(attempt=1))
@@ -2202,24 +2218,30 @@ def test_peer_routing_receipts_and_session_turns(open_backend_store: OpenStore, 
         "label": "",
         "session": True,
     }
-    assert peers.session_turn_message(store, run.run_id, session, prior.key, prior.generation, "first") == "first"
+    assert prior.request.get("effective_message") is None
     with peers.peek_unread(other, run.run_id, bob, ("bob", "*")) as rows:
         assert [(seq, item["text"]) for seq, item in rows] == [(2, "hello")]
     peers.ack_unread(other, run.run_id, bob, [2])
     peers.ack_unread(other, run.run_id, bob, [1])  # Never rewind the cursor.
     assert send(op_id="from-last-turn", sender=bob, to="bob", text="self") == {"delivered": 0, "held": True}
     assert send(op_id="new", sender=alice, to="bob", text="between turns")["delivered"] == 1
-    assert peers.withdraw_unread(other, run.run_id, late.key, 1) == 0
+    with other.write_transaction(run_id=run.run_id) as conn:
+        assert store_module.withdraw_unread(conn, run.run_id, late.key, 1) == 0
     send(op_id="to-withdraw", sender=alice, to="bob", text="never seen")
     send(op_id="to-withdraw-too", sender=alice, to="late", text="never seen")
     # Acknowledge only the delivered prefix and leave the original broadcast intact.
     peers.ack_unread(other, run.run_id, bob, [4])
-    assert peers.withdraw_unread(other, run.run_id, alice.key, 1) == 2
+    with other.write_transaction(run_id=run.run_id) as conn:
+        assert store_module.withdraw_unread(conn, run.run_id, alice.key, 1) == 2
     send(op_id="after", sender=alice, to="bob", text="雪\0later")
-    delivered = peers.session_turn_message(other, run.run_id, session, "@9", 1, "second", prev_turn=prior)
-    assert delivered == "Messages received since your last turn:\nalice: 雪\0later\n\nsecond"
+    turn = other.put_node(
+        _node("@9", kind="turn", request={"message": "second"}, session_key=session.key),
+        0,
+        prepare=partial(peers.session_turn_message, session=session, prev_turn=prior, prefix=""),
+    )
+    assert turn.request["effective_message"] == "Messages received since your last turn:\nalice: 雪\0later\n\nsecond"
     send(op_id="after-replay", sender=alice, to="bob", text="next read")
-    assert peers.session_turn_message(store, run.run_id, session, "@9", 1, "second", prev_turn=prior) == delivered
+    assert store.get_node(run.run_id, "@9") == turn
     reader = peers.NodeRef("@9", 1, "bob", session.key)
     fresh = peers.read_call(other, run.run_id, op_id="read", reader=reader, names=("bob", "*"))
     assert fresh is not None
