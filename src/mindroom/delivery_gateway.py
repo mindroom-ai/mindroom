@@ -937,7 +937,8 @@ class DeliveryGateway:
             observe_delivered=self._observe_delivered,
             event_type="m.room.message",
             sending_device_id=self.deps.sending_device_id(),
-            resolve_delivered=self._delivered_under_a_previous_device,
+            resolve_delivered=self._find_delivered_event,
+            repair_delivered=self._deliver_missing_continuations,
             handoff=handoff,
             completes_turns=True,
             process_shutdown_requested=current_task_is_process_shutdown,
@@ -958,15 +959,16 @@ class DeliveryGateway:
             event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
             observe_delivered=None,
+            repair_delivered=None,
         )
 
-    async def _delivered_under_a_previous_device(self, claimed: MatrixDelivery) -> str | None:
-        """Return the exact marker-bearing event an earlier device delivered."""
+    async def _find_delivered_event(self, claimed: MatrixDelivery) -> str | None:
+        """Look up the exact marker-bearing event from a previous attempt."""
         client = self._ready_client()
         response_sender = client.user_id
         if not response_sender:
             return None
-        event_id = await find_outbox_delivery_event_id_via_room_messages(
+        return await find_outbox_delivery_event_id_via_room_messages(
             client,
             claimed.room_id,
             delivery_sender=response_sender,
@@ -975,9 +977,6 @@ class DeliveryGateway:
             delivery_content=_reply_row_wire_content(claimed),
             delivery_event_type=claimed.event_type,
         )
-        if event_id is not None:
-            await self._deliver_missing_continuations(claimed)
-        return event_id
 
     async def _deliver_missing_continuations(self, claimed: MatrixDelivery) -> None:
         """Send the continuation events an earlier device never got into the room.
@@ -1008,6 +1007,8 @@ class DeliveryGateway:
             delivery_event_type=claimed.event_type,
         )
         for index in missing_indices:
+            if claimed.membership_epoch != await self.deps.outbox.membership_epoch(claimed.room_id):
+                return
             await self._send_frozen(
                 claimed,
                 continuations[index],
