@@ -18,6 +18,9 @@ from mindroom.matrix.event_types import (
     WORKFLOW_QUESTION_CONTENT_KEY,
     WORKFLOW_RUN_CONTENT_KEY,
 )
+from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, PROCESS_EXIT_OBSERVED
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import interactions
 from mindroom.workflow_runs.answers import (
@@ -245,6 +248,43 @@ async def test_restart_adopts_a_visible_question_read_only(stack: WorkflowStack,
         await stack.recover()
     assert (await stack.submit("@0", "ask", _WHEN)).result == "after lunch"
     assert len(_posts(stack)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["plugin-reload", "process-exit"])
+async def test_revoked_attempt_only_recovers_already_visible_questions(stack: WorkflowStack, revocation: str) -> None:
+    """A durably revoked attempt cannot first post a question while process cleanup is pending."""
+    card = await _ask(stack, request=_WHEN)
+    run = stack.store.get_run(stack.run_id)
+    stack.store.update_node(stack.run_id, "@0", 1, run.epoch, links={})
+    room = _room(stack)
+    room.refuse_sends = True
+    with pytest.raises(ScriptRuntimeUnavailableError, match="could not be posted"):
+        await stack.submit("@1", "ask", _DEPLOY)
+
+    script_run_id = stack.attempt.run_id
+    if revocation == "plugin-reload":
+        pending = stack.script_store.request_cancel(script_run_id, reason=PLUGIN_TOOLS_CHANGED)
+    else:
+        pending = stack.script_store.record_process_exit(
+            script_run_id,
+            exit_code=0,
+            error=None,
+            output="",
+            cancellation_reason=PROCESS_EXIT_OBSERVED,
+        )
+    assert pending.state is ScriptRunState.RUNNING
+    assert not pending.accepts_calls
+    room.refuse_sends = False
+    room.client.room_messages = AsyncMock(return_value=_visible_card_page(stack))
+    room.client.room_send.reset_mock()
+
+    await stack.views.show(stack.run_id)
+
+    assert [event_id for event_id, _ in _posts(stack)] == [card["card_event_id"]]
+    sent = [call.kwargs["content"] for call in room.client.room_send.await_args_list]
+    assert not any(WORKFLOW_QUESTION_CONTENT_KEY in content for content in sent)
+    assert await _answer(stack, card, text="after lunch") == "accepted"
 
 
 @pytest.mark.asyncio
