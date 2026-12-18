@@ -12,6 +12,7 @@ from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
     PreparedIngress,
+    authored_prompt_for_event,
     dispatch_prompt_for_event,
     payload_metadata_from_source,
 )
@@ -551,11 +552,12 @@ def build_prepared_turn(
     }
     # A queued edit keeps its original event ID and relation, but no longer carries the original text.
     human_prompts = tuple(
-        (item.event.event_id, source_event_prompts[item.event.event_id])
+        (item.event.event_id, text)
         for item in ordered_pending_events
         if item.facts.is_requester_authored_message
         and item.event.event_id not in source_event_revisions
         and not EventInfo.from_event(item.event.source).is_edit
+        and (text := authored_prompt_for_event(item.event, source_event_prompts[item.event.event_id]))
     )
     return PreparedTurn(
         original_human_prompts=human_prompts,

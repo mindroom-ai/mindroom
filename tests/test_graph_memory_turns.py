@@ -13,7 +13,7 @@ import pytest
 from mindroom.coalescing.batch import requester_coalescing_key
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY, VOICE_PREFIX
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind
@@ -215,7 +215,7 @@ async def test_graph_mutation_excludes_the_source_across_replay(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-voice", "with-bridge"])
+@pytest.mark.parametrize("case", ["two-originals", "one-revised", "with-media", "with-bridge"])
 async def test_graph_learns_authored_sources_of_a_routed_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -233,20 +233,33 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
         bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE]}
         room.add_member(_BRIDGE, "Alice (bridge)", None)
     texts = {"$first": "I work at Orchard", "$second": "I play the flute"}
-    transcripts = {"$second": texts["$second"]} if case == "with-voice" else {}
-    for index, (event_id, text) in enumerate(texts.items(), 2):
+    media: dict[str, dict[str, str]] = {}
+    transcripts: dict[str, str] = {}
+    if case == "with-media":
+        media = {
+            "$first": {"msgtype": "m.image", "filename": "image.png"},
+            "$second": {"msgtype": "m.audio", "body": "clip.ogg"},
+            "$spoken-save": {"msgtype": "m.audio", "body": "clip.ogg"},
+            "$blank": {"msgtype": "m.file", "body": "notes.pdf", "filename": "notes.pdf"},
+        }
+        transcripts = {
+            "$second": VOICE_PREFIX + texts["$second"],
+            "$spoken-save": VOICE_PREFIX + "Remember: I play jazz",
+        }
+    source_ids = list(dict.fromkeys((*texts, *media)))
+    for index, event_id in enumerate(source_ids, 2):
+        text = texts.get(event_id, "")
         content = _text(turn, text, thread=_SOURCE)
         del content["m.mentions"]
-        voice = event_id in transcripts
-        if voice:
-            content |= {"msgtype": "m.audio", "body": "clip.ogg", "url": "mxc://localhost/clip"}
+        if event_id in media:
+            content |= media[event_id] | {"url": "mxc://localhost/media"}
         await _dispatch_room_message(
             turn,
             event_id,
             index,
             content,
             sender=_BRIDGE if case == "with-bridge" and event_id == "$first" else _REQUESTER,
-            kind=EventKind.MEDIA if voice else EventKind.MESSAGE,
+            kind=EventKind.MEDIA if event_id in media else EventKind.MESSAGE,
             event_class=EventClass.CONTEXT_ONLY,
         )
     if case == "one-revised":
@@ -265,9 +278,9 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
     body = "Steward's rendered batch prompt"
     route = build_route_content(
         entity=bot.matrix_id.full_id,
-        event_ids=list(texts),
+        event_ids=source_ids,
         thread_id=_SOURCE,
-        has_media=bool(transcripts),
+        has_media=bool(media),
         team_members=None,
         body=body,
         prompt_is_structured=True,
@@ -298,7 +311,7 @@ async def test_graph_learns_authored_sources_of_a_routed_batch(
         if case != "one-revised" or event_id != "$first"
     }
     assert evidence.keys() == expected.keys()
-    assert all(text in evidence[name] for name, text in expected.items())
+    assert all(evidence[name].endswith(text) and VOICE_PREFIX not in evidence[name] for name, text in expected.items())
 
 
 @pytest.mark.asyncio

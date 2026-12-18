@@ -10,6 +10,7 @@ from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
+    VOICE_ATTACHMENT_PLACEHOLDER,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
@@ -40,7 +41,7 @@ def _text_only_fallback(event: AudioMessageEvent, *, thread_id: str | None) -> P
     It registers no audio attachment, and the voice lane trusts its metadata, so it
     carries no attachment IDs: those in the sender's own event are not MindRoom's.
     """
-    body = f"{VOICE_PREFIX}{extract_media_caption(event, default='[Attached voice message]')}"
+    body = f"{VOICE_PREFIX}{extract_media_caption(event, default=VOICE_ATTACHMENT_PLACEHOLDER)}"
     source = dict(event.source) if isinstance(event.source, dict) else {}
     content: dict[str, Any] = {
         "msgtype": "m.text",

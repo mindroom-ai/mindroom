@@ -20,12 +20,14 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.attachments.ids import merge_attachment_ids
 from mindroom.config.resolution import uses_graph_memory
+from mindroom.constants import VOICE_PREFIX
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayloadWithAttachmentsRequest,
 )
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
+from mindroom.matrix.media import caption_from_media_content, is_matrix_media_msgtype
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
 from mindroom.reply_turn.request import correlation_id_for_request
@@ -200,8 +202,10 @@ class ResponsePayloadPreparer:
             if facts.is_requester_authored_message and facts.run_requester_id == request.response_envelope.requester_id:
                 msgtype = source.content.get("msgtype")
                 body = source.body if msgtype == "m.text" else None
-                if msgtype == "m.audio":
-                    body = preparation.routed_voice_transcripts.get(event_id)
+                if msgtype == "m.audio" and (transcript := preparation.routed_voice_transcripts.get(event_id)):
+                    body = transcript.removeprefix(VOICE_PREFIX)
+                elif is_matrix_media_msgtype(msgtype):
+                    body = caption_from_media_content(source.content, source.content.get("body"))
                 if body:
                     prompts.append((event_id, body))
         return tuple(prompts)

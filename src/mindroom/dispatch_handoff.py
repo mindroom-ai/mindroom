@@ -11,6 +11,8 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     SKIP_MENTIONS_KEY,
+    VOICE_ATTACHMENT_PLACEHOLDER,
+    VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
@@ -31,6 +33,7 @@ __all__ = [
     "DispatchPayloadMetadata",
     "MediaDispatchEvent",
     "PreparedIngress",
+    "authored_prompt_for_event",
     "dispatch_prompt_for_event",
     "is_media_dispatch_event",
     "payload_metadata_from_source",
@@ -135,6 +138,20 @@ def prepare_media_ingress(event: MediaDispatchEvent) -> PreparedIngress:
         server_timestamp=event.server_timestamp,
         raw_event=event,
     )
+
+
+def authored_prompt_for_event(event: PreparedIngress, prompt: str) -> str:
+    """Keep source evidence separate from the dispatch prompt's media scaffolding."""
+    if event.raw_event is not None:
+        return extract_media_caption(event.raw_event, default="")
+    content = event.source.get("content")
+    if event.payload_trusted and isinstance(content, dict):
+        if content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
+            caption = prompt.removeprefix(VOICE_PREFIX)
+            return "" if caption == VOICE_ATTACHMENT_PLACEHOLDER else caption
+        if content.get(VOICE_TRANSCRIPT_KEY) is True:
+            return prompt.removeprefix(VOICE_PREFIX)
+    return prompt
 
 
 def payload_metadata_from_source(

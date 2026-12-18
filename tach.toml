@@ -11966,9 +11966,11 @@ visibility = ["mindroom.turns.ingress"]
 path = "mindroom.response_payload_preparation"
 depends_on = [
     "mindroom.config.resolution",
+    "mindroom.constants",
     "mindroom.turns.facts",
     "mindroom.matrix.agent_authored",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.media",
     "mindroom.thread_utils",
     "mindroom.reply_turn.enrichment",
     "mindroom.inbound_turn_normalizer",
