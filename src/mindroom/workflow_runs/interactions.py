@@ -12,6 +12,7 @@ from aiohttp import ClientError
 from nio import ProtocolError
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.logging_config import get_logger
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -48,6 +49,8 @@ __all__ = [
     "wait_for_messages",
     "wait_inbox",
 ]
+
+logger = get_logger(__name__)
 
 _NOT_ASKED = "The question could not be posted in the run's thread yet. Try again in a moment."
 _NOT_ANSWERED = "The run ended before the question was answered."
@@ -89,8 +92,14 @@ async def close_card(
         await show_question(client, run, node, status, answer_text, retries)
 
 
-async def retry_question_cards(engine: WorkflowEngine, root: str, *, recover: bool) -> bool:
-    """Retry owned cards across the run tree and report whether orphan recovery queried Matrix."""
+async def retry_question_cards(
+    engine: WorkflowEngine,
+    root: str,
+    *,
+    recover: bool,
+    recoveries: asyncio.TaskGroup,
+) -> bool:
+    """Retry owned cards and report whether a read-only history lookup was scheduled."""
 
     def live_tree(run_id: str) -> list[str]:
         with suppress(WorkflowRunNotFoundError):
@@ -116,7 +125,7 @@ async def retry_question_cards(engine: WorkflowEngine, root: str, *, recover: bo
                         orphaned.append(node)
             if recover and orphaned and (client := poster(engine, run)) is not None and client.user_id:
                 queried = True
-                await _recover_question_cards(engine, run, orphaned, client)
+                recoveries.create_task(_recover_question_cards(engine, run, orphaned, client))
     return queried
 
 
@@ -126,29 +135,51 @@ async def _recover_question_cards(
     nodes: list[WorkflowNode],
     client: nio.AsyncClient,
 ) -> None:
-    """Read before taking the run lock; adopt only still-open cards from its current bot."""
+    """Read before taking the run lock; reconcile only proven cards from its current bot."""
     sender = client.user_id
     try:
-        async with asyncio.timeout(2):
-            found = await find_question_cards(client, run, nodes)
-    except (ClientError, ProtocolError, RuntimeError, TimeoutError):
-        return
-    if not found:
-        return
-    run_id = run.run_id
-    async with engine.condition(run_id):
-        current = await run_blocking_until_complete(engine.store.get_run, run_id)
-        unposted = await asyncio.to_thread(engine.store.unposted_questions, run_id)
-        if (
-            current.state in TERMINAL_RUN_STATES
-            or engine.is_stopping(run_id)
-            or poster(engine, current) is not client
-            or client.user_id != sender
-        ):
+        try:
+            async with asyncio.timeout(2):
+                found = await find_question_cards(client, run, nodes)
+        except (ClientError, ProtocolError, RuntimeError, TimeoutError):
             return
-        for node in unposted:
-            if event_id := found.get((node.key, node.generation)):
-                await engine.stamp(node, current.epoch, ignore=True, links={**node.links, "event_id": event_id})
+        await _reconcile_question_cards(engine, run.run_id, found, client, sender)
+    except WorkflowRunNotFoundError:
+        return
+    except Exception:
+        logger.exception("workflow_question_recovery_failed", run_id=run.run_id)
+
+
+async def _reconcile_question_cards(
+    engine: WorkflowEngine,
+    run_id: str,
+    found: dict[tuple[str, int], str],
+    client: nio.AsyncClient,
+    sender: str,
+) -> None:
+    """Adopt a still-open question, or edit its original without adopting it if the run stopped in the meantime."""
+    for (key, generation), event_id in found.items():
+        async with engine.condition(run_id):
+            current = await run_blocking_until_complete(engine.store.get_run, run_id)
+            node = await run_blocking_until_complete(engine.store.get_node, run_id, key)
+            if (
+                node is None
+                or node.generation != generation
+                or "event_id" in node.links
+                or poster(engine, current) is not client
+                or client.user_id != sender
+            ):
+                continue
+            stopping = engine.is_stopping(run_id)
+            waits = (node.state, node.waiting_on) == (WorkflowNodeState.WAITING, "user")
+            links = {**node.links, "event_id": event_id}
+            if waits and not node.stale and not stopping and current.state not in TERMINAL_RUN_STATES:
+                await engine.stamp(node, current.epoch, ignore=True, links=links)
+                continue
+            if node.state is not WorkflowNodeState.CANCELLED and not (waits and stopping):
+                continue
+        # Stop can finish independently of this best-effort edit, and the recovered link never becomes answerable.
+        await show_question(client, current, replace(node, links=links), "cancelled")
 
 
 def validate_question_options(options: object) -> None:

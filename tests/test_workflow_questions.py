@@ -16,6 +16,7 @@ from mindroom.matrix.event_types import (
     WORKFLOW_ANSWER_EVENT_TYPE,
     WORKFLOW_ANSWER_REJECTED_EVENT_TYPE,
     WORKFLOW_QUESTION_CONTENT_KEY,
+    WORKFLOW_RUN_CONTENT_KEY,
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs import interactions
@@ -288,9 +289,33 @@ async def test_restart_requires_positive_proof_of_the_original_question(stack: W
 
 
 @pytest.mark.asyncio
-async def test_stop_can_cancel_a_question_while_its_history_lookup_is_pending(stack: WorkflowStack) -> None:
-    """Matrix history doesn't hold the run lock, and an answerable link is not adopted after Stop."""
+async def test_slow_question_history_does_not_block_another_runs_card(stack: WorkflowStack) -> None:
+    """The live view loop can show another run before the first run's Matrix history read returns."""
     await _restart_after_question_ack_loss(stack)
+    reading = asyncio.Event()
+    pending = asyncio.Future[nio.RoomMessagesResponse]()
+
+    async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
+        reading.set()
+        return await pending
+
+    room = _room(stack)
+    room.client.room_messages = AsyncMock(side_effect=read_history)
+    await stack.views.start()
+    try:
+        await stack.until(reading.is_set)
+        other = await stack.start(title="Another run")
+        await stack.until(lambda: any(card["run"] == other.run_id for card in room.carried(WORKFLOW_RUN_CONTENT_KEY)))
+        assert not pending.done()
+    finally:
+        await stack.views.close()
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_stop_can_cancel_a_question_while_its_history_lookup_is_pending(stack: WorkflowStack) -> None:
+    """Stop doesn't wait for Matrix history, and a proven card is closed without adopting an answerable link."""
+    card = await _restart_after_question_ack_loss(stack)
     reading, release = asyncio.Event(), asyncio.Event()
 
     async def read_history(*_args: object, **_kwargs: object) -> nio.RoomMessagesResponse:
@@ -311,6 +336,10 @@ async def test_stop_can_cancel_a_question_while_its_history_lookup_is_pending(st
     saved = stack.store.get_node(stack.run_id, "@0")
     assert saved is not None
     assert (saved.state, saved.links.get("event_id")) == (WorkflowNodeState.CANCELLED, None)
+    assert await _answer(stack, card, text="after lunch") == "no_longer_open"
+    assert len(_posts(stack)) == 1
+    assert [question["status"] for question in _cards(stack)] == ["open", "cancelled"]
+    assert _room(stack).events[-1][2]["m.relates_to"] == {"rel_type": "m.replace", "event_id": card["card_event_id"]}
 
 
 @pytest.mark.asyncio

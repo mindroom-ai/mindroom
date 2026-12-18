@@ -11,7 +11,7 @@ import hashlib
 import json
 import time
 from collections import Counter
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -176,27 +176,29 @@ class RunViews:
         self._wake.set()
 
     async def _serve(self) -> None:
-        while True:
-            with suppress(TimeoutError):
-                next_due = min(self._due.values(), default=None)
-                async with asyncio.timeout(None if next_due is None else max(0.0, next_due - time.monotonic())):
-                    await self._wake.wait()
-            await asyncio.sleep(_SETTLE_SECONDS)
-            self._wake.clear()
-            now = time.monotonic()
-            due = self._dirty | {run_id for run_id, at in self._due.items() if at <= now}
-            self._dirty = set()
-            for run_id in due:
-                try:
-                    await self.show(run_id)
-                except Exception:
-                    # A view is best effort: a bug in building or sending one never reaches the run.
-                    logger.exception("workflow_view_failed", run_id=run_id)
+        async with asyncio.TaskGroup() as recoveries:
+            while True:
+                with suppress(TimeoutError):
+                    next_due = min(self._due.values(), default=None)
+                    async with asyncio.timeout(None if next_due is None else max(0.0, next_due - time.monotonic())):
+                        await self._wake.wait()
+                await asyncio.sleep(_SETTLE_SECONDS)
+                self._wake.clear()
+                now = time.monotonic()
+                due = self._dirty | {run_id for run_id, at in self._due.items() if at <= now}
+                self._dirty = set()
+                for run_id in due:
+                    try:
+                        await self.show(run_id, recoveries=recoveries)
+                    except Exception:
+                        # A view is best effort: a bug in building or sending one never reaches the run.
+                        logger.exception("workflow_view_failed", run_id=run_id)
 
-    async def show(self, run_id: str) -> None:
+    async def show(self, run_id: str, *, recoveries: asyncio.TaskGroup | None = None) -> None:
         """Build the view of a run from what is saved, queue it as the run's next frame, and post or edit its card.
 
         A run inside a run is shown in the run around it, and a run that never got an attempt nowhere.
+        The view loop supplies a task group so history lookups cannot delay views of other runs.
         """
         built = await asyncio.to_thread(self._build, run_id)
         if built is None:
@@ -222,7 +224,9 @@ class RunViews:
             self._publish_frame(run, account, meta, graph)
             shown = await self._card(run, meta, graph, client)
             recover = time.monotonic() >= self._question_recovery_due.get(run_id, 0.0)
-            if await retry_question_cards(self.engine, run_id, recover=recover):
+            async with nullcontext(recoveries) if recoveries is not None else asyncio.TaskGroup() as tasks:
+                queried = await retry_question_cards(self.engine, run_id, recover=recover, recoveries=tasks)
+            if queried:
                 self._question_recovery_due[run_id] = time.monotonic() + _REFRESH_SECONDS
         else:
             self._stop_frame(run_id)
