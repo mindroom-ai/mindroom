@@ -15,8 +15,10 @@ import pytest_asyncio
 
 from mindroom import workflow as sdk
 from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.approval import ToolApprovalConfig
 from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.authoring import Toolkit
@@ -140,6 +142,58 @@ def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRun
         sandbox_json=None,
         commit=False,
     )
+
+
+@pytest.mark.asyncio
+async def test_named_shell_scratch_approval_survives_mode_change_on_retry(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The saved sandbox and the broker's approval arguments agree even when the run worker is already locked."""
+    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _):
+        pvc = stack.context
+        watcher = pvc.config.agents["watcher"]
+        watcher.worker_tools = []
+        pvc.config.tool_approval = ToolApprovalConfig.model_validate(
+            {
+                "default": "auto_approve",
+                "rules": [{"match": "run_shell_command", "arguments": {"sandbox": True}, "action": "require_approval"}],
+            },
+        )
+        paths = replace(
+            pvc.runtime_paths,
+            process_env={
+                **pvc.runtime_paths.process_env,
+                KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]: "https://{worker}.example.org",
+            },
+        )
+        stack.engine.runtime_paths = paths
+        stack.context = stack.resolver.context = replace(pvc, runtime_paths=paths)
+        gate = stack.resolver.hold_approvals = asyncio.Event()
+        try:
+            await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
+            await stack.until(lambda: len(stack.resolver.asks) == 1)
+            run = stack.store.get_run(stack.run_id)
+            await stack.scripts.end(
+                stack.attempt.run_id,
+                ScriptRunState.INTERRUPTED,
+                reason=WORKER_CONFIGURATION_CHANGED,
+            )
+            assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+
+            watcher.worker_tools = ["shell"]
+            stack.context = stack.resolver.context = pvc
+            stack.engine.runtime_paths = pvc.runtime_paths
+            assert await stack.maintain() == [stack.run_id]
+            retry = await stack.submit("@0", "tool", _shell_call("check", worker="box"))
+            await stack.until(lambda: len(stack.resolver.asks) == 2 or requests)
+            assert not requests
+            gate.set()
+            assert (await stack.settled(retry)).result == {"output": "ran:check@box", "exit_code": 0}
+            [spec] = backend.specs
+            assert spec.sandbox == WorkerSandboxConfig()
+        finally:
+            gate.set()
 
 
 def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatch) -> None:

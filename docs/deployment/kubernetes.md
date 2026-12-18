@@ -318,7 +318,7 @@ The tool runtime imports the plugins that set [`worker_preload`](../plugins.md#i
 
 Each worker's `/tmp` is disk-backed, and exceeding its size limit evicts that worker pod rather than refusing writes.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
-Tool subprocesses already get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use this space.
+On ordinary PVC-backed workers, tool subprocesses get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).
 From those container markers, tool subprocesses, background scripts, plugin services, and `.mindroom/worker-env.sh` hooks receive `MINDROOM_WORKER_CPUS`, `MINDROOM_WORKER_MEMORY_BYTES`, `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS`, so GNU coreutils `nproc` (the worker image; BusyBox `nproc` ignores `OMP_NUM_THREADS`), OpenMP/BLAS, Python 3.13+ `os.cpu_count()`/`os.process_cpu_count()`, and `pytest -n auto` match the worker container instead of the node while keeping the runner process's own thread-pool budget unchanged.
@@ -427,8 +427,12 @@ defaults:
 Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
 `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
 Each worker starts with a 1 GiB work volume and a separate temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
+The per-volume maxima are not guaranteed to be usable together: the work volume, temporary volume, writable container layers, and logs share an aggregate `ephemeral-storage` request and limit of `2Gi` by default.
+Setting `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` explicitly sets both the temporary volume maximum and that full shared request and limit.
 See [Named workers](../tools/execution-and-coding.md#named-workers) and [Dedicated workers](../tools/agent-orchestration.md#dedicated-workers) for placement at the call site.
 Scratch includes no files from the primary and can be lost when the pod restarts.
+
+**Approve once** applies to the exact call shown, but a [timed grant](../tool-approval.md#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
 ## Backup and Restore
 

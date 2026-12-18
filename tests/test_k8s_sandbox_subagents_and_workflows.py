@@ -27,6 +27,7 @@ from mindroom.agents import create_agent
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
@@ -60,6 +61,8 @@ from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponseTurnContext
 from mindroom.run_storage import RunStorage
+from mindroom.script_runs.models import ScriptRunState
+from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
 from mindroom.tool_jobs.resources import execution_resources
@@ -106,7 +109,7 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs.models import WorkflowRunState
+from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.replay import node_digest, result_digest
 from mindroom.workflow_runs.store import SupersededAttemptError
@@ -128,7 +131,7 @@ from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
 from tests.tool_job_helpers import tool_job_journal
-from tests.workflow_helpers import NodeFailed, workflow_stack
+from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -1356,9 +1359,10 @@ def test_workflow_sdk_agent_options_preserve_digests_and_forward_contradictions(
 
 def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False, scratch: bool = False) -> None:
     """Configure workflow stack's watcher agent for Kubernetes sandboxed subagents."""
+    env = {key: value for key, value in stack.context.runtime_paths.process_env.items() if key not in _SCRATCH_ENV}
     new_paths = replace(
         stack.context.runtime_paths,
-        process_env={**stack.context.runtime_paths.process_env, **(_SCRATCH_ENV if scratch else _K8S_ENV)},
+        process_env={**env, **(_SCRATCH_ENV if scratch else _K8S_ENV)},
     )
     watcher = AgentConfig.model_validate(
         {
@@ -1375,11 +1379,85 @@ def _enable_sandbox_on_stack(stack: WorkflowStack, *, user_scope: bool = False, 
         agents["other"] = AgentConfig(display_name="Other", worker_scope="user")
         (agent_workspace_root_path(new_paths.storage_root, "other") / "repo").mkdir(parents=True)
     new_cfg = bind_runtime_paths(stack.context.config.model_copy(update={"agents": agents}), new_paths)
-    stack.context = replace(stack.context, config=new_cfg, runtime_paths=new_paths)
+    stack.context = stack.resolver.context = replace(
+        stack.context,
+        config=new_cfg,
+        runtime_paths=new_paths,
+        plugins=config_plugins(new_cfg, new_paths),
+    )
     stack.runtime_paths = stack.engine.runtime_paths = new_paths
     stack.engine.agents = lambda: agent_nodes.AgentRuntime(stack.jobs, new_cfg, new_paths)
     ws = agent_workspace_root_path(new_paths.storage_root, "watcher")
     (ws / "repo").mkdir(parents=True, exist_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_workflow_delegate_gate_retains_scratch_on_automatic_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A held delegate call still needs scratch-specific approval after its attempt is interrupted."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, scratch=True)
+        stack.context.config.tool_approval = ToolApprovalConfig.model_validate(
+            {
+                "default": "auto_approve",
+                "rules": [{"match": "run_subagent", "arguments": {"sandbox": True}, "action": "require_approval"}],
+            },
+        )
+        await stack.open_jobs()
+        stack.script_agents(monkeypatch)
+        model = stack.child_script(answer("child-ok"), answer("edited-ok"))
+        gate = stack.resolver.hold_approvals = asyncio.Event()
+        args = {"task": "Check the draft.", "dedicated_worker": True}
+        meta = {"name": "reviewer"}
+        qualified = tool_args("delegate", "run_subagent", **args)
+        bare = tool_args(None, "run_subagent", **args)
+        run = await stack.start()
+        try:
+            await stack.submit("@0", "tool", qualified, meta)
+            await stack.until(lambda: len(stack.resolver.asks) == 1)
+            [first] = stack.status(stack.run_id)[1]
+
+            await stack.scripts.end(
+                stack.attempt.run_id,
+                ScriptRunState.INTERRUPTED,
+                reason=WORKER_CONFIGURATION_CHANGED,
+            )
+            assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
+            _enable_sandbox_on_stack(stack)
+            assert await stack.maintain() == [stack.run_id]
+
+            retry = await stack.submit("@0", "tool", bare, meta)
+            await stack.until(lambda: len(stack.resolver.asks) == 2 or model.requests)
+            assert not model.requests, "automatic retry started an ordinary child without its scratch approval"
+            [waiting] = stack.status(stack.run_id)[1]
+            assert (waiting.state, waiting.waiting_on, waiting.generation) == (WorkflowNodeState.WAITING, "approval", 2)
+            assert (waiting.request, waiting.digest, waiting.request["sandbox"]) == (first.request, first.digest, True)
+            sender = NodeRef("script", 1, "script")
+            with pytest.raises(PeerUnreachableError, match="'reviewer' is sandboxed"):
+                send(stack.store, stack.run_id, op_id="direct", sender=sender, to="reviewer", text="hi")
+            assert send(stack.store, stack.run_id, op_id="all", sender=sender, to="*", text="hi all")["delivered"] == 0
+
+            gate.set()
+            assert (await stack.settled(retry)).result == "child-ok"
+            assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
+            await stack.finish_attempt(error="resume for the test")
+            await stack.resume(stack.run_id)
+            replay = await stack.submit("@0", "tool", bare, meta)
+            assert (replay.cached, replay.result, len(model.requests)) == (True, "child-ok", 1)
+
+            await stack.finish_attempt(error="edit for the test")
+            await stack.resume(stack.run_id, source="# edited")
+            edited = tool_args("delegate", "run_subagent", **{**args, "task": "Check the edit.", "sandbox": False})
+            assert await stack.result("@0", "tool", edited, meta) == "edited-ok"
+            [ordinary] = stack.status(stack.run_id)[1]
+            assert ordinary.digest == node_digest("tool", edited)
+            assert ordinary.request["prompt"] == "Check the edit."
+            assert delegation_child(stack.node_job("@0")).worker_sandbox is None
+        finally:
+            gate.set()
+            await stack.close()
 
 
 @pytest.mark.asyncio
@@ -1433,6 +1511,10 @@ async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
                 session = stack.store.get_node(stack.run_id, "@2")
                 assert session is not None
                 assert session.request["sandbox"] is True
+                await stack.finish_attempt(error="resume for the test")
+                _enable_sandbox_on_stack(stack)
+                await stack.resume(stack.run_id)
+                assert (await stack.submit("@2", "session", session_args)).cached
             else:
                 assert await stack.result("@0", "agent", {**agent_args, "sandbox": False}) == "child-ok"
                 await stack.result("@1", "session", {**session_args, "sandbox": False})
