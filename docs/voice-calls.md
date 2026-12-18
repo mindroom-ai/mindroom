@@ -370,7 +370,7 @@ The call's clock starts once the agent can hear the caller, so `duration_seconds
 `offset_seconds` is when the speaker started the turn, as the voice provider reports it, in whole seconds on that clock, rounded down; it is never negative and never exceeds `duration_seconds`.
 Turns are listed in the order they were spoken, in the event and in the message text, so `offset_seconds` never decreases from one turn to the next.
 `offset_seconds` is optional; clients show no time without it.
-The message is posted after the call ends, once the transcript and its memory are saved and replies are admitted, which a config reload holds back, so the event's time minus `duration_seconds` only approximates when the call started; the call started no later than that.
+The message is posted after the call ends, once the transcript is saved and replies are admitted, which a config reload holds back, so the event's time minus `duration_seconds` only approximates when the call started; the call started no later than that.
 When the message is too large for one event, that key is only in its sidecar, so clients read it from the full content once they load it.
 Calls shorter than 10 seconds on that clock, calls in which the caller said nothing, calls that started without a conversation snapshot, and calls cut off by a MindRoom restart post nothing.
 The transcript holds only what was said; tool use is left out.
@@ -412,7 +412,7 @@ The file, and the copy Mem0 stores, keep the order in which speech arrived, each
 | Requester-private, file memory | `calls/` in the requester's workspace |
 | Requester-private, other memory | `calls/` in the requester-scoped state directory |
 
-When the call ends, file memory stores a reference to the transcript, Mem0 stores the transcript as recallable context, and `memory: none` keeps only the transcript file.
+When the call ends, file memory stores a reference to the transcript, Mem0 stores the transcript as recallable context, and Graph and `memory.backend: none` keep only the transcript file.
 
 ## Call transcripts
 

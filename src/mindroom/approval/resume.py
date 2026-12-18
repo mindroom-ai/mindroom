@@ -176,13 +176,8 @@ def resume_from_session(
     stream ends with ``RunFinished`` as ``resume_agent``'s does. ``model_name`` is the configured model the run uses,
     which its tool calls carry.
     """
-    # Recheck the paused prefix before running approved tools, not just before the next model request.
-    token = (
-        hooks.authorize_turn_memory()
-        if hooks.authorize_turn_memory is not None and any(m.meta.turn_memory_token for m in paused.messages)
-        else None
-    )
-    retained = reauthorize_turn_memory(paused.messages, token)
+    # Never replay recall from an already persisted pause, even if its scope is still authorized.
+    retained = reauthorize_turn_memory(paused.messages)
     if retained is not paused.messages:
         paused = replace(paused, messages=retained)
         request_template = replace(

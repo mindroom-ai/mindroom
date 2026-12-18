@@ -16,6 +16,7 @@ from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.knowledge_graph import KnowledgeGraphConfig
 from mindroom.config.models import ToolConfigEntry
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.knowledge_graph import store as graph_store_module
@@ -24,18 +25,22 @@ from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker
 from mindroom.knowledge_graph.scope import graph_scope
 from mindroom.knowledge_graph.store import GraphitiStore, set_knowledge_graph_store
 from mindroom.llm.provider import TurnCompleted
+from mindroom.llm.runs import RunStatus
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.memory.functions import (
     add_agent_memory,
+    delete_agent_memory,
     get_agent_memory,
     list_all_agent_memories,
     search_agent_memories,
 )
+from mindroom.tool_system.plugins import prepare_plugins, publish_plugins
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.fakes.scripted_model import Await, answer, calls, tool_call
 from tests.response_runner_helpers import _target
+from tests.scripted_agent_helpers import stored_runs
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_graph_memory_provider import _extraction_result
 from tests.test_knowledge_graph_ingestion import _FakeStore, _no_redactions, _pass, _worker
@@ -53,6 +58,7 @@ from tests.test_response_payload_preparation import _held, _preparation, _reques
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.llm.messages import Message
     from tests.test_reply_endings_characterization import _Turn
 
 
@@ -287,18 +293,36 @@ async def test_only_assertions_become_evidence_alongside_memory_commands(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("overrides", [{"include_tools": []}, {"exclude_tools": ["memory"]}])
-async def test_in_flight_graph_recall_revoked_by_function_filter(
+@pytest.mark.parametrize(
+    "overrides",
+    [{"include_tools": []}, {"exclude_tools": ["memory"]}, pytest.param(None, id="plugin-only-reload")],
+)
+async def test_in_flight_graph_recall_revoked_by_live_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    overrides: dict[str, object],
+    overrides: dict[str, object] | None,
 ) -> None:
-    """No recalled block or opaque reasoning crosses the next request after a live config publication."""
+    """No recalled block or opaque reasoning crosses the next request after a live policy publication."""
+    plugin = tmp_path / "memory-policy"
+    hooks = plugin / "hooks.py"
 
-    async def reload_config() -> None:
-        live = turn.bot.config.model_copy(deep=True)
-        live.agents["general"].tools = [ToolConfigEntry(name="memory", overrides=overrides), "calculator"]
-        monkeypatch.setattr(turn.bot.orchestrator, "config", live)
+    async def reload_policy() -> None:
+        if overrides is not None:
+            live = config.model_copy(deep=True)
+            live.agents["general"].tools = [ToolConfigEntry(name="memory", overrides=overrides), "calculator"]
+            monkeypatch.setattr(turn.bot.orchestrator, "config", live)
+            return
+        hooks.write_text(
+            "from mindroom.plugin_api import hook\n"
+            "@hook('tool:before_call')\n"
+            "async def restrict_memory(ctx):\n"
+            "    if ctx.tool_name == 'memory':\n"
+            "        ctx.decline('Memory is disabled for this turn')\n",
+            encoding="utf-8",
+        )
+        result = publish_plugins(prepare_plugins(config, turn.bot.runtime_paths))
+        assert result.active_plugin_names == ("memory-policy",)
+        assert turn.bot.config is config
 
     first = calls(tool_call("calculate", "calc", action="multiply", a=2, b=3))
     end = first[-1]
@@ -311,9 +335,19 @@ async def test_in_flight_graph_recall_revoked_by_function_filter(
         streaming=False,
         seed_source=False,
         tools=["memory", "calculator"],
-        scripts={"default": [[Await(reload_config), *first], answer("Done")]},
+        scripts={"default": [[Await(reload_policy), *first], answer("Done")]},
     )
     _enable_matrix_graph(turn)
+    config = turn.bot.config
+    if overrides is None:
+        plugin.mkdir()
+        (plugin / "mindroom.plugin.json").write_text(
+            '{"name": "memory-policy", "hooks_module": "hooks.py", "skills": []}',
+            encoding="utf-8",
+        )
+        hooks.write_text("# No hooks before the reload.\n", encoding="utf-8")
+        config.plugins = [PluginEntryConfig(path=str(plugin), required=True)]
+        publish_plugins(prepare_plugins(config, turn.bot.runtime_paths))
     note = "Orchard opens at dawn"
     await add_agent_memory(note, "general", turn.bot.config, turn.bot.runtime_paths)
     await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "When does Orchard open?"))
@@ -370,12 +404,21 @@ async def test_graph_recall_requires_an_offered_unapproved_search(
     assert all(note not in message.get_content_string() for message in request.messages)
 
 
+def _assert_no_graph_replay(messages: list[Message], note: str) -> None:
+    assert all(
+        message.meta.turn_memory_token is None and note not in message.get_content_string() for message in messages
+    )
+    [tool_request] = [message for message in messages if message.role == "assistant" and message.tool_calls]
+    assert tool_request.provider_data is None
+    assert tool_request.reasoning_content is None
+
+
 @pytest.mark.asyncio
-async def test_paused_reply_drops_graph_context_after_revocation(
+async def test_approval_after_restart_does_not_replay_deleted_graph_note(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An actual approval continuation can finish without replaying revoked context or derived reasoning."""
+    """An approval resumes from disk without replaying old Graph context, even with the same authority."""
     first = calls(tool_call("calculate", "calc", action="multiply", a=2, b=3))
     end = first[-1]
     assert isinstance(end, TurnCompleted)
@@ -388,12 +431,14 @@ async def test_paused_reply_drops_graph_context_after_revocation(
         seed_source=False,
         show_tool_calls=False,
         tools=["memory", "calculator"],
-        scripts={"default": [first, answer("Done")]},
+        scripts={"default": [first]},
     )
     _enable_matrix_graph(turn)
-    with_responder_access(turn.bot.config, "general", users=(_REQUESTER,))
+    config, paths = turn.bot.config, turn.bot.runtime_paths
+    with_responder_access(config, "general", users=(_REQUESTER,))
     note = "Orchard opens at dawn"
-    await add_agent_memory(note, "general", turn.bot.config, turn.bot.runtime_paths)
+    await add_agent_memory(note, "general", config, paths)
+    [saved] = (await search_agent_memories("Orchard", "general", config, paths)).results
     _require_echo_approval(turn, tool_name="calculate")
     try:
         await _dispatch_room_message(turn, _SOURCE, 2, _text(turn, "When does Orchard open?"))
@@ -405,9 +450,26 @@ async def test_paused_reply_drops_graph_context_after_revocation(
         assert waiting is not None
         [call] = waiting.calls
         assert call.tool_name == "calculate"
-        live = turn.bot.config.model_copy(deep=True)
-        live.agents["general"].tools = ["calculator"]
-        monkeypatch.setattr(turn.bot.orchestrator, "config", live)
+        await delete_agent_memory(saved["id"], "general", config, paths)
+        assert await get_agent_memory(saved["id"], "general", config, paths) is None
+
+        await shutdown_approval_runtime()
+        restarted = await _turn(
+            tmp_path,
+            monkeypatch,
+            streaming=False,
+            seed_source=False,
+            show_tool_calls=False,
+            tools=["memory", "calculator"],
+            scripts={"default": [answer("Done")]},
+        )
+        _enable_matrix_graph(restarted)
+        with_responder_access(restarted.bot.config, "general", users=(_REQUESTER,))
+        _require_echo_approval(restarted, tool_name="calculate")
+        assert restarted.bot.config.authored_model_dump() == config.authored_model_dump()
+        [paused] = stored_runs(restarted.bot.config, restarted.bot.runtime_paths, waiting.session_id)
+        assert paused.status is RunStatus.paused
+        approvals = restarted.bot.journal_principal().approvals
         await approvals.resolve_approval_call(
             CallKey(waiting.approval_id, waiting.generation, call.tool_call_id),
             requested_status="approved",
@@ -417,14 +479,14 @@ async def test_paused_reply_drops_graph_context_after_revocation(
         ready = await approvals.approval_continuation(waiting.approval_id)
         assert ready is not None
         assert ready.state == "ready"
-        await dispatch_approval(turn.runner.approvals, ready, target=_target(thread_id=ready.thread_id))
+        await dispatch_approval(restarted.runner.approvals, ready, target=_target(thread_id=ready.thread_id))
     finally:
         await shutdown_approval_runtime()
 
-    assert "Done" in turn.homeserver.bodies[-1]
-    _, resumed = turn.models["default"].requests
-    assert all(note not in message.get_content_string() for message in resumed.messages)
-    assert all(message.meta.turn_memory_token is None for message in resumed.messages)
-    [tool_request] = [message for message in resumed.messages if message.role == "assistant" and message.tool_calls]
-    assert tool_request.provider_data is None
-    assert tool_request.reasoning_content is None
+    assert "Done" in restarted.homeserver.bodies[-1]
+    [resumed] = restarted.models["default"].requests
+    _assert_no_graph_replay(resumed.messages, note)
+    _assert_no_graph_replay(paused.messages, note)
+    [result] = [message for message in resumed.messages if message.role == "tool"]
+    assert result.tool_call_id == call.tool_call_id
+    assert "6" in result.get_content_string()

@@ -536,7 +536,7 @@ async def _store_interrupted[R: AnyRunRecord](
 def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, status: RunStatus) -> None:
     """Snapshot the live messages the run stores, stamp its status, and set its duration, counted from ``started``.
 
-    Replayed history never stores. The turn context the run's requests sent (``is_turn_context=True``), such as
+    Replayed history and ephemeral Graph recall never store, even for approval resumes. Other turn context, such as
     memory results and the approval receipt, stores in place: a resume then sends the paused request unchanged, and
     the next turn's request can extend this run's last one whole, which append-only prompt caches such as Codex's
     need. A run that stopped after a call, or whose team member run did (``run_tool_executions``), drops it instead:
@@ -545,12 +545,12 @@ def _end(record: AnyRunRecord, messages: Sequence[Message], started: float, stat
     Context meters and compaction status notices also stay so replay keeps the sent prefix.
     """
     stopped = status is not RunStatus.paused and any(tool.stop_after_call for tool in run_tool_executions(record))
-    stored = messages if status is RunStatus.paused else reauthorize_turn_memory(list(messages))
+    stored = reauthorize_turn_memory(list(messages))
     record.messages = [
         message.for_history()
         for message in stored
         if not message.from_history
-        and (not message.ephemeral or (status is RunStatus.paused and message.meta.turn_memory_token is not None))
+        and not message.ephemeral
         and (
             not message.is_turn_context
             or not stopped

@@ -9606,7 +9606,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.memory.prompting",
     "mindroom.memory.functions",
-    "mindroom.knowledge_graph.scope",
 ]
 
 [[modules]]

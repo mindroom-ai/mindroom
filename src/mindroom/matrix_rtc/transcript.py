@@ -2,7 +2,7 @@
 
 Each call writes a markdown transcript incrementally. File-memory agents keep
 it in their workspace; other agents use the runtime call archive. When the
-call ends, recoverable context is stored through the configured memory backend.
+call ends, File, Mem0, and plugin memory backends also receive recoverable context.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from mindroom.ai_policy import (
     retained_destination,
 )
 from mindroom.config.resolution import memory_backend as agent_memory_backend
-from mindroom.knowledge_graph.scope import authorized_graph_memory_scope
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
 from mindroom.memory.functions import MemorySource, add_agent_memory
@@ -290,7 +289,7 @@ class CallTranscript:
         room_state_events_querier: HookRoomStateEventsQuerier | None = None,
         room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None,
     ) -> None:
-        """Flush remaining turns and store a memory reference, unless disabled or Mem0 extraction is refused."""
+        """Flush remaining turns and write a reference only for backends supporting automatic call writeback."""
         duration_minutes = max(1, round(self.elapsed_seconds() / 60))
         self._end_open_line()
         try:
@@ -306,7 +305,7 @@ class CallTranscript:
         if not self._spoken:
             return
         memory_backend = agent_memory_backend(config, self.agent_name)
-        if memory_backend == "none":
+        if memory_backend in {"none", "graph"}:
             return
         transcript_path = self.path.relative_to(self.reference_root).as_posix()
         summary = (
@@ -325,18 +324,6 @@ class CallTranscript:
                 )
                 memory_content = f"{summary}\n\n{redact_memory_text(transcript.decode('utf-8', errors='replace'))}"
             effective_config = policy_config_provider() if policy_config_provider is not None else config
-            if (
-                memory_backend == "graph"
-                and authorized_graph_memory_scope(
-                    self.agent_name,
-                    config,
-                    runtime_paths,
-                    self.execution_identity,
-                    effective_config,
-                )
-                is None
-            ):
-                return
             with agent_ai_policy_scope(effective_config, self.agent_name):
                 if memory_backend == "mem0" and not is_mem0_extraction_allowed(config, effective_config):
                     _report_mem0_extraction_denial(config, effective_config)

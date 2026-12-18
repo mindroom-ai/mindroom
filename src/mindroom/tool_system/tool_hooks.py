@@ -460,8 +460,8 @@ def implicit_tool_read_allowed(
         events = (*events, EVENT_TOOL_BEFORE_BATCH)
     if resolved.restriction_denial(function, {}) is not None or any(map(resolved.hooks.registry.has_hooks, events)):
         return False
-    # Without pinned context hooks, also honor policies added since the tools were assembled.
-    if resolved.hooks is fallback or (provider_facing and live is not None and live is not config):
+    # Provider input must also honor newly published hooks, even on a plugin-only reload.
+    if resolved.hooks is fallback or provider_facing:
         return not any(map(config_plugins(live or config, runtime_paths).hooks.has_hooks, events))
     return True
 
