@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Copy, ExternalLink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -195,8 +195,15 @@ export function ModelAccountRow({
 
   useEffect(() => () => request.current?.abort(), []);
 
-  const checkAllowanceOnEntry = useEffectEvent(() => {
-    if (pending) return;
+  // Pending sign-in suppresses an entry check, but clearing it on Cancel must not trigger one.
+  const signInPending = pending !== null;
+  const pendingRef = useRef(signInPending);
+  useEffect(() => {
+    pendingRef.current = signInPending;
+  }, [signInPending]);
+
+  useEffect(() => {
+    if (shared || !connected || !configured || pendingRef.current) return;
     const controller = new AbortController();
     allowanceRequest.current = controller;
     const { signal } = controller;
@@ -222,12 +229,21 @@ export function ModelAccountRow({
       .finally(() => {
         if (!signal.aborted) setCheckingAllowance(false);
       });
-    return () => controller.abort();
-  });
-
-  useEffect(() => {
-    if (!shared && connected && configured) return checkAllowanceOnEntry();
-  }, [shared, connected, configured, completedLogin, codexPath, send]);
+    return () => {
+      controller.abort();
+      setCheckingAllowance(false);
+    };
+  }, [
+    shared,
+    connected,
+    configured,
+    completedLogin,
+    codexPath,
+    connection,
+    send,
+    onInvalidateUsage,
+    updateAccount,
+  ]);
 
   const retryStatus = error?.retryStatus ?? false;
   useEffect(() => {
@@ -261,15 +277,18 @@ export function ModelAccountRow({
         if (signal.aborted) return;
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
+        const settledLogin =
+          !refresh && next?.challenge?.status !== "pending" ? pending : null;
         // A manual refresh can see a different login with identical status.
-        if (
-          !shared &&
-          (refresh === "manual" ||
-            (pending && next?.challenge?.status !== "pending"))
-        ) {
+        if (!shared && (refresh === "manual" || settledLogin)) {
           onInvalidateUsage();
-          if (refresh !== "manual" && next?.challenge?.status === "completed")
-            setCompletedLogin(next.challenge.login_id);
+          // The server may have dropped the terminal challenge while the tab was suspended.
+          if (
+            settledLogin &&
+            next?.connected &&
+            (!next.challenge || next.challenge.status === "completed")
+          )
+            setCompletedLogin(settledLogin.login_id);
         }
       } catch (cause) {
         if (!signal.aborted)

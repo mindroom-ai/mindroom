@@ -373,20 +373,38 @@ it("cancels sign-in and aborts an in-flight poll before reloading status", async
   expect(requests()).toHaveLength(3);
 });
 
-it("keeps the existing Codex account connected while polling a reconnect", async () => {
-  account = connected;
-  await show();
-  await click("Reconnect");
-  expect(screen.getByText("Connected · pro")).toBeVisible();
-  await advance(2500);
-  expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
-  await advance(2500);
-  expect(requests()).toHaveLength(3);
-  await click("Cancel");
-  expect(screen.getByText("Connected · pro")).toBeVisible();
-  expect(button("Reconnect")).toBeEnabled();
-  expect(refreshes()).toHaveLength(1); // Neither pending polls nor post-cancel status probe again.
-});
+it.each(["cancelled", "completed", "absent"] as const)(
+  "keeps the existing Codex account connected while polling a reconnect (%s)",
+  async (outcome) => {
+    account = connected;
+    await show();
+    await click("Reconnect");
+    expect(screen.getByText("Connected · pro")).toBeVisible();
+    await advance(2500);
+    expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
+    await advance(2500);
+    expect(requests()).toHaveLength(3);
+    expect(refreshes()).toHaveLength(1);
+    if (outcome === "cancelled") await click("Cancel");
+    else {
+      account = {
+        ...connected,
+        challenge:
+          outcome === "completed" ? { ...pending(), status: outcome } : null,
+      };
+      await advance(2500);
+    }
+    expect(screen.getByText("Connected · pro")).toBeVisible();
+    expect(button("Reconnect")).toBeEnabled();
+    await advance(5000);
+    expect(requests()).toHaveLength(4);
+    expect(refreshes().map(([, init]) => init?.body)).toEqual(
+      outcome === "cancelled"
+        ? ['{"force":false}']
+        : ['{"force":false}', '{"force":false}'],
+    );
+  },
+);
 
 it("disconnects a connected account only after confirmation", async () => {
   account = connected;
