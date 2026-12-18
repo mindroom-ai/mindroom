@@ -17,6 +17,7 @@ import stripe
 from backend.deps import verify_admin, verify_user, verify_user_allow_deleted
 from backend.openrouter import CreatedOpenRouterKey, OpenRouterError, OpenRouterKeyNotFoundError
 from backend.pricing import get_plan_details
+from backend.routes.webhooks import handle_payment_succeeded
 from backend.scripts import invalidate_openrouter_key_limit
 from backend.services.instance_lifecycle import (
     DELETION_BILLING_MARKER,
@@ -152,6 +153,9 @@ def platform() -> Iterator[Platform]:
         limit_key=AsyncMock(),
         stripe=Mock(api_key=""),
     )
+    platform.stripe.InvalidRequestError = stripe.InvalidRequestError
+    platform.stripe.checkout.Session.list.return_value.auto_paging_iter.return_value = []
+    platform.stripe.checkout.Session.expire.return_value.status = "expired"
     with (
         patch(f"{LIFECYCLE}.ensure_supabase", return_value=db),
         patch("backend.routes.webhooks.ensure_supabase", return_value=db),
@@ -170,13 +174,13 @@ def platform() -> Iterator[Platform]:
         yield platform
 
 
-def _send_webhook(event_type: str, obj: dict[str, Any]) -> dict[str, Any]:
+def _send_webhook(event_type: str, obj: dict[str, Any], *, live_is_payload: bool = True) -> dict[str, Any]:
     event = Mock(id=f"evt_{event_type}", type=event_type)
     event.data.object = obj
     with (
         patch("backend.routes.webhooks.stripe.Webhook.construct_event", return_value=event),
         patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value=obj)
-        if event_type == "customer.subscription.updated"
+        if live_is_payload and event_type in {"customer.subscription.created", "customer.subscription.updated"}
         else contextlib.nullcontext(),
     ):
         response = TestClient(app).post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "sig"})
@@ -193,6 +197,53 @@ def _stripe_subscription(status: str, tier: str = "hobby") -> dict[str, Any]:
         "trial_end": None,
         "canceled_at": None,
     }
+
+
+@pytest.mark.parametrize("payment_first", [True, False], ids=["payment-first", "creation-first"])
+def test_first_payment_unlocks_provisioning_without_an_existing_instance(
+    platform: Platform, payment_first: bool
+) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("active", tier="free", stripe_subscription_id=None))
+    platform.db.tables["payments"].clear()
+    creation = _stripe_subscription("incomplete", "byok")
+    paid = _stripe_subscription("active", "byok")
+    invoice = {
+        "id": "in_first",
+        "customer": "cus_1",
+        "currency": "usd",
+        "created": 1_790_000_000,
+        "amount_paid": 1000,
+        "parent": {"subscription_details": {"subscription": "sub_stripe_1"}},
+    }
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = paid if payment_first else creation
+    platform.stripe.Invoice.list.return_value = Mock(data=[])
+
+    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", platform.stripe.Subscription.retrieve):
+        if payment_first:
+            _send_webhook("invoice.payment_succeeded", invoice)
+        _send_webhook("customer.subscription.created", creation, live_is_payload=False)
+        if not payment_first:
+            assert platform.subscription()["status"] == "incomplete"
+            platform.stripe.Subscription.retrieve.return_value = paid
+            _send_webhook("invoice.payment_succeeded", invoice | {"id": "in_no_charge", "amount_paid": 0})
+            assert platform.subscription()["status"] == "incomplete"
+            _send_webhook("invoice.payment_succeeded", invoice)
+        assert platform.subscription()["status"] == "active"
+        _send_webhook("customer.subscription.created", creation, live_is_payload=False)
+
+    # The dashboard enables the first-start action based on this read, not a provisioning attempt.
+    app.dependency_overrides[verify_user] = lambda: {"account_id": ACCOUNT_ID}
+    try:
+        with patch("backend.routes.subscriptions.ensure_supabase", return_value=platform.db):
+            response = TestClient(app).get("/my/subscription")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "active"
+    assert response.json()["can_run_instances"] is True
+    assert not platform.db.tables["instances"]
 
 
 def _pro_key() -> dict[str, Any]:
@@ -520,6 +571,32 @@ async def test_nightly_job_catches_missed_cancellation_and_records_run(platform:
 
 
 @pytest.mark.asyncio
+async def test_nightly_job_reports_a_pending_scan_failure_without_skipping_existing_instances(
+    platform: Platform,
+) -> None:
+    platform.db.tables["subscriptions"].append(_subscription("unpaid"))
+    platform.db.tables["instances"].append(_instance("running"))
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("canceled")
+    execute = FakeQuery.execute
+
+    def fail_on_later_page(query: FakeQuery) -> FakeResult:
+        if query.table_name == "subscriptions" and query.row_range and query.row_range[0] > 0:
+            msg = "pending page unavailable"
+            raise RuntimeError(msg)
+        return execute(query)
+
+    with _cleanup_with_other_tasks_stubbed(), patch.object(FakeQuery, "execute", fail_on_later_page):
+        run = await run_cleanup_job()
+
+    assert platform.instance()["status"] == "stopped"
+    assert run["ok"] is False
+    assert run["summary"]["instance_lifecycle"]["errors"] == [
+        "pending Stripe subscription scan: pending page unavailable"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_past_due_subscription_keeps_instance_running(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("past_due"))
     platform.db.tables["instances"].append(_instance("running"))
@@ -588,6 +665,49 @@ async def test_teardown_skipped_when_subscription_became_entitled(platform: Plat
 
     platform.uninstall.assert_not_awaited()
     assert platform.instance()["status"] == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["active", "unpaid", "stripe-unavailable"])
+async def test_due_teardown_verifies_pending_payment_after_holding_instance(platform: Platform, outcome: str) -> None:
+    now = datetime.now(UTC)
+    platform.db.tables["payments"].clear()
+    platform.db.tables["subscriptions"].append(_subscription("incomplete"))
+    platform.db.tables["instances"].append(_instance("stopped", **_held(now - timedelta(days=30))))
+    platform.stripe.api_key = "test"
+    stripe_status = "unpaid" if outcome == "unpaid" else "active"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription(stripe_status)
+    platform.stripe.Invoice.list.return_value = Mock(data=[])
+
+    async def record_payment_while_holding(_instance: dict[str, Any], *, disabled: bool) -> None:
+        # The webhook's write needs no lifecycle lock, but its follow-up reconciliation does.
+        assert disabled and platform.subscription()["status"] in {"incomplete", "unpaid"}
+        handle_payment_succeeded(
+            {
+                "id": "in_paid",
+                "customer": "cus_1",
+                "currency": "usd",
+                "created": int(now.timestamp()),
+                "amount_paid": 1000,
+                "parent": {"subscription_details": {"subscription": "sub_stripe_1"}},
+            }
+        )
+        if outcome == "stripe-unavailable":
+            platform.stripe.Subscription.retrieve.side_effect = stripe.APIConnectionError("Stripe unavailable")
+
+    platform.set_key_disabled.side_effect = record_payment_while_holding
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+
+    if outcome == "unpaid":
+        platform.uninstall.assert_awaited_once_with(7)
+        assert summary.instances_torn_down == 1
+    else:
+        platform.uninstall.assert_not_awaited()
+    if outcome == "stripe-unavailable":
+        assert "Stripe unavailable" in platform.instance()["lifecycle_error"]
+    else:
+        assert platform.subscription()["status"] == outcome
+        assert summary.errors == []
 
 
 @pytest.mark.asyncio
@@ -821,7 +941,10 @@ async def test_stale_stored_status_is_corrected_from_stripe_instead_of_stopping(
 
 
 @pytest.mark.asyncio
-async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform: Platform) -> None:
+@pytest.mark.parametrize("during_teardown", [False, True], ids=["initial-refresh", "final-verification"])
+async def test_resubscription_during_stripe_refresh_is_not_overwritten(
+    platform: Platform, during_teardown: bool
+) -> None:
     now = datetime.now(UTC)
     # Stored as active, so the old subscription's "canceled" from Stripe would be written as a correction.
     platform.db.tables["subscriptions"].append(_subscription("active"))
@@ -836,6 +959,8 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
 
     def retrieve(stripe_subscription_id: str) -> dict[str, Any]:
         if stripe_subscription_id == "sub_stripe_1":
+            if during_teardown and not platform.set_key_disabled.await_count:
+                return _stripe_subscription("unpaid")  # The first refresh still sees the old, lapsed subscription.
             # The resubscription webhook rebinds the row while the old subscription is being fetched.
             platform.subscription().update({"stripe_subscription_id": "sub_stripe_2", "status": "active"})
             platform.db.tables["payments"].append(
@@ -851,7 +976,10 @@ async def test_resubscription_during_stripe_refresh_is_not_overwritten(platform:
     assert platform.subscription()["status"] == "active"
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_2"
     platform.uninstall.assert_not_awaited()
-    platform.start.assert_awaited_once_with(7)
+    if during_teardown:
+        assert platform.instance()["status"] == "stopped"  # Leave the new binding to its own reconciliation.
+    else:
+        platform.start.assert_awaited_once_with(7)
 
 
 @pytest.mark.asyncio
@@ -961,7 +1089,7 @@ def test_failed_binding_lookup_asks_stripe_to_redeliver(platform: Platform) -> N
 
     with (
         patch("backend.routes.webhooks.stripe.Webhook.construct_event", return_value=event),
-        patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": 1_700_000_000}),
+        patch("backend.routes.webhooks.stripe.Subscription.retrieve", side_effect=[{"created": 1_700_000_000}, newer]),
     ):
         retried = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "sig"})
 
@@ -986,7 +1114,9 @@ def test_transient_db_failure_in_created_handler_is_redelivered(platform: Platfo
 
     with (
         patch("backend.routes.webhooks.stripe.Webhook.construct_event", return_value=event),
-        patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": 1_700_000_000}),
+        patch(
+            "backend.routes.webhooks.stripe.Subscription.retrieve", side_effect=[{"created": 1_700_000_000}, newer] * 2
+        ),
     ):
         with patch.object(platform.db, "table", side_effect=failing_subscription_writes):
             failed = client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "sig"})
@@ -1001,6 +1131,7 @@ def test_transient_db_failure_in_created_handler_is_redelivered(platform: Platfo
 
 def test_deletion_of_a_superseded_subscription_is_a_no_op(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("active", stripe_subscription_id="sub_stripe_new"))
+    platform.db.tables["payments"][0]["subscription_id"] = "sub_stripe_new"
     platform.db.tables["instances"].append(_instance("running"))
 
     body = _send_webhook("customer.subscription.deleted", {"id": "sub_stripe_old"})
@@ -1058,7 +1189,7 @@ def test_delayed_creation_of_an_older_subscription_keeps_the_newer_binding(platf
     with patch(
         "backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": 1_750_000_000}
     ) as retrieve:
-        _send_webhook("customer.subscription.created", old_created)
+        _send_webhook("customer.subscription.created", old_created, live_is_payload=False)
 
     retrieve.assert_called_once_with("sub_stripe_new")
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_new"
@@ -1070,8 +1201,8 @@ def test_creation_of_a_newer_subscription_replaces_the_old_binding(platform: Pla
     platform.db.tables["subscriptions"].append(_subscription("cancelled", stripe_subscription_id="sub_stripe_old"))
     newer = {**_stripe_subscription("active"), "created": 1_750_000_000}
 
-    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": 1_700_000_000}):
-        _send_webhook("customer.subscription.created", newer)
+    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", side_effect=[{"created": 1_700_000_000}, newer]):
+        _send_webhook("customer.subscription.created", newer, live_is_payload=False)
 
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_1"
     assert platform.subscription()["status"] == "active"
@@ -1102,20 +1233,28 @@ async def test_expired_trial_stops_instance_and_pauses_subscription(platform: Pl
 
 
 @pytest.mark.asyncio
-async def test_unexpired_trial_keeps_running(platform: Platform) -> None:
+@pytest.mark.parametrize("stripe_id", [None, "sub_stripe_1"], ids=["platform-trial", "stripe-trial"])
+async def test_unexpired_trial_keeps_running(platform: Platform, stripe_id: str | None) -> None:
     now = datetime.now(UTC)
+    trial_end = (now + timedelta(days=2)).replace(microsecond=0)
+    platform.db.tables["payments"].clear()
     platform.db.tables["subscriptions"].append(
-        _subscription(
-            "trialing", tier="byok", stripe_subscription_id=None, trial_ends_at=(now + timedelta(days=2)).isoformat()
-        )
+        _subscription("trialing", tier="byok", stripe_subscription_id=stripe_id, trial_ends_at=trial_end.isoformat())
     )
     platform.db.tables["instances"].append(_instance("running", tier="byok", openrouter_key_hash=None))
+    platform.stripe.api_key = "test"
+    platform.stripe.Subscription.retrieve.return_value = _stripe_subscription("trialing", "byok") | {
+        "trial_end": int(trial_end.timestamp())
+    }
 
-    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now)
+    summary = await reconcile_subscription_instances(SUBSCRIPTION_ID, now=now, refresh_from_stripe=True)
 
     platform.kubectl.assert_not_awaited()
     assert platform.instance()["status"] == "running"
     assert platform.subscription()["status"] == "trialing"
+    assert platform.subscription()["trial_ends_at"] == trial_end.isoformat()
+    platform.stripe.Invoice.list.assert_not_called()
+    assert summary.errors == []
     assert summary.subscriptions_paused == 0
 
 
@@ -1579,6 +1718,58 @@ def _request_deletion(platform: Platform) -> Any:  # noqa: ANN401
         app.dependency_overrides.clear()
 
 
+def _listed_checkout(platform: Platform, *sessions: Mock) -> Mock:
+    checkout = platform.stripe.checkout.Session
+    checkout.list.return_value.auto_paging_iter.return_value = sessions
+    return checkout
+
+
+def _hosted_session(session_id: str) -> Mock:
+    return Mock(id=session_id, metadata={"mindroom_hosted_checkout_generation": "1"})
+
+
+@pytest.mark.parametrize("late_status", ["active", "incomplete"])
+def test_deletion_drains_old_and_concurrent_hosted_sessions_but_leaves_unrelated_session(
+    platform: Platform, late_status: str
+) -> None:
+    _stripe_lists(platform)
+    early = _hosted_session("cs_early")
+    late = _hosted_session("cs_late")
+    unrelated = Mock(id="cs_other", metadata=None)
+    checkout = _listed_checkout(platform)
+    checkout.list.return_value.auto_paging_iter.side_effect = [(unrelated, early), (unrelated, late)]
+
+    def expire(session_id: str) -> Mock:
+        if session_id == late.id:
+            assert platform.db.rpc_calls[0][0] == "soft_delete_account"
+            raise stripe.InvalidRequestError("Already complete", "session")
+        assert not platform.db.rpc_calls
+        return Mock(status="expired")
+
+    checkout.expire.side_effect = expire
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late")
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", late_status)
+    assert _request_deletion(platform).status_code == 200
+
+    assert checkout.expire.call_args_list == [call(early.id), call(late.id)]
+    assert checkout.list.call_args_list == [call(customer="cus_1", status="open", limit=100)] * 2
+    if late_status == "active":
+        platform.stripe.Subscription.modify.assert_called_once_with(
+            "sub_late", cancel_at_period_end=True, metadata={DELETION_BILLING_MARKER: "none"}
+        )
+    else:
+        platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+
+
+def test_checkout_expiration_outage_aborts_deletion_before_soft_delete(platform: Platform) -> None:
+    _stripe_lists(platform)
+    checkout = _listed_checkout(platform, _hosted_session("cs_open"))
+    checkout.expire.side_effect = stripe.APIConnectionError("Stripe unavailable")
+    assert _request_deletion(platform).status_code == 502
+    assert not platform.db.rpc_calls
+    platform.stripe.Subscription.list.assert_not_called()
+
+
 def test_deletion_request_stops_instances_and_lets_paid_billing_end_with_its_period(platform: Platform) -> None:
     platform.db.tables["subscriptions"].append(_subscription("active"))
     platform.db.tables["instances"].append(_instance("running"))
@@ -1643,6 +1834,48 @@ async def test_account_pending_deletion_stops_instances_during_a_stripe_outage(p
 
 def _cleanup_with_other_tasks_stubbed() -> Any:  # noqa: ANN401
     return patch("backend.tasks.cleanup.cleanup_old_audit_logs", return_value={"audit_logs_deleted": 0})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admin_delete", [False, True], ids=["nightly", "admin"])
+@pytest.mark.parametrize("finished", [True, False], ids=["paid", "still-finalizing"])
+async def test_complete_deletion_handles_a_checkout_that_won_the_expiration_race(
+    platform: Platform, admin_delete: bool, finished: bool
+) -> None:
+    _pending_deletion(platform, days_ago=8)
+    _claimable(platform)
+    _stripe_lists(platform)  # The completed session's subscription is not yet listed.
+    checkout = _listed_checkout(platform, _hosted_session("cs_open"), _hosted_session("cs_race"))
+    checkout.expire.side_effect = [Mock(status="expired"), stripe.InvalidRequestError("Already complete", "session")]
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late" if finished else None)
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", "active")
+
+    def cancel(subscription_id: str) -> None:
+        assert subscription_id == "sub_late"
+        assert checkout.expire.call_args_list == [call("cs_open"), call("cs_race")]
+        assert not any(name == "hard_delete_account" for name, _ in platform.db.rpc_calls)
+
+    platform.stripe.Subscription.cancel.side_effect = cancel
+    if admin_delete:
+        with (
+            patch("backend.routes.admin.ensure_supabase", return_value=platform.db),
+            patch("backend.routes.admin.audit_log_entry"),
+            patch.dict(app.dependency_overrides, {verify_admin: lambda: {"user_id": "admin"}}),
+        ):
+            result = TestClient(app).delete(f"/admin/accounts/{ACCOUNT_ID}/complete")
+        assert result.status_code == (200 if finished else 500)
+    else:
+        with _cleanup_with_other_tasks_stubbed():
+            run = await run_cleanup_job()
+        assert run["ok"] is finished
+
+    if finished:
+        platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+        assert not platform.db.tables["accounts"]
+    else:
+        platform.stripe.Subscription.cancel.assert_not_called()
+        assert not any(name == "hard_delete_account" for name, _ in platform.db.rpc_calls)
+        assert platform.db.row("accounts", id=ACCOUNT_ID)["stripe_customer_id"] == "cus_1"
 
 
 @pytest.mark.asyncio
@@ -2203,6 +2436,7 @@ async def test_nightly_run_sets_billing_of_accounts_inside_their_grace_period_to
     _pending_deletion(platform, days_ago=2)
     platform.db.tables["subscriptions"].append(_subscription("active"))
     _stripe_lists(platform, _stripe_sub("sub_stripe_1", "active"), _stripe_sub("sub_unpaid", "incomplete"))
+    checkout = _listed_checkout(platform, _hosted_session("cs_missed"))
 
     with _cleanup_with_other_tasks_stubbed():
         run = await run_cleanup_job()
@@ -2212,8 +2446,29 @@ async def test_nightly_run_sets_billing_of_accounts_inside_their_grace_period_to
     )
     # Also a retry for a cancellation the deletion request could not finish.
     platform.stripe.Subscription.cancel.assert_called_once_with("sub_unpaid")
+    checkout.expire.assert_called_once_with("cs_missed")
     assert platform.db.rpc_calls == []
     assert run["summary"]["accounts"]["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_nightly_retries_checkout_expiration_and_cancels_an_unlisted_first_invoice(platform: Platform) -> None:
+    _pending_deletion(platform, days_ago=2)
+    _stripe_lists(platform)
+    checkout = _listed_checkout(platform, _hosted_session("cs_missed"))
+    checkout.expire.side_effect = [
+        stripe.APIConnectionError("Stripe unavailable"),
+        stripe.InvalidRequestError("Already complete", "session"),
+    ]
+    checkout.retrieve.return_value = Mock(status="complete", subscription="sub_late")
+    platform.stripe.Subscription.retrieve.return_value = _stripe_sub("sub_late", "incomplete")
+
+    with _cleanup_with_other_tasks_stubbed():
+        assert not (await run_cleanup_job())["ok"]
+        assert (await run_cleanup_job())["ok"]
+
+    platform.stripe.Subscription.cancel.assert_called_once_with("sub_late")
+    assert not platform.db.rpc_calls
 
 
 @pytest.mark.asyncio
@@ -2259,6 +2514,7 @@ async def test_nightly_billing_change_leaves_an_account_restored_meanwhile_bille
     assert platform.stripe.Subscription.modify.call_args_list == expected
     # A cancellation cannot be undone, so a restored account never loses a subscription to it.
     platform.stripe.Subscription.cancel.assert_not_called()
+    platform.stripe.checkout.Session.list.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2393,6 +2649,7 @@ async def test_a_hold_that_lands_while_provisioning_keeps_the_instance_stopped(d
 def test_a_trial_after_an_ended_earlier_trial_ends_at_once(platform: Platform) -> None:
     # A checkout opened before the earlier trial was cancelled still carried a trial.
     platform.db.tables["subscriptions"].append(_subscription("cancelled", stripe_subscription_id="sub_stripe_old"))
+    platform.db.tables["payments"][0]["subscription_id"] = "sub_stripe_old"
     trialing = {**_stripe_subscription("trialing"), "created": 1_750_000_000, "trial_start": 1_750_000_000}
     history = [
         Mock(id="sub_stripe_1", status="trialing", created=1_750_000_000, trial_start=1_750_000_000),
@@ -2403,15 +2660,15 @@ def test_a_trial_after_an_ended_earlier_trial_ends_at_once(platform: Platform) -
 
     with (
         patch(f"{webhooks}.list") as list_subscriptions,
-        patch(f"{webhooks}.retrieve", side_effect=[{"created": 1_700_000_000}, {"status": "trialing"}]),
+        patch(f"{webhooks}.retrieve", side_effect=[{"created": 1_700_000_000}, trialing]),
         patch(f"{webhooks}.modify", return_value=ended) as modify,
     ):
         list_subscriptions.return_value.auto_paging_iter.return_value = history
-        _send_webhook("customer.subscription.created", trialing)
+        _send_webhook("customer.subscription.created", trialing, live_is_payload=False)
 
     modify.assert_called_once_with("sub_stripe_1", trial_end="now")
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_1"
-    assert platform.subscription()["status"] == "active"
+    assert platform.subscription()["status"] == "incomplete"
 
 
 def test_a_redelivered_event_for_a_cancelled_duplicate_trial_keeps_the_binding(platform: Platform) -> None:
@@ -2424,7 +2681,7 @@ def test_a_redelivered_event_for_a_cancelled_duplicate_trial_keeps_the_binding(p
     webhooks = "backend.routes.webhooks.stripe.Subscription"
     # Each delivery checks the account's binding, then the new subscription, which the first delivery cancelled.
     cancelled = {**later, "status": "canceled"}
-    retrieved = [{"created": 1_750_000_000}, {"status": "trialing"}, {"created": 1_750_000_000}, cancelled]
+    retrieved = [{"created": 1_750_000_000}, later, {"created": 1_750_000_000}, cancelled]
 
     with (
         patch(f"{webhooks}.list") as list_subscriptions,
@@ -2433,8 +2690,8 @@ def test_a_redelivered_event_for_a_cancelled_duplicate_trial_keeps_the_binding(p
         patch(f"{webhooks}.modify") as modify,
     ):
         list_subscriptions.return_value.auto_paging_iter.return_value = history
-        first = _send_webhook("customer.subscription.created", later)
-        redelivered = _send_webhook("customer.subscription.created", later)
+        first = _send_webhook("customer.subscription.created", later, live_is_payload=False)
+        redelivered = _send_webhook("customer.subscription.created", later, live_is_payload=False)
 
     assert first == redelivered == {"received": True, "error": None}
     cancel.assert_called_once_with("sub_stripe_1")
@@ -2454,12 +2711,12 @@ def test_a_trial_duplicating_a_running_earlier_trial_is_cancelled_and_not_bound(
 
     with (
         patch(f"{webhooks}.list") as list_subscriptions,
-        patch(f"{webhooks}.retrieve", side_effect=[{"created": 1_750_000_000}, {"status": "trialing"}]),
+        patch(f"{webhooks}.retrieve", side_effect=[{"created": 1_750_000_000}, later]),
         patch(f"{webhooks}.cancel") as cancel,
         patch(f"{webhooks}.modify") as modify,
     ):
         list_subscriptions.return_value.auto_paging_iter.return_value = history
-        _send_webhook("customer.subscription.created", later)
+        _send_webhook("customer.subscription.created", later, live_is_payload=False)
 
     cancel.assert_called_once_with("sub_stripe_1")
     modify.assert_not_called()
@@ -2485,13 +2742,16 @@ def test_an_update_arriving_before_its_creation_never_binds_a_duplicate_trial(pl
 
     with (
         patch(f"{webhooks}.list") as list_subscriptions,
-        patch(f"{webhooks}.retrieve", side_effect=lambda _stripe_id: {**later, **stripe_status}),
+        patch(
+            f"{webhooks}.retrieve",
+            side_effect=lambda stripe_id: {**later, **stripe_status} if stripe_id == later["id"] else first,
+        ),
         patch(f"{webhooks}.cancel", side_effect=lambda _stripe_id: stripe_status.update(status="canceled")) as cancel,
     ):
         list_subscriptions.return_value.auto_paging_iter.return_value = history
-        _send_webhook("customer.subscription.updated", later)
-        _send_webhook("customer.subscription.created", later)
-        _send_webhook("customer.subscription.created", first)
+        _send_webhook("customer.subscription.updated", later, live_is_payload=False)
+        _send_webhook("customer.subscription.created", later, live_is_payload=False)
+        _send_webhook("customer.subscription.created", first, live_is_payload=False)
 
     assert platform.subscription()["stripe_subscription_id"] == "sub_stripe_first"
     assert platform.subscription()["status"] == "trialing"
@@ -2778,7 +3038,7 @@ async def test_live_trial_cap_converges_and_does_not_reset_at_month_boundary(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("payment", [None, (0, "succeeded"), (10, "failed")], ids=["draft", "zero", "failed"])
-async def test_active_converted_trial_without_positive_payment_stays_running_at_trial_cap(
+async def test_converted_trial_without_positive_payment_is_held(
     platform: Platform, key_requests: Mock, payment: tuple[int, str] | None
 ) -> None:
     platform.db.tables["subscriptions"].append(_subscription("active", trial_ends_at=_UTC_MONTH_START.isoformat()))
@@ -2798,19 +3058,18 @@ async def test_active_converted_trial_without_positive_payment_stays_running_at_
     assert not (
         await reconcile_subscription_instances(SUBSCRIPTION_ID, now=_UTC_MONTH_START, refresh_from_stripe=True)
     ).errors
-    assert platform.subscription()["status"] == "active"
-
+    assert platform.subscription()["status"] == "incomplete"
+    assert platform.instance()["status"] == "stopped"
+    assert platform.scaled_down()
+    platform.set_key_disabled.assert_awaited_once()
+    assert platform.set_key_disabled.await_args_list[0].kwargs == {"disabled": True}
     key_requests.assert_not_called()
-    assert platform.instance()["status"] == "running"
-    assert not platform.scaled_down()
     platform.provision.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subscription(
-    platform: Platform, key_requests: Mock
-) -> None:
-    now = datetime(2026, 11, 2, tzinfo=UTC)
+async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subscription(platform: Platform) -> None:
+    now = datetime.now(UTC)
     timestamp = int(now.timestamp())
     stripe_id = "sub_recheckout"
     platform.db.tables["subscriptions"].append(_subscription("cancelled", trial_ends_at=now.isoformat()))
@@ -2831,18 +3090,23 @@ async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subs
     platform.stripe.api_key = "test"
     platform.stripe.Subscription.retrieve.return_value = remote
     platform.stripe.Invoice.list.return_value = Mock(data=[free_invoice])
-    with patch("backend.routes.webhooks.stripe.Subscription.retrieve", return_value={"created": timestamp - 1}):
-        _send_webhook("customer.subscription.created", remote)
+    with patch(
+        "backend.routes.webhooks.stripe.Subscription.retrieve", side_effect=[{"created": timestamp - 1}, remote]
+    ):
+        _send_webhook("customer.subscription.created", remote, live_is_payload=False)
     _send_webhook("invoice.payment_succeeded", free_invoice)
 
     subscription = platform.subscription()
     assert (subscription["stripe_subscription_id"], subscription["status"], subscription["trial_ends_at"]) == (
         stripe_id,
-        "active",
+        "incomplete",
         None,
     )
     assert platform.db.row("payments", invoice_id="in_discounted")["amount"] == 0
-    key_requests.assert_not_called()
+    assert platform.instance()["status"] == "stopped"
+    assert platform.instance()["lifecycle_stopped_at"] is not None
+    platform.start.assert_not_awaited()
+    platform.provision.assert_not_awaited()
     assert platform.instance()["openrouter_key_limit_usd"] == 5
 
     # The next invoice charges the customer, but its payment webhook never arrives.
@@ -2850,17 +3114,14 @@ async def test_zero_dollar_recheckout_waits_for_positive_payment_on_the_new_subs
     paid_invoice = free_invoice | {"id": "in_paid", "amount_paid": 1500, "created": int(paid_at.timestamp())}
     platform.stripe.Invoice.list.return_value = Mock(data=[paid_invoice])
     assert not (await reconcile_all_subscriptions(now=paid_at)).errors
-    platform.stripe.Invoice.list.assert_called_once_with(subscription=stripe_id, status="paid", limit=10)
+    platform.stripe.Invoice.list.assert_called_with(subscription=stripe_id, status="paid", limit=10)
     assert platform.db.row("payments", invoice_id="in_paid")["subscription_id"] == stripe_id
-    key_requests.assert_called_once()
-    method, url, _, body = key_requests.call_args.args
-    assert (method, url.rsplit("/", 1)[1], json.loads(body)) == (
-        "PATCH",
-        "key_hash_7",
-        {"limit": 15, "limit_reset": "monthly"},
-    )
-    assert (platform.instance()["status"], platform.instance()["openrouter_key_limit_usd"]) == ("running", 15)
-    platform.provision.assert_not_awaited()
+    assert platform.subscription()["status"] == "active"
+    platform.provision.assert_awaited_once()
+    assert platform.provision.await_args_list[0].kwargs["resume_lifecycle_hold"] is True
+    assert platform.instance()["status"] == "running"
+    assert platform.instance()["lifecycle_stopped_at"] is None
+    assert platform.set_key_disabled.await_args_list[-1].kwargs == {"disabled": False}
 
 
 @pytest.mark.asyncio

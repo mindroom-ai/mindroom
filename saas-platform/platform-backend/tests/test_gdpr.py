@@ -61,6 +61,7 @@ def mock_lifecycle():
     """Stub the Stripe billing and instance lifecycle steps around the deletion RPCs; every step succeeds."""
     lifecycle = "backend.routes.gdpr.instance_lifecycle"
     with (
+        patch(f"{lifecycle}.expire_hosted_checkout_sessions", new=AsyncMock(return_value=[])),
         patch(f"{lifecycle}.end_account_billing_at_period_end", new=AsyncMock(return_value=[])) as end_billing,
         patch(f"{lifecycle}.resume_account_billing", new=AsyncMock()) as resume_billing,
         patch(f"{lifecycle}.resume_subscriptions", new=AsyncMock()) as resume_subscriptions,
@@ -226,7 +227,8 @@ class TestGDPREndpoints:
         mock_rpc.execute.return_value = MagicMock(data=None)
         mock_supabase.rpc.return_value = mock_rpc
 
-        async def end_billing_before_soft_delete(_account_id: str) -> None:
+        async def end_billing_before_soft_delete(_account_id: str, *, extra_subscription_ids: list[str]) -> None:
+            assert not extra_subscription_ids
             mock_rpc.execute.assert_not_called()
 
         async def hold_after_soft_delete(_account_id: str) -> list[str]:
@@ -259,7 +261,9 @@ class TestGDPREndpoints:
             },
         )
         # Billing is set to end with its period before the account is marked pending deletion; instances stop after.
-        mock_lifecycle.end_account_billing_at_period_end.assert_awaited_once_with(mock_user["account_id"])
+        mock_lifecycle.end_account_billing_at_period_end.assert_awaited_once_with(
+            mock_user["account_id"], extra_subscription_ids=[]
+        )
         mock_lifecycle.reconcile_account_instances.assert_awaited_once_with(mock_user["account_id"])
         assert "Your hosted instances were stopped." in data["message"]
         assert "end at the end of their current billing period" in data["message"]
@@ -339,7 +343,8 @@ class TestGDPREndpoints:
         steps: list[str] = []
         mock_lifecycle.reconcile_account_instances.side_effect = lambda _account_id: steps.append("hold") or []
 
-        def cancel_fails(_account_id: str) -> None:
+        def cancel_fails(_account_id: str, *, extra_subscription_ids: list[str]) -> None:
+            assert not extra_subscription_ids
             steps.append("cancel unpaid")
             raise failure
 

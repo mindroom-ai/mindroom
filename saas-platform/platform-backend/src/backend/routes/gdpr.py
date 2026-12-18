@@ -169,7 +169,10 @@ async def request_account_deletion(
 
     # Schedule the end of billing first, so a Stripe failure leaves the account untouched and can simply be retried.
     try:
-        scheduled = await instance_lifecycle.end_account_billing_at_period_end(account_id)
+        completed_pre = await instance_lifecycle.expire_hosted_checkout_sessions(account_id)
+        scheduled = await instance_lifecycle.end_account_billing_at_period_end(
+            account_id, extra_subscription_ids=completed_pre
+        )
     except stripe.StripeError as exc:
         detail = "Stripe could not schedule the end of your subscription, so your account was not deleted. Try again."
         raise HTTPException(status_code=502, detail=detail) from exc
@@ -204,9 +207,16 @@ async def request_account_deletion(
     # Cancelling cannot be undone, so subscriptions without a paid period are cancelled only now the deletion is
     # recorded. The deletion stands whatever fails here, and the nightly cleanup repeats this step.
     try:
-        await instance_lifecycle.cancel_unpaid_subscriptions(account_id)
+        completed_post = await instance_lifecycle.expire_hosted_checkout_sessions(account_id)
+        if completed_post:
+            await instance_lifecycle.end_account_billing_at_period_end(
+                account_id, extra_subscription_ids=completed_post
+            )
+        await instance_lifecycle.cancel_unpaid_subscriptions(
+            account_id, extra_subscription_ids=completed_pre + completed_post
+        )
     except Exception:
-        logger.exception("Could not cancel the unpaid subscriptions of account %s; cleanup retries", account_id)
+        logger.exception("Could not close checkout or end billing for account %s; cleanup retries", account_id)
     instances = (
         "Stopping your hosted instances failed and is retried automatically."
         if hold_errors
