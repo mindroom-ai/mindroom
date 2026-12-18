@@ -4366,15 +4366,19 @@ expose = [
     "changed",
     "decide",
     "indeterminate",
-    "is_sdk_submission",
+    "has_amendment_proof",
     "may_have_written",
     "nested_key",
     "node_digest",
+    "owns_child_group",
     "parent_group",
+    "parse_timestamp",
     "receipt",
     "result_digest",
+    "sdk_transcript",
     "split_key",
     "unless_proven",
+    "wire_digest",
 ]
 
 [[modules]]
@@ -4577,6 +4581,7 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.workflow_runs.graph",
     "mindroom.workflow_runs.models",
+    "mindroom.workflow_runs.replay",
     "mindroom.workflow_runs.store",
 ]
 
@@ -4648,7 +4653,7 @@ from = ["mindroom.workflow_runs.amendments"]
 expose = [
     "AmendmentApplied", "AmendmentOffer", "AmendmentRejected", "boundary", "complete", "fail_recovery",
     "recover_call", "reject", "replay", "require_new_call", "require_recovered", "require_running", "require_unparked",
-    "verify_continuation", "wire_digest",
+    "require_replay_ok", "verify_continuation",
 ]
 
 [[modules]]

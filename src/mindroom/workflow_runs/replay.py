@@ -5,10 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 from contextvars import ContextVar
-from typing import Literal, cast
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, NodeReceipt, WorkflowNode, WorkflowNodeState
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
+    from mindroom.workflow_runs.models import NodeRequest
 
 __all__ = [
     "CALLING_NODE",
@@ -24,16 +30,20 @@ __all__ = [
     "calling_node",
     "changed",
     "decide",
+    "has_amendment_proof",
     "indeterminate",
-    "is_sdk_submission",
     "may_have_written",
     "nested_key",
     "node_digest",
+    "owns_child_group",
     "parent_group",
+    "parse_timestamp",
     "receipt",
     "result_digest",
+    "sdk_transcript",
     "split_key",
     "unless_proven",
+    "wire_digest",
 ]
 
 type _Action = Literal["hit", "attach", "raise_indeterminate", "run"]
@@ -41,6 +51,7 @@ type Outcome = tuple[WorkflowNodeState, object, dict[str, object] | None]
 
 # Written onto earlier-attempt rows after a node that ran, so they rerun without colliding with explicit reruns ('').
 DIRTY_DIGEST = "dirty"
+_UNPROVEN = "unproven:"
 INTERRUPTED: dict[str, object] = {"kind": "interrupted", "message": "The call was interrupted before its tool ran."}
 # How the engine's wait for an agent with a timeout is named, before its job's ID.
 TIMED_PREFIX = "timed:"
@@ -71,15 +82,62 @@ def split_key(key: str) -> tuple[str, int]:
     return lane, int(index.partition("?")[0])
 
 
-def is_sdk_submission(node: WorkflowNode) -> bool:
-    """Exclude only rows the engine adds inside another call, not SDK calls lacking replay evidence."""
-    return not (
-        node.wire_digest is None
-        and (
+def sdk_transcript(nodes: Iterable[WorkflowNode], attempt: int) -> Iterator[WorkflowNode]:
+    """The current SDK calls, including rows that cannot prove an amendment."""
+    for node in nodes:
+        if node.attempt != attempt or node.stale:
+            continue
+        if node.wire_digest is None and (
             (node.kind == "ask" and "?" in node.key.rpartition("@")[2])
             or (node.kind == "group" and "child_run_id" in node.links)
-        )
-    )
+        ):
+            continue
+        yield node
+
+
+def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> str:
+    """Identify a raw SDK call; opaque inputs and loose cache hits grant recovery identity, not proof."""
+    identity = {
+        key: request.meta[key]
+        for key in ("timeout", "members", "name", "inputs", "max_concurrent")
+        if key in request.meta
+    }
+    identity["cached"] = request.meta.get("cached") is not False
+    opaque = request.meta.get("opaque_inputs") is True
+    if opaque:
+        identity["opaque_inputs"] = True
+    digest = node_digest(request.kind, {"args": request.args, "meta": identity})
+    if opaque or (reused is not None and reused.wire_digest != digest):
+        return _UNPROVEN + digest
+    return digest
+
+
+def has_amendment_proof(node: WorkflowNode) -> bool:
+    """A recovery identity alone cannot authorize replacement code."""
+    return node.wire_digest is not None and not node.wire_digest.startswith(_UNPROVEN)
+
+
+def parse_timestamp(text: str | None, *, utc: bool = False) -> datetime | None:
+    """Read a stored timestamp, optionally interpreting offset-free values as UTC."""
+    try:
+        date = datetime.fromisoformat(text) if text is not None else None
+    except (TypeError, ValueError):
+        return None
+    return date.replace(tzinfo=UTC) if utc and date is not None and date.tzinfo is None else date
+
+
+def owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
+    """Whether a nested display group belongs to this generation of the parent call."""
+    if parent.kind == "group":
+        return False
+    if (parent_gen := group.links.get("parent_generation")) is not None:
+        return parent_gen == str(parent.generation)
+    if parent.generation == 1:
+        return True
+    # An unstamped group that predates the current call belongs to an earlier generation.
+    group_start = parse_timestamp(group.started_at, utc=True)
+    parent_start = parse_timestamp(parent.started_at, utc=True)
+    return group_start is None or parent_start is None or group_start >= parent_start
 
 
 def parent_group(lane: str) -> str | None:

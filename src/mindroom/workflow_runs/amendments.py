@@ -10,7 +10,15 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, SERVED_RUN_STATES, NodeProtection, WorkflowNodeState
-from mindroom.workflow_runs.replay import INTERRUPTED, is_sdk_submission, node_digest, parent_group, receipt, split_key
+from mindroom.workflow_runs.replay import (
+    INTERRUPTED,
+    has_amendment_proof,
+    parent_group,
+    receipt,
+    sdk_transcript,
+    split_key,
+    wire_digest,
+)
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -30,11 +38,14 @@ __all__ = [
     "replay",
     "require_new_call",
     "require_recovered",
+    "require_replay_ok",
     "require_running",
     "require_unparked",
     "verify_continuation",
-    "wire_digest",
 ]
+
+
+_OWNER_UNAVAILABLE = "The workflow owner's access is unavailable."
 
 
 class AmendmentOffer(Exception):  # noqa: N818 - A normal gateway control response.
@@ -55,28 +66,14 @@ class AmendmentRejected(Exception):  # noqa: N818 - A normal gateway control res
 
 @dataclass(slots=True)
 class Validation:
-    """The offered cut and the keys confirmed by this candidate, guarded by the run condition."""
+    """The offered cut and the node IDs confirmed by this candidate, guarded by the run condition."""
 
     revision: str
     source: str
     boundary: tuple[str, str | None]
     prefix: dict[str, WorkflowNode]
-    seen: set[str] = field(default_factory=set)
+    verified: set[str] = field(default_factory=set)
     next_index: dict[str, int] = field(default_factory=dict)
-    results: set[str] = field(default_factory=set)
-
-
-def wire_digest(request: NodeRequest) -> str | None:
-    """Record the request *before* normalization, independent of the ordinary resume digest."""
-    if request.meta.get("opaque_inputs") is True:
-        return None
-    identity = {
-        key: request.meta[key]
-        for key in ("timeout", "members", "name", "inputs", "max_concurrent")
-        if key in request.meta
-    }
-    identity["cached"] = request.meta.get("cached") is not False
-    return node_digest(request.kind, {"args": request.args, "meta": identity})
 
 
 def require_running(engine: WorkflowEngine, run: WorkflowRun) -> None:
@@ -138,9 +135,8 @@ async def boundary(
     if proposal.status == "validating":
         await run_blocking_until_complete(decide, "rejected", "Validation was interrupted; resubmit the amendment.")
         return
-    access = engine.authorize(run)
-    if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
-        await run_blocking_until_complete(decide, "rejected", "The workflow owner's access is unavailable.")
+    if not engine.has_live_control_access(run):
+        await run_blocking_until_complete(decide, "rejected", _OWNER_UNAVAILABLE)
         return
     rows = await run_blocking_until_complete(partial(engine.store.nodes, run.run_id, include_stale=True, light=True))
     if any(
@@ -150,8 +146,8 @@ async def boundary(
     ):
         # Orphan question cards have no effect in flight; live child work is still fenced by its parent call.
         return
-    prefix = {row.key: row for row in rows if row.attempt == run.attempt and not row.stale and is_sdk_submission(row)}
-    if (missing := next((row for row in prefix.values() if row.wire_digest is None), None)) is not None:
+    prefix = {row.key: row for row in sdk_transcript(rows, run.attempt)}
+    if (missing := next((row for row in prefix.values() if not has_amendment_proof(row)), None)) is not None:
         await run_blocking_until_complete(decide, "rejected", f"Cannot verify the original request of n{missing.seq}.")
         return
     # Publish the offer on the shielded admission task, so a disconnected HTTP request cannot lose the cut.
@@ -171,12 +167,11 @@ async def reject(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation
 
 async def complete(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation) -> Never:
     """Commit the revision before its first new operation, never as a second invocation."""
-    if remaining := candidate.prefix.keys() - candidate.seen:
-        first = min(candidate.prefix[key].seq for key in remaining)
+    if remaining := [row.seq for row in candidate.prefix.values() if f"n{row.seq}" not in candidate.verified]:
+        first = min(remaining)
         await reject(engine, run, candidate, f"Candidate omitted original call n{first}.")
-    access = engine.authorize(run)
-    if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
-        await reject(engine, run, candidate, "The workflow owner's access is unavailable.")
+    if not engine.has_live_control_access(run):
+        await reject(engine, run, candidate, _OWNER_UNAVAILABLE)
     await run_blocking_until_complete(engine.store.decide_amendment, run, candidate.revision, "applied")
     engine.validations.pop(run.run_id, None)
     raise AmendmentApplied
@@ -195,8 +190,9 @@ async def replay(
         if lane:
             await reject(engine, run, candidate, "Candidate added a call inside an original group.")
         await complete(engine, run, candidate)
+    node_id = f"n{row.seq}"
     if row.wire_digest != wire_digest(request) or (
-        request.key not in candidate.seen and index != candidate.next_index.get(lane, 0)
+        node_id not in candidate.verified and index != candidate.next_index.get(lane, 0)
     ):
         await reject(engine, run, candidate, f"Candidate changed original call n{row.seq}.")
     original = await run_blocking_until_complete(engine.store.get_node, run.run_id, row.key)
@@ -207,10 +203,9 @@ async def replay(
             await run_blocking_until_complete(engine.store.result_size, original)
         except FileNotFoundError:
             await reject(engine, run, candidate, f"Original result of n{row.seq} is unavailable.")
-    if request.key not in candidate.seen:
-        candidate.seen.add(request.key)
+    if node_id not in candidate.verified:
+        candidate.verified.add(node_id)
         candidate.next_index[lane] = index + 1
-        candidate.results.add(f"n{row.seq}")
     return receipt(original)
 
 
@@ -219,14 +214,20 @@ async def recover_call(
     run: WorkflowRun,
     saved: WorkflowNode,
     request: NodeRequest,
+    legacy_identity: tuple[str, tuple[str, ...] | None] | None = None,
 ) -> NodeReceipt | None:
     """Replay settled work even if uncached or failed, leaving unfinished work to ordinary reconciliation."""
     live = saved.state in LIVE_NODE_STATES
-    if (
-        saved.wire_digest is None
-        or saved.wire_digest != wire_digest(request)
-        or (live and saved.protected is NodeProtection.SEALED)
-    ):
+    # LEGACY_COMPAT: Missing wire identity in older SDK calls and unreleased R2 opaque groups.
+    # Last legacy release: v2026.12.552; the unreleased current writer records a recovery identity even when opaque.
+    # Handling: Match ordinary call identity and ordered lanes for recovery, never for granting amendment proof.
+    # Coverage: tests/test_workflow_live_controls.py::test_queued_amendment_rejects_opaque_inputs_without_losing_the_original_wait[legacy].
+    matches = (
+        legacy_identity == (saved.digest, saved.members)
+        if saved.wire_digest is None
+        else saved.wire_digest == wire_digest(request, reused=saved)
+    )
+    if not matches or (saved.protected is NodeProtection.SEALED and (live or not has_amendment_proof(saved))):
         fail_recovery(engine, run, f"Cannot verify recovered call n{saved.seq}.")
     if saved.protected is NodeProtection.RECOVERING and saved.error == INTERRUPTED:
         # There is nothing to preserve at this key; a queued amendment may replace it before it starts.
@@ -263,3 +264,9 @@ def fail_recovery(engine: WorkflowEngine, run: WorkflowRun, detail: str) -> Neve
     """Refuse subsequent effects even when script code catches this mismatch."""
     engine.failed_replays[run.run_id] = detail
     raise WorkflowRunStoreError(detail)
+
+
+def require_replay_ok(engine: WorkflowEngine, run: WorkflowRun) -> None:
+    """Keep a genuine recovery mismatch sticky through subsequent requests."""
+    if detail := engine.failed_replays.get(run.run_id):
+        raise WorkflowRunStoreError(detail)

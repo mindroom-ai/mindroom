@@ -872,6 +872,11 @@ class WorkflowEngine:
             return None
         return NO_ACCESS if access == "revoked" else with_derived_turn_restrictions(access, run.turn_restrictions)
 
+    def has_live_control_access(self, run: WorkflowRun) -> bool:
+        """Check the initiating owner's current access before offering or transferring live authority."""
+        access = self.authorize(run)
+        return access is not None and not isinstance(access, str) and not access.turn_restrictions.no_tools
+
     def admit(
         self,
         run: WorkflowRun,
@@ -1220,7 +1225,6 @@ class WorkflowEngine:
         error: str | None,
         *,
         finished_at: str | _Unset | None = _UNSET,
-        previous_source_digest: str | _Unset | None = _UNSET,
         budget_stop: bool = False,
     ) -> WorkflowRun:
         """End *run*: stop its node tasks, read each unsettled node from its handle, store the state, wake waiters.
@@ -1273,7 +1277,7 @@ class WorkflowEngine:
                     finished_at=at,
                     runtime_seconds_left=current.runtime_seconds_left if left is None else left,
                     previous_source_digest=(
-                        current.previous_source_digest if previous_source_digest is _UNSET else previous_source_digest
+                        current.source_digest if state is WorkflowRunState.STARTING else current.previous_source_digest
                     ),
                     **({"budget_stop": budget_cutoff.limit.facts()} if budget_cutoff is not None else {}),
                 )
@@ -1656,13 +1660,7 @@ class WorkflowEngine:
         cancelled = attempt is not None and attempt.state is ScriptRunState.CANCELLED
         if replay and not cancelled and state is WorkflowRunState.INTERRUPTED and error in WORKFLOW_AUTO_RESUME_REASONS:
             # The attempt is over and the run is not: its nodes are settled, and the next attempt runs the same script.
-            return await self.end_run(
-                run,
-                WorkflowRunState.STARTING,
-                None,
-                finished_at=None,
-                previous_source_digest=run.source_digest,
-            )
+            return await self.end_run(run, WorkflowRunState.STARTING, None, finished_at=None)
         budget_stop = for_budget and cancelled and (state, error) == (stopped, reason)
         return await self.end_run(run, state, error, budget_stop=budget_stop)
 

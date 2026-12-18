@@ -249,10 +249,6 @@ class _Continuation:
         return f"v:{self.revision}" if self.validating else self.revision or WORKFLOW_INITIAL_CONTINUATION
 
 
-def _continuation_headers(continuation: _Continuation | None) -> dict[str, str]:
-    return {} if continuation is None else {"X-Workflow-Continuation": continuation.header}
-
-
 class _Local(threading.local):
     lane: _Lane | None = None
     continuation: _Continuation | None = None
@@ -334,7 +330,7 @@ class _Gateway:
                 if (remaining := retry.remaining) <= 0:
                     self._stop(route, diagnosis or "reconnect deadline elapsed", initial_handshake=initial_handshake)
             path = self._poll_path(route, wait, healthy=diagnosis is None and remaining >= _HTTP_TIMEOUT_SECONDS)
-            headers.update(_continuation_headers(continuation))
+            headers.update({} if continuation is None else {"X-Workflow-Continuation": continuation.header})
             try:
                 result = self._transport.request_json(
                     method,
@@ -938,9 +934,15 @@ def _fan_out(
     if not calls:
         return []
     active = min(len(calls), max_concurrent or _MAX_ACTIVE_LANES, _MAX_ACTIVE_LANES)
-    lanes = _Lanes(threading.Semaphore(active), [None] * len(calls), _local.lanes, len(calls), len(calls))
+    lanes = _Lanes(
+        threading.Semaphore(active),
+        [None] * len(calls),
+        _local.lanes,
+        len(calls),
+        len(calls),
+        continuation=_local.continuation,
+    )
     threads: list[threading.Thread] = []
-    continuation = _local.continuation
     try:
         for position, call in enumerate(calls):
             # Waits for a lane to end, or to wait for a person/peer, so 1,000 items are never 1,000 threads at work.
@@ -952,9 +954,7 @@ def _fan_out(
                 lanes.unstarted -= 1
                 lanes.working += 1
             work = (position, call, _Lane(members[position], phase=lane.phase, branch_label=branch_labels[position]))
-            threads.append(
-                threading.Thread(target=lanes.run, args=work, kwargs={"continuation": continuation}, daemon=True),
-            )
+            threads.append(threading.Thread(target=lanes.run, args=work, daemon=True))
             threads[-1].start()
         for thread in threads:
             thread.join()
@@ -977,6 +977,7 @@ class _Lanes:
     live: int = 0
     unstarted: int = 0
     working: int = 0
+    continuation: _Continuation | None = None
     parent_state: str = "held"
     errors: dict[int, BaseException] = field(default_factory=dict)
     stopped: list[BaseException] = field(default_factory=list)
@@ -1016,16 +1017,9 @@ class _Lanes:
                 self.parent_state = "held"
                 _lanes_cond.notify_all()
 
-    def run(
-        self,
-        position: int,
-        call: Callable[[], object],
-        lane: _Lane,
-        *,
-        continuation: _Continuation | None = None,
-    ) -> None:
+    def run(self, position: int, call: Callable[[], object], lane: _Lane) -> None:
         """Run one call in *lane* on this thread, and keep its result or its failure under its position."""
-        _local.lane, _local.lanes, _local.parked, _local.continuation = lane, self, False, continuation
+        _local.lane, _local.lanes, _local.parked, _local.continuation = lane, self, False, self.continuation
         try:
             self.results[position] = call()
         except SystemExit as error:
@@ -1376,14 +1370,14 @@ def _submit_group(
     members: list[str],
     *,
     label: str | None = None,
-    evidence: dict[str, object] | None = None,
+    evidence: dict[str, object],
 ) -> None:
     meta: dict[str, object] = {
         "cached": True,
         "phase": lane.phase,
         "members": members,
         "label": label,
-        **(evidence or {}),
+        **evidence,
     }
     group = _gateway().submit(
         key,

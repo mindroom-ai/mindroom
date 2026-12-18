@@ -48,7 +48,14 @@ from mindroom.workflow_runs.postgres_backend import (
     PostgresConnection,
     PostgresSchemaError,
 )
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, is_sdk_submission, parent_group, result_digest, split_key
+from mindroom.workflow_runs.replay import (
+    DIRTY_DIGEST,
+    owns_child_group,
+    parent_group,
+    result_digest,
+    sdk_transcript,
+    split_key,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
@@ -564,11 +571,20 @@ class WorkflowRunStore:
 
         def reuse(connection: WorkflowConnection) -> None:
             _fenced(connection, run.run_id, run.epoch)
-            connection.execute(
-                "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? "
-                "AND (key = ? OR (lane = ? AND kind = 'group' AND wire_digest IS NULL))",
-                (run.attempt, run.run_id, node.key, node.key),
-            )
+            keys = [node.key]
+            if node.kind != "group":
+                where = "run_id = ? AND lane = ? AND kind = 'group'"
+                rows = _select_node_rows(connection, where, (run.run_id, node.key), light=True)
+                keys.extend(
+                    group.key
+                    for group in map(_node_from_row, rows)
+                    if "child_run_id" in group.links and owns_child_group(node, group)
+                )
+            for key in keys:
+                connection.execute(
+                    "UPDATE workflow_nodes SET attempt = ?, stale = 0, cached = 1 WHERE run_id = ? AND key = ?",
+                    (run.attempt, run.run_id, key),
+                )
 
         self.write(reuse, run_id=run.run_id, changed=run.run_id)
 
@@ -831,8 +847,7 @@ class WorkflowRunStore:
             cached = self._cache_get(self._nodes_cache, key)
             if cached is None:
                 where = "run_id = ?" if include_stale else "run_id = ? AND stale = 0"
-                columns = (_PG_LIGHT_COLUMNS if self.is_postgres else _LIGHT_COLUMNS) if light else "*"
-                rows = _select_node_rows(connection, where, (run_id,), columns)
+                rows = _select_node_rows(connection, where, (run_id,), light=light)
                 nodes = [_node_from_row(row) for row in rows]
                 if key is None or sum(map(_row_chars, rows)) > _MAX_CACHED_NODE_LIST_CHARS:
                     return nodes
@@ -1870,8 +1885,10 @@ def _select_node_rows(
     connection: WorkflowConnection,
     where: str,
     params: tuple[object, ...],
-    columns: str = "*",
+    *,
+    light: bool = False,
 ) -> Sequence[WorkflowRow]:
+    columns = (_PG_LIGHT_COLUMNS if isinstance(connection, PostgresConnection) else _LIGHT_COLUMNS) if light else "*"
     return connection.execute(
         f"SELECT {columns} FROM workflow_nodes WHERE {where} ORDER BY seq",  # noqa: S608
         params,
@@ -1901,12 +1918,13 @@ def _write_run(connection: WorkflowConnection, run: WorkflowRun, changes: dict[s
     return run
 
 
-_AMENDMENT_FIELDS = ", ".join(field.name for field in fields(Amendment))
+_AMENDMENT_COLUMNS = tuple(field.name for field in fields(Amendment))
+_AMENDMENT_FIELDS = ", ".join(_AMENDMENT_COLUMNS)
 _PENDING_AMENDMENT = "SELECT * FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL"
 
 
 def _amendment(row: WorkflowRow) -> Amendment:
-    return Amendment(**{key: row[key] for key in _AMENDMENT_FIELDS.split(", ")})
+    return Amendment(**{key: row[key] for key in _AMENDMENT_COLUMNS})
 
 
 def _select_amendment(connection: WorkflowConnection, run_id: str, proposal_id: str) -> Amendment | None:
@@ -1928,7 +1946,12 @@ def _update_amendments(
         connection.execute("UPDATE workflow_nodes SET protected = 0 WHERE run_id = ? AND protected != 0", (run.run_id,))
         edits["revision"] = None
     if edits.get("finished_at") is not None or edits.get("state") in TERMINAL_RUN_STATES:
-        _close_amendments(connection, run.run_id)
+        _close_amendments(
+            connection,
+            run.run_id,
+            "overtaken",
+            "The run stopped or reported before the amendment could apply.",
+        )
     elif edits.get("state") is WorkflowRunState.STARTING and not clear_prefix:
         pending = connection.execute(
             "SELECT status FROM workflow_amendments WHERE run_id = ? AND source IS NOT NULL",
@@ -1938,14 +1961,19 @@ def _update_amendments(
             validating = pending["status"] == "validating"
             _protect_transcript(connection, run, NodeProtection.SEALED if validating else NodeProtection.RECOVERING)
             if validating:
-                _close_amendments(connection, run.run_id, retry=True)
+                _close_amendments(
+                    connection,
+                    run.run_id,
+                    "rejected",
+                    "Validation was interrupted; resubmit the amendment.",
+                )
 
 
 def _protect_transcript(connection: WorkflowConnection, run: WorkflowRun, protection: NodeProtection) -> None:
     """Protect recorded SDK work in the same transaction as the decision or attempt change."""
-    columns = _PG_LIGHT_COLUMNS if isinstance(connection, PostgresConnection) else _LIGHT_COLUMNS
-    rows = _select_node_rows(connection, "run_id = ? AND attempt = ? AND stale = 0", (run.run_id, run.attempt), columns)
-    seqs = [row["seq"] for row in rows if is_sdk_submission(_node_from_row(row))]
+    where = "run_id = ? AND attempt = ? AND stale = 0"
+    rows = _select_node_rows(connection, where, (run.run_id, run.attempt), light=True)
+    seqs = [node.seq for node in sdk_transcript(map(_node_from_row, rows), run.attempt)]
     if seqs:
         if isinstance(connection, PostgresConnection):
             selection, ids = "SELECT unnest(?::bigint[])", seqs
@@ -1958,16 +1986,9 @@ def _protect_transcript(connection: WorkflowConnection, run: WorkflowRun, protec
         )
 
 
-def _close_amendments(connection: WorkflowConnection, run_id: str, *, retry: bool = False) -> None:
-    if retry:
-        status, detail = "rejected", "Validation was interrupted; resubmit the amendment."
-        tail = " AND status = 'validating'"
-    else:
-        status, detail = "overtaken", "The run stopped or reported before the amendment could apply."
-        tail = ""
+def _close_amendments(connection: WorkflowConnection, run_id: str, status: str, detail: str) -> None:
     changed = connection.execute(
-        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL "  # noqa: S608 - Constant predicate.
-        "WHERE run_id = ? AND source IS NOT NULL" + tail,
+        "UPDATE workflow_amendments SET status = ?, detail = ?, source = NULL WHERE run_id = ? AND source IS NOT NULL",
         (status, detail, run_id),
     )
     if changed.rowcount:

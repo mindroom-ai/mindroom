@@ -797,7 +797,6 @@ def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
         or context.is_delegated_child
         or cli_dispatch_active()
         or job_owns_execution()
-        or _outer_call() is not None
         or running_child_run() is not None
         or calling_node() is not None
         or context.tool_function_filter is not None
@@ -845,12 +844,13 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
         if len(reason) > 1000 or "\0" in reason:
             msg = "Give an amendment reason of at most 1,000 characters."
             raise WorkflowRunStoreError(msg)
-        source = preflight_source(await resolve_source(engine, context, arguments))
+        source = preflight_source(
+            await engine.scripts.resolve_source(context, source=arguments.get("source"), path=arguments.get("path")),
+        )
     async with (condition := engine.condition(run.run_id)):
         current = await run_blocking_until_complete(_owned, engine.store, context, run_id)
         _require_live_owner(context, current)
-        access = engine.authorize(current)
-        if access is None or isinstance(access, str) or access.turn_restrictions.no_tools:
+        if not engine.has_live_control_access(current):
             msg = "Current access to this workflow is unavailable."
             raise WorkflowRunStoreError(msg)
         available = current.epoch == run.epoch and not (engine.is_stopping(run.run_id) or engine.shutting_down)

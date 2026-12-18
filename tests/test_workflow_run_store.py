@@ -1290,6 +1290,33 @@ def test_queued_amendment_protects_sdk_calls_without_a_revision(open_backend_sto
     ]
 
 
+def test_reuse_protected_only_restamps_current_child_groups(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """A recovered SDK tool keeps its own display group, not a group from a prior rerun."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=3))
+    parent = store.put_node(
+        _node(attempt=2, generation=2, state=WorkflowNodeState.COMPLETED, protected=NodeProtection.SEALED),
+        run.epoch,
+    )
+    for generation, run_id in enumerate((_RUN_B, _RUN_C), start=1):
+        store.put_node(
+            _node(
+                f"@0@{generation}",
+                kind="group",
+                attempt=generation,
+                stale=generation == 1,
+                links={"child_run_id": run_id, "parent_generation": str(generation)},
+            ),
+            run.epoch,
+        )
+    store.reuse_protected(run, parent)
+    assert [(node.attempt, node.stale, node.cached) for node in store.nodes(run.run_id, include_stale=True)] == [
+        (3, False, True),
+        (1, True, False),
+        (3, False, True),
+    ]
+
+
 def _schema_version(path: Path) -> int:
     with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("SELECT version FROM workflow_schema").fetchone()[0]

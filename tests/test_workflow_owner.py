@@ -545,23 +545,31 @@ async def test_live_controls_do_not_borrow_the_owners_grants(stack: WorkflowStac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_options", [{}, {"source": SCRIPT, "path": "edit.py"}], ids=["neither", "both"])
+async def test_amend_requires_exactly_one_source_or_path(stack: WorkflowStack, source_options: dict[str, str]) -> None:
+    """The source validation must not recommend the forbidden name argument."""
+    await _started(stack)
+    with pytest.raises(CallFailed, match=r"(?i)exactly one of source or path"):
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, reason="edit", **source_options)
+    assert stack.store.amendments(stack.run_id) == []
+
+
+@pytest.mark.asyncio
 async def test_amendment_admission_deduplicates_a_path_and_overtakes_on_report(stack: WorkflowStack) -> None:
     """One concurrent edit wins, retries use the stored receipt, and reporting ends admission."""
     first = await _started(stack)
     path = stack.context.agent_workspace_root(create=True) / "amend.py"
     path.write_text(SCRIPT)
     send = {"action": "amend", "run_id": stack.run_id, "reason": "benchmark", "path": path.name}
-    one, two = await asyncio.gather(
-        stack.call("workflow_write", **send, call_id="path"),
-        stack.call("workflow_write", **send, call_id="competing"),
+    call_ids = ("path", "competing")
+    outcomes = await asyncio.gather(
+        *(stack.call("workflow_write", **send, call_id=call_id) for call_id in call_ids),
         return_exceptions=True,
     )
-    successes = [
-        (call_id, result) for call_id, result in [("path", one), ("competing", two)] if isinstance(result, str)
+    [(winner, queued)] = [
+        (call_id, result) for call_id, result in zip(call_ids, outcomes, strict=True) if isinstance(result, str)
     ]
-    [(winner, queued)] = successes
-    errors = [result for result in [one, two] if isinstance(result, CallFailed)]
-    [conflict] = errors
+    [conflict] = [result for result in outcomes if isinstance(result, CallFailed)]
     assert "already queued" in str(conflict)
     path.unlink()
     assert await stack.call("workflow_write", **send, call_id=winner) == queued

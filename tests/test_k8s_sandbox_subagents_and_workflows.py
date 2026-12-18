@@ -1887,13 +1887,7 @@ async def test_workflow_spawn_replay_to_starting_preserves_live_sandbox_pod_unti
 
         # Replay attempt to STARTING while the spawn() job is still live: sandbox pod MUST NOT retire!
         run = stack.engine.store.get_run(stack.run_id)
-        replayed = await stack.engine.end_run(
-            run,
-            WorkflowRunState.STARTING,
-            None,
-            finished_at=None,
-            previous_source_digest=run.source_digest,
-        )
+        replayed = await stack.engine.end_run(run, WorkflowRunState.STARTING, None, finished_at=None)
         assert replayed.state is WorkflowRunState.STARTING
         assert retired == []
         assert stack.run_id in stack.engine._runs

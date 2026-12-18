@@ -1,4 +1,4 @@
-"""Workflow run receipt and local storage conventions."""
+"""Workflow run receipt, continuation, and local storage conventions."""
 
 from __future__ import annotations
 

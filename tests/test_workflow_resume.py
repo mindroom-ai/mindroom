@@ -20,6 +20,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval.tool_approval import ToolApprovalDecision
+from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState, utc_timestamp
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED, RUNTIME_RESTARTED
 from mindroom.workflow_runs import engine as engine_module
@@ -27,6 +28,7 @@ from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import (
     LIVE_RUN_STATES,
+    Amendment,
     DispatchHandle,
     NodeRequest,
     WorkflowNode,
@@ -475,6 +477,28 @@ async def test_changed_call_after_a_script_edit_logs_nothing(stack: WorkflowStac
     assert run.previous_source_digest == before
     assert run.source_digest == hashlib.sha256(run.source.encode()).hexdigest() != before
     assert stack.scripts.launched[-1].source_digest == run.source_digest
+
+
+def _queue_amendment(stack: WorkflowStack) -> Amendment:
+    run = stack.store.get_run(stack.run_id)
+    source = "def main(args):\n    return 'amended'\n"
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    proposal = Amendment("amend", run.epoch, run.owner_user_id, "update", run.source_digest, digest)
+    return stack.store.propose_amendment(run.run_id, proposal, source, available=True)
+
+
+@pytest.mark.asyncio
+async def test_recovery_records_the_source_of_the_amended_attempt(stack: WorkflowStack) -> None:
+    """A watcher with a pre-amendment snapshot still records the source that just ran."""
+    original = stack.store.get_run(stack.run_id)
+    proposal = _queue_amendment(stack)
+    stack.store.decide_amendment(original, proposal.id, "validating")
+    stack.store.decide_amendment(original, proposal.id, "applied")
+    await stack.scripts.end(stack.attempt.run_id, ScriptRunState.INTERRUPTED, reason=RUNTIME_RESTARTED)
+
+    starting = await stack.engine.settle(original, replay=True)
+    assert starting.state is WorkflowRunState.STARTING
+    assert starting.previous_source_digest == starting.source_digest == proposal.to_digest
 
 
 @pytest.mark.asyncio
@@ -1068,6 +1092,47 @@ async def test_settle_held_across_two_takeovers_marks_nothing_of_the_later_attem
 
 
 @pytest.mark.asyncio
+async def test_ordinary_group_cache_hit_cannot_supply_missing_amendment_proof(stack: WorkflowStack) -> None:
+    """Ordinary resume may reuse a group whose changed metadata an amendment must not treat as original."""
+    meta = {"members": ["/0:p0"], "max_concurrent": 1}
+    await stack.submit("@0", "group", _FOREACH, meta)
+    await stack.result("/0:p0@0", "tool", _A)
+    await _resume(stack)
+    assert (await stack.submit("@0", "group", _FOREACH, meta | {"max_concurrent": 2})).cached
+    assert (await stack.submit("/0:p0@0", "tool", _A)).cached
+    _queue_amendment(stack)
+
+    await nodes_module.finish(
+        stack.engine,
+        stack.attempt,
+        result="original",
+        error=None,
+        continuation=WORKFLOW_INITIAL_CONTINUATION,
+    )
+    [decision] = stack.store.amendments(stack.run_id)
+    assert decision.status == "rejected"
+    assert "Cannot verify the original request" in (decision.detail or "")
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_recovered_opaque_group_still_requires_the_same_recorded_lanes(stack: WorkflowStack) -> None:
+    """Opaque values permit positional recovery, not a different group that starts new effects."""
+    meta = {"members": ["/0:p0"], "opaque_inputs": True}
+    args = _FOREACH | {"positional": True}
+    await stack.submit("@0", "group", args, meta)
+    await stack.result("/0:p0@0", "tool", _A, _EVERY_TIME)
+    _queue_amendment(stack)
+    await _replayed(stack)
+
+    with pytest.raises(WorkflowRunStoreError, match="Cannot verify recovered call n1"):
+        await stack.submit("@0", "group", args, meta | {"members": ["/0:p0", "/0:p1"]})
+    with pytest.raises(WorkflowRunStoreError, match="Cannot verify recovered call n1"):
+        await stack.submit("/0:p1@0", "tool", _B, _EVERY_TIME)
+    assert stack.counting_tool.lines == ["a"]
+
+
+@pytest.mark.asyncio
 async def test_report_and_stop_serialize_at_the_durable_write(
     stack: WorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1078,11 +1143,15 @@ async def test_report_and_stop_serialize_at_the_durable_write(
     report = asyncio.create_task(nodes_module.finish(stack.engine, attempt, result="reported", error=None))
     await held.reached()
 
+    started = asyncio.Event()
+
     async def stop() -> WorkflowRun:
+        started.set()
         return await stack.engine.cancel(stack.run_id, reason="Stopped by the owner.")
 
     stopping = asyncio.create_task(stop())
     try:
+        await started.wait()
         assert stack.engine.condition(stack.run_id).locked()
         assert not stopping.done()
     finally:

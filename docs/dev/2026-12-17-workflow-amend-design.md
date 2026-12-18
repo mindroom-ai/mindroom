@@ -26,6 +26,8 @@ Ordinary resume matching is too permissive here: it can attach by key alone in o
 During validation only the original outcomes are available, including spills and caught errors, with no dispatch, new snapshot, progress publication or peer consumption.
 Missing evidence, a changed or omitted call, an extra branch call or a validation error must not authorize a new effect, even if the script catches an exception.
 A rejected proposal leaves the original continuation in charge.
+Recovery of the same source can use an opaque group's positional identity and each descendant's recorded call without treating the opaque arguments as evidence for different code.
+An ordinary cache hit can carry forward exact proof, but it cannot create proof that the original call did not record.
 Acceptance durably transfers authority to the new source before its first new effect and fences the old continuation, including cleanup code.
 Automatic recovery must respect the protected prefix, whereas an explicit resume of a stopped run retains its separate rerun contract.
 
