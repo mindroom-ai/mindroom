@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import secrets
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
-from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause
+from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause, refuse_cli_delegation
 from mindroom.agent_cli.events import emit_cli_run_event, emit_cli_tool_event
 from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
@@ -1011,7 +1011,7 @@ class LiveTurnTools(TurnToolBridge):
             raise _StaleAttemptError(msg)
         return resolved
 
-    async def _execute_delegation(
+    async def _execute_delegation(  # noqa: C901 - serialized child lifecycle across approval waits
         self,
         binding: PreparedAgentToolBinding,
         requirement: RunRequirement,
@@ -1034,7 +1034,23 @@ class LiveTurnTools(TurnToolBridge):
                     emit_cli_run_event(event, parent=parent, toolkit_name=child_toolkits[child_call_id])
 
         while True:
-            async with self.catalog.dispatch(binding, authorize, exclusive=False):
+            async with AsyncExitStack() as dispatch:
+                try:
+                    await dispatch.enter_async_context(self.catalog.dispatch(binding, authorize, exclusive=False))
+                except CliCatalogReloadedError as exc:
+                    # The catalog lock has unwound; only an already presented child wait can need settlement.
+                    reason = str(exc)
+                    with call_progress_sink_scope(None):
+                        settled = approval_calls is not None and await refuse_cli_delegation(
+                            binding,
+                            requirement,
+                            reason=reason,
+                            on_event=on_child_event,
+                        )
+                    if settled:
+                        call = replace(requirement.tool_execution.call, result=reason, is_error=True)
+                        emit_cli_tool_event(AgentToolCallStep("completed", binding.key, call), parent)
+                    raise
                 if not started:
                     started = True
                     yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)

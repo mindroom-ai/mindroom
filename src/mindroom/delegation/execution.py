@@ -135,6 +135,7 @@ __all__ = [
     "answered_delegation_calls",
     "delegation_call_job",
     "drive_delegation_stream",
+    "refuse_hidden_delegation_call",
     "resume_from_approval",
 ]
 
@@ -274,6 +275,22 @@ async def _persist_delegation_state(
                 opened.save_run(session, member, record_usage=False)
 
     await run_session_storage_operation(lambda: store, persist, session_id=session.session_id)
+
+
+async def _adopt_owned_retained_attempt(
+    child: DelegationChild,
+    runtime_paths: RuntimePaths,
+    owner: ToolExecutionIdentity,
+) -> bool:
+    """Verify the exact retained handle before acting on a child from parent metadata."""
+    try:
+        retained = await load_retained_subagent_turn(child, runtime_paths, owner=owner)
+    except SubagentSessionError:
+        return False
+    if retained is None:
+        return False
+    child.adopt_retained_attempt(retained)
+    return True
 
 
 async def _run_child(
@@ -1227,15 +1244,8 @@ async def _advance_delegation_call(  # noqa: C901, PLR0911, PLR0912, PLR0915
             await after_delegation(state.hooks[pause_id], config=config, runtime_paths=runtime_paths, result=reason)
         return result
 
-    if retained is not None:
-        # Parent metadata is not authoritative for the identity or models of the paused attempt.
-        try:
-            stored = await load_retained_subagent_turn(retained, runtime_paths, owner=caller_identity)
-        except SubagentSessionError:
-            stored = None
-        if stored is None:
-            return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
-        retained.adopt_retained_attempt(stored)
+    if retained is not None and not await _adopt_owned_retained_attempt(retained, runtime_paths, caller_identity):
+        return await refuse("Subagent ID is not available in this conversation.", interrupt_retained=False)
 
     if (
         retained is None
@@ -1582,6 +1592,37 @@ async def advance_hidden_delegation_call(
     )
     await persist(state)
     return result
+
+
+async def refuse_hidden_delegation_call(
+    pause_id: str,
+    *,
+    response: RunRecord,
+    store: ConversationStore | None,
+    session: ConversationSession,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity,
+    reason: str,
+    on_event: ResumeEvents,
+) -> bool:
+    """Settle the exact hidden child whose approval cannot redispatch, leaving other waits intact."""
+    state = DelegationState.from_metadata(response.metadata)
+    pending = (pause_id, state.pending_child_id)
+    child = next(
+        (child for child in state.children if (child.parent_requirement_id, child.delegation_id) == pending),
+        None,
+    )
+    if child is None:
+        return False
+    if await _adopt_owned_retained_attempt(child, runtime_paths, execution_identity):
+        await interrupt_child(child, config=config, runtime_paths=runtime_paths, reason=reason)
+    _settle_pending_child_tools(state.pending_tools, on_event, reason=reason)
+    if hook := state.hooks.get(pause_id):
+        await after_delegation(hook, config=config, runtime_paths=runtime_paths, result=reason)
+    state.clear_pending()
+    await _persist_delegation_state(store, session, response, state)
+    return True
 
 
 async def _drive_delegations[R: AnyRunRecord](
