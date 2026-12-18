@@ -46,6 +46,10 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 
 ### Writes and restarts
 
+- A silent turn's pending and streaming replies are ordinary `m.notice` messages carrying Boolean `io.mindroom.start_collapsed: true`, `io.mindroom.suppress_push: true`, and `io.mindroom.conversation: true`.
+  The conversation marker lets compact clients list a room-level notice, and these progress markers are not added to finished messages, wake events, or live frames.
+  The collapse hint is presentation, not access control.
+
 - Recovery renders from what a reply may already show, counting writes Matrix has not acknowledged, so a restart continues an interrupted reply in place below what it showed and a retried regeneration rewrites the same message; neither starts a second message.
 - No progress edit is written ahead once a Stop is committed, so only an edit already in flight may land before the Stop's note; what live frames already showed is still recorded, for that note to keep.
 - A span's rows, and the Matrix transaction IDs derived from them, are named by every message of the turn it answers, not by its newest message, because a retry can answer a coalesced turn's messages one by one and a one-message turn must never resolve to the rows the coalesced turn wrote (4).
@@ -69,7 +73,9 @@ Every fact about an AI reply has one owner and one writer, so no two stores can 
 - A released approval hands its sources back to replay, unless a Stop is recorded: the reply then ends `cancelled` instead of replaying what the user stopped.
 - A scheduled or trigger run that reports nothing after its reply's approval ends the same message without the no-report token, including when approved in place; any other answer a resume withholds fails its approval.
   Redacting an approval or a reply that already showed a finding could cut history at a run that wrote or read the message.
-  A visible wake's provisional progress message is different: it is removed on a no-report finish and is not linked as the run's response.
+  A wake's provisional progress is removed on a no-report finish and is not linked as the run's response.
+  A silent turn streams an ordinary draft without hiding no-report tokens, and its narration remains provisional even through replay.
+  The completed run or approval pause decides which control lines to omit from the retained display, without modifying the model's saved input or output.
 
 ### Lifetime
 

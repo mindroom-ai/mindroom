@@ -81,14 +81,16 @@ When no requester can be identified and streaming is enabled, MindRoom streams r
 ### Automation Replies
 
 A visible [scheduled](scheduling.md) or [trigger](external-triggers.md) wake sent as a single, unbatched message directly to one agent or team shows progress when streaming is enabled, even if the creator is offline or presence is unavailable.
-It shows the usual placeholder and Stop control. This rule does not apply to relayed wakes.
+It shows the usual placeholder and Stop control.
+This rule does not apply to relayed wakes.
 
 When a successful run has only the standalone `NO_REPLY` marker to report (in any case), it never shows the marker.
 Only provisional progress gives way to a collapsed audit.
 A reply that already showed findings keeps them across restarts or [tool approval](tool-approval.md) and finishes in place.
 An approval with no findings also finishes in place.
 
-[Explicitly silent wakes](scheduling.md#silent-delivery) do not stream and use their own no-report rule.
+Outside contact rooms, [explicitly silent wakes](scheduling.md#silent-delivery) use the same progress while their reply starts collapsed in MindRoom Chat.
+Silent wakes have their own no-report rule.
 See [Silent Delivery](scheduling.md#silent-delivery) for which no-report audits can show tool details.
 
 ## Presence

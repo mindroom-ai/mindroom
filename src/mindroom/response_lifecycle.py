@@ -86,6 +86,7 @@ __all__ = [
     "ResponseLifecycleCoordinator",
     "ResponseLifecycleDeps",
     "answer_suppression",
+    "response_draft",
     "response_lifecycle_reservation_context",
 ]
 
@@ -987,6 +988,23 @@ class ResponseLifecycleCoordinator:
                         logger.exception("Response-finished callback failed", **target.log_context)
 
 
+def response_draft(
+    *,
+    identity: ResponseIdentity,
+    response_text: str,
+    tool_trace: list[ToolTraceEntry] | None,
+    extra_content: dict[str, Any] | None,
+) -> ResponseDraft:
+    """Prepare a response for hook execution or no-report classification without sharing mutable data."""
+    return ResponseDraft(
+        response_text=response_text,
+        response_kind=identity.response_kind,
+        tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
+        extra_content=deepcopy(extra_content) if extra_content is not None else None,
+        envelope=identity.response_envelope,
+    )
+
+
 @dataclass
 class ResponseHookService:
     """Own response hook execution around final delivery."""
@@ -997,6 +1015,11 @@ class ResponseHookService:
     # `_emit_after_response` runs under.
     reply_mirror: Callable[[MessageEnvelope, str], Coroutine[Any, Any, None] | None] | None = None
 
+    @property
+    def has_before_response(self) -> bool:
+        """Whether whole-answer hooks may suppress or rewrite a draft."""
+        return self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE)
+
     async def apply_before_response(
         self,
         *,
@@ -1006,14 +1029,13 @@ class ResponseHookService:
         extra_content: dict[str, Any] | None,
     ) -> ResponseDraft:
         """Return a whole answer as the ``message:before_response`` hooks leave it; raises what a hook raises."""
-        draft = ResponseDraft(
+        draft = response_draft(
+            identity=identity,
             response_text=response_text,
-            response_kind=identity.response_kind,
-            tool_trace=deepcopy(tool_trace) if tool_trace is not None else None,
-            extra_content=deepcopy(extra_content) if extra_content is not None else None,
-            envelope=identity.response_envelope,
+            tool_trace=tool_trace,
+            extra_content=extra_content,
         )
-        if not self.hook_context.registry.has_hooks(EVENT_MESSAGE_BEFORE_RESPONSE):
+        if not self.has_before_response:
             return draft
         context = BeforeResponseContext(
             **self.hook_context.base_kwargs(EVENT_MESSAGE_BEFORE_RESPONSE, identity.correlation_id),
@@ -1182,6 +1204,7 @@ async def answer_suppression(
     config: Config,
     runtime_paths: RuntimePaths,
     run_succeeded: bool = False,
+    failed_reply: bool = False,
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
@@ -1189,14 +1212,10 @@ async def answer_suppression(
     """
     suppression = Suppression.HOOK if draft.suppress else None
     silent = draft.envelope.origin.silent
-    if suppression is None and (
-        silent
-        or (
-            run_succeeded
-            and identity.silent_schedule is not None
-            and not identity.contact_turn
-            and not identity.response_envelope.origin.silent
-        )
+    if (
+        suppression is None
+        and not failed_reply
+        and (silent or (run_succeeded and identity.silent_schedule is not None and not identity.contact_turn))
     ):
         text = strip_matching_visible_tool_markers(draft.response_text, draft.tool_trace or ())
         matches = is_silent_schedule_no_report_response if silent else is_standalone_no_reply

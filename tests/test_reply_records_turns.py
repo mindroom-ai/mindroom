@@ -1708,7 +1708,7 @@ async def test_a_suppressed_reply_settles_its_sources_through_its_records_alone(
 
 
 async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: Path) -> None:
-    """A silent schedule shows nothing until a before-response hook fails; then its failure is sent once."""
+    """A before-response hook keeps the silent draft private and its failure edits the pending parent."""
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
@@ -1726,16 +1726,24 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
         ),
     )
 
-    with patch.object(hooks, "apply_before_response", new=AsyncMock(side_effect=RuntimeError("hook down"))):
+    with patch.object(hooks, "apply_before_response", side_effect=RuntimeError("hook down")) as broken:
         await _answer(bot, silent, AsyncMock(return_value="Hidden."))
 
     reply = await _reply(bot)
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
-    assert _sent_bodies(bot) == ["Response failed. Please retry."]
-    [sent] = bot.client.room_send.await_args_list
-    assert sent.kwargs["message_type"] == "m.room.message"
-    assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    broken.assert_awaited_once()
+    pending, error = [
+        sent.kwargs["content"]
+        for sent in bot.client.room_send.await_args_list
+        if sent.kwargs["message_type"] == "m.room.message"
+    ]
+    assert pending["body"] == "Thinking..."
+    assert pending[STREAM_STATUS_KEY] == STREAM_STATUS_PENDING
+    assert error["m.new_content"]["body"] == "Response failed. Please retry."
+    assert error["m.new_content"][STREAM_STATUS_KEY] == STREAM_STATUS_ERROR
+    assert error["m.relates_to"] == {"rel_type": "m.replace", "event_id": reply.event_id}
+    assert error["m.new_content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 

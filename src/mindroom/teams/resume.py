@@ -240,15 +240,12 @@ def drive_team_delegations(
 def continued_team_pause(
     presentation: TeamStreamPresentation,
     paused: PausedAttempt,
-    *,
-    quiet: bool,
 ) -> PausedAttempt:
     """Render the pending calls into their slots and freeze the document the pause shows.
 
     Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
     card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id. A quiet check still
-    keeps its hidden no-report lines in the frozen document for the resume.
+    its own id, and the resume finishes it there. Every other call waits under its own id.
     """
     member_ids = presentation.member_ids
     for requirement in paused.requirements:
@@ -258,13 +255,9 @@ def continued_team_pause(
         if member_id is not None:
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
-    shown = presentation
-    if quiet:
-        shown = replace(presentation)
-        _strip_no_report_lines(shown)
     return replace(
         paused,
-        response_text=shown.render_body(finished=False),
+        response_text=presentation.render_body(finished=False),
         tool_trace=tuple(presentation.tool_trace),
         response_presentation_state=presentation.to_state(),
     )
@@ -284,11 +277,15 @@ def settle_team_no_report(
     """
     answer = (record.handover_content or "").strip()
     if quiet:
-        if is_silent_schedule_no_report_response(answer) and all(
-            is_silent_schedule_no_report_response(run.handover_content or "") for run in member_runs
+        if (
+            record.status is RunStatus.completed
+            and is_silent_schedule_no_report_response(answer)
+            and all(
+                run.status is RunStatus.completed and is_silent_schedule_no_report_response(run.handover_content or "")
+                for run in member_runs
+            )
         ):
             return answer
-        _strip_no_report_lines(presentation)
     elif (
         record.status is RunStatus.completed
         and answer
@@ -301,14 +298,6 @@ def settle_team_no_report(
     ):
         return answer.splitlines()[-1]
     return None
-
-
-def _strip_no_report_lines(presentation: TeamStreamPresentation) -> None:
-    """Keep the quiet schedule's line-based no-report rule."""
-    presentation.consensus = without_no_report_lines(presentation.consensus)
-    presentation.per_member = {
-        member_id: without_no_report_lines(text) for member_id, text in presentation.per_member.items()
-    }
 
 
 async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
@@ -514,6 +503,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             runtime_model_name=model_name,
             prepared_history=None,
             hold_no_reply=allow_standalone_no_report and not quiet,
+            silent=quiet,
         )
         attempt.restore_paused_text(persisted)
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
@@ -584,7 +574,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         continued = attempt.terminal_record()
         paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
         if paused is not None:
-            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused, quiet=quiet)
+            return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused)
         if continued.status is not RunStatus.completed:
             # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
             raise pause_without_approval_error(continued, entity_label="team")

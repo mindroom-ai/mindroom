@@ -779,7 +779,7 @@ class TestAgentBot(AgentBotTestBase):
         foreground_entry = await ctx.compaction_lifecycle.start(
             CompactionLifecycleStart("auto", ctx.session_id, "agent:calculator", "default", 30_000, 24_000, 20),
         )
-        assert (foreground_entry is None) is allows_no_report_response
+        assert foreground_entry is not None
 
     @pytest.mark.asyncio
     async def test_agent_reply_includes_matrix_metadata_when_openclaw_compat_enabled(
@@ -2115,21 +2115,14 @@ class TestAgentBot(AgentBotTestBase):
         assert store_args[6] == "@alice:localhost"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("source_kind", "expects_streaming"),
-        [
-            (SILENT_SCHEDULE_SOURCE_KIND, False),
-            (SCHEDULED_SOURCE_KIND, True),
-        ],
-    )
-    async def test_generate_response_disables_streaming_only_for_silent_schedules(
+    @pytest.mark.parametrize("source_kind", [SILENT_SCHEDULE_SOURCE_KIND, SCHEDULED_SOURCE_KIND])
+    async def test_generate_response_enables_streaming_and_stop_for_automations(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         source_kind: str,
-        expects_streaming: bool,
     ) -> None:
-        """Silent scheduled turns override an enabled room without changing ordinary schedules."""
+        """Enabled streaming and Stop apply to both silent and visible schedules."""
 
         async def run_cancellable_response(*_args: object, **kwargs: object) -> FinalDeliveryOutcome:
             response_function = cast(
@@ -2185,9 +2178,9 @@ class TestAgentBot(AgentBotTestBase):
             )
 
         deliver.assert_awaited_once()
-        assert deliver.await_args.kwargs["use_streaming"] is expects_streaming
-        assert send_text.await_count == int(expects_streaming)
-        assert run_attempt.await_args.kwargs["show_stop_button"] is expects_streaming
+        assert deliver.await_args.kwargs["use_streaming"] is True
+        send_text.assert_awaited_once()
+        assert run_attempt.await_args.kwargs["show_stop_button"] is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2197,14 +2190,14 @@ class TestAgentBot(AgentBotTestBase):
             (SILENT_SCHEDULE_NO_REPLY_TOKEN, None),
         ],
     )
-    async def test_silent_schedule_agent_default_path_emits_only_final_finding(
+    async def test_silent_schedule_receipt_records_the_answer_or_no_report(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
         response_text: str,
         expected_event_id: str | None,
     ) -> None:
-        """Default agent progress stays hidden, including explicit no-report acknowledgments."""
+        """The same started receipt records a finding or no report when streaming is disabled."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -2213,33 +2206,20 @@ class TestAgentBot(AgentBotTestBase):
             yield
 
         config = self._config_for_storage(tmp_path)
-        assert config.defaults.enable_streaming is True
-        assert config.defaults.show_stop_button is True
-        assert config.defaults.show_tool_calls is True
+        config.defaults.enable_streaming = False
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_ai_response = AsyncMock(return_value=response_text)
 
         with (
             patch_response_runner_module(
-                should_use_streaming=AsyncMock(return_value=True),
+                should_use_streaming=AsyncMock(return_value=False),
                 typing_indicator=record_typing,
                 stream_agent_response=streamed_answer(mock_ai_response),
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._send_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as send_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
-                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
-            ) as edit_text,
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
-                new=AsyncMock(),
-            ) as add_stop_button,
         ):
             fate = await bot._response_runner.generate_response(
                 ResponseRequest(
@@ -2269,13 +2249,19 @@ class TestAgentBot(AgentBotTestBase):
         assert reply.terminal
         assert mock_ai_response.await_args.args[0].allow_no_report_response is True
         assert typing_events == []
-        assert send_text.await_count == int(expected_event_id is not None)
+        messages = [
+            send.kwargs["content"]
+            for send in bot.client.room_send.await_args_list
+            if send.kwargs["message_type"] == "m.room.message"
+        ]
+        parent, *edits = messages
+        assert parent["io.mindroom.start_collapsed"] is True
         if expected_event_id is not None:
-            assert send_text.await_args.args[2]["body"] == "Finding"
-        edit_text.assert_not_awaited()
-        bot.client.room_redact.assert_not_awaited()
-        add_stop_button.assert_not_awaited()
-        bot.client.room_send.assert_not_awaited()
+            [finding] = edits
+            assert finding["m.new_content"]["body"] == "Finding"
+            assert finding["m.relates_to"]["event_id"] == reply.event_id
+        else:
+            assert not edits
         receipt_path = (
             runtime_paths_for(config).storage_root
             / "agents"
@@ -2328,26 +2314,28 @@ class TestAgentBot(AgentBotTestBase):
                 "_prepare_request_after_lock",
                 AsyncMock(side_effect=RuntimeError("preparation failed")),
             ),
-            pytest.raises(RuntimeError, match="preparation failed"),
         ):
-            await bot._response_runner.generate_response(
-                ResponseRequest(
-                    sources=ResponseSources(
-                        pending_event_ids=("$event",),
-                        logical_source_event_ids=("$event",),
-                    ),
-                    prompt="Check for updates",
-                    thread_history=[],
-                    user_id="@alice:localhost",
-                    response_envelope=request_envelope(
-                        room_id="!test:localhost",
-                        reply_to_event_id="$event",
+            assert (
+                await bot._response_runner.generate_response(
+                    ResponseRequest(
+                        sources=ResponseSources(
+                            pending_event_ids=("$event",),
+                            logical_source_event_ids=("$event",),
+                        ),
                         prompt="Check for updates",
+                        thread_history=[],
                         user_id="@alice:localhost",
-                        agent_name=bot.agent_name,
-                        source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                        response_envelope=request_envelope(
+                            room_id="!test:localhost",
+                            reply_to_event_id="$event",
+                            prompt="Check for updates",
+                            user_id="@alice:localhost",
+                            agent_name=bot.agent_name,
+                            source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+                        ),
                     ),
-                ),
+                )
+                == Owned()
             )
 
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))

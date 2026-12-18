@@ -137,6 +137,7 @@ from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
     StreamingToolTracker,
+    StructuredStreamChunk,
     append_stream_text,
 )
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
@@ -183,7 +184,15 @@ __all__ = [
     "stream_agent_response",
 ]
 AIStreamChunk = (
-    TextDelta | ReasoningDelta | ReasoningReset | ToolStarted | ToolProgress | ToolCompleted | RunFinished | FailedReply
+    TextDelta
+    | ReasoningDelta
+    | ReasoningReset
+    | ToolStarted
+    | ToolProgress
+    | ToolCompleted
+    | RunFinished
+    | FailedReply
+    | StructuredStreamChunk
 )
 
 
@@ -355,7 +364,7 @@ def _agent_turn_adapter(
     return TurnAdapter[AIStreamChunk](
         load_scope=_load_scope,
         run_attempt=run_attempt,
-        make_text_chunk=TextDelta,
+        make_text_chunk=lambda text: TextDelta(text) if text else StructuredStreamChunk("", terminal_only=True),
         user_message=user_message,
         unexpected_error_text=error_text,
     )

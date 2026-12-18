@@ -1506,8 +1506,8 @@ def test_tool_request_guard_does_not_bypass_the_empty_reply_policy() -> None:
     assert len(seen) == 2
 
 
-def test_streaming_no_report_empty_run_completes_without_retry_or_notice() -> None:
-    """An allowed streamed empty completion records success without yielding a notice."""
+def test_streaming_no_report_empty_run_signals_empty_completion_without_retry() -> None:
+    """A streamed no-report turn records success and signals empty terminal text, not a user-visible notice."""
     recorder = _FakeTurnRecorder()
     attempts = 0
     runs: list[TurnRunState] = []
@@ -1524,7 +1524,8 @@ def test_streaming_no_report_empty_run_completes_without_retry_or_notice() -> No
 
     chunks = _run_turn(_attempt, ctx=_ctx(allow_no_report_response=True), sinks=TurnSinks(turn_recorder=recorder))
 
-    assert chunks == []
+    # The fake wraps even empty text in "notice:"; the real stream adapters mark it terminal-only.
+    assert chunks == ["notice:"]
     assert attempts == 1
     assert runs[0].attempt is not None
     assert recorder.completed_calls == [

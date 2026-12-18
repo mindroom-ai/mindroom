@@ -726,7 +726,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         text: str,
         shown: str,
     ) -> None:
-        """A turn whose reply shows a message, such as one approved in place, ends it without the token, unsuppressed."""
+        """An exposed approval keeps the same reply when its silent run reports nothing."""
         gateway = _gateway(tmp_path, alice)
         send = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {"body": shown}))
         request = replace(
@@ -735,12 +735,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
 
         with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
-            outcome = await final_in_span(gateway, alice, request)
+            outcome = await final_in_resume_span(gateway, alice, request)
 
         assert outcome.ending == Completed()
         assert outcome.final_visible_event_id == "$waiting"
         send.assert_awaited_once()
-        assert send.await_args.args[2]["m.new_content"]["body"] == shown
+        terminal = send.await_args.args[2]
+        assert terminal["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$waiting"}
+        assert terminal["m.new_content"]["body"] == shown
+        gateway.deps.runtime.client.room_redact.assert_not_awaited()
 
     @pytest.mark.parametrize(
         ("text", "source_kind"),

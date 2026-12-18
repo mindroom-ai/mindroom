@@ -76,6 +76,7 @@ __all__ = [
     "tool_trace_identity",
     "tool_traces_match",
     "with_stored_calls",
+    "without_terminal_no_report",
 ]
 
 logger = get_logger(__name__)
@@ -541,10 +542,11 @@ class CollectedStreamPresentation:
         return (1,) if self.response_text != previous else ()
 
     def _apply_document(self, chunk: StructuredStreamChunk) -> tuple[int, ...] | None:
+        if chunk.terminal_only and (self.live or not self.replaces_text):
+            # An agent's terminal override is not new prose and must not replace its collected tool markers.
+            self.final_candidate = chunk
+            return None
         if self.live:
-            if chunk.terminal_only:
-                self.final_candidate = chunk
-                return None
             # A normal stream may interleave deltas with structured snapshots. Unlike an approval
             # progress publication, a snapshot is not authoritative over a longer trace.
             if chunk.tool_trace is not None:
@@ -1396,11 +1398,28 @@ def strip_matching_visible_tool_markers(text: str, tool_trace: Sequence[ToolTrac
     return strip_visible_tool_markers(text) if tool_trace and tool_markers_match_trace(text, tool_trace) else text
 
 
+def without_terminal_no_report(text: str, *, verified_tool_markers: bool) -> str:
+    """Remove terminal control lines without removing genuine examples or displayed tool markers."""
+    lines = text.splitlines(keepends=True)
+    dropped = False
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if not line.strip() or (verified_tool_markers and is_visible_tool_marker_line(line.rstrip("\r\n"))):
+            continue
+        if not is_standalone_no_reply(line):
+            break
+        lines[index] = ""
+        if index + 1 < len(lines) and not lines[index + 1].strip():
+            lines[index + 1] = ""
+        dropped = True
+    return "".join(lines).lstrip("\r\n").rstrip() if dropped else text
+
+
 def project_reply_text(
     text: str,
     tool_trace: Sequence[ToolTraceEntry],
     *,
-    hold_no_reply: Literal["prefix", "marker"] | None = None,
+    hold_no_reply: Literal["prefix"] | None = None,
 ) -> tuple[str, Literal["answer", "held", "progress"]]:
     """Separate prose from trace-backed progress, optionally holding an ambiguous model prefix."""
     if not text.strip():
@@ -1408,8 +1427,7 @@ def project_reply_text(
     prose = strip_matching_visible_tool_markers(text, tool_trace) if _TOOL_REF_ICON in text else text
     if not prose.strip():
         return ("\n\n".join(_trace_marker_lines(tool_trace)) if hold_no_reply else text), "progress"
-    matches = is_no_reply_prefix if hold_no_reply == "prefix" else is_standalone_no_reply
-    if hold_no_reply is not None and matches(prose):
+    if hold_no_reply and is_no_reply_prefix(prose):
         markers = "\n\n".join(_trace_marker_lines(tool_trace)) if prose != text else ""
         return markers, "held"
     return text, "answer"

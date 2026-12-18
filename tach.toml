@@ -13527,6 +13527,11 @@ from = ["mindroom.tool_system.events"]
 visibility = ["mindroom.reply_turn.enrichment", "mindroom.response_lifecycle"]
 
 [[interfaces]]
+expose = ["without_terminal_no_report"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.approval.continuation_runner", "mindroom.delivery_gateway", "mindroom.teams.presentation"]
+
+[[interfaces]]
 expose = ["project_reply_text"]
 from = ["mindroom.tool_system.events"]
 visibility = ["mindroom.reply_presentation", "mindroom.streaming", "mindroom.teams.presentation"]

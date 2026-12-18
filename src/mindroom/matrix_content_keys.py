@@ -69,6 +69,7 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
@@ -139,8 +140,20 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 
 
 def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
+    """Return ``text`` without lines holding only the no-report token."""
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
+
+
+def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
+    """Mark a live silent reply as a conversational notice without sending push notifications."""
+    if not silent:
+        return {}
+    return {
+        "msgtype": "m.notice",
+        "io.mindroom.start_collapsed": True,
+        SUPPRESS_PUSH_KEY: True,
+        CONVERSATION_CONTENT_KEY: True,
+    }
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"

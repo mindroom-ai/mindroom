@@ -465,7 +465,7 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
     return None
 
 
-def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix", "marker"] | None = None) -> Segment:
+def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix"] | None = None) -> Segment:
     """Give a visible segment its kind before delivery or checkpointing."""
     text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
     return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
@@ -475,10 +475,10 @@ def project_active_answer(
     presentation: Presentation,
     span_id: str,
     *,
-    hold_no_reply: Literal["prefix", "marker"] | None = "prefix",
+    hold_no_reply: Literal["prefix"] | None = "prefix",
 ) -> Presentation:
-    """Hold no-report text only in the current answer, leaving earlier segments intact."""
-    answer = current_answer(presentation, span_id) if hold_no_reply is not None else None
+    """Project the current answer, leaving earlier segments intact."""
+    answer = current_answer(presentation, span_id)
     if answer is None or (shown := project_answer(answer, hold_no_reply=hold_no_reply)) == answer:
         return presentation
     return replace(presentation, segments=(*presentation.segments[:-1], shown))

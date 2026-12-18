@@ -744,6 +744,7 @@ class _TeamTurn:
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
             hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
+            silent=self.ctx.allow_no_report_response,
         )
         metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
         if live_ai_run is not None:
@@ -845,8 +846,7 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
-        quiet = self.ctx.allow_no_report_response
-        visible_check = attempt.hold_no_reply
+        quiet = attempt.silent
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -886,13 +886,13 @@ class _TeamTurn:
         attempt.presentation = attempt.presentation.document(progress=False)
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
-            if quiet or visible_check
+            if quiet or attempt.hold_no_reply
             else None
         )
-        # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
-        if not visible_check:
-            chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
-            if (chunk.content or silent_answer is not None) and chunk.content != shown:
+        # Visible checks hand off withheld prose separately, and a silent no-report has no final document.
+        if not attempt.hold_no_reply and silent_answer is None:
+            chunk = attempt.chunk(finished=True)
+            if chunk.content and chunk.content != shown:
                 shown = chunk.content
                 yield chunk
         yield AttemptResolved(
@@ -933,7 +933,7 @@ class _TeamTurn:
         if paused is None:
             raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.pause_document(record), paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(attempt.pause_document(record), paused),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )
@@ -963,7 +963,9 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = silent_answer or attempt.presentation.render_body(finished=True) if attempt.hold_no_reply else None
+        terminal = silent_answer
+        if terminal is None and attempt.hold_no_reply:
+            terminal = attempt.presentation.render_body(finished=True)
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer
@@ -1175,7 +1177,7 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report and not turn.ctx.allow_no_report_response:
+        if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response:
             return StructuredStreamChunk(text, terminal_only=True)
         return text
 
