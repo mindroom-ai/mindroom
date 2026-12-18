@@ -266,6 +266,7 @@ To retry it, set its `status` to `error` in Supabase and provision it again from
 Hosted instances follow their subscription.
 Stripe subscription and invoice webhooks reconcile the account's instances after the webhook response, so Kubernetes or OpenRouter trouble never fails a webhook.
 The nightly cleanup job at 03:00 UTC reconciles every subscription that owns an instance the same way, which also catches missed webhooks and retries failed steps.
+It also checks pending Stripe subscriptions without instances, so provisioning can become available even if the first payment webhook never arrives.
 
 See [Hosted Subscriptions](../support.md#hosted-subscriptions).
 

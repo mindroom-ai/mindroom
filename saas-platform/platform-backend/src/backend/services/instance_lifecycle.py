@@ -71,6 +71,7 @@ from backend.services.subscription_projection import (
     subscription_status,
     upsert_payment,
 )
+from backend.utils.paging import select_all_pages
 
 if TYPE_CHECKING:
     from supabase import Client
@@ -299,11 +300,20 @@ async def verified_subscription(sb: Client, subscription_id: str) -> dict[str, A
 
 
 async def reconcile_all_subscriptions(*, now: datetime | None = None) -> LifecycleSummary:
-    """Reconcile every subscription that owns an instance."""
+    """Reconcile subscriptions with instances and retry pending Stripe payments before first provision."""
     summary = LifecycleSummary()
-    subscription_ids = dict.fromkeys(
-        row["subscription_id"] for row in list_instances(ensure_supabase(), "subscription_id")
+    sb = ensure_supabase()
+    subscription_ids = dict.fromkeys(row["subscription_id"] for row in list_instances(sb, "subscription_id"))
+    pending = select_all_pages(
+        lambda: (
+            sb.table("subscriptions")
+            .select("id")
+            .in_("status", sorted(PAYMENT_PENDING_STATUSES))
+            .not_.is_("stripe_subscription_id", "null")
+            .order("id")
+        )
     )
+    subscription_ids.update(dict.fromkeys(row["id"] for row in pending))
     for subscription_id in subscription_ids:
         try:
             await reconcile_subscription_instances(subscription_id, now=now, summary=summary, refresh_from_stripe=True)

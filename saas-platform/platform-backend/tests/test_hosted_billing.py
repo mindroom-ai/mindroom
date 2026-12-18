@@ -5,6 +5,7 @@ from unittest.mock import Mock, call, patch
 import pytest
 import stripe
 from backend.deps import verify_admin, verify_user
+from backend.entitlements import is_subscription_service_active
 from backend.pricing import get_stripe_price_id
 from backend.routes import admin, subscriptions, webhooks
 from backend.services import instance_lifecycle
@@ -107,6 +108,60 @@ def test_dashboard_recovers_first_payment_after_webhook_refresh_fails(
     assert response.json()["can_run_instances"] is entitled
     assert db.row("subscriptions", id="local_1")["status"] == ("active" if entitled else status)
     assert retrieve.call_args_list == [call("sub_1")] * (3 if entitled else 1)
+    assert not db.tables["instances"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remote_status", "pending_status", "amount"),
+    [
+        pytest.param("active", "incomplete", 1500, id="active"),
+        pytest.param("past_due", "unpaid", 1500, id="past-due"),
+        pytest.param("active", "incomplete", 0, id="zero-payment"),
+        pytest.param("active", "incomplete", None, id="previous-subscription"),
+    ],
+)
+async def test_nightly_recovers_first_payment_without_an_instance_or_payment_webhook(
+    remote_status: str, pending_status: str, amount: int | None
+) -> None:
+    db = database()
+    db.row("subscriptions", id="local_1")["status"] = pending_status
+    invoice = {
+        "id": "in_first",
+        "customer": "cus_1",
+        "amount_paid": amount,
+        "currency": "usd",
+        "created": 1_800_000_000,
+        "parent": {"subscription_details": {"subscription": "sub_1"}},
+    }
+    if amount is None:
+        db.tables["payments"] = [{"subscription_id": "sub_previous", "amount": 15, "status": "succeeded"}]
+
+    list_invoices = Mock(return_value=Mock(data=[]))
+    with (
+        patch.object(instance_lifecycle, "ensure_supabase", return_value=db),
+        patch.object(
+            instance_lifecycle,
+            "stripe",
+            Mock(
+                api_key="test",
+                Subscription=Mock(retrieve=Mock(return_value=subscription(remote_status))),
+                Invoice=Mock(list=list_invoices),
+            ),
+        ),
+    ):
+        assert not await instance_lifecycle.reconcile_account_instances("owner")
+        assert not is_subscription_service_active(db.row("subscriptions", id="local_1"))
+
+        # Stripe sees the invoice, but there is no new webhook and the customer has not attempted to provision.
+        list_invoices.return_value.data = [invoice] if amount is not None else []
+        summary = await instance_lifecycle.reconcile_all_subscriptions()
+
+    row = db.row("subscriptions", id="local_1")
+    assert is_subscription_service_active(row) is bool(amount)
+    assert row["status"] == (remote_status if amount else pending_status)
+    assert not summary.errors
+    assert list_invoices.call_args_list == [call(subscription="sub_1", status="paid", limit=10)] * 2
     assert not db.tables["instances"]
 
 
