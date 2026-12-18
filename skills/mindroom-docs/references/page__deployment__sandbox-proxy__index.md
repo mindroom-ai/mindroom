@@ -336,7 +336,12 @@ Run the primary with a positive `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` and m
 As with ordinary dedicated subagent workers, idle cleanup stops and then retires thread workers without deleting the shared workspaces.
 Budget backend capacity for active threads: the named-worker quota does not limit them.
 Upgrade the primary and worker images together to a release with worker protocol 19 before enabling this option.
-Before rolling back to a release without thread workers, disable the option and let idle cleanup retire the existing thread workers.
+
+Before rolling back to a release without thread workers, stop accepting new work and stop plugins from starting workers from saved thread targets; disabling `thread_workers` alone does not stop those plugin starts.
+On the current release, finish or cancel affected paused replies and jobs, including pending approvals, because the older release can resume them on the normal worker even after the thread worker's container has drained.
+Invalidate affected relay links or reissue them for placements the older release supports, since it rejects saved thread targets.
+Disable or remove `thread_workers`, let idle cleanup retire the thread workers, then downgrade the primary and worker images together.
+
 For network access, see [approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access).
 
 ### Filesystem isolation and agent data
