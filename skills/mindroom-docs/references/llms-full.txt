@@ -20764,6 +20764,7 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 ### Off-cluster scratch placement
 
 [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
+An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
@@ -27721,6 +27722,7 @@ To list active and idle workers or run an idle-worker cleanup pass, use the dash
 ### Off-cluster scratch workers
 
 Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
+This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default script workers cannot launch on it.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
@@ -27739,7 +27741,9 @@ Use this option to keep the primary outside the cluster and run only explicitly 
    The [example expiry CronJob](https://github.com/mindroom-ai/mindroom/blob/main/cluster/k8s/scratch-workers/expiry.yaml) uses its own namespace-limited service account and deletes each labeled Deployment, Service, and Secret after its configured maximum age, even after a partial launch or when the primary is offline.
    Create both namespaces and update the example's namespaces and target argument, leaving the Role and RoleBinding in the worker namespace and the CronJob and its account in the maintenance namespace.
    Review the image pin, admission, and API egress before applying it with your operator identity.
-   The default age is four hours plus the sweep interval, and the expiry job must be able to reach the Kubernetes API even when worker egress is denied.
+   `MINDROOM_KUBERNETES_NAMED_WORKER_MAX_AGE_SECONDS` sets the maximum age for both kinds of scratch worker, defaulting to four hours.
+   Actual removal can lag until the next expiry sweep.
+   The expiry job must be able to reach the Kubernetes API even when worker egress is denied.
    In a disposable cluster, fill the scratch pod quota and stop the primary, then confirm the sweeper still starts and removes expired resources from the worker namespace.
 
 On the trusted primary, opt the agent into local execution explicitly:
@@ -27758,7 +27762,9 @@ defaults:
   allow_shell_without_worker: true
 ```
 
-The local shell keeps its normal trust, approval, and local sandbox settings.
+Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
+`MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
+Each worker starts with a 1 GiB work volume and a separate temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
 See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
 Scratch includes no files from the primary and can be lost when the pod restarts.
 

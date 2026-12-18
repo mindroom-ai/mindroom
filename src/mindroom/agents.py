@@ -128,8 +128,7 @@ from mindroom.workers.backend_kinds import (
     worker_backend_kind,
     worker_mounts_agent_workspace,
 )
-from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
-from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.named import shell_offers_named_workers
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
 
 if TYPE_CHECKING:
@@ -1330,12 +1329,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
     placement = tool_placement(runtime_paths, agent_tools.tools)
     if sandboxed:
-        allowed = frozenset({"shell"}) if minimal_mode else SANDBOX_ALLOWED_TOOLKITS
         complete = agent_tools.candidates(depth=delegation_depth, room_tools=room_tools)
         resolved_tool_configs = {
             entry.name: entry
             for entry in complete
-            if entry.name in allowed
+            if (not minimal_mode or entry.name == "shell")
             and entry.name not in disabled_tool_names
             and agent_tools.runs_in_sandbox(entry.name, placement)
         }
@@ -1822,9 +1820,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             or (
                 # A deferred shell is not built yet; use the same routing and policy checks as its schema.
                 "shell" in deferred_configs
-                and (agent_tools.runs_in_worker("shell", placement) or scratch_workers_enabled(runtime_paths))
                 and (target := agent_runtime.execution.worker_target) is not None
-                and named_workers_refusal(target.routing_agent_name, config, runtime_paths) is None
+                and shell_offers_named_workers(
+                    target.routing_agent_name,
+                    config,
+                    runtime_paths,
+                    routed=agent_tools.runs_in_worker("shell", placement),
+                )
             )
         ),
         prompt_tools=prompt_tools,

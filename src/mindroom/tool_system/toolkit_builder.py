@@ -70,15 +70,14 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
     ``deferred_toolkits`` returns the wire-deferred toolkits that ``dynamic_tools`` searches, as the agent's runs offer
     them; without it ``dynamic_tools`` is skipped and None is returned.
     """
-    routed = (
-        agent_tools.runs_in_sandbox(tool_name, placement)
-        if worker_sandbox is not None
-        else agent_tools.runs_in_worker(tool_name, placement)
-    )
-    if (worker_sandbox is not None and not routed) or (
-        worker_sandbox is None and routed and scratch_workers_enabled(runtime_paths)
-    ):
-        return None
+    if worker_sandbox is not None:
+        routed = agent_tools.runs_in_sandbox(tool_name, placement)
+        if not routed:
+            return None
+    else:
+        routed = agent_tools.runs_in_worker(tool_name, placement)
+        if routed and scratch_workers_enabled(runtime_paths):
+            return None
     config = agent_tools.config
     agent_name = agent_tools.agent_name
     if agent_runtime is None:

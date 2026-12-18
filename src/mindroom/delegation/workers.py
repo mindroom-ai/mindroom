@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, TypeIs
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.background_tasks import create_background_task
-from mindroom.config.resolution import agent_policy
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -18,7 +17,12 @@ from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
+from mindroom.workers.backend_kinds import (
+    WorkerBackendKind,
+    requests_dedicated_worker,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.workers.backends.kubernetes_config import (
     configured_named_workers_max,
     configured_sandbox_mount_blocking_runtime_class,
@@ -43,6 +47,7 @@ logger = get_logger(__name__)
 
 __all__ = [
     "child_placement",
+    "dedicated_worker_caller_refusal",
     "dedicated_worker_refusal",
     "parse_delegation_sandbox",
     "resource_profiles_available",
@@ -93,8 +98,7 @@ def parse_delegation_sandbox(
             args.get("sandbox"),
             args.get("mount_dir"),
             args.get("mount_read_only"),
-            scratch_only=scratch_workers_enabled(runtime_paths)
-            and (dedicated_worker is True or args.get("sandbox") is True or args.get("mount_dir") is not None),
+            scratch_only=requests_dedicated_worker(args) and scratch_workers_enabled(runtime_paths),
             blocking_runtime_class_name=configured_sandbox_mount_blocking_runtime_class(runtime_paths),
         )
     except ValueError as exc:
@@ -126,6 +130,18 @@ def sandbox_persona_refusal(persona: SubagentPersona | None, agent_mode: AgentMo
     return None
 
 
+def dedicated_worker_caller_refusal(caller_name: str, config: Config, runtime_paths: RuntimePaths) -> str | None:
+    """Check the immediate caller's grant and participation in scratch mode against live config."""
+    caller = config.agents.get(caller_name)
+    if caller is None or not caller.dedicated_subagent_workers:
+        return f"Cannot delegate: {caller_name} may not run subagents in dedicated workers."
+    if scratch_workers_enabled(runtime_paths):
+        resolved = config.resolve_agent(caller_name)
+        if resolved.tools.worker_tools != () or resolved.policy.effective_execution_scope != "user_agent":
+            return "Cannot delegate: off-cluster workers require worker_tools: [] and user_agent scope."
+    return None
+
+
 def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placement refusals
     caller_name: str,
     config: Config,
@@ -136,9 +152,8 @@ def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placeme
     child_name: str | None = None,
 ) -> str | None:
     """Check caller and worker options without resolving the target's mount on disk."""
-    caller = config.agents.get(caller_name)
-    if caller is None or not caller.dedicated_subagent_workers:
-        return f"Cannot delegate: {caller_name} may not run subagents in dedicated workers."
+    if (refusal := dedicated_worker_caller_refusal(caller_name, config, runtime_paths)) is not None:
+        return refusal
     backend = worker_backend_kind(runtime_paths)
     if not backend.dedicated or not idle_worker_cleanup_runs(runtime_paths):
         return (
@@ -150,10 +165,6 @@ def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placeme
     if resource_profile is not None and backend is not WorkerBackendKind.KUBERNETES:
         return "Cannot delegate: resource_profile requires the kubernetes worker backend."
     if scratch_workers_enabled(runtime_paths):
-        if config.resolve_agent(caller_name).tools.worker_tools != () or (
-            agent_policy(config, caller_name).effective_execution_scope != "user_agent"
-        ):
-            return "Cannot delegate: off-cluster workers require worker_tools: [] and user_agent scope."
         if sandbox not in (None, WorkerSandboxConfig()):
             return "Cannot delegate: off-cluster workers require empty scratch."
         sandbox = WorkerSandboxConfig()
@@ -330,10 +341,9 @@ def child_placement(
     no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
     ``_SandboxedSubagentUnavailableError``.
     """
-    if child.worker_sandbox is not None or (child.dedicated_worker and scratch_workers_enabled(runtime_paths)):
-        if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
-            raise _SandboxedSubagentUnavailableError(refusal)
-    elif (
+    if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
+        raise _SandboxedSubagentUnavailableError(refusal)
+    if child.worker_sandbox is None and (
         not child.dedicated_worker
         or dedicated_worker_refusal(
             child.caller_agent_name,

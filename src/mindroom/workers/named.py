@@ -47,6 +47,7 @@ from mindroom.workers.sandbox_mounts import (
     parse_sandbox_config,
     resolve_worker_sandbox_mount,
     sandbox_mount_dir_runtime_class_refusal,
+    validate_sandbox_option_types,
 )
 
 if TYPE_CHECKING:
@@ -75,6 +76,7 @@ __all__ = [
     "resolve_named_worker_scope",
     "sandbox_mount_relative_path",
     "serialize_sandbox_config",
+    "shell_offers_named_workers",
     "validate_effective_sandbox",
     "validate_named_worker_options",
 ]
@@ -356,6 +358,21 @@ def named_workers_refusal(agent_name: str | None, config: Config | None, runtime
     return None
 
 
+def shell_offers_named_workers(
+    agent_name: str | None,
+    config: Config | None,
+    runtime_paths: RuntimePaths,
+    *,
+    routed: bool,
+) -> bool:
+    """Whether a primary shell can offer explicit named placement even if it normally runs locally."""
+    return (routed or scratch_workers_enabled(runtime_paths)) and named_workers_refusal(
+        agent_name,
+        config,
+        runtime_paths,
+    ) is None
+
+
 def parse_named_worker_sandbox(
     sandbox: object,
     mount_dir: object,
@@ -524,15 +541,12 @@ def named_worker_call(
     The arguments are as the model sent them, so their types are checked here. An explicit
     ``named_worker_owner(...)`` binding takes precedence over ``turn_id`` as the owning fleet.
     """
-    if sandbox is not None and not isinstance(sandbox, bool):
-        msg = "sandbox must be a boolean."
-        raise NamedWorkerError(msg)
-    if mount_dir is not None and not isinstance(mount_dir, str):
-        msg = "mount_dir must be a workspace-relative directory path string."
-        raise NamedWorkerError(msg)
-    if mount_read_only is not None and not isinstance(mount_read_only, bool):
-        msg = "mount_read_only must be a boolean."
-        raise NamedWorkerError(msg)
+    sandbox, mount_dir, mount_read_only = validate_sandbox_option_types(
+        sandbox,
+        mount_dir,
+        mount_read_only,
+        error_type=NamedWorkerError,
+    )
     sandbox_requested = sandbox is True or mount_dir is not None or mount_read_only is True
     if name is None and resource_profile is None and not sandbox_requested:
         return None

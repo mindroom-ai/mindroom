@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.budgets.run_budget import BudgetLimit, BudgetStatus, RunCostBudget
+    from mindroom.constants import RuntimePaths
     from mindroom.delegation.lifecycle import NodeAdmission, NodeAdmissionRefusal
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.broker import ScriptToolBroker
@@ -201,11 +202,14 @@ class WorkflowEngine:
         scripts: ScriptRunManager,
         broker: ScriptToolBroker,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        runtime_paths: RuntimePaths,
     ) -> None:
         self.store = store
         self.scripts = scripts
         self.broker = broker
         self.clock = clock
+        self.runtime_paths = runtime_paths
         # What agent turns run on, None while there is no job runtime; set by the runtime that knows it.
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.

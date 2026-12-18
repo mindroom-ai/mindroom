@@ -559,6 +559,11 @@ class KubernetesWorkerBackendConfig:
     tailnet_ssh_release_id: str | None = None
     scratch_url_template: str | None = None
 
+    @property
+    def scratch_only(self) -> bool:
+        """Whether the backend provisions only isolated off-cluster scratch workers."""
+        return self.scratch_url_template is not None
+
     def __post_init__(self) -> None:
         """Validate and normalize Kubernetes configuration."""
         _validate_scratch_config(self)

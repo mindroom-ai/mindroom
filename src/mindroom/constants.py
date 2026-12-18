@@ -837,31 +837,6 @@ def serialize_public_runtime_paths(runtime_paths: RuntimePaths) -> dict[str, obj
     }
 
 
-def _serialize_startup_manifest(
-    runtime_paths: RuntimePaths,
-    *,
-    tool_validation_snapshot: Mapping[str, object] | None = None,
-    public_runtime: bool = False,
-    eager_setup_plugins: Sequence[str] | None = None,
-    sandbox_mount: Mapping[str, object] | None = None,
-) -> dict[str, object]:
-    """Return one JSON-compatible startup manifest for sandbox runners.
-
-    ``eager_setup_plugins`` asks the runner to prepare itself when its container starts, and lists the enabled plugin
-    paths it may then import once for all its calls; None leaves the runner preparing itself on its first request.
-    ``sandbox_mount`` pins a sandboxed worker's mounted workspace path and inode; omitted when None so non-sandboxed
-    manifests and hashes remain byte-identical.
-    """
-    return {
-        "runtime_paths": serialize_public_runtime_paths(runtime_paths)
-        if public_runtime
-        else serialize_runtime_paths(runtime_paths),
-        "tool_validation_snapshot": dict(tool_validation_snapshot or {}),
-        **({} if eager_setup_plugins is None else {STARTUP_MANIFEST_EAGER_SETUP_PLUGINS: list(eager_setup_plugins)}),
-        **({} if sandbox_mount is None else {STARTUP_MANIFEST_SANDBOX_MOUNT: dict(sandbox_mount)}),
-    }
-
-
 def startup_manifest_json(
     runtime_paths: RuntimePaths,
     *,
@@ -870,15 +845,24 @@ def startup_manifest_json(
     eager_setup_plugins: Sequence[str] | None = None,
     sandbox_mount: Mapping[str, object] | None = None,
 ) -> str:
-    """Return one deterministic JSON string for sandbox-runner startup state."""
+    """Return one deterministic JSON startup manifest for sandbox runners.
+
+    ``eager_setup_plugins`` asks the runner to prepare itself when its container starts, and lists the enabled plugin
+    paths it may then import once for all its calls; None leaves the runner preparing itself on its first request.
+    ``sandbox_mount`` pins a sandboxed worker's mounted workspace path and inode; omitted when None so non-sandboxed
+    manifests and hashes remain byte-identical.
+    """
     return json.dumps(
-        _serialize_startup_manifest(
-            runtime_paths,
-            tool_validation_snapshot=tool_validation_snapshot,
-            public_runtime=public_runtime,
-            eager_setup_plugins=eager_setup_plugins,
-            sandbox_mount=sandbox_mount,
-        ),
+        {
+            "runtime_paths": serialize_public_runtime_paths(runtime_paths)
+            if public_runtime
+            else serialize_runtime_paths(runtime_paths),
+            "tool_validation_snapshot": dict(tool_validation_snapshot or {}),
+            **(
+                {} if eager_setup_plugins is None else {STARTUP_MANIFEST_EAGER_SETUP_PLUGINS: list(eager_setup_plugins)}
+            ),
+            **({} if sandbox_mount is None else {STARTUP_MANIFEST_SANDBOX_MOUNT: dict(sandbox_mount)}),
+        },
         separators=(",", ":"),
         sort_keys=True,
     )

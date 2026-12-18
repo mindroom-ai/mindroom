@@ -284,6 +284,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.delegation"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_cli.approval",
     "mindroom.delegation.execution",
     "mindroom.delegation.state",
@@ -655,6 +656,8 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.approval.placement",
+    "mindroom.approval.resume",
     "mindroom.commands.goal_commands",
     "mindroom.owner_run_options",
     "mindroom.goal_mode",
@@ -1235,7 +1238,6 @@ depends_on = [
     "mindroom.shared_directories.paths",
     "mindroom.system_prompt",
     "mindroom.timing",
-    "mindroom.workers.models",
     "mindroom.workers.named",
     "mindroom.workspaces",
     "mindroom.tool_system.context_scope",
@@ -1708,6 +1710,7 @@ depends_on = ["mindroom.tool_system.worker_routing"]
 [[modules]]
 path = "mindroom.approval.manager"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.events",
     "mindroom.background_tasks",
     "mindroom.entity_resolution",
@@ -1819,6 +1822,8 @@ visibility = ["mindroom.approval.continuation_runner"]
 [[modules]]
 path = "mindroom.approval.resume"
 depends_on = [
+    "mindroom.approval.placement",
+    "mindroom.event_journal",
     "mindroom.agent_loop",
     "mindroom.approval.receipt_readers",
     "mindroom.history.native",
@@ -1888,6 +1893,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_owners"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.tool_approval",
     "mindroom.credentials.manager",
     "mindroom.desktop.credentials",
@@ -1933,8 +1939,13 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.approval.placement"
+depends_on = ["mindroom.event_journal", "mindroom.workers.backend_kinds"]
+
+[[modules]]
 path = "mindroom.approval.response"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.manager",
     "mindroom.delegation.state",
     "mindroom.event_journal",
@@ -2068,6 +2079,7 @@ visibility = [
 [[modules]]
 path = "mindroom.approval.tool_approval"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.auto_approve_windows",
     "mindroom.approval.manager",
@@ -4628,6 +4640,8 @@ expose = [
 [[modules]]
 path = "mindroom.workflow_runs.nodes"
 depends_on = [
+    "mindroom.workers.backend_kinds",
+    "mindroom.delegation.workers",
     "mindroom.script_runs.policy",
     "mindroom.background_tasks",
     "mindroom.delegation.state",
@@ -10562,7 +10576,6 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.shared_directories.paths",
     "mindroom.workers.named",
-    "mindroom.workers.backend_kinds",
 ]
 
 [[modules]]
@@ -11355,7 +11368,6 @@ depends_on = [
 visibility = [
     "mindroom.delegation.workers",
     "mindroom.workers.backends._dedicated_worker_common",
-    "mindroom.workers.backends.kubernetes",
     "mindroom.workers.backends.kubernetes_resources",
     "mindroom.workers.named",
 ]
@@ -14028,7 +14040,6 @@ depends_on = [
     "mindroom.workers.compatibility",
     "mindroom.workers.models",
     "mindroom.workers.progress",
-    "mindroom.workers.sandbox_mounts",
     "mindroom.workers.worker_retirement",
     "mindroom.credentials.manager",
     "mindroom.runtime_env_policy",
@@ -14454,6 +14465,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.delegation.execution"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_loop",
     "mindroom.delegation.audit",
     "mindroom.delegation.steering",
@@ -16218,6 +16230,7 @@ visibility = [
 [[modules]]
 path = "mindroom.orchestration.tool_job_runtime"
 depends_on = [
+    "mindroom.delegation.workers",
     "mindroom.ai_policy",
     "mindroom.delegation.parent_updates",
     "mindroom.custom_tools.subagent_parent",
@@ -16771,6 +16784,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.approvals"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.approval.manager",
     "mindroom.approval.response",
     "mindroom.event_journal",
@@ -21895,7 +21909,6 @@ depends_on = [
     "mindroom.workers.placements",
     "mindroom.workers.runtime",
     "mindroom.workers.sandbox_mounts",
-    "mindroom.config.resolution",
 ]
 
 [[modules]]
@@ -22033,6 +22046,7 @@ depends_on = [
 [[modules]]
 path = "mindroom._headless_approvals"
 depends_on = [
+    "mindroom.approval.placement",
     "mindroom.agent_loop",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",

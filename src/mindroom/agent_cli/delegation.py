@@ -7,9 +7,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom.agent_cli.approval import CliApprovalCall
+from mindroom.approval.placement import approval_tool_digest
 from mindroom.delegation.execution import advance_hidden_delegation_call
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt, paused_attempt_from_response
 from mindroom.tool_system.tool_function import ToolGate
@@ -17,6 +18,7 @@ from mindroom.tool_system.tool_function import ToolGate
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import ChildResponseRunner
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRequirement, ToolExecution
@@ -29,6 +31,7 @@ def approval_calls_for_cli_pause(
     paused: PausedAttempt,
     agent_name: str,
     resolved: Sequence[RunRequirement],
+    runtime_paths: RuntimePaths,
 ) -> tuple[ApprovalCall, ...]:
     """Return the calls of ``paused`` that a CLI approval decided, each with its ``resolved`` requirement's decision.
 
@@ -44,7 +47,7 @@ def approval_calls_for_cli_pause(
                 tool_name=tool.tool_name,
                 invoking_agent=invoking_agent,
                 toolkit_name=paused.toolkit_owners.get((invoking_agent, tool.tool_name)),
-                arguments_digest=approval_arguments_digest(tool.tool_args),
+                arguments_digest=approval_tool_digest(tool.tool_name, tool.tool_args, runtime_paths),
                 expires_at_ns=0,
                 decision=ApprovalDecision.APPROVED if requirement.confirmation else ApprovalDecision.DENIED,
                 reason=tool.confirmation_note,

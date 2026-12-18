@@ -833,7 +833,13 @@ class WorkflowStack:
         self.broker.open_call_admission()
         self.scripts = FakeScripts(self.script_store, self.broker)
         self.scripts.tokens = self.tokens
-        self.engine = WorkflowEngine(self.store, self.scripts, self.broker, clock=lambda: self.now)  # type: ignore[arg-type]
+        self.engine = WorkflowEngine(
+            self.store,
+            self.scripts,
+            self.broker,
+            clock=lambda: self.now,
+            runtime_paths=self.context.runtime_paths,
+        )  # type: ignore[arg-type]
         self.engine.owner_access = self._owner_access
         self.engine.owner_limits = self._owner_limits
         self.engine.agents = self._agents

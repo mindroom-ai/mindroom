@@ -113,7 +113,12 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     state = DelegationState.from_metadata(persisted.metadata)
     if state.pending_child_id is None and payload.toolkit != "agent":
         # Generated functions have no configured toolkit; the rebuilt binding's authorization checks them.
-        validate_approval_tool_owners(tool_owners_by_agent(build), approved, payload.requirements)
+        validate_approval_tool_owners(
+            tool_owners_by_agent(build),
+            approved,
+            payload.requirements,
+            runtime_context.runtime_paths,
+        )
     requirements = apply_exact_approval_decisions(list(payload.requirements), continuation.calls)
     # The saved call is named by the toolkit its approval names until the rebuilt agent binds it, and then by the
     # registered tool it is reached under there, which differs for an implied or preset tool.

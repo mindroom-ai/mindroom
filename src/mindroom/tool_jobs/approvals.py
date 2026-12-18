@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.placement import requests_approval_placement
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -244,9 +245,24 @@ async def _decide(
     expected_approver: str | None = None,
 ) -> BackgroundApprovalDecision:
     """Return a policy decision or post the job's card and wait for its decision."""
-    if call.decision is not None:
-        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
     manager = approval_manager.get_approval_store()
+    arguments = dict(tool.tool_args or {})
+    if call.decision is not None:
+        if (
+            call.approved
+            and requests_approval_placement(call.tool_name, arguments)
+            and (
+                manager is None
+                or not await manager.background_approval_matches(
+                    tool_job_run_id(job_id),
+                    call.tool_call_id,
+                    call.tool_name,
+                    arguments,
+                )
+            )
+        ):
+            return BackgroundApprovalDecision("denied", "Saved approval no longer matches the pending placement.")
+        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
     approver = resolve_tool_approval_approver(config, runtime_paths, owner.requester_id)
     # A live alias change must not expose the preflight diff to a different person.
     if expected_approver is not None and approver != expected_approver:
@@ -270,7 +286,7 @@ async def _decide(
         requester_id=owner.requester_id,
         approver_user_id=approver,
         tool_name=call.tool_name,
-        arguments=dict(tool.tool_args or {}),
+        arguments=arguments,
         timeout_seconds=max(0.0, (call.expires_at_ns - time.time_ns()) / 1_000_000_000),
         # Timed approvals bind to the conversation the job's reply answered, exactly as a paused reply's do.
         entity_name=owner.recipient,

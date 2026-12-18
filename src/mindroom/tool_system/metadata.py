@@ -34,8 +34,7 @@ from mindroom.tool_system.worker_routing import (
     supports_tool_name_for_worker_scope,
     unsupported_shared_only_integration_message,
 )
-from mindroom.workers.backend_kinds import scratch_workers_enabled
-from mindroom.workers.named import named_workers_refusal
+from mindroom.workers.named import shell_offers_named_workers
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -285,13 +284,13 @@ def get_tool_by_name(
             init_kwargs["allow_without_worker"] = (
                 runtime_config is not None and runtime_config.defaults.allow_shell_without_worker
             )
-            scratch = scratch_workers_enabled(runtime_paths)
-            named = (
-                not (sandbox_required or in_sandbox_request)
-                and (routed or scratch)
-                and named_workers_refusal(routing_agent_name, runtime_config, runtime_paths) is None
+            named = not (sandbox_required or in_sandbox_request) and shell_offers_named_workers(
+                routing_agent_name,
+                runtime_config,
+                runtime_paths,
+                routed=routed,
             )
-            hybrid_shell = named and scratch and not routed
+            hybrid_shell = named and not routed
             init_kwargs["named_workers"] = named
         init_kwargs.update(
             _build_managed_tool_init_kwargs(

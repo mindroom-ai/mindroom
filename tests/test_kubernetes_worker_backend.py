@@ -249,6 +249,7 @@ class _FakeAppsApi:
         self.patched_bodies: list[tuple[str, dict[str, object]]] = []
         self.deleted_names: list[str] = []
         self.deleted_propagation_policies: list[str | None] = []
+        self.deleted_bodies: list[dict[str, Any] | None] = []
         self.list_label_selectors: list[str] = []
         self.raw_list_count = 0
         self.delete_read_lag_by_name: dict[str, int] = {}
@@ -331,6 +332,7 @@ class _FakeAppsApi:
             assert body["preconditions"]["uid"] == self.deployments[name].metadata.uid
         self.deleted_names.append(name)
         self.deleted_propagation_policies.append(propagation_policy)
+        self.deleted_bodies.append(body)
         if self.delete_read_lag_by_name.get(name, 0) > 0:
             self._active_delete_read_lag_by_name[name] = self.delete_read_lag_by_name[name]
             return
@@ -4147,7 +4149,7 @@ def test_kubernetes_shared_worker_reuse_skips_mount_planning(tmp_path: Path, mon
     backend, _apps_api, _core_api = _backend(runtime_paths=runtime_paths)
     backend.ensure_worker(_spec("v1:tenant-123:shared:helper"), now=10.0)
     monkeypatch.setattr(
-        kubernetes_backend_module,
+        kubernetes_resources_module,
         "plan_scoped_workspace_mounts",
         lambda **_kwargs: pytest.fail("cached shared workers must not re-plan their mounts"),
     )
@@ -9213,7 +9215,11 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(tmp_path: Path) -> No
         backend.ensure_worker(replace(spec, sandbox=None))
     assert backend.ensure_worker(spec).incarnation == handle.incarnation
     assert len(apps.created_bodies) == 1
+    uid = apps.deployments[worker_id].metadata.uid
     backend.retire_worker(spec.worker_key)
+    [delete] = apps.deleted_bodies
+    assert delete is not None
+    assert delete["preconditions"] == {"uid": uid}
     assert apps.deployments == core.services == core.secrets == {}
 
 
@@ -9252,8 +9258,8 @@ def test_off_cluster_scratch_health_uses_same_https_prefix_without_redirects(mon
         urls.append(str(request.url))
         return httpx.Response(307, headers={"Location": "https://other.example.org/healthz"})
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(httpx, "Client", lambda **_kwargs: client)
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs))
     with pytest.raises(WorkerBackendError, match="must not redirect"):
         type(backend._resources).read_worker_health(backend._resources, "example", timeout_seconds=1)
     assert urls == ["https://example.example.org/gateway/healthz"]

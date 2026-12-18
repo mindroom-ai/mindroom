@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.custom_tools.calculator import CalculatorTools
@@ -66,9 +67,11 @@ def _save_parent(config: Config, paths: RuntimePaths, record: RunRecord) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace", "scratch"])
 async def test_approved_delegated_shell_reaches_the_childs_named_worker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
 ) -> None:
     """An approved child shell has a named worker under the child's turn, not only under its caller."""
     from mindroom.workers import named  # noqa: PLC0415
@@ -88,6 +91,7 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
             "MINDROOM_WORKER_BACKEND": "kubernetes",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            **({"MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"} if scratch else {}),
         },
     )
     config = native_delegation_config(
@@ -97,6 +101,9 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
         },
         tool_approval={"rules": [{"match": "run_shell_command", "action": "require_approval"}]},
     )
+    if scratch:
+        config.agents["child"].worker_tools = []
+        config.defaults.allow_shell_without_worker = True
     entity_ids(config, paths)
     identity = _identity()
     args = {"args": ["printf", "approved"], "worker": "child-build"}
@@ -125,15 +132,16 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
         )
         assert isinstance(paused, PausedAttempt)
         assert posts == []
-        [pending] = paused.tools
-        call = ApprovalCall(
-            tool_call_id=pending.tool_call_id,
-            tool_name="run_shell_command",
-            invoking_agent="child",
-            toolkit_name="shell",
-            arguments_digest=approval_arguments_digest(pending.tool_args),
-            expires_at_ns=2**62,
+        plan = await plan_approval_calls(
+            identify_approval_tools(paused, default_agent_name="leader"),
+            config=config,
+            runtime_paths=paths,
+            requester_id=identity.requester_id or "",
+            toolkit_owners=paused.toolkit_owners,
+            room_id=identity.room_id,
+            thread_id=identity.thread_id,
         )
+        [call] = plan.calls
         result = await resume(
             approval_executor(config, paths),
             paused,
@@ -148,6 +156,7 @@ async def test_approved_delegated_shell_reaches_the_childs_named_worker(
     assert isinstance(result, CompletedApprovalRun)
     assert len(posts) == 1, child.requests[-1].messages[-1].content
     [worker] = backend.specs
+    assert (worker.sandbox is not None) == scratch
     assert posts[0][1]["worker_key"] == worker.worker_key
     assert await _retired(backend) == [worker.worker_key]
 

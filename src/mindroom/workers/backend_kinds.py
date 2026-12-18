@@ -9,10 +9,13 @@ from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_
 from mindroom.workers.backend import WorkerBackendError
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mindroom.constants import RuntimePaths
 
 __all__ = [
     "WorkerBackendKind",
+    "requests_dedicated_worker",
     "scratch_workers_enabled",
     "worker_backend_kind",
     "worker_mounts_agent_workspace",
@@ -62,6 +65,11 @@ def scratch_workers_enabled(runtime_paths: RuntimePaths) -> bool:
     return bool(runtime_paths.env_value(KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"])) and (
         worker_backend_kind(runtime_paths) is WorkerBackendKind.KUBERNETES
     )
+
+
+def requests_dedicated_worker(args: Mapping[str, object]) -> bool:
+    """Whether a fresh delegation explicitly selects a dedicated worker or requests a sandbox."""
+    return args.get("dedicated_worker") is True or args.get("sandbox") is True or args.get("mount_dir") is not None
 
 
 def worker_mounts_agent_workspace(runtime_paths: RuntimePaths) -> bool:
