@@ -37,6 +37,7 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
+    parse_delegation_sandbox,
     resource_profiles_available,
     sandbox_workers_available,
     validate_sandbox_target,
@@ -208,7 +209,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             parameters=parameters,
             literal_arguments=function.literal_arguments | literal,
             strict_boolean_arguments=function.strict_boolean_arguments + flags,
+            project_delegation_arguments=self._plan_scratch_placement if self._scratch_workers else None,
         )
+
+    def _plan_scratch_placement(self, arguments: dict[str, Any]) -> dict[str, Any] | str:
+        """Require the empty sandbox in the checkpoint even if a sibling pauses before this call starts."""
+        placement = parse_delegation_sandbox(arguments, runtime_paths=self._runtime_paths)
+        if isinstance(placement, str):
+            return placement
+        _, _, sandbox = placement
+        return {**arguments, "sandbox": True} if sandbox is not None and arguments.get("sandbox") is None else arguments
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""

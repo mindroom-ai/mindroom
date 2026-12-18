@@ -661,10 +661,14 @@ def _admit_call(
         return _failure(binding, call_id, arguments, outcome.content)
     # A call that resumes from its decision runs now, so only a fresh call plans its execution.
     execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
-    if execution is not None and execution.is_paused:
-        if execution.external_execution_required:
+    if execution is not None and (execution.is_error or execution.is_paused):
+        if execution.is_error or execution.external_execution_required:
             catalog._call_count += 1
-        return AgentToolCallWaiting(RunRequirement(execution))
+        return (
+            AgentToolCallStep("completed", binding.key, execution.call)
+            if execution.is_error
+            else AgentToolCallWaiting(RunRequirement(execution))
+        )
     catalog._call_count += 1
     return None
 

@@ -216,6 +216,7 @@ class ToolFunction:
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
+    project_delegation_arguments: Callable[[dict[str, Any]], dict[str, Any] | str] | None = None
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
@@ -263,7 +264,7 @@ class ToolFunction:
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
 
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
-        """Return the execution a call of this function starts as, before it runs.
+        """Return the initial execution, with a result only if planning refuses the call.
 
         A call whose gate pauses its run starts paused. A confirmation an approval rule asks for stores
         ``POLICY_CONFIRMATION_APPROVAL_TYPE``, which decides how it is approved.
@@ -276,6 +277,11 @@ class ToolFunction:
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
         if self.gate is ToolGate.DELEGATION:
+            if self.project_delegation_arguments is not None:
+                projected = self.project_delegation_arguments(arguments or {})
+                if isinstance(projected, str):
+                    return replace(execution, is_error=True, result=projected)
+                execution.tool_args = projected
             execution.external_execution_required = True
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE

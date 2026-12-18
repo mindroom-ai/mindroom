@@ -114,6 +114,7 @@ from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
+    _saved_approval_calls,
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
@@ -2509,6 +2510,96 @@ async def test_off_cluster_model_delegation_does_not_coerce_mount_requests_to_lo
     else:
         assert not child.requests
         assert "Off-cluster workers require empty scratch" in str(result.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("switch_backend", "placement", "refusal"),
+    [
+        pytest.param(False, {}, None, id="same-placement"),
+        pytest.param(True, {}, "no worker-routed sandbox tools", id="switch-to-pvc"),
+        pytest.param(True, {"sandbox": False}, "require empty scratch", id="contradictory-placement"),
+    ],
+)
+async def test_off_cluster_queued_sibling_keeps_its_sandbox_requirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    switch_backend: bool,
+    placement: dict[str, bool],
+    refusal: str | None,
+) -> None:
+    """A child approval cannot let its not-yet-admitted sibling lose the requested isolation on restart."""
+    paths = _paths(tmp_path, _SCRATCH_ENV)
+    cfg = _config(
+        paths,
+        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
+        tool_approval={"rules": [{"match": "run_shell_command", "action": "require_approval"}]},
+    )
+    for name in ("leader", "helper"):
+        cfg.agents[name].worker_tools = []
+    cfg.defaults.allow_shell_without_worker = True
+    entity_ids(cfg, paths)
+    identity = _identity()
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "first", agent_name="helper", task="Write a report"),
+                tool_call(
+                    "run_subagent",
+                    "second",
+                    agent_name="helper",
+                    task="Check status",
+                    dedicated_worker=True,
+                    **placement,
+                ),
+            ),
+            answer("Done"),
+        ],
+    )
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args="printf report")),
+            answer("Report done"),
+            answer("Scratch done"),
+        ],
+    )
+    ScriptedAgents({"leader": parent, "helper": child}).install(monkeypatch)
+
+    paused = await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=identity)
+    assert isinstance(paused, PausedAttempt), [
+        message.content for message in parent.requests[-1].messages if message.role == "tool"
+    ]
+    record = stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
+    state = DelegationState.from_metadata(record.metadata)
+    assert len(state.children) == len(child.requests) == 1
+    [card] = _saved_approval_calls(state)
+    assert card.tool_name == "run_shell_command"
+
+    next_paths = _paths(tmp_path, _K8S_ENV) if switch_backend else paths
+    next_cfg = bind_runtime_paths(cfg.model_copy(deep=True), next_paths)
+    result = await resume(
+        approval_executor(next_cfg, next_paths),
+        paused,
+        [card],
+        agent_name="leader",
+        identity=identity,
+        config=next_cfg,
+        runtime_paths=next_paths,
+        decisions={card.tool_call_id: True},
+    )
+    assert isinstance(result, CompletedApprovalRun)
+    assert any(message.role == "tool" and message.content == "report" for message in child.requests[1].messages)
+
+    [second] = [message for message in parent.requests[-1].messages if message.tool_call_id == "second"]
+    if refusal is not None:
+        assert len(child.requests) == 2
+        assert refusal in str(second.content)
+    else:
+        assert len(child.requests) == 3
+        assert "Scratch done" in str(second.content)
+        record = stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
+        _, scratch = DelegationState.from_metadata(record.metadata).children
+        assert scratch.worker_sandbox == WorkerSandboxConfig()
 
 
 @pytest.mark.asyncio
