@@ -13571,7 +13571,7 @@
     "functions": [
       {
         "name": "thread_links",
-        "description": "List, add, or remove two-way links from this thread. Unencrypted rooms only.",
+        "description": "List, add, or remove two-way links from this thread. Unencrypted rooms only.\nCreating cross-room links requires invited or joined history in both rooms.\nLists omit unverifiable peers.",
         "parameters": {
           "type": "object",
           "properties": {

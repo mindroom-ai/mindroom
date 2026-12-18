@@ -38,6 +38,9 @@ class ThreadLinksTools(Toolkit):
     ) -> str:
         """List, add, or remove two-way links from this thread. Unencrypted rooms only.
 
+        Creating cross-room links requires invited or joined history in both rooms.
+        Lists omit unverifiable peers.
+
         Args:
             action: List, add, or remove links.
             thread_id: Other thread's root or reply ID. Required for link/unlink; optional list filter.

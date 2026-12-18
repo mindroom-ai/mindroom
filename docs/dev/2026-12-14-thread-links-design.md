@@ -29,6 +29,7 @@ The history checks use that snapshot for the requester and the whole output audi
 Because each half names the opposite root, a link write requires both audiences to be able to read both roots.
 New cross-room pairs require `invited` or `joined` history visibility in both rooms at write time.
 With `shared` history, a later join to just one room could otherwise expose the private peer selectors from the raw event even when the tool withholds the link.
+Managed room creation keeps the Matrix `shared` default because changing it for links would also change history access for unrelated room activity.
 There is no atomic guard against membership, encryption, or history policy changes between the snapshot and marker writes.
 Mirror an unlink only when its destination can read the original marker.
 Readers use root relations rather than scanning recent room history, so verification does not depend on which rooms are cached or how old a marker is.
