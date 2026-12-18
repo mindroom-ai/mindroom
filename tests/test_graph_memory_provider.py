@@ -197,7 +197,7 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
         for run in runs:
             event_id, text = (
                 ("$original", "Alice works at Orchard")
-                if run.run_id == "original"
+                if run.run_id.startswith("original")
                 else ("$save", "Put this in your notes: Alice mentors at Orchard")
             )
             assert run.metadata is not None
@@ -222,8 +222,15 @@ async def test_idle_ingestion_ignores_an_approval_pending_save_and_its_denial(tm
     assert await _pass(worker, config, now=T0 + 20)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]
 
-    # A replacement with no call does not get to reinterpret the approval-pending source after the cursor moved on.
-    _seed(config, paths, session, ["original", "save", "replacement"], paused=frozenset({"save"}), edit=stamp)
+    # Neither a tool-free replacement nor another completed row for the first source is new evidence.
+    _seed(
+        config,
+        paths,
+        session,
+        ["original", "save", "replacement", "original-replay"],
+        paused=frozenset({"save"}),
+        edit=stamp,
+    )
     assert await _pass(worker, config, now=T0 + 40)
     assert [episode.name for _, episode, _ in store.episodes] == ["memory_human $original"]
 

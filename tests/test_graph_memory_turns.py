@@ -201,7 +201,8 @@ async def test_graph_mutation_excludes_the_source_across_replay(
     assert (original.metadata or {})[GRAPH_MEMORY_INPUT_KEY] == (replay.metadata or {})[GRAPH_MEMORY_INPUT_KEY]
     mutated, other = (original, replay) if mutation_first else (replay, original)
     [mutation] = mutated.tools or ()
-    assert mutation.tool_name == "memory" and mutation.is_error is False
+    assert mutation.tool_name == "memory"
+    assert mutation.is_error is False
     assert all(call.tool_name != "memory" for call in other.tools or ())
     store = _FakeStore()
     assert await _pass(_worker(config, paths, store), config, now=time.time() + 5)
