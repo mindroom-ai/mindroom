@@ -302,6 +302,39 @@ async def test_relay_passes_an_apps_answer_as_the_app_sent_it(tmp_path: Path) ->
             assert await response.read() == b""
 
 
+async def _enter_ipv6_app(stack: AsyncExitStack, host: str) -> int:
+    """Keep another listener from winning the relay's IPv4-first probe for an IPv6-only app."""
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            v6only = bool(probe.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY))
+    except OSError as error:
+        if error.errno not in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}:
+            raise
+        pytest.skip("No IPv6 on this host.")
+    if v6only and host == "::ffff:127.0.0.1":
+        pytest.skip("IPv4-mapped IPv6 binds are disabled on this host.")
+
+    reserve_ipv4 = host == "::1" or (host == "::" and v6only)
+    retries_left = 7
+    while True:
+        port = 0
+        if reserve_ipv4:
+            # Bind without listening or reuse, and keep rejected ports bound so retries pick distinct ports.
+            loopback = stack.enter_context(socket.socket())
+            loopback.bind(("127.0.0.1", 0))
+            port = loopback.getsockname()[1]
+        try:
+            bound_port = await stack.enter_async_context(_app(host, port=port))
+        except OSError as error:
+            if error.errno == errno.EADDRNOTAVAIL:
+                pytest.skip("No IPv6 on this host.")
+            if error.errno != errno.EADDRINUSE or not reserve_ipv4 or retries_left == 0:
+                raise
+            retries_left -= 1
+            continue
+        return bound_port
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", ["::1", "::", "::ffff:127.0.0.1"])
 async def test_relay_reaches_an_app_on_an_ipv6_socket_that_takes_loopback(tmp_path: Path, host: str) -> None:
@@ -310,10 +343,7 @@ async def test_relay_reaches_an_app_on_an_ipv6_socket_that_takes_loopback(tmp_pa
     Requests and WebSockets both reach it.
     """
     async with AsyncExitStack() as stack:
-        try:
-            port = await stack.enter_async_context(_app(host))
-        except OSError:
-            pytest.skip("No IPv6 on this host.")
+        port = await _enter_ipv6_app(stack, host)
         runner = await stack.enter_async_context(_runner(tmp_path))
         client = await stack.enter_async_context(aiohttp.ClientSession())
         async with client.get(runner.root, headers=_AUTH) as response:
