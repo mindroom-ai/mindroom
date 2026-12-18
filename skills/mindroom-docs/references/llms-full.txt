@@ -18228,7 +18228,8 @@ Ordinary dedicated workers have a 30-minute default idle timeout (`MINDROOM_KUBE
 Sandboxed Kubernetes dedicated workers, including off-cluster scratch workers, use `MINDROOM_KUBERNETES_NAMED_WORKER_IDLE_TIMEOUT_SECONDS` (600 seconds by default).
 With a nonzero `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS`, idle cleanup removes the worker even while the subagent waits for an approval and stops any processes left there.
 A later follow-up starts a new worker.
-If the calling agent loses the setting or the backend stops supporting dedicated workers, the subagent's next attempt, including a call it resumes after an approval, uses its normal worker.
+If the calling agent loses the setting or the backend stops supporting dedicated workers, a non-sandboxed dedicated subagent uses its normal worker on its next attempt, including when resuming a call after approval.
+For a sandboxed dedicated subagent, including an off-cluster scratch child, the call is refused if sandbox placement is no longer available; it never falls back to the normal worker or the primary.
 A [background script](https://docs.mindroom.chat/tools/background-scripts/) the subagent starts calls its tools on the subagent's normal worker, because it outlives the subagent's turn.
 MindRoom Chat's Computer panel for [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/) shows the agent's normal worker, never a subagent's dedicated one.
 
