@@ -142,6 +142,10 @@ The same worker runs the replacement against the saved outcomes, including failu
 An omitted or changed call, extra work inside a finished group, or unavailable evidence rejects the proposal and leaves the original script running.
 On acceptance only the replacement can issue new workflow calls or report, under the same run, attempt, limits, and job.
 An automatic restart does not repeat settled calls while an amendment is pending or in its accepted prefix.
+On restart, the original script must also reproduce its protected SDK calls, even if an amendment is only queued.
+Unlike ordinary replay, a moving deadline such as `sleep_until(datetime.now(UTC) + timedelta(minutes=5))` can stop protected recovery instead of rearming the timer.
+That is a failure to recover the original, not a validation rejection that leaves the original running.
+Prefer `sleep(300)`, a fixed timestamp, or `sleep_until()` with a deadline derived from the recorded workflow `now()`.
 A restarted script that reaches a still-waiting `inbox()` resumes the wait for its configured interval, and a pending amendment cannot be offered until that protected call joins.
 If MindRoom restarts during validation, it rejects the interrupted proposal and asks you to resubmit.
 The replacement cannot take over if past calls cannot be verified, for example on older runs or with opaque Python inputs.

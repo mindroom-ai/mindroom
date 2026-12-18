@@ -1088,7 +1088,9 @@ def sleep(seconds: float) -> None:
 def sleep_until(when: str | datetime) -> None:
     """Pause this branch until an aware datetime or an ISO-8601 timestamp with a time zone.
 
-    Fixed timestamps replay cleanly; moving deadlines like `datetime.now() + ...` are recalculated on replay.
+    A moving deadline like `datetime.now(UTC) + ...` can rearm the timer on ordinary replay.
+    During protected recovery, even with only a queued amendment, changing that deadline can stop the original script.
+    Use `sleep(300)`, a fixed timestamp, or a deadline derived from the recorded workflow `now()`.
     """
     _require_durable("sleep_until")
     msg = "sleep_until() requires an ISO-8601 timestamp with a time zone."
