@@ -14,7 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import NAMESPACE_OID, uuid5
 
-from mindroom.approval.placement import requests_approval_placement
+from mindroom.approval.placement import approval_arguments
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.delegation.workers import parse_delegation_sandbox
@@ -31,7 +31,7 @@ from mindroom.script_runs.store import (
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
 from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
-from mindroom.workers.backend_kinds import requests_dedicated_worker, scratch_workers_enabled
+from mindroom.workers.backend_kinds import requests_dedicated_worker
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
     LockedWorkerSpec,
@@ -197,59 +197,6 @@ def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, 
         msg = "A tool call needs a function and its arguments, with an optional toolkit."
         raise WorkflowRunStoreError(msg)
     return ScriptToolGrant(toolkit, function), arguments
-
-
-def _pin_worker_request(engine: WorkflowEngine, request: NodeRequest, saved: WorkflowNode | None) -> NodeRequest:
-    """Project empty scratch before saving or gating, including on replay of the same placed call."""
-    native = request.kind in ("agent", "session")
-    grant, args = _tool_grant(request.args) if request.kind == "tool" else (None, request.args)
-    if native:
-        selected = requests_dedicated_worker(args)
-    else:
-        selected = (
-            grant is not None
-            and grant in (_DELEGATE_RUN, _SHELL_COMMAND)
-            and requests_approval_placement(grant.function_name, args)
-        )
-    if not selected:
-        return request
-    scratch = scratch_workers_enabled(engine.runtime_paths)
-    if (
-        native
-        and not scratch
-        and args.get("sandbox") is False
-        and args.get("mount_dir") is None
-        and args.get("mount_read_only") is not True
-    ):
-        # Older SDKs omitted this false; retain the ordinary agent/session digest and turn lineage.
-        return replace(request, args={key: value for key, value in args.items() if key != "sandbox"})
-    if args.get("sandbox") is not None or args.get("mount_dir") is not None:
-        return request
-    placed = {**args, "sandbox": True}
-    effective = placed if native else {**request.args, "arguments": placed}
-    if scratch or (saved is not None and _matches_worker_request(request.kind, effective, placed, grant, saved)):
-        return replace(request, args=effective)
-    return request
-
-
-def _matches_worker_request(
-    kind: str,
-    effective: dict[str, object],
-    placed: dict[str, object],
-    grant: ScriptToolGrant | None,
-    saved: WorkflowNode,
-) -> bool:
-    if saved.digest == node_digest(kind, effective):
-        return True
-    if saved.digest not in ("", DIRTY_DIGEST):
-        return False
-    # Rerun and dirty markers replace the digest, not the saved request.
-    if grant == _DELEGATE_RUN:
-        return saved.kind == "agent" and result_digest(saved.request) == result_digest(delegated_request(placed))
-    previous = saved.request
-    if grant == _SHELL_COMMAND and saved.links.get("sandbox") == "true" and "toolkit" not in previous:
-        previous = {**previous, "toolkit": "shell"}
-    return saved.kind == kind and result_digest(previous) == result_digest(effective)
 
 
 def _request_label(kind: str, args: dict[str, object], label: object) -> str:
@@ -441,8 +388,8 @@ async def _admit_gated(
         # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
         msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
         raise SupersededAttemptError(msg)
-    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
-    request = _pin_worker_request(engine, request, saved)
+    if refusal := engine.scratch_mode_refusal(run):
+        raise WorkflowRunStoreError(refusal)
     turn_ctx = (
         await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
         if request.kind == "turn"
@@ -450,7 +397,7 @@ async def _admit_gated(
     )
     digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
     members = _members(request.meta) if request.kind == "group" else None
-    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members, saved)
+    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members)
     if reused is not None:
         return reused
     return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
@@ -464,9 +411,9 @@ async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the sa
     turn_ctx: _TurnContext | None,
     digest: str,
     members: tuple[str, ...] | None,
-    saved: WorkflowNode | None,
 ) -> tuple[WorkflowNode | None, WorkflowNode | None, NodeReceipt | None]:
     """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
+    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
     if saved is None:
         return None, None, None
     if saved.attempt == run.attempt and not saved.stale:
@@ -480,12 +427,8 @@ async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the sa
             bare = {k: v for k, v in saved.request.items() if k != "toolkit"}
             if node_digest("tool", bare) == digest:
                 digest = saved.digest
-        for grant, kind in ((_DELEGATE_RUN, "agent"), (_SHELL_COMMAND, "tool")):
-            if saved.kind == kind and request.args.get("function") == grant.function_name:
-                qualified = replace(request, args={**request.args, "toolkit": grant.toolkit_name})
-                placed = _pin_worker_request(engine, qualified, saved)
-                if node_digest("tool", placed.args) == saved.digest:
-                    digest = saved.digest
+        elif saved.kind == "agent" and request.args.get("function") == RUN_SUBAGENT:
+            digest = node_digest("tool", request.args | {"toolkit": "delegate"})
     live, handle = False, None
     if saved.state in LIVE_NODE_STATES:
         # Reconciling a matching agent can start a schema-correction job before the node is restamped.
@@ -720,8 +663,7 @@ async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
     # A contradictory spawn must not advertise a peer-capable session before its first turn.
     if (
         node.kind == "session"
-        and node.request.get("sandbox") is False
-        and scratch_workers_enabled(engine.runtime_paths)
+        and run.scratch_workers
         and isinstance(refusal := parse_delegation_sandbox(node.request, runtime_paths=engine.runtime_paths), str)
     ):
         return {"kind": "refused", "message": refusal}
@@ -778,13 +720,18 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
                 )
                 if owner is not None:
                     grant = ScriptToolGrant(owner.toolkit, owner.function)
-                    qualified = replace(request, args={**request.args, "toolkit": owner.toolkit})
-                    placed = _pin_worker_request(engine, qualified, saved)
-                    digest = node_digest("tool", placed.args)
-                    _, arguments = _tool_grant(placed.args)
-                    request = replace(request, args={**request.args, "arguments": arguments})
+                    digest = node_digest("tool", request.args | {"toolkit": owner.toolkit})
     delegated = grant is not None and grant.toolkit_name == "delegate"
+    if grant is not None and grant in (_DELEGATE_RUN, _SHELL_COMMAND):
+        arguments = approval_arguments(grant.function_name, arguments, engine.runtime_paths)
     shown, asked_args = ("agent", delegated_request(arguments)) if delegated else (kind, request.args)
+    if (
+        run.scratch_workers
+        and kind in ("agent", "session")
+        and requests_dedicated_worker(asked_args)
+        and asked_args.get("sandbox") is None
+    ):
+        asked_args = {**asked_args, "sandbox": True}
     node_name = cast("str | None", meta.get("name"))
     if turn_ctx is not None:
         node_name = turn_ctx.session.name or node_name
@@ -806,7 +753,6 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
         phase=cast("str | None", meta.get("phase")),
         members=members,
         session_key=None if turn_ctx is None else turn_ctx.session.key,
-        links={"sandbox": "true"} if grant == _SHELL_COMMAND and arguments.get("sandbox") is True else {},
         started_at=utc_timestamp(),
     )
     if (error := await _new_call_error(engine, run, attempt, node, grant, arguments, turn_ctx)) is not None:

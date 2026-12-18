@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, replace
@@ -40,6 +41,7 @@ from mindroom.delegation import workers as delegation_workers
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import (
+    NodeAdmissionRefusal,
     child_run_context,
     finish_child_turn,
     prepare_child_turn,
@@ -109,10 +111,10 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workers.sandbox_mounts import resolve_worker_sandbox_mount
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
-from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
+from mindroom.workflow_runs.models import NodeReceipt, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.peers import NodeRef, PeerUnreachableError, send
 from mindroom.workflow_runs.replay import node_digest, result_digest
-from mindroom.workflow_runs.store import SupersededAttemptError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import (
     ScriptedAgents,
@@ -130,7 +132,7 @@ from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.test_kubernetes_worker_backend import _backend, _named_backend, _named_spec
 from tests.test_kubernetes_worker_backend import _spec as _k8s_spec
-from tests.tool_job_helpers import tool_job_journal
+from tests.tool_job_helpers import tool_job_journal, wait_for_status
 from tests.workflow_helpers import NodeFailed, tool_args, workflow_stack
 
 if TYPE_CHECKING:
@@ -1428,7 +1430,6 @@ async def test_workflow_delegate_gate_retains_scratch_on_retry(  # noqa: PLR0915
                 assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
                 gate.clear()
                 await stack.finish_attempt(error="rerun for the test")
-                _enable_sandbox_on_stack(stack)
                 await stack.call("workflow_write", action="resume", run_id=stack.run_id, rerun=[f"n{first.seq}"])
                 await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
                 [marked] = stack.status(stack.run_id)[1]
@@ -1440,7 +1441,6 @@ async def test_workflow_delegate_gate_retains_scratch_on_retry(  # noqa: PLR0915
                     reason=WORKER_CONFIGURATION_CHANGED,
                 )
                 assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
-                _enable_sandbox_on_stack(stack)
                 assert await stack.maintain() == [stack.run_id]
 
             retry = await stack.submit("@0", "tool", bare, meta)
@@ -1464,15 +1464,16 @@ async def test_workflow_delegate_gate_retains_scratch_on_retry(  # noqa: PLR0915
             await stack.resume(stack.run_id)
             replay = await stack.submit("@0", "tool", bare, meta)
             assert (replay.cached, replay.result, len(model.requests)) == (True, "child-ok", prior_calls + 1)
+            assert len(stack.resolver.asks) == 2
 
             await stack.finish_attempt(error="edit for the test")
             await stack.resume(stack.run_id, source="# edited", rerun=[f"n{first.seq}"])
             edited = tool_args("delegate", "run_subagent", **{**args, "task": "Check the edit."})
             assert await stack.result("@0", "tool", edited, meta) == "edited-ok"
-            [ordinary] = stack.status(stack.run_id)[1]
-            assert ordinary.digest == node_digest("tool", edited)
-            assert ordinary.request["prompt"] == "Check the edit."
-            assert delegation_child(stack.node_job("@0")).worker_sandbox is None
+            [changed] = stack.status(stack.run_id)[1]
+            assert changed.digest == node_digest("tool", edited)
+            assert changed.request["prompt"] == "Check the edit."
+            assert delegation_child(stack.node_job("@0")).worker_sandbox == WorkerSandboxConfig()
         finally:
             gate.set()
             await stack.close()
@@ -1530,12 +1531,11 @@ async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
                 assert session is not None
                 assert session.request["sandbox"] is True
                 await stack.finish_attempt(error="resume for the test")
-                _enable_sandbox_on_stack(stack)
                 await stack.resume(stack.run_id)
                 assert (await stack.submit("@2", "session", session_args)).cached
             else:
-                assert await stack.result("@0", "agent", {**agent_args, "sandbox": False}) == "child-ok"
-                await stack.result("@1", "session", {**session_args, "sandbox": False})
+                assert await stack.result("@0", "agent", agent_args) == "child-ok"
+                await stack.result("@1", "session", session_args)
                 turn_args = {"session": "@1", "turn": 1, "message": "Check again"}
                 assert await stack.result("@2", "turn", turn_args) == "turn-ok"
                 agent, session, turn = (stack.store.get_node(stack.run_id, key) for key in ("@0", "@1", "@2"))
@@ -1549,6 +1549,138 @@ async def test_workflow_dedicated_placement_preserves_replay_or_refuses_false(
                 )
         finally:
             await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["agent", "session", "qualified-delegate", "bare-delegate"])
+async def test_ordinary_workflow_replay_does_not_infer_sandbox_from_saved_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """An unchanged call reuses its result; dropping sandbox creates a new ordinary child."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack)
+        await stack.open_jobs()
+        try:
+            stack.script_agents(monkeypatch)
+            model = stack.child_script(answer("sandboxed"), answer("ordinary"))
+            await stack.start()
+
+            async def submit(sandbox: bool) -> NodeReceipt:
+                opts = {"dedicated_worker": True, **({"sandbox": True} if sandbox else {})}
+                if entry == "session":
+                    await stack.result("@0", "session", {"name": "reviewer", **opts})
+                    turn = {"session": "@0", "turn": 1, "message": "Check the draft."}
+                    return await stack.settled(await stack.submit("@1", "turn", turn))
+                if entry == "agent":
+                    receipt = await stack.submit("@0", "agent", {"prompt": "Check the draft.", **opts})
+                    return await stack.settled(receipt)
+                tool = tool_args(
+                    "delegate" if entry == "qualified-delegate" else None,
+                    "run_subagent",
+                    task="Check the draft.",
+                    **opts,
+                )
+                return await stack.settled(await stack.submit("@0", "tool", tool))
+
+            key = "@1" if entry == "session" else "@0"
+            assert (await submit(True)).result == "sandboxed"
+            assert delegation_child(stack.node_job(key)).worker_sandbox == WorkerSandboxConfig()
+            await stack.finish_attempt(error="resume unchanged")
+            await stack.resume(stack.run_id)
+            assert (await submit(True)).cached
+            await stack.finish_attempt(error="resume with changed options")
+            await stack.resume(stack.run_id)
+            changed = await submit(False)
+            assert (changed.cached, changed.result, len(model.requests)) == (False, "ordinary", 2)
+            assert delegation_child(stack.node_job(key)).worker_sandbox is None
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["to-scratch", "to-ordinary"])
+@pytest.mark.parametrize("entry", ["live", "manual", "recover"])
+async def test_workflow_refuses_scratch_mode_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
+    entry: str,
+) -> None:
+    """Drift cannot rerun completed effects or continue retained jobs ahead of script recovery."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack:
+        _enable_sandbox_on_stack(stack, scratch=scratch)
+        stack.continues = lambda job: job.kind == "delegation"
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            call = tool_args("counter", "append", line="completed once")
+            await stack.result("@0", "tool", call)
+            completed = stack.store.get_node(stack.run_id, "@0")
+            assert completed is not None
+            message = "scratch worker mode changed.*new workflow run"
+            if entry == "manual":
+                await stack.finish_attempt(error="resume explicitly")
+                before = stack.status(stack.run_id)
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                with pytest.raises(WorkflowRunStoreError, match=message):
+                    await stack.resume(stack.run_id, rerun=[f"n{completed.seq}"])
+                assert stack.status(stack.run_id) == before
+            elif entry == "live":
+                before = stack.status(stack.run_id)
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                with pytest.raises(WorkflowRunStoreError, match=message):
+                    await stack.submit("@1", "tool", call)
+                assert stack.status(stack.run_id) == before
+            else:
+                stack.script_agents(monkeypatch)
+                hanging = stack.child_script([Await(asyncio.Event().wait), *answer("never")])
+                await stack.submit("@1", "agent", {"prompt": "Check the draft."})
+                await stack.until(lambda: len(hanging.requests) == 1)
+                job_id = stack.node_job("@1").job_id
+                attempt = stack.attempt.run_id
+                await stack.restart()
+                _enable_sandbox_on_stack(stack, scratch=not scratch)
+                model = stack.child_script(answer("must not run"))
+                await stack.continue_agents()
+                await wait_for_status(stack.jobs, job_id, "interrupted")
+                assert not model.requests
+                assert await stack.recover() == []
+                ended = stack.store.get_run(stack.run_id)
+                assert ended.script_run_id == attempt
+                assert ended.error is not None
+                assert re.search(message, ended.error)
+            assert stack.counting_tool.lines == ["completed once"]
+            assert stack.store.get_node(stack.run_id, "@0") == completed
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+async def test_workflow_node_admission_fences_drifted_ancestor(tmp_path: Path) -> None:
+    """The retained job fence checks every owner, even if the job's own run matches the backend."""
+    with workflow_stack(tmp_path, extra_tools=("workflow",)) as stack:
+        _enable_sandbox_on_stack(stack)
+        outer = stack.reserve()
+        _enable_sandbox_on_stack(stack, scratch=True)
+        inner = stack.reserve(owner="nested:inner", parent_run_id=outer.run_id)
+        node = WorkflowNode(
+            run_id=inner.run_id,
+            key="@0",
+            kind="agent",
+            lane="",
+            idx=0,
+            digest="draft",
+            request={},
+            attempt=1,
+        )
+        try:
+            admission = await stack.engine.admit_node_turn(inner.run_id, node.key, 1, new_node=node)
+            assert isinstance(admission, NodeAdmissionRefusal)
+            assert "Start a new workflow run" in admission.reason
+        finally:
+            await stack.engine.close()
 
 
 @pytest.mark.asyncio

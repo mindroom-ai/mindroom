@@ -972,6 +972,7 @@ class WorkflowStack:
             resource_profile=None,
             runtime_seconds_left=None,
             origin_job_id=None,
+            scratch_workers=self.engine.scratch_workers,
         )
         self.run_id = run.run_id
         run = replace(run, **options)

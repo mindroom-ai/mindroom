@@ -11696,6 +11696,7 @@ def main(args):
 
 `workflow_write(action="resume", run_id=...)` works on a run that ended in any state: `failed`, `cancelled`, `interrupted`, or `completed`.
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
+Switching into or out of [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
 Resume retries only calls proven not to have started.
 A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
@@ -13086,7 +13087,7 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `run_shell_command(args="pwd")` stays local, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
 The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
@@ -18184,7 +18185,16 @@ Common errors:
 
 ### Dedicated Workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), `run_subagent(task="Build the example", dedicated_worker=True, resource_profile="large")` gives the child a separate empty sandbox and no shared workspace.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), a dedicated subagent gets a separate empty sandbox and no shared workspace.
+
+```python
+run_subagent(
+    task="Run the tests for the public parser example.",
+    title="Test the parser example",
+    dedicated_worker=True,
+    resource_profile="large",
+)
+```
 The child runs its allowed shell or filesystem tools there without naming a worker.
 
 With the Docker or Kubernetes worker backend, a subagent can run its worker tools, such as `shell` and `filesystem`, in a worker of its own instead of the worker it shares with its agent's other subagents.
@@ -18211,7 +18221,7 @@ run_subagent(
 ```
 
 `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings); omitting it gives the worker the normal worker resources.
-The worker sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
+Outside scratch mode, a dedicated worker without `sandbox=True` sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
 Credentials and settings saved in the normal worker's own credential store and packages installed into its environment are not there, so a subagent that needs extra packages installs them again or uses a virtual environment in the workspace.
 The subagent's first worker call waits for the new worker to start, and `continue_subagent` follow-ups use the same worker while it exists.
 The worker is removed once it has been idle for the worker idle timeout, also while the subagent waits for an approval (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`, 30 minutes by default), which stops any process the subagent left running there; a later follow-up starts a new one.
@@ -27743,6 +27753,7 @@ To list active and idle workers or run an idle-worker cleanup pass, use the dash
 
 Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
 This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default script workers cannot launch on it.
+Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.

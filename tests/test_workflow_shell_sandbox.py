@@ -71,6 +71,7 @@ def _k8s_shell_harness(
     backend_kind: str = "kubernetes",
     runtime_class_name: str | None = None,
     runtime_class_preserves_inodes: bool = False,
+    scratch: bool = False,
     proxy_handler: Callable[..., object] | None = None,
 ) -> Iterator[tuple[_FakeBackend, list[dict[str, Any]], Path]]:
     """Configure *stack* for K8s named/sandboxed shell proxy routing backed by _FakeBackend."""
@@ -84,15 +85,25 @@ def _k8s_shell_harness(
         "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
         "MINDROOM_SANDBOX_PROXY_URL": "http://127.0.0.1:8766",
     }
+    if scratch:
+        env[KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]] = "https://{worker}.example.org"
     if runtime_class_name is not None:
         env[KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["runtime_class_name"]] = runtime_class_name
     paths = replace(stack.context.runtime_paths, process_env=MappingProxyType(env))
-    watcher = stack.context.config.agents["watcher"].model_copy(
-        update={"worker_scope": "user_agent", "named_workers": named_workers},
+    agent = stack.context.config.agents["watcher"]
+    watcher = agent.model_copy(
+        update={
+            "worker_scope": "user_agent",
+            "named_workers": named_workers,
+            "worker_tools": [] if scratch else agent.worker_tools,
+        },
     )
     cfg = stack.context.config.model_copy(update={"agents": {**stack.context.config.agents, "watcher": watcher}})
     ctx = replace(stack.context, config=cfg, runtime_paths=paths)
     stack.context = stack.resolver.context = ctx
+    stack.engine.runtime_paths = paths
+    assert ctx.orchestrator is not None
+    ctx.orchestrator.config = cfg
 
     root = shared_storage_root(paths.storage_root)
     owner_key = resolve_worker_key("user_agent", ctx.execution_identity, agent_name="watcher")
@@ -145,30 +156,22 @@ def _persisted_lock(db: WorkflowRunStore, run_id: str, name: str) -> WorkflowRun
 
 
 @pytest.mark.asyncio
-async def test_named_shell_scratch_approval_survives_mode_change_on_retry(
-    stack: WorkflowStack,
+async def test_named_shell_scratch_approval_survives_same_mode_retry(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The saved sandbox and the broker's approval arguments agree even when the run worker is already locked."""
-    with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _):
-        pvc = stack.context
-        watcher = pvc.config.agents["watcher"]
-        watcher.worker_tools = []
-        pvc.config.tool_approval = ToolApprovalConfig.model_validate(
+    with (
+        workflow_stack(tmp_path) as stack,
+        _k8s_shell_harness(stack, monkeypatch, scratch=True) as (backend, requests, _),
+    ):
+        stack.context.config.tool_approval = ToolApprovalConfig.model_validate(
             {
                 "default": "auto_approve",
                 "rules": [{"match": "run_shell_command", "arguments": {"sandbox": True}, "action": "require_approval"}],
             },
         )
-        paths = replace(
-            pvc.runtime_paths,
-            process_env={
-                **pvc.runtime_paths.process_env,
-                KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY["scratch_url_template"]: "https://{worker}.example.org",
-            },
-        )
-        stack.engine.runtime_paths = paths
-        stack.context = stack.resolver.context = replace(pvc, runtime_paths=paths)
+        await stack.start()
         gate = stack.resolver.hold_approvals = asyncio.Event()
         try:
             await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
@@ -181,9 +184,6 @@ async def test_named_shell_scratch_approval_survives_mode_change_on_retry(
             )
             assert (await stack.engine.settle(run, replay=True)).state is WorkflowRunState.STARTING
 
-            watcher.worker_tools = ["shell"]
-            stack.context = stack.resolver.context = pvc
-            stack.engine.runtime_paths = pvc.runtime_paths
             assert await stack.maintain() == [stack.run_id]
             retry = await stack.submit("@0", "tool", _shell_call("check", worker="box"))
             await stack.until(lambda: len(stack.resolver.asks) == 2 or requests)
@@ -192,8 +192,14 @@ async def test_named_shell_scratch_approval_survives_mode_change_on_retry(
             assert (await stack.settled(retry)).result == {"output": "ran:check@box", "exit_code": 0}
             [spec] = backend.specs
             assert spec.sandbox == WorkerSandboxConfig()
+            await stack.finish_attempt(error="replay the completed call")
+            await stack.resume(stack.run_id)
+            replay = await stack.submit("@0", "tool", tool_args(None, "run_shell_command", args="check", worker="box"))
+            assert (replay.cached, replay.result) == (True, {"output": "ran:check@box", "exit_code": 0})
+            assert (len(stack.resolver.asks), len(requests)) == (2, 1)
         finally:
             gate.set()
+            await stack.engine.close()
 
 
 def test_sdk_shell_forwarding_matches_direct_call(monkeypatch: pytest.MonkeyPatch) -> None:

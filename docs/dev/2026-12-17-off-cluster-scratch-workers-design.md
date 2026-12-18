@@ -12,6 +12,7 @@ Use explicit local placement plus the existing named-worker and delegation permi
 Resolve an explicit request to an empty sandbox before admission so later calls, background jobs and resumed children inherit the same restrictions.
 Reject conflicting placement, mounts and unsandboxed execution rather than silently changing the requested execution boundary.
 A lost response is not permission to execute the command again.
+Workflows cannot resume across a change of scratch mode, so replay never has to guess which placement a saved call intended.
 
 ## No shared filesystem
 

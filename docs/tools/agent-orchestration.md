@@ -156,7 +156,16 @@ Common errors:
 
 ### Dedicated Workers
 
-In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers), `run_subagent(task="Build the example", dedicated_worker=True, resource_profile="large")` gives the child a separate empty sandbox and no shared workspace.
+In [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers), a dedicated subagent gets a separate empty sandbox and no shared workspace.
+
+```python
+run_subagent(
+    task="Run the tests for the public parser example.",
+    title="Test the parser example",
+    dedicated_worker=True,
+    resource_profile="large",
+)
+```
 The child runs its allowed shell or filesystem tools there without naming a worker.
 
 With the Docker or Kubernetes worker backend, a subagent can run its worker tools, such as `shell` and `filesystem`, in a worker of its own instead of the worker it shares with its agent's other subagents.
@@ -183,7 +192,7 @@ run_subagent(
 ```
 
 `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](../deployment/kubernetes.md#worker-settings); omitting it gives the worker the normal worker resources.
-The worker sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
+Outside scratch mode, a dedicated worker without `sandbox=True` sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
 Credentials and settings saved in the normal worker's own credential store and packages installed into its environment are not there, so a subagent that needs extra packages installs them again or uses a virtual environment in the workspace.
 The subagent's first worker call waits for the new worker to start, and `continue_subagent` follow-ups use the same worker while it exists.
 The worker is removed once it has been idle for the worker idle timeout, also while the subagent waits for an approval (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`, 30 minutes by default), which stops any process the subagent left running there; a later follow-up starts a new one.

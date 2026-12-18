@@ -385,6 +385,7 @@ To list active and idle workers or run an idle-worker cleanup pass, use the dash
 
 Use this option to keep the primary outside the cluster and run only explicitly named shell workers and dedicated subagents in Kubernetes.
 This setting makes the entire primary's Kubernetes backend scratch-only; ordinary workspace workers and default script workers cannot launch on it.
+Disable `thread_workers` for every agent before enabling this backend, because conversation threads cannot automatically start scratch workers.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.

@@ -4734,6 +4734,7 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
+    "mindroom.workers.backend_kinds",
 ]
 
 [[interfaces]]

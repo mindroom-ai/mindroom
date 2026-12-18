@@ -40,7 +40,7 @@ from mindroom.workflow_runs.models import (
     validated_workflow_run_id,
 )
 from mindroom.workflow_runs.postgres_backend import PostgresConnection
-from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest
+from mindroom.workflow_runs.replay import DIRTY_DIGEST, node_digest, result_digest
 from mindroom.workflow_runs.store import (
     InvocationCost,
     SupersededAttemptError,
@@ -559,10 +559,30 @@ def test_reserve_hit_with_another_owner_or_other_args_is_refused(
     assert store.list_runs() == [first]
 
 
-def test_redelivered_start_hits_its_run_after_an_edited_resume(open_backend_store: OpenStore, tmp_path: Path) -> None:
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_redelivered_start_hits_its_run_after_an_edited_resume(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    scratch: bool,
+) -> None:
     """The reservation is compared as it was made, so a resume with an edited script does not change it."""
     store = open_backend_store(tmp_path / "w.sqlite3")
-    store.reserve_run(_run(_RUN_A, origin_job_id="job-1"))
+    intent = _run(_RUN_A, origin_job_id="job-1", scratch_workers=scratch)
+    store.reserve_run(intent)
+    with store.read_connection() as connection:
+        row = connection.execute("SELECT reservation_digest FROM workflow_runs WHERE run_id = ?", (_RUN_A,)).fetchone()
+    assert row is not None
+    ordinary = result_digest(
+        [
+            intent.agent_name,
+            intent.owner_user_id,
+            intent.room_id,
+            intent.thread_root_event_id,
+            intent.source_digest,
+            intent.args,
+        ],
+    )
+    assert row["reservation_digest"] == (f"scratch:{ordinary}" if scratch else ordinary)
     resumed = set_run(
         store,
         _RUN_A,
@@ -571,9 +591,14 @@ def test_redelivered_start_hits_its_run_after_an_edited_resume(open_backend_stor
         previous_source_digest="source-digest",
         attempt=2,
     )
-    assert store.reserve_run(_run(_RUN_B, origin_job_id="job-1")) == (resumed, False)
+    assert resumed.scratch_workers is scratch
+    assert store.reserve_run(replace(intent, run_id=_RUN_B)) == (resumed, False)
     with pytest.raises(WorkflowRunConflictError):
-        store.reserve_run(_run(_RUN_B, origin_job_id="job-1", source_digest="edited-digest"))
+        store.reserve_run(replace(intent, run_id=_RUN_B, source_digest="edited-digest"))
+    with pytest.raises(WorkflowRunConflictError):
+        store.reserve_run(replace(intent, run_id=_RUN_B, scratch_workers=not scratch))
+    with pytest.raises(WorkflowRunStoreError, match="scratch_workers"):
+        set_run(store, _RUN_A, scratch_workers=not scratch)
     with pytest.raises(WorkflowRunStoreError, match="origin_job_id"):
         set_run(store, _RUN_A, origin_job_id="job-2")
     assert store.get_run(_RUN_A) == resumed
