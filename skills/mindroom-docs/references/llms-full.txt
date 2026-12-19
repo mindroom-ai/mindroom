@@ -13095,14 +13095,14 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_shell_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_shell_command(worker="build", args="cat mark")` can reuse in the same reply.
 The remote call cannot mount a workspace, opt out of sandboxing, or save output to a local path.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; MindRoom then offers `worker`, `resource_profile`, `sandbox`, `mount_dir`, and `mount_read_only` in its `run_shell_command`.
-The agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
+When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
 The runtime must also run idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
 
 ```yaml
@@ -20800,6 +20800,8 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
+Docker's auxiliary scratch shell lane requires an authenticated top-level interactive reply and uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
+An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
 Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
 The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
 The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
@@ -27827,6 +27829,15 @@ See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named
 Scratch includes no files from the primary and can be lost when the pod restarts.
 
 **Approve once** applies to the exact call shown, but a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
+
+#### Explicit scratch shells beside a Docker primary
+
+Keep `MINDROOM_WORKER_BACKEND=docker` and the primary's existing Docker runner authentication and tool placement.
+Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE`, and `MINDROOM_SCRATCH_WORKER_AUTH_TOKEN` to a separate runner secret that is not the Docker runner token.
+Use the scratch namespace, private HTTPS route, Kubernetes identity, image, idle cleanup, and cluster-side expiry described above.
+The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
+In an interactive top-level Matrix reply, explicitly name a [shell worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) to use empty Kubernetes scratch for that reply; omitting `worker` or passing null keeps the ordinary local shell.
+This opt-in does not give subagents, workflows, scripts, or detached calls a scratch route, and a failed remote call never falls back to local execution or Docker.
 
 ## Backup and Restore
 

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, get_args
 
 from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.worker_backend import scratch_workers_enabled
+from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.constants import (
     RuntimePaths,
     shell_execution_runtime_env_values,
@@ -413,7 +413,9 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             self._refuse_commands = shell_refuses_commands(runtime_paths, allow_without_worker=allow_without_worker)
             # Whether calls may name a worker of their own, which the primary then routes them to.
             self._named_workers = named_workers
-            self._scratch_workers = scratch_workers_enabled(runtime_paths)
+            self._scratch_workers = scratch_workers_enabled(runtime_paths) or (
+                named_workers and auxiliary_scratch_selected(runtime_paths)
+            )
             self._in_worker = runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             self._in_sandbox_request = in_sandbox_request
             self._sandbox = sandbox

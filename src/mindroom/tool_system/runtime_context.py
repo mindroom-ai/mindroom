@@ -205,6 +205,8 @@ class ToolRuntimeContext:
     tool_calls_shown: bool = False
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # The authenticated human from interactive ingress, never inferred from a tool's execution identity.
+    _interactive_reply_requester_id: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Reply turn identity, and in a delegated child the turn that delegated it. Voice dispatches need no reply turn ID.
     turn_id: str | None = None
     parent_turn_id: str | None = None
@@ -236,6 +238,17 @@ class ToolRuntimeContext:
     def matrix_reply_available(self) -> bool:
         """Whether tools should leave ordinary text for the turn's normal Matrix reply."""
         return self._matrix_reply_available
+
+    @property
+    def interactive_reply(self) -> bool:
+        """Whether this is a top-level Matrix reply answering the authenticated human at ingress."""
+        return (
+            self.matrix_reply_available
+            and not self.is_delegated_child
+            and not self.silent
+            and self.automation_origin is None
+            and self._interactive_reply_requester_id == self.requester_id
+        )
 
     def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:
         """Add restrictions without relaxing any retained limits."""
@@ -597,6 +610,11 @@ class ToolRuntimeSupport:
             membership=self.membership,
             membership_turn_id=source_envelope.source_event_id if source_envelope is not None else None,
             source_kind=source_envelope.source_kind if source_envelope is not None else None,
+            _interactive_reply_requester_id=(
+                source_envelope.origin.requester_id
+                if source_envelope is not None and source_envelope.origin.may_answer_interactive_prompt
+                else None
+            ),
             silent=source_envelope is not None and source_envelope.origin.silent,
             automation_origin=(
                 source_envelope.origin.effective_automation_origin if source_envelope is not None else None

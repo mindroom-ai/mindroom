@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
-from mindroom.config.worker_backend import scratch_workers_enabled
+from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -443,7 +443,12 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         toolkit = job_call.tool.toolkit
         if (
             (call.function.registered_toolkit, call.function.name) == ("shell", "run_shell_command")
-            and scratch_workers_enabled(scope.context.runtime_paths)
+            and (
+                scratch_workers_enabled(scope.context.runtime_paths)
+                or (
+                    call.arguments.get("worker") is not None and auxiliary_scratch_selected(scope.context.runtime_paths)
+                )
+            )
             and isinstance(toolkit, SupportsPrimaryCallPlacement)
             and not toolkit.runs_on_primary(call.function.name, call.arguments)
         ):

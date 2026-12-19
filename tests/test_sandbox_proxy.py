@@ -5745,7 +5745,7 @@ def test_shutdown_primary_worker_manager_resets_cached_runtime_manager() -> None
         def shutdown(self) -> None:
             shutdown_calls.append(self._name)
 
-    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRY = workers_runtime_module._WorkerManagerEntry(
+    workers_runtime_module._PRIMARY_WORKER_MANAGER_ENTRIES[False] = workers_runtime_module._WorkerManagerEntry(
         manager=_FakeWorkerManager("cached"),
         config_signature=("docker", "cached"),
     )

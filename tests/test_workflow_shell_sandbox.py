@@ -646,7 +646,7 @@ async def test_broker_resource_ref_fences_in_flight_call_on_run_end(
             ended = await stack.engine.end_run(stack.store.get_run(stack.run_id), WorkflowRunState.CANCELLED, "stop")
             assert ended.state is WorkflowRunState.CANCELLED
             # Fleet ownership is cleared synchronously at the last release, before asynchronous pod retirement.
-            assert f"workflow:{stack.run_id}" in named_module._fleets
+            assert (f"workflow:{stack.run_id}", False) in named_module._fleets
             assert worker_key not in backend.retired
         finally:
             release.set()

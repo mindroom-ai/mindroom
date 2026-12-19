@@ -92,7 +92,7 @@ def auxiliary_scratch_auth_token(runtime_paths: RuntimePaths) -> str:
         raise WorkerBackendError(msg)
     token = runtime_paths.env_value(SCRATCH_WORKER_AUTH_TOKEN_ENV, default="").strip()
     docker_token = runtime_paths.env_value(SANDBOX_RUNTIME_ENV_BY_KEY["proxy_token"], default="").strip()
-    if not token or token == docker_token:
+    if not token or not docker_token or token == docker_token:
         msg = f"Auxiliary scratch requires {SCRATCH_WORKER_AUTH_TOKEN_ENV} distinct from the Docker runner token."
         raise WorkerBackendError(msg)
     return token

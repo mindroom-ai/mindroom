@@ -10527,6 +10527,7 @@ visibility = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.media_attachments",
     "mindroom.tool_system.sandbox_proxy",
+    "mindroom.workers.named",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tools.approved_egress",
     "mindroom.tools.mem0",
@@ -11315,6 +11316,7 @@ depends_on = [
     "mindroom.workers.named",
     "mindroom.workers.runtime",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_jobs.execution_authority",
 ]
 
 [[modules]]
@@ -16528,6 +16530,7 @@ visibility = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.tool_jobs.approvals",
     "mindroom._headless_workflow",
+    "mindroom.tool_system.sandbox_proxy",
 ]
 
 [[modules]]
@@ -22649,6 +22652,7 @@ depends_on = [
     "mindroom.config.resolution",
     "mindroom.logging_config",
     "mindroom.tool_jobs.resources",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
     "mindroom.config.worker_backend",

@@ -39,7 +39,12 @@ from mindroom.approval.tool_approval import (
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
 from mindroom.config.resolution import memory_backend
-from mindroom.config.worker_backend import WorkerBackendKind, scratch_workers_enabled, worker_backend_kind
+from mindroom.config.worker_backend import (
+    WorkerBackendKind,
+    auxiliary_scratch_selected,
+    scratch_workers_enabled,
+    worker_backend_kind,
+)
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
@@ -2766,7 +2771,11 @@ def create_agent(
             ),
             runtime_context=_get_mind_runtime_context(agent_name, config, runtime_paths),
             # Minimal Bash has no `worker` argument, so its prompt names the CLI command where the shell offers one.
-            named_worker_mode=("scratch" if scratch_workers_enabled(runtime_paths) else "workspace")
+            named_worker_mode=(
+                "scratch"
+                if scratch_workers_enabled(runtime_paths) or auxiliary_scratch_selected(runtime_paths)
+                else "workspace"
+            )
             if tool_assembly.named_workers
             else None,
             minimal_instructions=tuple(agent_config.minimal_instructions) if persona is None else (),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mindroom.config.worker_backend import scratch_workers_enabled
+from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
 
@@ -32,14 +32,20 @@ def requests_approval_placement(name: str, arguments: Mapping[str, object] | Non
     )
 
 
-def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtime_paths: RuntimePaths) -> bool:
-    return requests_approval_placement(name, arguments) and scratch_workers_enabled(runtime_paths)
+def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtime_paths: RuntimePaths) -> str | None:
+    if not requests_approval_placement(name, arguments):
+        return None
+    if scratch_workers_enabled(runtime_paths):
+        return "off-cluster-scratch"
+    if name == "run_shell_command" and auxiliary_scratch_selected(runtime_paths):
+        return "auxiliary-kubernetes-scratch"
+    return None
 
 
 def approval_arguments(name: str, arguments: dict[str, Any] | None, runtime_paths: RuntimePaths) -> dict[str, Any]:
     """Show and judge the effective sandbox, preserving explicitly conflicting input for refusal."""
     args = dict(arguments or {})
-    return project_scratch_sandbox(args, scratch_placement=_scratch_placement(name, args, runtime_paths))
+    return project_scratch_sandbox(args, scratch_placement=_scratch_placement(name, args, runtime_paths) is not None)
 
 
 def approval_tool_digest(
@@ -57,11 +63,8 @@ def scratch_approval_digest(
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Return the scratch binding or no new constraint on ordinary detached approvals."""
-    return (
-        approval_arguments_digest(arguments, placement="off-cluster-scratch")
-        if _scratch_placement(name, arguments, runtime_paths)
-        else None
-    )
+    placement = _scratch_placement(name, arguments, runtime_paths)
+    return None if placement is None else approval_arguments_digest(arguments, placement=placement)
 
 
 def approval_binds_tool(call: ApprovalCall, tool: ToolExecution, runtime_paths: RuntimePaths) -> bool:

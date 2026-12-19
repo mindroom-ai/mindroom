@@ -388,21 +388,21 @@ async def _worker_cleanup_loop(
                 break
             except TimeoutError:
                 try:
-                    if auxiliary_scratch:
-                        await asyncio.to_thread(
-                            _cleanup_workers_once,
-                            _app_runtime_paths(api_app),
-                            touch_live_workers=touch_live_workers,
-                            auxiliary_scratch=True,
-                        )
-                    else:
-                        await asyncio.to_thread(
-                            _cleanup_workers_once,
-                            _app_runtime_paths(api_app),
-                            touch_live_workers=touch_live_workers,
-                            held_worker_keys=active_computer_worker_keys(api_app)
-                            | active_tailnet_ssh_worker_keys(api_app),
-                        )
+                    cleanup = (
+                        partial(_cleanup_workers_once, auxiliary_scratch=True)
+                        if auxiliary_scratch
+                        else _cleanup_workers_once
+                    )
+                    await asyncio.to_thread(
+                        cleanup,
+                        _app_runtime_paths(api_app),
+                        touch_live_workers=touch_live_workers,
+                        held_worker_keys=(
+                            frozenset()
+                            if auxiliary_scratch
+                            else active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app)
+                        ),
+                    )
                 except Exception:
                     logger.exception("Background worker cleanup failed")
 
