@@ -281,15 +281,27 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
     return None
 
 
-def _sync_room_evidence(response: nio.Response) -> Iterator[tuple[str, bool, Iterable[object], Iterable[object]]]:
+@runtime_checkable
+class _SyncWithRooms(Protocol):
+    """The room section the durable to-device hook can inspect."""
+
+    @property
+    def rooms(self) -> nio.Rooms | Mapping[str, nio.SlidingSyncRoom]:
+        """The already parsed room section."""
+        ...
+
+
+def _sync_room_evidence(
+    rooms: nio.Rooms | Mapping[str, nio.SlidingSyncRoom],
+) -> Iterator[tuple[str, bool, Iterable[object], Iterable[object]]]:
     """Project room boundaries, state snapshots and live timeline evidence."""
-    if isinstance(response, nio.SyncResponse):
-        for room_id in chain(response.rooms.invite, response.rooms.leave):
+    if isinstance(rooms, nio.Rooms):
+        for room_id in chain(rooms.invite, rooms.leave):
             yield room_id, True, (), ()
-        for room_id, room in response.rooms.join.items():
+        for room_id, room in rooms.join.items():
             yield room_id, room.timeline.limited, room.state, room.timeline.events
-    elif isinstance(response, nio.SlidingSyncResponse):
-        for room_id, room in response.rooms.items():
+    else:
+        for room_id, room in rooms.items():
             boundary = (
                 room.initial or room.limited or bool(room.stripped_state) or room.membership not in (None, "join")
             )
@@ -318,8 +330,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # malformed or unauthenticated RPCs). Deliver best-effort after commit.
         durable = self._durable_session
         if durable is not None and (inspect_room := self.on_sync_room_evidence) is not None:
-            # Recovery can page missing history after this iterator, even if it yields no events.
-            for room_id, boundary, state, timeline in _sync_room_evidence(response):
+            # The durable hook gives us the parsed room section before recovery can page missing history.
+            assert isinstance(response, _SyncWithRooms)
+            for room_id, boundary, state, timeline in _sync_room_evidence(response.rooms):
                 inspect_room(self, room_id, boundary, state, timeline)
         # Nio calls this hook only with its sync response variants.
         for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
