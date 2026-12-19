@@ -149,11 +149,6 @@ def scan_private_instances_for_agent(
         try:
             if not has_state and workspace_is_reserved(trusted_base_path, logical_path.relative_to(trusted_base_path)):
                 continue
-        except OSError as exc:
-            owner_errors.append(exc)
-            uncertain_scopes.add(logical_path.parent)
-            continue
-        try:
             identity = load_private_instance_identity(trusted_base_path, logical_path.parent)
             requester_id = (
                 identity.requester_id
@@ -164,6 +159,7 @@ def scan_private_instances_for_agent(
             if _is_record_io_error(exc):
                 owner_errors.append(exc)
                 uncertain_scopes.add(logical_path.parent)
+            # Keep the root eligible for export cleanup, but do not verify a requester on tracking failure.
             requester_id = None
         instances.append(PrivateInstance(logical_path, requester_id))
     return PrivateInstanceListing(
