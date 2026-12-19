@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, NoReturn, cast
 
 from mindroom.atomic_file import atomic_write_bytes_at
-from mindroom.file_locks import advisory_file_lock
 from mindroom.json_utils import DuplicateJSONKeyError, object_with_unique_keys
 from mindroom.path_confinement import (
     OS_NOISE_ENTRY_NAMES,
@@ -22,8 +21,7 @@ from mindroom.private_storage.workspace_reservations import (
     directory_is_missing,
     instance_is_mount_only,
     prepare_workspace,
-    release_workspace_reservation,
-    workspace_is_reserved,
+    private_instance_lock,
 )
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -44,8 +42,6 @@ __all__ = [
     "PrivateInstanceIdentity",
     "PrivateInstanceIdentityError",
     "PrivateInstanceListing",
-    "complete_private_workspace",
-    "ensure_private_instance_anchor",
     "ensure_private_instance_identity",
     "is_recorded_private_instance",
     "load_private_instance_identity",
@@ -61,7 +57,6 @@ __all__ = [
 ]
 
 PRIVATE_INSTANCE_RECORD_FILENAME: Final = ".mindroom-private-instance.json"
-_LOCK_FILENAME: Final = ".mindroom-private-instance.lock"
 _RECORD_FORMAT: Final = "mindroom-private-instance"
 _RECORD_VERSION: Final = 1
 _MAX_RECORD_BYTES = 65536
@@ -267,7 +262,7 @@ def prepare_private_user_workspaces(base: Path, worker_key: str, visible_workspa
     ]
     if not missing or not _scope_has_exact_owner(base, scope, worker_key):
         return
-    with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
+    with private_instance_lock(base):
         if not _scope_has_exact_owner(base, scope, worker_key):
             return
         for workspace in missing:
@@ -281,35 +276,6 @@ def _scope_has_exact_owner(base: Path, scope: Path, worker_key: str) -> bool:
         # A mount request cannot repair or adopt a missing or unverifiable owner.
         return False
     return identity is not None and identity.worker_key == worker_key
-
-
-def ensure_private_instance_anchor(
-    base: Path,
-    identity: PrivateInstanceIdentity,
-    agent_name: str,
-    *,
-    workspace: str | None = None,
-) -> None:
-    """Establish a real user workspace or state root before mount preparation can claim it."""
-    if resolved_worker_key_scope(identity.worker_key) != "user":
-        return
-    base = shared_storage_root(base)
-    agent_root = private_instance_scope_root_path(base, identity.worker_key).relative_to(base) / agent_name
-    anchor = Path("agent_state") / agent_root if workspace is None else agent_root / workspace
-    if directory_is_missing(base, anchor):
-        with (
-            advisory_file_lock(base / "tracking" / _LOCK_FILENAME),
-            open_directory_within_root(base, anchor, create=True, mode=0o700),
-        ):
-            pass
-
-
-def complete_private_workspace(base: Path, agent_root: Path, leaf: str) -> None:
-    """Release a reservation after primary workspace scaffolding, without locking normal writes."""
-    base = shared_storage_root(base)
-    if workspace_is_reserved(base, agent_root, leaf):
-        with advisory_file_lock(base / "tracking" / _LOCK_FILENAME):
-            release_workspace_reservation(base, agent_root, leaf)
 
 
 def ensure_private_instance_identity(
@@ -329,7 +295,7 @@ def ensure_private_instance_identity(
     if existing_identity is not None:
         return _matching_identity(existing_identity, requested_identity)
 
-    with advisory_file_lock(trusted_base_path / "tracking" / _LOCK_FILENAME):
+    with private_instance_lock(trusted_base_path):
         existing_identity = load_private_instance_identity(trusted_base_path, scope_root)
         if existing_identity is not None:
             return _matching_identity(existing_identity, requested_identity)

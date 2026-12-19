@@ -26,8 +26,9 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from mindroom.api import agent_streams
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.plugin_http import ClientUser, RoomReader, client_stream, require_room_reader, stream_room_reader
+from mindroom.private_storage.workspace_reservations import workspace_needs_setup
 from mindroom.room_agent_access import AgentWorkspace, room_execution_identity
-from mindroom.runtime_resolution import resolve_agent_runtime, resolve_agent_storage
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.workspace_files import operations, raw
 from mindroom.workspace_files.watch import workspace_changes
 
@@ -128,15 +129,12 @@ async def _writable(room: RoomReader, agent_user_id: str) -> AgentWorkspace:
 async def _made_root(request: Request, room: RoomReader, room_id: str, agent_user_id: str) -> Path:
     """Return the root of a workspace the caller may change, made as the agent's first turn for them would make it."""
     workspace = await _writable(room, agent_user_id)
-    exists = workspace.root.is_dir()
-    if exists and not workspace.private:
+    if not workspace.private and workspace.root.is_dir():
         return workspace.root
     paths = bind_current_request_snapshot(request).runtime_paths
+    if not await asyncio.to_thread(workspace_needs_setup, paths.storage_root, workspace.root):
+        return workspace.root
     identity = room_execution_identity(workspace.name, room.user.user_id, room_id, workspace.config, paths)
-    if exists:
-        storage = resolve_agent_storage(workspace.name, workspace.config, paths, identity)
-        if not await asyncio.to_thread(storage.workspace_is_reserved, paths):
-            return workspace.root
     # The same config, paths and identity the room's check resolved this root from.
     await asyncio.to_thread(resolve_agent_runtime, workspace.name, workspace.config, paths, identity, create=True)
     return workspace.root

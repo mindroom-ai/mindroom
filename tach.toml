@@ -161,7 +161,6 @@ depends_on = [
     "mindroom.private_storage.workspace_reservations",
     "mindroom.session_storage.activity",
     "mindroom.tool_system.worker_routing",
-    "mindroom.file_locks",
 ]
 visibility = [
     "mindroom.private_storage.legacy_private_storage_aliases",
@@ -178,8 +177,13 @@ visibility = [
 
 [[modules]]
 path = "mindroom.private_storage.workspace_reservations"
-depends_on = ["mindroom.atomic_file", "mindroom.path_confinement"]
-visibility = ["mindroom.private_storage.private_instance_identity_store", "mindroom.runtime_resolution"]
+depends_on = ["mindroom.atomic_file", "mindroom.file_locks", "mindroom.path_confinement"]
+visibility = [
+    "mindroom.api.workspace_files",
+    "mindroom.delegation.records",
+    "mindroom.private_storage.private_instance_identity_store",
+    "mindroom.runtime_resolution",
+]
 
 [[modules]]
 path = "mindroom.dispatch_callback_outcome"
@@ -3826,6 +3830,7 @@ depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.plugin_http",
     "mindroom.room_agent_access",
+    "mindroom.private_storage.workspace_reservations",
     "mindroom.runtime_resolution",
     "mindroom.workspace_files.operations",
     "mindroom.workspace_files.raw",
@@ -14659,6 +14664,7 @@ depends_on = [
     "mindroom.delegation.legacy_records",
     "mindroom.delegation.state",
     "mindroom.path_confinement",
+    "mindroom.private_storage.workspace_reservations",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.worker_routing",

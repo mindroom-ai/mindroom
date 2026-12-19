@@ -46,6 +46,7 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,
+    resolved_worker_key_scope,
     worker_log_id,
     written_by_other_workers,
 )
@@ -102,6 +103,7 @@ __all__ = [
     "ANNOTATION_STATE_SUBPATH",
     "ANNOTATION_TEMPLATE_HASH",
     "ANNOTATION_WORKER_KEY",
+    "ANNOTATION_WORKSPACE_SOURCES_HASH",
     "ANNOTATION_WORKSPACE_TEMPLATE_HASH",
     "LABEL_WORKER_ID",
     "KubernetesDeployment",
@@ -146,6 +148,7 @@ _ANNOTATION_STATE_SCOPE_WORKER_KEY = "mindroom.ai/state-scope-worker-key"
 _ANNOTATION_RESOURCE_PROFILE = "mindroom.ai/resource-profile"
 _ANNOTATION_SANDBOX = "mindroom.ai/worker-sandbox"
 ANNOTATION_SANDBOX_AGENT_NAME = "mindroom.ai/sandbox-agent-name"
+ANNOTATION_WORKSPACE_SOURCES_HASH = "mindroom.ai/workspace-sources-hash"
 # The template hash this release wrote, so a template an older release rewrote after a downgrade reads as old.
 ANNOTATION_WORKSPACE_TEMPLATE_HASH = "mindroom.ai/workspace-template-hash"
 
@@ -489,11 +492,15 @@ def lifecycle_from_annotations(annotations: Mapping[str, str], *, now: float) ->
     )
 
 
-def _template_hash(template: dict[str, object], workspace_mounts: tuple[ScopedWorkspaceMount, ...] = ()) -> str:
-    """Return a stable hash for a Deployment pod template and any pinned private workspace sources."""
-    if sources := workspace_source_inodes(workspace_mounts):
-        return stable_json_digest({"template": template, "workspace_sources": sources})
+def _template_hash(template: dict[str, object]) -> str:
+    """Return a stable hash for one Deployment pod template."""
     return stable_json_digest(template)
+
+
+def _launch_drifted(annotations: Mapping[str, str], template_hash: str, sources_hash: str | None) -> bool:
+    return annotations.get(ANNOTATION_TEMPLATE_HASH) != template_hash or (
+        sources_hash is not None and annotations.get(ANNOTATION_WORKSPACE_SOURCES_HASH) not in (None, sources_hash)
+    )
 
 
 def parse_private_agent_names_annotation(annotations: dict[str, str]) -> frozenset[str] | None:
@@ -884,9 +891,10 @@ class KubernetesResourceManager:
         if existing is not None:
             existing_annotations = existing.metadata.annotations or {}
             desired_annotations = cast("dict[str, str]", desired_metadata.get("annotations", {}))
-            if (
-                recreate
-                or existing_annotations.get(ANNOTATION_TEMPLATE_HASH) != desired_annotations[ANNOTATION_TEMPLATE_HASH]
+            if recreate or _launch_drifted(
+                existing_annotations,
+                desired_annotations[ANNOTATION_TEMPLATE_HASH],
+                desired_annotations.get(ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None,
             ):
                 self._recreate_deployment(worker_id, manifest, timeout_seconds=self.config.ready_timeout_seconds)
                 return True, ssh
@@ -1328,8 +1336,11 @@ class KubernetesResourceManager:
             sandbox=sandbox,
             workspace_mounts=workspace_mounts,
         )
-        recorded_hash = dict(deployment.metadata.annotations or {}).get(ANNOTATION_TEMPLATE_HASH)
-        return recorded_hash != _template_hash(template, workspace_mounts if sandbox is None else ())
+        return _launch_drifted(
+            deployment.metadata.annotations or {},
+            _template_hash(template),
+            stable_json_digest(workspace_source_inodes(workspace_mounts)) if sandbox is None else None,
+        )
 
     def _pod_template(
         self,
@@ -1522,10 +1533,11 @@ class KubernetesResourceManager:
         if owner_reference is not None:
             metadata["ownerReferences"] = [owner_reference]
         desired_annotations = dict(annotations)
-        desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(
-            template,
-            workspace_mounts if sandbox is None else (),
-        )
+        desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(template)
+        if sandbox is None and resolved_worker_key_scope(state_scope_worker_key or worker_key) == "user":
+            desired_annotations[ANNOTATION_WORKSPACE_SOURCES_HASH] = stable_json_digest(
+                workspace_source_inodes(workspace_mounts),
+            )
         desired_annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = desired_annotations[ANNOTATION_TEMPLATE_HASH]
         if private_agent_names is not None:
             desired_annotations[_ANNOTATION_PRIVATE_AGENT_NAMES] = json.dumps(

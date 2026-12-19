@@ -311,14 +311,16 @@ async def test_a_record_that_reached_its_event_cap_can_still_finish(
 
 
 @pytest.mark.asyncio
-async def test_a_task_too_large_to_finish_is_refused_at_start(tmp_path: Path) -> None:
+@pytest.mark.parametrize("private_child", [False, True])
+async def test_a_task_too_large_to_finish_is_refused_at_start(tmp_path: Path, *, private_child: bool) -> None:
     """A new run.json keeps room for what finish adds, so a record never starts that could not finish."""
-    owner = DelegationRecordOwner(_config(), test_runtime_paths(tmp_path))
+    owner = DelegationRecordOwner(_config(private_child=private_child), test_runtime_paths(tmp_path))
     near_cap = (4 << 20) - (64 << 10)
 
     with pytest.raises(DelegationRecordLimitError):
         await _start(owner, _metadata(task="t" * near_cap))
 
+    assert private_instances_for_agent(owner.runtime_paths.storage_root, "child", "user") == ()
     handle = await _start(owner, _metadata(task="t" * (near_cap - 4 * (64 << 10))))
     large_inline = "v" * ((64 << 10) - 16)
     await owner.finish(handle, status="failed", output=large_inline, error=large_inline, usage={"note": large_inline})
@@ -1064,9 +1066,17 @@ async def test_private_child_record_uses_requester_scope_and_caller_receipt(tmp_
 async def test_a_private_child_record_registers_the_child_instance_owner(tmp_path: Path) -> None:
     """A delegation can write a private child's first data before the child runs; its owner record must come first."""
     runtime_paths = test_runtime_paths(tmp_path)
-    owner = DelegationRecordOwner(_config(private_child=True), runtime_paths)
-    await _start(owner, delegation_id="first-child-data")
+    template = tmp_path / "template"
+    template.mkdir()
+    (template / "starter.md").write_text("Starter", encoding="utf-8")
+    config = _config(private_child=True)
+    private = config.agents["child"].private
+    assert private is not None
+    private.template_dir = str(template)
+    owner = DelegationRecordOwner(config, runtime_paths)
+    handle = await _start(owner, delegation_id="first-child-data")
 
+    assert (handle.child_workspace / "starter.md").read_text(encoding="utf-8") == "Starter"
     instances = private_instances_for_agent(runtime_paths.storage_root, "child", "user")
     assert [instance.requester_id for instance in instances] == ["@alice:localhost"]
 

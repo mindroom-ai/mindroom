@@ -1,36 +1,45 @@
-"""Filesystem operations for mount-only workspaces, authorized and serialized by the identity store."""
+"""Track private directories created solely to provide worker mount sources."""
 
 from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mindroom.atomic_file import atomic_write_bytes_at
+from mindroom.file_locks import advisory_file_lock
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 __all__ = [
     "directory_is_missing",
     "instance_is_mount_only",
     "prepare_workspace",
-    "release_workspace_reservation",
-    "workspace_is_reserved",
+    "private_instance_lock",
+    "workspace_initialization",
+    "workspace_needs_setup",
 ]
+
+
+@contextmanager
+def private_instance_lock(base: Path) -> Iterator[None]:
+    """Serialize owner creation, mount preparation and first workspace setup."""
+    with advisory_file_lock(base / "tracking" / ".mindroom-private-instance.lock"):
+        yield
 
 
 def _marker(agent_root: Path) -> Path:
     return Path("tracking") / agent_root.parent / f".workspace-reserved-{agent_root.name}"
 
 
-# The marker lists pending leaf paths; "." also reserves the agent root for discovery.
-_AGENT_ROOT = "."
-
-
 def _read_reservation(base: Path, agent_root: Path) -> frozenset[str]:
     msg = "Invalid workspace reservation"
     try:
-        payload = read_regular_file_within_root(base, _marker(agent_root))
-        pending = json.loads(payload)
+        pending = json.loads(read_regular_file_within_root(base, _marker(agent_root)))
     except FileNotFoundError:
         return frozenset()
     except (ValueError, RecursionError) as exc:
@@ -50,14 +59,46 @@ def _write_reservation(base: Path, agent_root: Path, pending: frozenset[str]) ->
         os.fsync(directory)
 
 
-def workspace_is_reserved(base: Path, agent_root: Path, leaf: str) -> bool:
-    """Return whether this prepared leaf still needs primary materialization."""
-    return not _read_reservation(base, agent_root).isdisjoint({_AGENT_ROOT, leaf})
-
-
 def instance_is_mount_only(base: Path, agent_root: Path) -> bool:
-    """A new mount-only agent root is not a workspace-backed instance."""
-    return _AGENT_ROOT in _read_reservation(base, agent_root)
+    """An agent directory created solely for mounting is not a workspace-backed instance."""
+    return "." in _read_reservation(base, agent_root)
+
+
+def _workspace_paths(base: Path, root: Path) -> tuple[Path, Path]:
+    relative = root.relative_to(base)
+    agent_root = Path(*relative.parts[:3])  # private_instances/<worker>/<agent>
+    return agent_root, relative.relative_to(agent_root)
+
+
+def workspace_needs_setup(base: Path, root: Path) -> bool:
+    """Check an already resolved workspace, including one created solely as a private mount source."""
+    if not root.is_dir():
+        return True
+    base = base.resolve()
+    if not root.is_relative_to(base / "private_instances"):
+        return False
+    agent_root, workspace = _workspace_paths(base, root)
+    return not _read_reservation(base, agent_root).isdisjoint(_prefixes(workspace))
+
+
+def _prefixes(workspace: Path) -> set[str]:
+    return {path.as_posix() for path in (workspace, *workspace.parents)}
+
+
+@contextmanager
+def workspace_initialization(base: Path, root: Path) -> Iterator[None]:
+    """Keep first setup and reservation release together, even if mount preparation wins the lock."""
+    if not workspace_needs_setup(base, root):
+        yield
+        return
+    base = base.resolve()
+    agent_root, workspace = _workspace_paths(base, root)
+    with private_instance_lock(base):
+        yield
+        pending = _read_reservation(base, agent_root)
+        remaining = pending - _prefixes(workspace)
+        if remaining != pending:
+            _write_reservation(base, agent_root, remaining)
 
 
 def directory_is_missing(base: Path, relative: Path) -> bool:
@@ -72,29 +113,15 @@ def directory_is_missing(base: Path, relative: Path) -> bool:
 
 
 def prepare_workspace(base: Path, agent_root: Path, workspace: Path) -> None:
-    """Reserve a missing leaf under the identity lock before publishing it as a mount source."""
-    if not directory_is_missing(base, workspace):
-        return
-    pending = _read_reservation(base, agent_root)
-    prepared = pending | {workspace.relative_to(agent_root).as_posix()}
-    if _AGENT_ROOT not in pending and directory_is_missing(base, agent_root):
-        try:
-            with open_directory_within_root(base, Path("agent_state") / agent_root):
-                pass
-        except FileNotFoundError:
+    """Record only the missing prefixes before creating directories under the identity lock."""
+    missing: set[str] = set()
+    for path in (workspace, *workspace.parents):
+        if not path.is_relative_to(agent_root) or not directory_is_missing(base, path):
+            break
+        missing.add(path.relative_to(agent_root).as_posix())
+    if missing:
+        pending = _read_reservation(base, agent_root)
+        if not missing.issubset(pending):
+            _write_reservation(base, agent_root, pending | missing)
+        with open_directory_within_root(base, workspace, create=True, mode=0o700):
             pass
-        except OSError:
-            return  # Do not prepare a new agent root when state is uncertain.
-        prepared |= {_AGENT_ROOT}
-    if prepared != pending:
-        _write_reservation(base, agent_root, prepared)
-    with open_directory_within_root(base, workspace, create=True, mode=0o700):
-        pass
-
-
-def release_workspace_reservation(base: Path, agent_root: Path, leaf: str) -> None:
-    """Release the initialized leaf under the identity lock, leaving other prepared leaves pending."""
-    pending = _read_reservation(base, agent_root)
-    remaining = pending - {_AGENT_ROOT, leaf}
-    if remaining != pending:
-        _write_reservation(base, agent_root, remaining)

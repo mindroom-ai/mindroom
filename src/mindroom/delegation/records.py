@@ -26,8 +26,9 @@ from mindroom.delegation.state import TERMINAL_CHILD_STATUSES
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, write_file_within_root
+from mindroom.private_storage.workspace_reservations import workspace_needs_setup
 from mindroom.redaction import redact_sensitive_data
-from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_storage
+from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_runtime, resolve_agent_storage
 from mindroom.tool_system.output_files import current_tool_workdir
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -351,18 +352,6 @@ class DelegationRecordOwner:
             child_execution_identity=child_execution_identity,
         )
         handle = self._resolve_handle(locator)
-        # A new private child's first data can be this record, written before the child runs.
-        record_private_instance_owner(
-            metadata.child_agent_name,
-            resolve_agent_storage(
-                metadata.child_agent_name,
-                self.config,
-                self.runtime_paths,
-                execution_identity=child_execution_identity,
-            ).execution,
-            self.runtime_paths,
-            state_only=True,
-        )
         run = redact_sensitive_data(
             {
                 "schema_version": _SCHEMA_VERSION,
@@ -388,6 +377,13 @@ class DelegationRecordOwner:
             if (handle.state_dir / _STATE_FILE).exists():
                 msg = f"Delegation record already exists: {resolved_id}"
                 raise FileExistsError(msg)
+            child = resolve_agent_storage(
+                metadata.child_agent_name,
+                self.config,
+                self.runtime_paths,
+                child_execution_identity,
+            )
+            owner = record_private_instance_owner(metadata.child_agent_name, child.execution, self.runtime_paths)
             create_directory_durable(handle.state_dir, mode=0o700)
             line = _commit_event(
                 handle,
@@ -402,6 +398,20 @@ class DelegationRecordOwner:
                 ),
             )
             _write_state(handle, state)
+            if owner is not None and child.execution.execution_scope == "user":
+                try:
+                    # The committed record lives in tracking, not on the state volume scanned for instances.
+                    child.state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if workspace_needs_setup(self.runtime_paths.storage_root, handle.child_workspace):
+                        resolve_agent_runtime(
+                            metadata.child_agent_name,
+                            self.config,
+                            self.runtime_paths,
+                            child_execution_identity,
+                            create=True,
+                        )
+                except (OSError, ValueError) as exc:
+                    logger.warning("delegation_workspace_setup_failed", delegation_id=resolved_id, error=str(exc))
             _write_exports(handle, state, line)
         return handle
 

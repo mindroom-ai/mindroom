@@ -192,16 +192,9 @@ def test_a_save_before_the_agent_s_first_turn_makes_the_workspace_a_turn_would(t
     assert _turn_root(client.room, "diary", ALICE) == root
 
 
-@pytest.mark.parametrize(
-    ("prior_use", "first_write"),
-    [("none", "file"), ("none", "folder"), ("session", "file"), ("old-root", "file")],
-)
-def test_first_write_to_a_prepared_workspace_materializes_it(
-    tmp_path: Path,
-    prior_use: str,
-    first_write: str,
-) -> None:
-    """The first save or folder creation initializes a prepared workspace, even for a discoverable agent."""
+@pytest.fixture
+def room_with_private_siblings(tmp_path: Path, prior_use: str) -> _Room:
+    """Build a room whose two private agents use one requester worker."""
     template = tmp_path / "template"
     (template / "docs").mkdir(parents=True)
     (template / "docs" / "starter.md").write_text("Starter", encoding="utf-8")
@@ -214,24 +207,50 @@ def test_first_write_to_a_prepared_workspace_materializes_it(
     child = AgentConfig(
         display_name="Child",
         tools=["file"],
-        private=AgentPrivateConfig(per="user", template_dir="template", knowledge={"path": "docs"}),
+        private=AgentPrivateConfig(
+            per="user",
+            root={"historical-ancestor": "new", "prepared-ancestor": "old"}.get(prior_use),
+            template_dir="template",
+            knowledge={"path": "docs"},
+        ),
         access={"users": [ALICE]},
     )
-    room = _room(tmp_path, {"parent": parent, "child": child})
+    return _room(tmp_path, {"parent": parent, "child": child})
+
+
+@pytest.mark.parametrize(
+    ("prior_use", "first_write"),
+    [
+        ("none", "file"),
+        ("none", "folder"),
+        ("session", "file"),
+        ("historical-ancestor", "file"),
+        ("prepared-ancestor", "file"),
+    ],
+)
+def test_first_write_to_a_prepared_workspace_materializes_it(
+    room_with_private_siblings: _Room,
+    prior_use: str,
+    first_write: str,
+) -> None:
+    """The first save or folder creation initializes a prepared workspace, even for a discoverable agent."""
+    room = room_with_private_siblings
+    child = room.config.agents["child"]
     client = _Client(room)
     assert client.put(ALICE, "parent", "file", {"path": "parent.md", "content": "Parent"}).status_code == 200
     worker_key = _turn_worker(room, "parent", ALICE)
     assert worker_key is not None
     runtime = _turn(room, "child", ALICE)
     root = runtime.workspace.root
-    original = room.config
-    config = original
+    original = config = room.config
     if prior_use == "session":
         create_session_storage("child", config, room.paths, runtime.execution.execution_identity)
-    elif prior_use == "old-root":
-        new_root = "new/workspace"
-        config = _switch_private_root(room, child, new_root)
-        root = root.parent / new_root
+    elif prior_use.endswith("ancestor"):
+        assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Previous root"}).status_code == 200
+        assert client.delete(ALICE, "child", "entry", path="docs/starter.md").status_code == 204
+        assert not runtime.state_root.exists()
+        config = _switch_private_root(room, child, "new/workspace")
+        root = root.parent / "new/workspace"
     expected = [] if prior_use == "none" else [("child", ALICE)]
     assert not root.exists()
     assert agent_instances(config, room.paths, ["child"]) == expected
@@ -247,18 +266,21 @@ def test_first_write_to_a_prepared_workspace_materializes_it(
     assert client.get(ALICE, "child", "folder").json()["entries"] == []
     assert agent_instances(config, room.paths, ["child"]) == expected
 
-    if prior_use == "old-root":
+    if prior_use.endswith("ancestor"):
         # A pending new leaf must not reinitialize the old one or lose the pending scaffolding on a revert.
         room.serve(original)
         room.apply(original)
         assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Edited"}).status_code == 200
         assert not (runtime.workspace.root / "docs" / "starter.md").exists()
-        room.serve(config)
-        room.apply(config)
+        if prior_use == "prepared-ancestor":
+            config = _switch_private_root(room, child, "new")
+            root = root.parent
+        else:
+            room.serve(config)
+            room.apply(config)
 
     if first_write == "file":
-        conflict = client.put(ALICE, "child", "file", {"path": "docs/starter.md", "content": "Wrong", "create": True})
-        assert conflict.status_code == 409
+        _assert_starter_already_exists(client)
         assert client.put(ALICE, "child", "file", {"path": "new.md", "content": "Saved"}).status_code == 200
     else:
         assert client.post(ALICE, "child", "folder", {"path": "new"}).status_code == 204
@@ -270,13 +292,18 @@ def test_first_write_to_a_prepared_workspace_materializes_it(
     assert knowledge_link.resolve() == root / "docs"
     assert agent_instances(config, room.paths, ["child"]) == [("child", ALICE)]
 
+    if prior_use == "prepared-ancestor":
+        # Completing the parent path must not claim an independently prepared descendant.
+        _switch_private_root(room, child, "new/workspace")
+        _assert_starter_already_exists(client)
+
+
+def _assert_starter_already_exists(client: _Client) -> None:
+    conflict = client.put(ALICE, "child", "file", {"path": "docs/starter.md", "content": "Wrong", "create": True})
+    assert conflict.status_code == 409
+
 
 def _switch_private_root(room: _Room, child: AgentConfig, root: str) -> Config:
-    client = _Client(room)
-    before = _turn(room, "child", ALICE)
-    assert client.put(ALICE, "child", "file", {"path": "old.md", "content": "Previous root"}).status_code == 200
-    assert client.delete(ALICE, "child", "entry", path="docs/starter.md").status_code == 204
-    assert not before.state_root.exists()
     assert child.private is not None
     moved_child = child.model_copy(update={"private": child.private.model_copy(update={"root": root})})
     config = Config(agents=room.config.agents | {"child": moved_child}, server_emoji={"enabled": True})

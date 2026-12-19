@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -12,21 +13,27 @@ import pytest
 
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.private_storage.private_instance_identity_store import (
-    ensure_private_instance_anchor,
-    private_instances_for_agent,
-)
+from mindroom.private_storage import workspace_reservations
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.requester_identity import agent_instances
-from mindroom.runtime_resolution import record_private_instance_owner, resolve_agent_runtime
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage, probe_agent_storage
 from mindroom.tool_system.worker_routing import build_requester_execution_identity, private_instance_scope_root_path
-from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts
+from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends._dedicated_worker_common import plan_scoped_workspace_mounts, stable_json_digest
+from mindroom.workers.backends.kubernetes_resources import (
+    ANNOTATION_TEMPLATE_HASH,
+    ANNOTATION_WORKSPACE_SOURCES_HASH,
+    ANNOTATION_WORKSPACE_TEMPLATE_HASH,
+)
 from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
 from tests.test_docker_worker_backend import _backend as _docker_backend
 from tests.test_kubernetes_worker_backend import _backend as _kubernetes_backend
-from tests.test_kubernetes_worker_backend import _storage_mounts
+from tests.test_kubernetes_worker_backend import _FakeApiError, _storage_mounts, _wire_fake_apis
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentRuntime
@@ -139,8 +146,58 @@ def test_owner_backed_user_worker_survives_private_sibling_first_use(
     assert backend.ensure_worker(spec, now=40.0).startup_count == replacement.startup_count
 
 
-@pytest.mark.parametrize("first", ["mount", "workspace-activation", "state-activation"])
+@pytest.mark.parametrize("source", ["unchanged", "missing", "missing-retry"])
+def test_kubernetes_manager_adopts_a_legacy_user_deployment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
+    source: str,
+) -> None:
+    """Reapply the pre-upgrade template hash without losing either a live pod or real mount drift."""
+    paths, config, parent, child = owner_backed_siblings
+    resolve_agent_runtime("child", config, paths, child.execution.execution_identity, create=True)
+    assert parent.execution.worker_key is not None
+    spec = WorkerSpec(parent.execution.worker_key)
+    old_manager, kube, core = _kubernetes_backend(runtime_paths=paths)
+    first = old_manager.ensure_worker(spec, now=10.0)
+    body = kube.created_bodies[0]
+    legacy_hash = stable_json_digest(body["spec"]["template"])
+    annotations = kube.deployments[first.worker_id].metadata.annotations
+    annotations[ANNOTATION_TEMPLATE_HASH] = annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = legacy_hash
+    annotations.pop(ANNOTATION_WORKSPACE_SOURCES_HASH, None)
+    old_manager.shutdown()
+    missing = source != "unchanged"
+    if missing:
+        child.workspace.root.rename(tmp_path / "moved")
+
+    new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
+    _wire_fake_apis(new_manager, kube, core)
+    if source == "missing-retry":
+
+        def fail_delete(*_args: object, **_kwargs: object) -> None:
+            raise _FakeApiError(503)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(kube, "delete_namespaced_deployment", fail_delete)
+            with pytest.raises(WorkerBackendError, match="503"):
+                new_manager.ensure_worker(spec, now=15.0)
+        assert child.workspace.root.is_dir(), "the pathname already exists when a new manager retries"
+        new_manager.shutdown()
+        new_manager, _, _ = _kubernetes_backend(runtime_paths=paths)
+        _wire_fake_apis(new_manager, kube, core)
+    reapplied = new_manager.ensure_worker(spec, now=20.0)
+
+    assert reapplied.startup_count == first.startup_count + int(missing)
+    assert (reapplied.incarnation != first.incarnation) == missing
+    assert kube.deleted_names == ([first.worker_id] if missing else [])
+    actual = kube.deployments[first.worker_id].metadata.annotations
+    assert actual[ANNOTATION_TEMPLATE_HASH] == actual[ANNOTATION_WORKSPACE_TEMPLATE_HASH] == legacy_hash
+    assert ANNOTATION_WORKSPACE_SOURCES_HASH in actual
+
+
+@pytest.mark.parametrize("first", ["mount", "workspace-activation", "state-activation", "raced-activation"])
 def test_mount_preparation_is_not_private_instance_activation(
+    monkeypatch: pytest.MonkeyPatch,
     owner_backed_siblings: tuple[RuntimePaths, Config, ResolvedAgentRuntime, ResolvedAgentRuntime],
     first: str,
 ) -> None:
@@ -163,27 +220,31 @@ def test_mount_preparation_is_not_private_instance_activation(
     assert tuple(mount.local_path for mount in plan(worker_key=worker_key)) == (parent.workspace.root,)
     assert not workspace.exists()
 
-    if first == "workspace-activation":
-        # Pause after claiming the actual leaf under the identity lock, before scaffolding it.
-        owner = record_private_instance_owner("child", child.execution, paths)
-        assert owner is not None
-        ensure_private_instance_anchor(
-            paths.storage_root,
-            owner,
-            "child",
-            workspace=workspace.relative_to(scope / "child").as_posix(),
-        )
-        assert workspace.is_dir()
+    setup_first = first in {"workspace-activation", "raced-activation"}
+    if first == "raced-activation":
+        lock = workspace_reservations.private_instance_lock
+
+        @contextmanager
+        def prepare_before_lock(base: Path) -> Iterator[None]:
+            # The primary saw a missing path, but the worker gets the existing lock first.
+            plan(worker_key=worker_key, create_shared=True)
+            assert agent_instances(config, paths, ["child"]) == []
+            with lock(base):
+                yield
+
+        monkeypatch.setattr(workspace_reservations, "private_instance_lock", prepare_before_lock)
+    if setup_first:
+        resolve_agent_runtime("child", config, paths, identity, create=True)
     mounts = plan(worker_key=worker_key, create_shared=True)
     assert {mount.local_path for mount in mounts} == {workspace, parent.workspace.root}
     assert S_IMODE(workspace.stat().st_mode) == 0o700
     assert not (scope / "isolated").exists()
     assert not child.state_root.exists()
     assert plan(worker_key=worker_key.replace("alice", "bob"), create_shared=True) == ()
-    assert not (workspace / "starter.md").exists()
+    assert (workspace / "starter.md").exists() == setup_first
     (workspace / "worker.txt").write_text("from worker", encoding="utf-8")
 
-    if first != "workspace-activation":
+    if not setup_first:
         resolve_agent_runtime("child", config, paths, identity, create=False)
         assert not (workspace / "knowledge").exists()
         assert private_instances_for_agent(paths.storage_root, "child", "user") == ()
