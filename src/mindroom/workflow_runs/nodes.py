@@ -158,6 +158,7 @@ _RATE_WAIT_SECONDS = 1.0
 _EXIT_POLL_SECONDS = (0.05, 0.2, 0.5, 1.0, 2.0, 5.0)
 _TOOL_UNAVAILABLE = "Tool is unavailable"
 _BAD_VALIDATION_REQUEST = "Candidate submitted an invalid workflow request."
+_CHANGED_CANDIDATE_CALL = "Candidate changed original call n{seq}."
 _DELEGATE_RUN = ScriptToolGrant("delegate", RUN_SUBAGENT)
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 _SHELL_WORKER_KEYS = ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
@@ -198,7 +199,7 @@ def _transcript_prefix(earlier: list[tuple[str, str]]) -> str:
     return "\n\n".join(sections) + "\n\n"
 
 
-def _new_tool_call(kind: str, request: dict[str, object]) -> tuple[ScriptToolGrant | None, dict[str, object]]:
+def _parse_tool_call(kind: str, request: dict[str, object]) -> tuple[ScriptToolGrant | None, dict[str, object]]:
     """Parse tool syntax without resolving its owner in the live catalog."""
     if kind != "tool":
         return None, request
@@ -489,21 +490,7 @@ async def _admit(
             raise WorkflowRunStoreError(refusal)
         prefix = candidate.prefix if candidate is not None else await _recovery_prefix(engine, run)
         saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
-        # A source lookup miss is not a visit, even when the key already has a recorded outcome.
-        try:
-            request, snapshot = await _call_source(engine, run, request, saved, candidate)
-        except WorkflowRunStoreError:
-            if candidate is not None:
-                await amendments.reject_candidate(engine, run, candidate, _BAD_VALIDATION_REQUEST)
-            name = request.args.get("name")
-            if (
-                saved is not None
-                and _protected_history(saved)
-                and isinstance(name, str)
-                and saved_workflow(saved, name) is not None
-            ):
-                _unverified_recovery(prefix, saved)
-            raise
+        request, snapshot = await _call_source(engine, run, request, saved, prefix, candidate)
         prefix.refresh(saved)
         if candidate is not None:
             return await _admit_candidate(engine, run, request, saved, candidate)
@@ -516,8 +503,8 @@ async def _admit(
         return result
 
 
-def _protected_history(saved: WorkflowNode | None) -> bool:
-    return saved is not None and bool(saved.protected) and mandatory_history(saved)
+def _protected_history(saved: WorkflowNode | None) -> WorkflowNode | None:
+    return saved if saved is not None and saved.protected and mandatory_history(saved) else None
 
 
 async def _call_source(
@@ -525,20 +512,29 @@ async def _call_source(
     run: WorkflowRun,
     request: NodeRequest,
     saved: WorkflowNode | None,
+    prefix: Prefix,
     candidate: amendments.Validation | None,
 ) -> tuple[NodeRequest, tuple[str, bytes] | None]:
     """Resolve a source before visiting its key; only a live admission may get bytes to snapshot later."""
     if request.kind != "group" or request.args.get("op") != "run" or "source_sha256" in request.args:
         return request, None
     name = request.args.get("name")
-    source = await _acquire_saved_source(
-        engine,
-        run,
-        name,
-        saved=saved,
-        candidate=candidate,
-        protected=_protected_history(saved),
-    )
+    protected = _protected_history(saved)
+    try:
+        source = await _acquire_saved_source(
+            engine,
+            run,
+            name,
+            saved=saved,
+            candidate=candidate,
+            protected=protected is not None,
+        )
+    except WorkflowRunStoreError:
+        if candidate is not None:
+            await amendments.reject_candidate(engine, run, candidate, _BAD_VALIDATION_REQUEST)
+        if protected is not None and isinstance(name, str) and saved_workflow(protected, name) is not None:
+            _unverified_recovery(prefix, protected)
+        raise
     if source is None:
         return request, None
     raw, sha256 = source
@@ -562,13 +558,13 @@ async def _admit_candidate(
         if saved is None or saved.generation != entry.node.generation:
             await amendments.reject_candidate(engine, run, candidate, "An original outcome is unavailable.")
         if prefix.out_of_order(saved, strict=True):
-            await amendments.reject_candidate(engine, run, candidate, f"Candidate changed original call n{saved.seq}.")
+            await amendments.reject_candidate(engine, run, candidate, _CHANGED_CANDIDATE_CALL.format(seq=saved.seq))
     try:
         members = _members(request)
         if entry is None:
             # Execution refusals belong to the new continuation, not the validation replay.
-            _new_tool_call(request.kind, request.args)
-            _wait_deadline(request.kind, request.args, utc_timestamp())
+            _parse_tool_call(request.kind, request.args)
+            _validate_wait(request.kind, request.args, started_at=utc_timestamp())
     except WorkflowRunStoreError:
         await amendments.reject_candidate(engine, run, candidate, _BAD_VALIDATION_REQUEST)
     if entry is None:
@@ -584,7 +580,7 @@ async def _admit_candidate(
         strict=True,
     )
     if action == "mismatch":
-        await amendments.reject_candidate(engine, run, candidate, f"Candidate changed original call n{saved.seq}.")
+        await amendments.reject_candidate(engine, run, candidate, _CHANGED_CANDIDATE_CALL.format(seq=saved.seq))
     assert action == "recorded"
     prefix.mark(request.key)
     return receipt(saved)
@@ -619,109 +615,32 @@ async def _admit_live(
     continuation: str | None,
 ) -> NodeReceipt:
     """Adopt, reconcile or dispatch under the current continuation's authority."""
-    protected = saved is not None and _protected_history(saved)
-    if protected:
-        if prefix.out_of_order(saved, strict=False):
-            _unverified_recovery(prefix, saved)
-    else:
-        # Even adoption can attach to live work or expose an outcome outside the required history.
-        _check_recovery_boundary(prefix, request.key)
-    try:
-        members = _members(request)
-    except WorkflowRunStoreError:
-        if protected:
-            _unverified_recovery(prefix, saved)
-        raise
+    protected = _protected_history(saved)
+    members = _live_members(prefix, request, protected)
     wire = wire_digest(request)
     ordinary = _ordinary_request(run, request)
-    action, saved, turn_ctx, live = await _resolve_live_replay(engine, run, ordinary, saved, prefix, members, wire)
+    action, saved, turn_ctx, prior_live = await _live_replay(engine, run, ordinary, saved, prefix, members, wire)
     if saved is not None and action != "run":
         amendments.write_fence(engine, run)
         if action == "current":
             return receipt(await asked(engine, run, saved, run.epoch))
         return await _reuse_saved(engine, run, saved, request, members, action)
-    if protected:
+    if protected is not None:
         # A matching reconciliation can retire this obligation, but cannot skip any other one.
         _check_recovery_boundary(prefix, request.key)
     if split_key(request.key)[0]:
         amendments.write_fence(engine, run)
     else:
         await amendments.offer_at_cut(engine, run, request.key, compatible=continuation is not None)
-    return await _start_new_call(engine, run, attempt, ordinary, saved, live, turn_ctx, members, snapshot, wire)
-
-
-async def _resolve_live_replay(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    request: NodeRequest,
-    saved: WorkflowNode | None,
-    prefix: Prefix,
-    members: tuple[str, ...] | None,
-    wire: str,
-) -> tuple[Action, WorkflowNode | None, _TurnContext | None, WorkflowNode | None]:
-    """Reclassify from the stored outcome after any fenced reconciliation."""
-    classify = partial(
-        decide,
-        cached=request.meta.get("cached") is not False,
-        attempt=run.attempt,
-        wire=wire,
-        members=members,
-    )
-    digest = None
-    turn_ctx = None
-    live = None
-    reconciled = False
-    while True:
-        action = classify(saved, digest, reconciled=reconciled)
-        if action == "identity" or (action == "reconcile" and digest is None and not _protected_history(saved)):
-            if request.kind == "turn":
-                turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
-            digest = ordinary_digest(request, saved) if turn_ctx is None else turn_ctx.digest
-        elif action == "reconcile":
-            assert saved is not None
-            # Reconciliation can start a schema-correction job before the matching agent is restamped.
-            if saved.kind == "agent" and saved.digest == digest:
-                saved = replace(saved, label=_attempt_label(saved, request.meta))
-            amendments.write_fence(engine, run)
-            if await reconcile(engine, run, saved, run.epoch):
-                live = saved
-            saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
-            prefix.refresh(saved)
-            reconciled = True
-        else:
-            break
-    if action == "mismatch":
-        assert saved is not None
-        _unverified_recovery(prefix, saved)
-    return action, saved, turn_ctx, live
-
-
-async def _start_new_call(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    attempt: ScriptRunRecord,
-    request: NodeRequest,
-    saved: WorkflowNode | None,
-    live: WorkflowNode | None,
-    turn_ctx: _TurnContext | None,
-    members: tuple[str, ...] | None,
-    snapshot: tuple[str, bytes] | None,
-    wire: str,
-) -> NodeReceipt:
-    """Replace an old generation only after the live admission has crossed its write fence."""
-    if live is not None:
-        if saved is not None and saved.kind == "ask":
-            await close_card(engine, run, saved, "cancelled")
-        if live.handle is not None:
-            await cast("AgentRuntime", engine.agents()).jobs.request_cancel(live.handle.ref)
-            raise ScriptRuntimeUnavailableError(_STOPPING)
+    if prior_live is not None:
+        await _retire_live_call(engine, run, prior_handle=prior_live.handle, reread=saved)
     if snapshot is not None:
         _, sha256 = await _snapshot_saved_source(engine, run, *snapshot)
-        request = replace(request, args=request.args | {"source_sha256": sha256})
-        wire = wire_digest(request)
+        ordinary = replace(ordinary, args=ordinary.args | {"source_sha256": sha256})
+        wire = wire_digest(ordinary)
     if request.kind == "turn" and turn_ctx is None:
         turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
-    digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
+    digest = node_digest(ordinary.kind, ordinary.args) if turn_ctx is None else turn_ctx.digest
     previous = (
         saved
         if saved is not None and saved.state is WorkflowNodeState.COMPLETED and saved.digest not in ("", DIRTY_DIGEST)
@@ -739,7 +658,96 @@ async def _start_new_call(
             run.epoch,
             _CHANGED_WITHOUT_EDIT.format(seq=previous.seq),
         )
-    return await _dispatch_new(engine, run, attempt, request, turn_ctx, digest, members, saved, previous, wire=wire)
+    return await _dispatch_new(
+        engine,
+        run,
+        attempt,
+        ordinary,
+        turn_ctx,
+        digest,
+        members,
+        saved=saved,
+        previous=previous,
+        wire=wire,
+    )
+
+
+def _live_members(prefix: Prefix, request: NodeRequest, protected: WorkflowNode | None) -> tuple[str, ...] | None:
+    """Check protected history before reading group evidence for the live request."""
+    if protected is None:
+        # Even adoption can attach to live work or expose an outcome outside the required history.
+        _check_recovery_boundary(prefix, request.key)
+    elif prefix.out_of_order(protected, strict=False):
+        _unverified_recovery(prefix, protected)
+    try:
+        return _members(request)
+    except WorkflowRunStoreError:
+        if protected is not None:
+            _unverified_recovery(prefix, protected)
+        raise
+
+
+async def _live_replay(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    request: NodeRequest,
+    saved: WorkflowNode | None,
+    prefix: Prefix,
+    members: tuple[str, ...] | None,
+    wire: str,
+) -> tuple[Action, WorkflowNode | None, _TurnContext | None, WorkflowNode | None]:
+    """Reclassify from the reread row, keeping any call reconciliation found still live."""
+    cached = request.meta.get("cached") is not False
+    digest = None
+    turn_ctx = None
+    prior_live = None
+    reconciled = False
+    while True:
+        action = decide(
+            saved,
+            digest,
+            cached=cached,
+            attempt=run.attempt,
+            wire=wire,
+            members=members,
+            reconciled=reconciled,
+        )
+        if action == "identity" or (action == "reconcile" and digest is None and _protected_history(saved) is None):
+            if request.kind == "turn":
+                turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
+            digest = ordinary_digest(request, saved) if turn_ctx is None else turn_ctx.digest
+        elif action == "reconcile":
+            assert saved is not None
+            # Reconciliation can start a schema-correction job before the matching agent is restamped.
+            if saved.kind == "agent" and saved.digest == digest:
+                saved = replace(saved, label=_attempt_label(saved, request.meta))
+            amendments.write_fence(engine, run)
+            if await reconcile(engine, run, saved, run.epoch):
+                prior_live = saved
+            saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
+            prefix.refresh(saved)
+            reconciled = True
+        else:
+            break
+    if action == "mismatch":
+        assert saved is not None
+        _unverified_recovery(prefix, saved)
+    return action, saved, turn_ctx, prior_live
+
+
+async def _retire_live_call(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    *,
+    prior_handle: DispatchHandle | None,
+    reread: WorkflowNode | None,
+) -> None:
+    """Close the latest question card, but cancel the job that reconciliation found live."""
+    if reread is not None and reread.kind == "ask":
+        await close_card(engine, run, reread, "cancelled")
+    if prior_handle is not None:
+        await cast("AgentRuntime", engine.agents()).jobs.request_cancel(prior_handle.ref)
+        raise ScriptRuntimeUnavailableError(_STOPPING)
 
 
 async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachment
@@ -981,16 +989,16 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     turn_ctx: _TurnContext | None,
     digest: str,
     members: tuple[str, ...] | None,
+    *,
     saved: WorkflowNode | None,
     previous: WorkflowNode | None,
-    *,
     wire: str,
 ) -> NodeReceipt:
     """Create and dispatch (or save as settled/failed) a new generation of `request.key`."""
     key, kind, meta = request.key, request.kind, request.meta
     lane, index = split_key(key)
     generation = 1 if saved is None else saved.generation + 1
-    grant, arguments = _new_tool_call(kind, request.args)
+    grant, arguments = _parse_tool_call(kind, request.args)
     bare = kind == "tool" and "toolkit" not in request.args
     if bare and grant is not None:
         context = engine.authorize(run)
@@ -1085,8 +1093,8 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     return await _save_immediate(engine, run, node)
 
 
-def _wait_deadline(kind: str, args: dict[str, object], started_at: str) -> datetime | None:
-    """Validate wait syntax; only sleep produces a deadline."""
+def _validate_wait(kind: str, args: dict[str, object], *, started_at: str) -> datetime | None:
+    """Validate ask options or return the timer deadline relative to the supplied start."""
     if kind == "ask":
         validate_question_options(args.get("options"))
     if kind != "sleep":
@@ -1133,7 +1141,7 @@ async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNod
         msg = "Headless workflows cannot use ask_user."
         raise WorkflowRunStoreError(msg)
     assert node.started_at is not None
-    deadline = _wait_deadline(node.kind, node.request, node.started_at)
+    deadline = _validate_wait(node.kind, node.request, started_at=node.started_at)
     if deadline is None:
         node = replace(node, state=WorkflowNodeState.WAITING, waiting_on="user")
     else:

@@ -11,13 +11,14 @@ from typing import TYPE_CHECKING
 import pytest
 from fastapi.responses import JSONResponse
 
+from mindroom.config.models import ModelPricing
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.workflow_runs import amendments, nodes, peers
 from mindroom.workflow_runs.interactions import ask_child_question
 from mindroom.workflow_runs.models import NodeProtection, WorkflowNode, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.saved import save_source
-from tests.fakes.scripted_model import Await, answer
+from tests.fakes.scripted_model import Await, answer, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_workflow_local_integration import _kill_at, _start_job
 from tests.test_workflow_local_integration import local_stack as local_stack  # noqa: PLC0414 - pytest fixture
@@ -61,13 +62,22 @@ async def _amend(stack: LocalWorkflowStack, run_id: str, *, source: str, reason:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matches", [False, True], ids=["reject-changed-write", "append-before-review"])
-async def test_amend_before_next_root_call(local_stack: LocalWorkflowStack, matches: bool) -> None:
-    """The cut before review holds a replacement to the write that actually ran, even with caching disabled."""
+async def test_amend_before_next_root_call(
+    local_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    matches: bool,
+) -> None:
+    """The cut keeps the prior charge and uncached write, whether the edit applies or not."""
+    local_stack.context.config.models["default"].pricing = ModelPricing(input=1, output=2)
+    local_stack.engine.agents = local_stack._agents
+    model = local_stack.child_script(answer("ready", usage(250_000, 0)))
+    local_stack.script_agents(monkeypatch)
     reached, release = _hold_tool(local_stack)
     original = """\
-from mindroom.workflow import parallel, tool
+from mindroom.workflow import agent, parallel, tool
 
 def main(args):
+    agent("Prepare for review")
     tool("counter", "append", cached=False, line=args.pop("line"))
     tool("counter", "append", line="review")
     return "original report"
@@ -76,6 +86,7 @@ def main(args):
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             await reached.wait()
+        assert local_stack.store.usage_summary(run.run_id).totals["cost_usd"] == 0.25
         candidate = original.replace(
             '    tool("counter", "append", line="review")',
             '    parallel([lambda: tool("counter", "append", line="benchmark"), '
@@ -110,6 +121,8 @@ def main(args):
     assert (first, last) == ("test", "review")
     assert sorted(checks) == (["audit", "benchmark"] if matches else [])
     status = json.loads(await local_stack.call("workflow_read", action="get", run_id=run.run_id))
+    used = status["usage"]
+    assert (used["cost_usd"], used["attempt_cost_usd"], len(model.requests)) == (0.25, 0.25, 1)
     [decision] = status["amendments"]
     assert decision["status"] == ("applied" if matches else "rejected")
     assert decision["id"] == receipt["id"]

@@ -740,7 +740,7 @@ async def test_candidate_transfers_before_a_new_tool_call_fails_durably(reload_s
     )
     revision = proposal["id"]
     original = {"X-Workflow-Continuation": WORKFLOW_INITIAL_CONTINUATION}
-    request = {"key": "@0", "kind": "tool", "args": {"function": "not_a_workflow_tool", "arguments": {}}}
+    request = {"key": "@0", "kind": "tool", "args": tool_args(None, "not_a_workflow_tool")}
     async with stack.http() as client:
         offer = await client.post("nodes", json=request, headers=original)
         assert (offer.status_code, offer.json()["detail"]["amendment"]) == (412, "offer")
