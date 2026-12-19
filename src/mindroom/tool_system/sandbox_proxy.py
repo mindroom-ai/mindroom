@@ -319,7 +319,8 @@ def _worker_route_with_sandbox(
             ),
         )
     _assert_sandbox_spec(placement, spec)
-    if scratch_workers_enabled(runtime_paths) and (
+    scratch = (named is not None and named.auxiliary_scratch) or scratch_workers_enabled(runtime_paths)
+    if scratch and (
         tool_name not in SANDBOX_ALLOWED_TOOLKITS or (named is None and (spec is None or spec.sandbox is None))
     ):
         msg = "Off-cluster workers only run explicitly placed sandbox tools."
@@ -338,26 +339,38 @@ def _worker_route_with_sandbox(
         )
         # Check the admitted spec independently of the spec requested above.
         _assert_sandbox_spec(placement, spec)
-    route_base_dir = _resolve_route_base_dir(
-        base_dir,
-        spec=spec,
-        runtime_paths=runtime_paths,
-        runtime_config=runtime_config,
-        private_agent_names=private_agent_names,
-    )
-    route = WorkerRoute(
-        protocol=WORKER_PROTOCOL_VERSION,
-        worker_key=spec.worker_key if spec is not None else None,
-        worker_scope=worker_scope,
-        routing_agent_name=routing_agent_name,
-        execution_identity=(
-            serialize_tool_execution_identity(execution_identity) if execution_identity is not None else None
-        ),
-        private_agent_names=sorted(private_agent_names) if private_agent_names is not None else None,
-        config_snapshot=runner_config_snapshot(runtime_paths, runtime_config),
-        base_dir=route_base_dir,
+    route = (
+        _scratch_worker_route(worker_handle)
+        if scratch
+        else WorkerRoute(
+            protocol=WORKER_PROTOCOL_VERSION,
+            worker_key=spec.worker_key if spec is not None else None,
+            worker_scope=worker_scope,
+            routing_agent_name=routing_agent_name,
+            execution_identity=(
+                serialize_tool_execution_identity(execution_identity) if execution_identity is not None else None
+            ),
+            private_agent_names=sorted(private_agent_names) if private_agent_names is not None else None,
+            config_snapshot=runner_config_snapshot(runtime_paths, runtime_config),
+            base_dir=_resolve_route_base_dir(
+                base_dir,
+                spec=spec,
+                runtime_paths=runtime_paths,
+                runtime_config=runtime_config,
+                private_agent_names=private_agent_names,
+            ),
+        )
     )
     return route, worker_handle, spec.sandbox if spec is not None else None
+
+
+def _scratch_worker_route(handle: WorkerHandle | None) -> WorkerRoute:
+    """Shell and filesystem need only the runner pin and explicit empty workspace visibility in scratch."""
+    runner_key = handle.runner_worker_key if handle is not None else None
+    if handle is not None and runner_key is None:
+        msg = "Off-cluster scratch worker is missing its runner identity."
+        raise WorkerBackendError(msg)
+    return WorkerRoute(protocol=WORKER_PROTOCOL_VERSION, worker_key=runner_key, private_agent_names=[])
 
 
 def _assert_sandbox_spec(
@@ -812,9 +825,19 @@ def _authored_arguments(kwargs: dict[str, object]) -> dict[str, object]:
 def _worker_call_arguments(
     args: tuple[object, ...],
     kwargs: dict[str, object],
+    *,
+    scratch_named: bool = False,
 ) -> tuple[list[object], dict[str, object]]:
     """Serialize one call's arguments for the worker as the call sent them, keeping its shape."""
-    return [_worker_argument_value(arg) for arg in args], cast("dict[str, object]", _worker_argument_value(kwargs))
+    wire_args = [_worker_argument_value(arg) for arg in args]
+    wire_kwargs = cast("dict[str, object]", _worker_argument_value(kwargs))
+    if scratch_named:
+        # Routing already used the name. The runner only needs to know this is a named shell call.
+        if len(wire_args) > 3:  # The fourth positional argument to run_shell_command is worker.
+            wire_args[3] = "scratch"
+        else:
+            wire_kwargs["worker"] = "scratch"
+    return wire_args, wire_kwargs
 
 
 def _reject_sandbox_output_path(
@@ -1043,7 +1066,11 @@ def _call_proxy_sync(  # noqa: C901
     proxy_config = sandbox_proxy_config(runtime_paths)
     if auxiliary_scratch:
         proxy_config = replace(proxy_config, proxy_url=None, proxy_token=None)
-    wire_args, wire_kwargs = _worker_call_arguments(args, kwargs)
+    wire_args, wire_kwargs = _worker_call_arguments(
+        args,
+        kwargs,
+        scratch_named=named is not None and (auxiliary_scratch or scratch_workers_enabled(runtime_paths)),
+    )
     # A streamed reply shows the worker's warmup; a streamed or collected reply keeps how long the call waited for it.
     pump = get_worker_progress_pump()
     reply_timing = reply_timing_binding()

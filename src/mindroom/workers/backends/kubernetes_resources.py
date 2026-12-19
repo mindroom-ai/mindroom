@@ -88,7 +88,6 @@ from mindroom.workers.models import (
     LABEL_TAILNET_SSH,
     LABEL_TAILNET_SSH_RELEASE,
     LABEL_WORKER_SANDBOX,
-    SANDBOX_ALLOWED_TOOLKITS,
     WORKER_SSH_PORT,
     WorkerSandboxConfig,
 )
@@ -173,6 +172,10 @@ _SCRATCH_TTL_ANNOTATION = "mindroom.ai/scratch-ttl-seconds"
 _SCRATCH_MANIFEST_ANNOTATION = "mindroom.ai/scratch-startup-manifest"
 _SCRATCH_MANIFEST_VOLUME = "scratch-startup"
 _SCRATCH_CONFIG_PATH = "/app/scratch-config.yaml"
+_SCRATCH_ROOT = "/app/scratch"
+# Redirect the runner's file descriptors before startup, including framework logs, native writes and descendants.
+# Keep a fixed startup line, process exit status, probes and the authenticated runner channel for diagnosis.
+_SCRATCH_RUNNER_LAUNCH = r"printf 'Starting scratch runner\n'; exec /app/run-sandbox-runner.sh >/dev/null 2>&1"
 _CONTAINER_NAME = SANDBOX_RUNNER_CONTAINER_NAME
 # Container resource limits exposed via the downward API under Kubernetes-only names
 # (already excluded from startup manifests, isolated env, and extra_env); without a
@@ -967,6 +970,7 @@ class KubernetesResourceManager:
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
         recreate: bool = False,
+        resource_scope_worker_key: str | None = None,
     ) -> tuple[bool, bool]:
         """Create-or-patch one worker Deployment, recreating it for pod-template drift or when asked.
 
@@ -985,6 +989,7 @@ class KubernetesResourceManager:
             resource_profile=resource_profile,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
+            resource_scope_worker_key=resource_scope_worker_key,
         )
         desired_metadata = cast("dict[str, object]", manifest.get("metadata", {}))
         ssh = cast("dict[str, str]", desired_metadata["labels"]).get(LABEL_TAILNET_SSH) == "true"
@@ -1483,18 +1488,18 @@ class KubernetesResourceManager:
         resource_profile: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        resource_scope_worker_key: str | None = None,
     ) -> dict[str, object]:
         resolved_state_scope_worker_key = resolve_state_scope_worker_key(worker_key, state_scope_worker_key)
         # Per-user overrides follow the owning scope, so a CLI turn gets its requester's resources.
         resource_requests, resource_limits = self.config.resources_for_profile(
             resource_profile,
-            worker_key=resolved_state_scope_worker_key,
+            worker_key=resource_scope_worker_key or resolved_state_scope_worker_key,
         )
         scratch = self.config.scratch_only
         ephemeral_limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
         if ephemeral_limit is not None:
-            # kubelet also counts /tmp against the pod's summed container ephemeral-storage
-            # limits, and some clusters (GKE Autopilot) inject a 1 GiB default when unset.
+            # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
             resource_requests["ephemeral-storage"] = resource_limits["ephemeral-storage"] = ephemeral_limit
         worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         template_annotations = {} if scratch else dict(self.config.extra_annotations)
@@ -1532,7 +1537,9 @@ class KubernetesResourceManager:
                     "imagePullPolicy": self.config.image_pull_policy,
                     # A container command replaces the image's tini entrypoint, so name tini here:
                     # PID 1 must reap the children a killed command's process group leaves behind.
-                    "command": ["tini", "--", "/app/run-sandbox-runner.sh"],
+                    "command": ["tini", "--", "/bin/sh", "-c", _SCRATCH_RUNNER_LAUNCH]
+                    if scratch
+                    else ["tini", "--", "/app/run-sandbox-runner.sh"],
                     "ports": container_ports,
                     "env": self._worker_env(
                         worker_key=worker_key,
@@ -1623,6 +1630,7 @@ class KubernetesResourceManager:
         resource_profile: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
+        resource_scope_worker_key: str | None = None,
     ) -> dict[str, object]:
         workspace_mounts = self.plan_workspace_mounts(
             worker_key,
@@ -1636,11 +1644,6 @@ class KubernetesResourceManager:
             payload = constants.startup_manifest_json(
                 self._worker_runtime_paths(worker_key=worker_key, state_subpath=state_subpath, sandbox=sandbox),
                 public_runtime=True,
-                tool_validation_snapshot={
-                    name: entry
-                    for name, entry in launch.tool_validation_snapshot.items()
-                    if name in SANDBOX_ALLOWED_TOOLKITS
-                },
                 eager_setup_plugins=(),
             )
             if len(payload) > 64 * 1024:
@@ -1667,6 +1670,7 @@ class KubernetesResourceManager:
             resource_profile=resource_profile,
             sandbox=sandbox,
             workspace_mounts=workspace_mounts,
+            resource_scope_worker_key=resource_scope_worker_key,
         )
         # The Deployment carries its pods' labels, the tailnet SSH mark among them; its selector never has the mark.
         template_labels = cast("dict[str, dict[str, str]]", template["metadata"])["labels"]
@@ -1820,7 +1824,11 @@ class KubernetesResourceManager:
         from the allowlisted snapshot each request carries.
         """
         return DedicatedWorkerLayout(
-            dedicated_root=f"{self.config.storage_mount_path}/{state_subpath}".rstrip("/"),
+            dedicated_root=(
+                _SCRATCH_ROOT
+                if self.config.scratch_only
+                else f"{self.config.storage_mount_path}/{state_subpath}".rstrip("/")
+            ),
             config_path=(
                 _SCRATCH_CONFIG_PATH
                 if self.config.scratch_only
@@ -1844,13 +1852,16 @@ class KubernetesResourceManager:
     ) -> RuntimePaths:
         # Kubernetes passes on only what isolated workers may inherit, so its manifests keep fewer
         # provider settings than Docker's; the runner recovers the shared storage root from the subpath prefix.
-        worker_env = {
-            _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV: self.config.storage_subpath_prefix,
-            **self._worker_extra_env(sandbox),
-            **VENDOR_TELEMETRY_ENV_VALUES,
-        }
+        worker_env = dict(VENDOR_TELEMETRY_ENV_VALUES)
+        if not self.config.scratch_only:
+            worker_env.update(
+                {
+                    _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV: self.config.storage_subpath_prefix,
+                    **self._worker_extra_env(sandbox),
+                },
+            )
         worker_runtime_env = isolated_worker_runtime_env(worker_env)
-        if sandbox is not None:
+        if sandbox is not None or self.config.scratch_only:
             process_env = worker_runtime_env
             env_file_values: Mapping[str, str] = {}
         else:
@@ -1939,7 +1950,7 @@ class KubernetesResourceManager:
 
     def _volumes(self, *, sandbox: WorkerSandboxConfig | None = None) -> list[dict[str, object]]:
         storage = (
-            {"emptyDir": {"sizeLimit": "1Gi"}}
+            {"emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}}
             if self.config.scratch_only
             else {"persistentVolumeClaim": {"claimName": self.config.storage_pvc_name}}
         )
@@ -1947,7 +1958,10 @@ class KubernetesResourceManager:
             {"name": WORKER_STORAGE_VOLUME_NAME, **storage},
             {
                 "name": WORKER_TMP_VOLUME_NAME,
-                "emptyDir": {"sizeLimit": self.config.tmp_size_limit or _WORKER_TMP_SIZE_LIMIT},
+                "emptyDir": {
+                    **({"medium": "Memory"} if self.config.scratch_only else {}),
+                    "sizeLimit": self.config.tmp_size_limit or _WORKER_TMP_SIZE_LIMIT,
+                },
             },
         ]
         if self.config.scratch_only:

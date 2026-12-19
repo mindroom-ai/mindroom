@@ -321,6 +321,10 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
             runner_cancelled.set()
         elif url.endswith("/execute"):
             assert payload["run_as_job"] is True
+            assert payload["worker_key"] == "opaque-runner-1"
+            assert payload["execution_identity"] is payload["routing_agent_name"] is payload["base_dir"] is None
+            assert payload["private_agent_names"] == []
+            assert payload["kwargs"]["worker"] == "scratch"
             executing.set()
             assert finish_execute.wait(JOB_TEST_TIMEOUT)
             if stalled == "transport":

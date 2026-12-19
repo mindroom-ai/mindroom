@@ -188,6 +188,8 @@ class WorkerHandle:
     # What the backend runs the worker as, when it can tell one from its replacement under the same key, which may
     # count its starts from one again; a failure names it, so a late one never stops the replacement.
     incarnation: str | None = None
+    # The dedicated runner's pin when it receives an opaque key instead of the primary's worker scope.
+    runner_worker_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

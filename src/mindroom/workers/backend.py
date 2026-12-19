@@ -74,6 +74,10 @@ class WorkerBackendDefaults(Protocol):
         """Check whether one named worker exists and is not being removed."""
         return False
 
+    def named_worker_inventory_key(self, worker_key: str, /) -> str:
+        """Express one primary worker key in the namespace used by the backend's named worker inventory."""
+        return worker_key
+
     def named_worker_keys(self) -> frozenset[str]:
         """List existing named workers, running or stopped, that are not being removed."""
         return frozenset()

@@ -388,6 +388,8 @@ Disable `thread_workers` for every agent before enabling this backend, because c
 
 Before changing the worker backend, Kubernetes namespace, or scratch mode, finish or cancel and drain background scripts and workflows under the old configuration.
 Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
+Before upgrading from a release that put local identities in scratch worker metadata, drain the old scratch calls and retire their workers; the new primary does not adopt them, and cleanup and independent expiry can still remove them.
+Removing old workers does not remove data already retained by cluster logs or backups.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.
@@ -430,11 +432,15 @@ defaults:
 
 Use an already trusted local shell; enabling scratch mode neither grants local shell access nor moves an existing worker-only shell onto the primary.
 `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` caps named workers and dedicated sandbox children together per deployment (default `16`, or `0` to disable both), in addition to agent and namespace quotas.
-Each worker starts with a 1 GiB work volume and a separate temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
-The per-volume maxima are not guaranteed to be usable together: the work volume, temporary volume, writable container layers, and logs share an aggregate `ephemeral-storage` request and limit of `2Gi` by default.
-Setting `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` explicitly sets both the temporary volume maximum and that full shared request and limit.
+Each scratch worker has a 1 GiB memory-backed work volume and a separate memory-backed temporary volume bounded by `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (default `1Gi`).
+Writes to these tmpfs volumes count against the writing container's memory limit, so a worker can run out of memory before filling either volume.
+Size the worker's memory profile for the command and its files together.
+The pod retains its separate `ephemeral-storage` request and limit of `2Gi` by default, or the explicit `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` if set.
 See [Named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) and [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) for placement at the call site.
-Scratch includes no files from the primary and can be lost when the pod restarts.
+Scratch includes no files from the primary and its files are lost when the pod is removed.
+Scratch workers expose opaque IDs and status in Kubernetes; use pod status and probes for availability and the authorized response or primary logs for detailed failures.
+The runner sends command output back to the primary, not to container logs.
+These defaults do not hide activity from privileged cluster observers, restrict what programs can transmit, or promise zero retention; they do not change what MindRoom normally stores on the primary or in Matrix.
 
 **Approve once** applies to the exact call shown, but a [timed grant](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) covers the operation across eligible local and remote calls, not just the placement shown on the card.
 
