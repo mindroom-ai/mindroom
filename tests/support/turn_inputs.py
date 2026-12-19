@@ -13,7 +13,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import nio
-import pytest
 
 import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 from mindroom.agent_cli.turn import LiveTurnTools
@@ -53,6 +52,8 @@ from mindroom.workers import runtime as workers_runtime_module
 from tests.support.turn_deps import RuntimeBot, unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
+    import pytest
+
     from mindroom.agent_cli.session import CliTurnOwner
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.tool_access import ToolKey
@@ -384,7 +385,7 @@ async def drain_coalescing(*bots: RuntimeBot) -> None:
                 break
 
 
-def fresh_thread_summary_baselines(monkeypatch: pytest.MonkeyPatch) -> _ThreadSummaryBaselines:
+def fresh_thread_summary_baselines(monkeypatch: "pytest.MonkeyPatch") -> _ThreadSummaryBaselines:
     """Install fresh process-wide thread-summary baselines and locks, as a restart starts with."""
     fresh = _ThreadSummaryBaselines()
     monkeypatch.setattr(thread_summary_schedule, "THREAD_SUMMARY_BASELINES", fresh)

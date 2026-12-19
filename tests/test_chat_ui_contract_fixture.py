@@ -24,6 +24,22 @@ def _assert_page_preview(case: dict[str, object]) -> None:
     assert "replacement" not in case
 
 
+def _assert_anchored_canvas(case: dict[str, object]) -> None:
+    """The original notice and reply agree, and the model's link is one HTML paragraph."""
+    metadata = case["event"]["content"]["io.mindroom.ui_action"]
+    reply = case["reply"]
+    assert reply["sender"] == case["event"]["sender"]
+    assert reply["content"]["io.mindroom.reply_id"] == metadata["reply_id"] == "0123456789abcdef0123456789abcdef"
+    assert "reply_id" not in metadata["canvas"]
+    href = "https://matrix.to/#/%21room%3Alocalhost/%24chat-ui-contract-thread-show_canvas-anchored"
+    assert case["place"] == f"[Canvas: Choose a plan]({href})"
+    assert reply["content"]["formatted_body"].splitlines() == [
+        "<p>Choose a plan.</p>",
+        f'<p><a href="{href}">Canvas: Choose a plan</a></p>',
+        "<p>Then review your selection.</p>",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path: Path) -> None:
     """Dropping an action, Settings destination, or scope must break the exported contract."""
@@ -44,11 +60,14 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
         )
     }
 
+    expected_case_ids.add("thread/show_canvas/anchored")
+
     assert contract["version"] == 1
     assert contract["viewer_id"] == "@alice:localhost"
     assert contract["room_id"] == "!room:localhost"
     assert {case["id"] for case in cases} == expected_case_ids
     assert len(cases) == len(expected_case_ids)
+    _assert_anchored_canvas(next(case for case in cases if case["id"] == "thread/show_canvas/anchored"))
     assert all(case["event"]["sender"] == "@mindroom_researcher:localhost" for case in cases)
 
     for case in cases:
@@ -73,7 +92,7 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
             assert case["replacement"]["content"]["m.new_content"]["io.mindroom.ui_action"]["share_state"] is True
         else:
             assert "share_state" not in metadata
-        if case["id"].endswith("/show_canvas/inline"):
+        if case["id"].endswith(("/show_canvas/inline", "/show_canvas/anchored")):
             assert metadata["inline"] is True
             assert case["replacement"]["content"]["m.new_content"]["io.mindroom.ui_action"]["inline"] is True
         elif not case["id"].endswith("/show_canvas/page"):
@@ -84,7 +103,7 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
             assert "raw" not in metadata.get("canvas", {})
             assert "width" not in metadata.get("canvas", {})
             assert "libraries" not in metadata.get("canvas", {})
-        if case["id"].endswith("/show_canvas/update"):
+        if case["id"].endswith(("/show_canvas/update", "/show_canvas/anchored")):
             replacement = case["replacement"]["content"]
             assert replacement["m.relates_to"] == {"rel_type": "m.replace", "event_id": case["event"]["event_id"]}
             new_metadata = replacement["m.new_content"]["io.mindroom.ui_action"]
