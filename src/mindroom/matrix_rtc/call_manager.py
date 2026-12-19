@@ -745,6 +745,31 @@ async def maybe_build_call_manager(
     )
 
 
+def _rtc_screen_member_matches(event: dict[str, Any], pair: tuple[CallMember, ...]) -> bool:
+    member = parse_membership_event(event)
+    return (
+        member is not None
+        and member in pair
+        and event.get("state_key") == membership_state_key(member.user_id, member.device_id)
+    )
+
+
+def _screen_state_changed(event: object, pair: tuple[CallMember, ...]) -> bool:
+    if isinstance(event, nio.SlidingSyncStateStub):
+        return event.type in _CALL_STATE_TYPES
+    if not isinstance(event, (nio.Event, nio.BadEvent, nio.UnknownBadEvent)):
+        return False
+    kind = event.source.get("type")
+    if kind not in _CALL_STATE_TYPES:
+        return False
+    if isinstance(event, nio.RoomMemberEvent):
+        # A profile echo must agree with the approved roster, not just with its own prev_content.
+        if any(event.state_key == member.user_id for member in pair):
+            return event.membership != "join" or event.prev_membership not in (None, "join")
+        return event.membership == "join" or event.membership != event.prev_membership
+    return kind != CALL_MEMBER_EVENT_TYPE or not _rtc_screen_member_matches(event.source, pair)
+
+
 class CallManager:
     """Watches call events for one agent bot and manages its call sessions."""
 
@@ -971,6 +996,13 @@ class CallManager:
         finally:
             del self._ws_calls[room_id]
 
+    def sync_evidence_revokes_screen(self, room_id: str, *, boundary: bool, events: Iterable[object]) -> bool:
+        """Check received evidence before durable dispatch can block on another room's history."""
+        watched = self._rooms.get(room_id)
+        return watched is not None and (
+            boundary or any(_screen_state_changed(event, watched.screen_pair or ()) for event in events)
+        )
+
     def watches(self, room_id: str) -> bool:
         """Return whether this agent watches the room for calls, as it does every room it answers calls in."""
         return room_id in self._rooms
@@ -1091,10 +1123,12 @@ class CallManager:
             return
         if event.type not in _CALL_EVENT_TYPES:
             return
-        if watched and event.type == CALL_MEMBER_EVENT_TYPE:
-            member = parse_membership_event(event.source)
-            if not member or member not in (watched.screen_pair or ()):
-                watched.revoke_screen()
+        if (
+            watched
+            and event.type == CALL_MEMBER_EVENT_TYPE
+            and not _rtc_screen_member_matches(event.source, watched.screen_pair or ())
+        ):
+            watched.revoke_screen()
         if not self._is_configured_call_room(room, call_event=event):
             if room.room_id in self._rooms:
                 self._schedule_unowned_eviction(room)

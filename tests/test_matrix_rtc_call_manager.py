@@ -10115,20 +10115,79 @@ def _encrypt_screen_starts(
     ]
 
 
+def _held_room_change(scenario: str, *, sliding: bool, leave: dict, caller_rtc: dict) -> dict:
+    join = {
+        **_room_member_event("@charlie:example.org"),
+        "event_id": "$third",
+        "unsigned": {"prev_content": {"membership": "join"}},
+    }
+    if scenario != "healthy":
+        return {
+            "leave": {"membership": "leave", "timeline": [leave]},
+            "required-leave": {"required_state": [leave]},
+            "live-ban": {"timeline": [{**leave, "content": {"membership": "ban"}}], "num_live": 1},
+            "join": {"timeline": [join], "num_live": 1} if sliding else {"required_state": [join]},
+            "rtc": {"timeline": [{**_remote_member_event(expires_ms=9_000_000), "event_id": "$changed-rtc"}]},
+            "deleted-marker": {"required_state": [{"type": AGENT_CALL_STATE_EVENT_TYPE, "state_key": ""}]},
+            "policy": {
+                "timeline": [
+                    {
+                        **_join_rule_event(),
+                        "sender": BOT_USER,
+                        "event_id": "$changed-policy",
+                        "origin_server_ts": 2,
+                        "content": {"join_rule": "public"},
+                    },
+                ],
+            },
+        }[scenario]
+    message = {
+        "type": "m.room.message",
+        "event_id": "$ordinary",
+        "sender": BOT_USER,
+        "origin_server_ts": 2,
+        "content": {"msgtype": "m.text", "body": "still healthy"},
+    }
+    profile = {
+        **_room_member_event(),
+        "event_id": "$profile",
+        "unsigned": {"prev_content": {"membership": "join"}},
+        "content": {"membership": "join", "displayname": "Alice"},
+    }
+    live = [message, profile, {**caller_rtc, "event_id": "$rtc-echo"}]
+    return {"timeline": [join, *live], "num_live": len(live)} if sliding else {"timeline": live}
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("deliver_frame_keys")
 @pytest.mark.parametrize(
     ("sliding", "scenario"),
-    [(False, "active"), (True, "active"), (False, "start"), (True, "start"), (False, "leave"), (True, "leave")],
+    [
+        (False, "active"),
+        (True, "active"),
+        (False, "start"),
+        (True, "start"),
+        (False, "leave"),
+        (True, "leave"),
+        (False, "join"),
+        (True, "join"),
+        (True, "required-leave"),
+        (True, "live-ban"),
+        (False, "rtc"),
+        (True, "deleted-marker"),
+        (False, "policy"),
+        (False, "healthy"),
+        (True, "healthy"),
+    ],
 )
-async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 - one real recovery lifecycle
+async def test_limited_sync_fences_screen_before_history_page(  # noqa: C901, PLR0915 - one real recovery lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     *,
     sliding: bool,
 ) -> None:
-    """Neither existing media nor a prologue Start can use the roster while Nio repairs a gap."""
+    """Only affected rooms lose screen authority while Nio holds a mixed response for recovery."""
     config = _live_config(native_video=True)
     runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
     bot = _install_call_bot(runtime)
@@ -10161,7 +10220,8 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 
         "origin_server_ts": 2,
         "content": {"msgtype": "m.text", "body": "hello"},
     }
-    gap_room = "!other:example.org" if scenario == "leave" else ROOM_ID
+    gap_room = ROOM_ID if scenario in {"active", "start"} else "!other:example.org"
+    caller_rtc = _remote_member_event()
     frames: asyncio.Queue[bytes] = asyncio.Queue()
     paging, release = asyncio.Event(), asyncio.Event()
     original_id, new_id = str(uuid4()), str(uuid4())
@@ -10192,7 +10252,7 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 
     roster = AsyncMock(
         return_value=_state_response(
             {"type": "m.room.create", "state_key": "", "content": {}},
-            _remote_member_event(),
+            caller_rtc,
             _remote_member_event(BOT_USER, BOT_DEVICE),
             _agent_call_state_event(),
             _join_rule_event(),
@@ -10232,10 +10292,15 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 
                 await _until(lambda: bridge.current_screen_share() is not None)
 
             changes = {gap_room: {"membership": "join", "limited": True, "prev_batch": "boundary", "timeline": [tail]}}
-            if scenario == "leave":
-                changes[ROOM_ID] = {"membership": "leave", "timeline": [leave]}
+            if gap_room != ROOM_ID:
+                changes[ROOM_ID] = _held_room_change(scenario, sliding=sliding, leave=leave, caller_rtc=caller_rtc)
             frames.put_nowait(_recovery_frame(sliding, "recovered", changes, starts[:1] if scenario == "start" else []))
             await _until(paging.is_set)
+            if scenario == "healthy":
+                assert bridge.current_screen_share() is not None
+                assert watched.screen_pair is not None
+                assert not bot._call_rooms_reconcile_pending
+                return
             assert bridge._screen._share is None
             assert watched.screen_pair is None
             assert bot._call_rooms_reconcile_pending == {ROOM_ID}
@@ -10243,8 +10308,9 @@ async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 
             if scenario == "start":
                 assert child.native_ready is None
             release.set()
-            if scenario == "leave":
-                await _until(lambda: not manager.watches(ROOM_ID))
+            if scenario in {"leave", "required-leave", "live-ban"}:
+                await _until(lambda: not manager.watches(ROOM_ID) or not bot._call_rooms_reconcile_pending)
+                assert bridge._screen._share is None
             else:
                 await _until(lambda: watched.screen_pair is not None)
                 assert bridge._screen._share is None

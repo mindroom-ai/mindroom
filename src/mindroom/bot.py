@@ -135,7 +135,7 @@ from .voice.readiness import VoiceReadiness
 from .voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
     from pathlib import Path
@@ -1473,12 +1473,18 @@ class AgentBot:
             self._request_call_reconciliation(room_id)
             manager.revoke_screens(room_id)
 
-    def _on_sync_room_uncertainty(self, client: MindRoomAsyncClient, room_id: str) -> None:
+    def _on_sync_room_evidence(
+        self,
+        client: MindRoomAsyncClient,
+        room_id: str,
+        boundary: bool,
+        events: Iterable[object],
+    ) -> None:
         if (
             client is self.client
             and self._ingestion_session is not None
             and (manager := self._call_manager) is not None
-            and manager.watches(room_id)
+            and manager.sync_evidence_revokes_screen(room_id, boundary=boundary, events=events)
         ):
             self._revoke_call_screens(room_id)
 
@@ -1947,7 +1953,7 @@ class AgentBot:
             call_manager.update_config(config)
         self._call_manager = call_manager
         if client is self.client and self._ingestion_session is not None:
-            client.on_sync_room_uncertainty = self._on_sync_room_uncertainty
+            client.on_sync_room_evidence = self._on_sync_room_evidence
 
         async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
             # Apply consent in the delivering frame; the manager already schedules any I/O.
