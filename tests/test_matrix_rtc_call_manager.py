@@ -18,7 +18,8 @@ from datetime import timedelta
 from functools import partial
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import aiohttp
@@ -28,6 +29,7 @@ import pytest
 from fastapi import FastAPI
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from nio.crypto import DeviceStore, OlmDevice
+from nio.durable import DurableSyncConfig, SlidingSyncConfig
 from pydantic import ValidationError
 from starlette.websockets import WebSocket
 from structlog.testing import capture_logs
@@ -63,6 +65,7 @@ from mindroom.desktop.client import screen_call
 from mindroom.event_journal.models import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
+from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.event_types import (
     AGENT_CALL_STATE_EVENT_TYPE,
     CALL_ENCRYPTION_KEYS_EVENT_TYPE,
@@ -151,6 +154,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_too
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
+from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -10046,6 +10050,217 @@ async def test_receive_loss_revokes_native_view_until_a_fresh_roster(  # noqa: P
             if stale is not None:
                 await asyncio.gather(stale, return_exceptions=True)
             await manager.shutdown()
+
+
+def _recovery_frame(sliding: bool, cursor: str, rooms: dict, to_device: list | None = None) -> bytes:
+    """Encode the same timeline boundaries using the two public sync protocols."""
+    if sliding:
+        return json.dumps(
+            {
+                "pos": cursor,
+                "rooms": rooms,
+                "extensions": {"to_device": {"next_batch": cursor, "events": to_device or []}},
+            },
+        ).encode()
+    joined, left = {}, {}
+    for room_id, change in rooms.items():
+        section = left if change.get("membership") == "leave" else joined
+        section[room_id] = {
+            "state": {"events": change.get("required_state", [])},
+            "timeline": {
+                "events": change.get("timeline", []),
+                "limited": change.get("limited", False),
+                "prev_batch": change.get("prev_batch", "prior"),
+            },
+        }
+    return json.dumps(
+        {
+            "next_batch": cursor,
+            "rooms": {"join": joined, "leave": left},
+            "to_device": {"events": to_device or []},
+        },
+    ).encode()
+
+
+def _encrypt_screen_starts(
+    sender: nio.AsyncClient,
+    client: nio.AsyncClient,
+    *ids: str,
+) -> list[dict[str, object]]:
+    """Prepare real Olm envelopes so recovery must authenticate and durably dispatch a Start."""
+    alice = "@alice:example.org"
+    assert sender.olm is not None
+    assert client.olm is not None
+    assert client.store is not None
+    client.olm.account.generate_one_time_keys(1)
+    client.olm.save_account()
+    alice_device = OlmDevice(alice, "ALICEDEV", sender.olm.account.identity_keys)
+    client.olm.device_store.add(alice_device)
+    client.store.save_device_keys({alice: {"ALICEDEV": alice_device}})
+    recipient = OlmDevice(BOT_USER, BOT_DEVICE, client.olm.account.identity_keys)
+    key = next(iter(client.olm.account.one_time_keys["curve25519"].values()))
+    session = sender.olm.create_session(key, recipient.curve25519)
+    return [
+        {
+            "type": "m.room.encrypted",
+            "sender": alice,
+            "content": sender.olm._olm_encrypt(
+                session,
+                recipient,
+                NATIVE_SCREEN_SHARE_EVENT,
+                _screen_event(share, native=True, encrypted=False).source["content"],
+            ),
+        }
+        for share in ids
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("deliver_frame_keys")
+@pytest.mark.parametrize(
+    ("sliding", "scenario"),
+    [(False, "active"), (True, "active"), (False, "start"), (True, "start"), (False, "leave"), (True, "leave")],
+)
+async def test_limited_sync_fences_screen_before_history_page(  # noqa: PLR0915 - one real recovery lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    *,
+    sliding: bool,
+) -> None:
+    """Neither existing media nor a prologue Start can use the roster while Nio repairs a gap."""
+    config = _live_config(native_video=True)
+    runtime = _MultiAgentOrchestrator(test_runtime_paths(tmp_path), config=config)
+    bot = _install_call_bot(runtime)
+    monkeypatch.setattr(runtime, "handle_bot_ready", AsyncMock())
+    monkeypatch.setattr(bot.steward_duties, "publish_joined_room_state", Mock())
+    monkeypatch.setattr("mindroom.bot.revoke_orphaned_sends", AsyncMock())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.send_encrypted_to_device", AsyncMock())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.build_call_tools", _screen_tools)
+    opened = await open_owned_matrix_session(
+        "https://localhost",
+        MatrixCredentials(BOT_USER, BOT_DEVICE, "test"),
+        bot.runtime_paths,
+        consumer_store=bot.journal_principal(),
+        new_consumer_generation=uuid4(),
+        config=DurableSyncConfig(sliding=SlidingSyncConfig() if sliding else None),
+    )
+    monkeypatch.setattr(opened.client, "send", AsyncMock(side_effect=AssertionError("unexpected Matrix HTTP")))
+    monkeypatch.setattr(opened.client, "get_openid_token", _client().get_openid_token)
+    bot.client, durable = opened.client, opened.session
+    bot._ingestion_session = durable
+    skip_crypto_maintenance(durable)
+    sender = nio.AsyncClient("https://localhost", "@alice:example.org", device_id="ALICEDEV", store_path=str(tmp_path))
+    sender.restore_login("@alice:example.org", "ALICEDEV", "test")
+    own_join = {**_room_member_event(BOT_USER), "event_id": "$join", "origin_server_ts": 1}
+    leave = {**own_join, "event_id": "$left", "origin_server_ts": 3, "content": {"membership": "leave"}}
+    tail = {
+        "type": "m.room.message",
+        "event_id": "$tail",
+        "sender": BOT_USER,
+        "origin_server_ts": 2,
+        "content": {"msgtype": "m.text", "body": "hello"},
+    }
+    gap_room = "!other:example.org" if scenario == "leave" else ROOM_ID
+    frames: asyncio.Queue[bytes] = asyncio.Queue()
+    paging, release = asyncio.Event(), asyncio.Event()
+    original_id, new_id = str(uuid4()), str(uuid4())
+    starts = _encrypt_screen_starts(sender, opened.client, original_id, new_id)
+    alice_join = {**_room_member_event(), "event_id": "$alice", "origin_server_ts": 1}
+    marker = {**_agent_call_state_event(), "event_id": "$call", "origin_server_ts": 1}
+    joined = {
+        "membership": "join",
+        "initial": True,
+        "prev_batch": "room-start",
+        "required_state": [own_join, alice_join, marker],
+    }
+    baselines = {ROOM_ID: joined}
+    if gap_room != ROOM_ID:
+        baselines[gap_room] = {**joined, "required_state": [{**own_join, "event_id": "$other-join"}]}
+    frames.put_nowait(_recovery_frame(sliding, "base", baselines))
+
+    async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
+        if "/messages" in path:
+            paging.set()
+            await release.wait()
+            start = parse_qs(urlparse(path).query)["from"][0]
+            return json.dumps({"start": start, "end": None, "chunk": [tail]}).encode()
+        assert "/sync" in path, path
+        return await frames.get()
+
+    durable._transport.request = request
+    roster = AsyncMock(
+        return_value=_state_response(
+            {"type": "m.room.create", "state_key": "", "content": {}},
+            _remote_member_event(),
+            _remote_member_event(BOT_USER, BOT_DEVICE),
+            _agent_call_state_event(),
+            _join_rule_event(),
+        ),
+    )
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.read_filtered_room_state", roster)
+    monkeypatch.setattr(
+        opened.client,
+        "room_put_state",
+        AsyncMock(return_value=nio.RoomPutStateResponse("$put", ROOM_ID)),
+    )
+    async with proxy_bridge(encrypted=False) as (bridge, media, _):
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager._default_live_bridge_factory", lambda *_: bridge)
+        await bot._register_call_manager_callbacks(opened.client)
+        manager = bot.call_manager
+        assert manager is not None
+        bot.mark_sync_loop_started()
+        sync = asyncio.create_task(bot.sync_forever())
+        try:
+            await _until(lambda: sync.done() or bot.observes_room_members)
+            if sync.done():
+                await sync
+            assert ROOM_ID in opened.client.rooms
+            await _until(lambda: sync.done() or (manager.watches(ROOM_ID) and _call_state(manager).session is not None))
+            if sync.done():
+                await sync
+            watched = _call_state(manager)
+            assert watched.screen_pair is not None
+            child = media[0]
+            if scenario != "start":
+                frames.put_nowait(_recovery_frame(sliding, "ordinary", {ROOM_ID: {"membership": "join"}}, starts[:1]))
+                await _until(lambda: child.native_ready is not None)
+                assert child.native_ready is not None
+                assert child.matched is not None
+                child.native_ready()
+                child.matched(original_id, time.monotonic_ns() // 1_000_000)
+                await _until(lambda: bridge.current_screen_share() is not None)
+
+            changes = {gap_room: {"membership": "join", "limited": True, "prev_batch": "boundary", "timeline": [tail]}}
+            if scenario == "leave":
+                changes[ROOM_ID] = {"membership": "leave", "timeline": [leave]}
+            frames.put_nowait(_recovery_frame(sliding, "recovered", changes, starts[:1] if scenario == "start" else []))
+            await _until(paging.is_set)
+            assert bridge._screen._share is None
+            assert watched.screen_pair is None
+            assert bot._call_rooms_reconcile_pending == {ROOM_ID}
+            assert not child.closed
+            if scenario == "start":
+                assert child.native_ready is None
+            release.set()
+            if scenario == "leave":
+                await _until(lambda: not manager.watches(ROOM_ID))
+            else:
+                await _until(lambda: watched.screen_pair is not None)
+                assert bridge._screen._share is None
+                assert not child.closed
+                assert watched.logical_call is not None
+                assert watched.logical_call.screen_seen == (set() if scenario == "start" else {original_id})
+                frames.put_nowait(_recovery_frame(sliding, "next", {}, starts[1:]))
+                await _until(lambda: any(call[0] == "native_screen" and call[2] == new_id for call in child.calls))
+        finally:
+            release.set()
+            sync.cancel()
+            await asyncio.gather(sync, return_exceptions=True)
+            await manager.shutdown()
+            await durable.close()
+            await opened.client.close()
+            await sender.close()
 
 
 @pytest.mark.asyncio

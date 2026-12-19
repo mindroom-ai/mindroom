@@ -270,6 +270,18 @@ def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
     return None
 
 
+def _uncertain_sync_rooms(response: nio.Response) -> Iterator[str]:
+    if isinstance(response, nio.SyncResponse):
+        yield from response.rooms.leave
+        yield from (room_id for room_id, room in response.rooms.join.items() if room.timeline.limited)
+    elif isinstance(response, nio.SlidingSyncResponse):
+        yield from (
+            room_id
+            for room_id, room in response.rooms.items()
+            if room.initial or room.limited or room.membership in ("leave", "ban")
+        )
+
+
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
@@ -278,6 +290,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
     _transport_failure_logged = False
     cross_signed_device_id: str | None = None
     on_matrix_http_event: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None] | None = None
+    on_sync_room_uncertainty: Callable[[MindRoomAsyncClient, str], None] | None = None
     _matrix_http_pending: list[nio.AuthenticatedToDeviceEvent] | None = None
     _matrix_http_delivery: asyncio.Task[None] | None = None
     _matrix_http_closes = 0
@@ -287,6 +300,10 @@ class MindRoomAsyncClient(nio.AsyncClient):
         # transaction. Never yield a clear RPC to the record freezer (even for
         # malformed or unauthenticated RPCs). Deliver best-effort after commit.
         durable = self._durable_session
+        if durable is not None and (revoke := self.on_sync_room_uncertainty) is not None:
+            # Recovery can page missing history after this iterator, even if it yields no events.
+            for room_id in _uncertain_sync_rooms(response):
+                revoke(self, room_id)
         # Nio calls this hook only with its sync response variants.
         for item in super()._iter_to_device(response):  # ty: ignore[invalid-argument-type]
             event = item.event

@@ -1473,6 +1473,15 @@ class AgentBot:
             self._request_call_reconciliation(room_id)
             manager.revoke_screens(room_id)
 
+    def _on_sync_room_uncertainty(self, client: MindRoomAsyncClient, room_id: str) -> None:
+        if (
+            client is self.client
+            and self._ingestion_session is not None
+            and (manager := self._call_manager) is not None
+            and manager.watches(room_id)
+        ):
+            self._revoke_call_screens(room_id)
+
     def _observes_call_room(self, room_id: str) -> bool:
         return (
             self.observes_room_members
@@ -1886,7 +1895,7 @@ class AgentBot:
 
         await subscribe_sliding_rooms(session, self.config, current_rooms)
 
-    async def _register_call_manager_callbacks(self, client: nio.AsyncClient) -> None:
+    async def _register_call_manager_callbacks(self, client: MindRoomAsyncClient) -> None:  # noqa: C901 - keep registration after the same reload checks
         """Build the optional call manager and wire its Matrix callbacks."""
         if self._calls_shutting_down:
             return
@@ -1937,6 +1946,8 @@ class AgentBot:
                     return
             call_manager.update_config(config)
         self._call_manager = call_manager
+        if client is self.client and self._ingestion_session is not None:
+            client.on_sync_room_uncertainty = self._on_sync_room_uncertainty
 
         async def on_call_to_device(event: AuthenticatedToDeviceEvent) -> None:
             # Apply consent in the delivering frame; the manager already schedules any I/O.
