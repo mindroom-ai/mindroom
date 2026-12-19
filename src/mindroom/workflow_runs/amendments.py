@@ -10,7 +10,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.workflow_runs.models import SERVED_RUN_STATES
-from mindroom.workflow_runs.replay import Prefix
+from mindroom.workflow_runs.replay import Prefix, split_key
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -20,7 +20,15 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
 
-__all__ = ["AmendmentControl", "Validation", "cross", "settle", "verify_continuation"]
+__all__ = [
+    "AmendmentControl",
+    "Validation",
+    "offer_at_cut",
+    "reject_candidate",
+    "transfer_candidate",
+    "verify_continuation",
+    "write_fence",
+]
 
 
 class AmendmentControl(Exception):  # noqa: N818 - A normal gateway control response.
@@ -104,37 +112,66 @@ async def _offer(engine: WorkflowEngine, run: WorkflowRun, cut: str, *, compatib
     _require_current(engine, run)
 
 
-async def cross(
+def _parked_validation(engine: WorkflowEngine, run: WorkflowRun, *, drain_safe: bool) -> Validation | None:
+    if drain_safe and engine.shutting_down:
+        return None  # Current progress and reports can drain until actual revocation without offering a cut.
+    _require_open(engine.shutdown_signal)
+    return engine.validations.get(run.run_id)
+
+
+def _refuse_parked() -> Never:
+    msg = "The original continuation is parked while its amendment is validated."
+    raise WorkflowRunStoreError(msg)
+
+
+def write_fence(engine: WorkflowEngine, run: WorkflowRun, *, drain_safe: bool = False) -> None:
+    """Allow the current continuation to write under the run condition without offering a cut."""
+    _require_current(engine, run)
+    if _parked_validation(engine, run, drain_safe=drain_safe) is not None:
+        _refuse_parked()
+
+
+async def offer_at_cut(
     engine: WorkflowEngine,
     run: WorkflowRun,
-    candidate: Validation | None = None,
+    cut: str,
     *,
-    cut: str | None = None,
+    compatible: bool,
     drain_safe: bool = False,
-    compatible: bool = True,
 ) -> None:
-    """Admit a write under the run condition, offering only at a new root call or successful return."""
+    """Fence a new root call or successful report, parking the original if a cut is offered."""
     _require_current(engine, run)
-    run_id = run.run_id
-    if candidate is None and cut is not None and not engine.shutting_down and run_id not in engine.validations:
+    if not engine.shutting_down and run.run_id not in engine.validations:
         await _offer(engine, run, cut, compatible=compatible, drain_safe=drain_safe)
-    if drain_safe and candidate is None and engine.shutting_down:
-        return  # Current progress and reports can drain until actual revocation without offering a cut.
-    _require_open(engine.shutdown_signal)
-    if candidate is not None:
-        if cut is None:
-            await settle(engine, run, candidate, "Candidate added a call inside an original group.")
-        if (missing := candidate.prefix.omitted(require_delivery=True)) is not None:
-            await settle(engine, run, candidate, f"Candidate did not replay original call n{missing.seq}.")
-        await settle(engine, run, candidate, None)
-    if (active := engine.validations.get(run.run_id)) is not None:
+    if (active := _parked_validation(engine, run, drain_safe=drain_safe)) is not None:
         if cut == active.cut:
             raise AmendmentControl("offer", revision=active.revision, source=active.source)  # noqa: EM101 - Protocol action, not an error message.
-        msg = "The original continuation is parked while its amendment is validated."
-        raise WorkflowRunStoreError(msg)
+        _refuse_parked()
 
 
-async def settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str | None) -> Never:
+async def transfer_candidate(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    candidate: Validation,
+    *,
+    key: str | None = None,
+) -> Never:
+    """Transfer a proved candidate before its first root call, or at its successful return."""
+    _require_current(engine, run)
+    detail = None
+    if key is not None and split_key(key)[0]:
+        detail = "Candidate added a call inside an original group."
+    elif (missing := candidate.prefix.omitted(require_delivery=True)) is not None:
+        detail = f"Candidate did not replay original call n{missing.seq}."
+    await _settle(engine, run, candidate, detail)
+
+
+async def reject_candidate(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str) -> Never:
+    """Reject the candidate and leave the original continuation in charge."""
+    await _settle(engine, run, candidate, detail)
+
+
+async def _settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation, detail: str | None) -> Never:
     """Transfer authority or restore the original's protections, retaining any refusal across retries."""
     _require_open(engine.shutdown_signal)
     prefix = candidate.prefix
