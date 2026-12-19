@@ -16,8 +16,10 @@ from mindroom.matrix_rtc.audio_protocol import encode_frame
 from mindroom.matrix_rtc.screen_share import (
     ScreenConsent,
     ScreenShare,
+    current_native_control,
     current_screen_image,
     current_screen_turn,
+    native_control_action,
     parse_screen_share,
 )
 
@@ -233,3 +235,82 @@ def test_queued_expiry_cannot_revoke_newer_sample_or_publication(
     active.reset_mock()
     callback(*args)
     active.assert_not_called()
+
+
+def test_native_wire_reuses_publication_identity_without_cross_mode() -> None:
+    """The exact v2 event contract cannot be accepted by the stills decoder."""
+    native = _event(v=2, mode="openai_live_video", media_e2ee=False)
+    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id) is None
+    assert parse_screen_share(native, _SHARE.user_id, _SHARE.device_id, native=True) == (_SHARE, True, False)
+    assert parse_screen_share(_event(), _SHARE.user_id, _SHARE.device_id, native=True) is None
+    assert parse_screen_share({**native, "mode": "stills"}, _SHARE.user_id, _SHARE.device_id, native=True) is None
+    assert _SHARE.ack_content("agent", active=True, native=True) == {
+        "v": 2,
+        "mode": "openai_live_video",
+        "room_id": _SHARE.room_id,
+        "device_id": "agent",
+        "share_id": _SHARE.share_id,
+        "track_sid": _SHARE.track_sid,
+        "active": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_native_readiness_precedes_pixels_and_first_admission_is_generation_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hold the first generation until parent privacy admission, and never expose a still."""
+    monkeypatch.setattr(screen_share, "_now_ms", lambda: _NOW)
+    events = []
+    screen = ScreenConsent(events.append)
+    assert screen.update(
+        _SHARE,
+        active=True,
+        allowed=lambda: True,
+        ack=lambda active: events.append(("ack", active)),
+        native_ready=lambda: events.append("ready"),
+        native_admit=lambda: events.append("private"),
+    )
+    generation = events[0]["generation"]
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert len(events) == 1
+    screen.ready(_SHARE.share_id, generation)
+    assert events[-1] == "ready"
+    assert screen.current() is None
+    screen.sample(_SHARE.share_id, _NOW, generation=generation + 1)
+    assert events[-1] == "ready"
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert events[-3:] == ["private", {"type": "AdmitScreen", "generation": generation}, ("ack", True)]
+    assert screen.current() is _SHARE
+    with screen.turn(None):
+        assert current_native_control() is None
+        assert current_screen_turn() is None
+    with screen.turn(_frame(), control_action="click"):
+        assert current_native_control() == "click"
+        assert current_screen_turn() is _SHARE
+        assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
+        screen.clear()
+        assert current_screen_turn() is None
+        assert current_native_control() is None
+    screen.sample(_SHARE.share_id, _NOW, generation=generation)
+    assert screen.current() is None
+
+
+@pytest.mark.parametrize(
+    ("speech", "action"),
+    [
+        ("MindRoom, ask the agent to click the circle, end request.", "click"),
+        ("Mind Room, ask the agent to drag the marker to the upper right, end request.", "drag"),
+        ("MindRoom, ask the agent to clear annotations, end request.", "clear_annotations"),
+        ("click the circle", None),
+        ("Yes, please do it", None),
+        ("MindRoom, ask the agent to click the circle and the square, end request.", None),
+        ("MindRoom, ask the agent to click the circle but do not submit, end request.", None),
+        ("MindRoom, ask the agent to click the circle, end request. Actually, don't.", None),
+        ("MindRoom, ask the agent to click the circle, then drag it, end request.", None),
+        ("MindRoom, ask the agent to click the circle and send a message, end request.", None),
+    ],
+)
+def test_native_control_only_admits_one_explicit_action(speech: str, action: str | None) -> None:
+    """A delimited action is not an affirmative reply, mixed task or corrected request."""
+    assert native_control_action(speech) == action

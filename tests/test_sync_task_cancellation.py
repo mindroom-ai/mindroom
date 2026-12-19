@@ -196,12 +196,16 @@ class _FakeBot:
         self.first_call_cancelled = False
         self.first_call_cancel_args: tuple[object, ...] = ()
         self.prepare_for_sync_shutdown_calls = 0
+        self.call_shutdown_started = False
         self.prepare_for_sync_shutdown_cancel_messages: list[str | None] = []
         self.membership_invalidations: list[str] = []
         self.runtime_paths = _fake_runtime_paths(**env_overrides)
 
     def mark_sync_loop_started(self) -> None:
         """Accept work again for a fresh sync loop, as the real bot does unless ingestion is quiesced."""
+
+    def begin_call_shutdown(self) -> None:
+        self.call_shutdown_started = True
 
     def reset_watchdog_clock(self) -> None:
         self._last_sync_monotonic = None
@@ -438,6 +442,7 @@ async def test_poisoned_sync_stops_retrying(failure: str, monkeypatch: pytest.Mo
         await sync_forever_with_restart(bot, max_retries=2, on_session_poisoned=notified)
 
     notified.assert_called_once_with(bot)
+    assert bot.call_shutdown_started
     assert bot.sync_calls == 1
     assert bot.prepare_for_sync_shutdown_calls == 0
     assert bot.membership_invalidations == (["sync_failure"] if during_backoff else []) + ["session_poisoned"]
@@ -616,6 +621,7 @@ async def test_watchdog_restart_preserves_one_active_response(monkeypatch: pytes
         assert bot.in_flight_response_count == 1
         assert not bot.response_tasks[0].done()
         assert bot.response_cancel_sources == []
+        assert not bot.call_shutdown_started
 
         await _finish_responses_and_stop_transport(bot, final_sync_iteration=2, supervisor=supervisor)
 

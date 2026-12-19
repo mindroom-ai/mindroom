@@ -87,16 +87,18 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
 [Live call vision](https://docs.mindroom.chat/voice-calls/#showing-the-agent-a-screen) additionally requires an invite-only call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
-A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact screen publication and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact screen publication, approved viewing mode and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
+Native viewing requires separate consent from stills, and its readiness message releases capture without acknowledging that a sample was admitted or seen by GPT-Live.
 In an end-to-end encrypted call the receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
 A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
-A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
-Stopping revokes pending reads, not bytes already sent to a provider.
-The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
+In stills mode a delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Native viewing sends frames to the Live speech session, not as stills in delegated requests, and neither stores nor replays those frames.
+Stopping revokes pending reads, not bytes already sent to a provider or historical context in the same Live session.
+Image-bearing Responses requests and native Live sessions set `store: false`; this is not a guarantee against provider retention.
 Without media E2EE the caller trusts the media server not to read or alter speech and screen video.
 In either mode the paired helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
-After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.

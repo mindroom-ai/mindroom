@@ -2120,7 +2120,7 @@ class TestAgentBot(AgentBotTestBase):
         self,
         tmp_path: Path,
     ) -> None:
-        """Fence script checks before the embedded API drains, then tear down the orchestrator."""
+        """Fence script checks and calls before the embedded API drains, then tear down the orchestrator."""
         reset_runtime_state()
         api_shutdown_started = asyncio.Event()
         api_allow_finish = asyncio.Event()
@@ -2128,10 +2128,8 @@ class TestAgentBot(AgentBotTestBase):
         api_cancelled = asyncio.Event()
         start_blocker = asyncio.Event()
         mock_orchestrator = _mock_runtime_orchestrator()
+        mock_orchestrator.agent_bots = {"helper": MagicMock()}
         mock_orchestrator.stop = AsyncMock()
-
-        async def _start() -> None:
-            await start_blocker.wait()
 
         async def _api_requests_shutdown_then_finishes(
             _host: str,
@@ -2156,7 +2154,7 @@ class TestAgentBot(AgentBotTestBase):
         async def _blocked_auxiliary_task(*_args: object, **_kwargs: object) -> None:
             await asyncio.Event().wait()
 
-        mock_orchestrator.start = AsyncMock(side_effect=_start)
+        mock_orchestrator.start = AsyncMock(side_effect=start_blocker.wait)
 
         with (
             patch("mindroom.orchestrator.setup_logging"),
@@ -2183,6 +2181,7 @@ class TestAgentBot(AgentBotTestBase):
                 mock_orchestrator.config_reload.begin_shutdown.assert_called_once()
                 mock_orchestrator.workflow_engine.begin_shutdown.assert_called_once()
                 mock_orchestrator.agent_cli_registry.begin_shutdown.assert_called_once()
+                mock_orchestrator.agent_bots["helper"].begin_call_shutdown.assert_called_once_with()
                 mock_orchestrator.stop.assert_not_awaited()
                 assert not main_task.done()
                 assert not api_cancelled.is_set()

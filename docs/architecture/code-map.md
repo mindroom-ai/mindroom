@@ -644,6 +644,7 @@ Matrix sync callback
 | `call_transcripts/segments.py` | Upload-relative speech results and validation of optional remote splits without losing transcript text |
 | `call_transcripts/notes.py` | A finished call's notes from `calls.transcripts.notes_model`: what it was about, decisions, action items, and open questions |
 | `matrix_rtc/realtime_tts.py` | LiveKit TTS for cascaded calls on `gpt-realtime` models |
+| `matrix_rtc/live_webrtc.py` | Native GPT-Live WebRTC session for audio and consented video, with caller-bound delegation and media revocation |
 | `matrix_rtc/live_relay.py` | Targeted reliable LiveKit packet relay and speech-interruption generation on the audio child |
 | `matrix_rtc/live_desktop.py` | Authenticates a paired helper against the active screen publication and manages volatile encrypted desktop requests |
 | `matrix_rtc/live_control.py` | Narrows an authorized Desktop tool to one observation and one delegated live action |

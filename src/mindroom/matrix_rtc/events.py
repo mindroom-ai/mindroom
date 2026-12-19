@@ -92,6 +92,7 @@ def build_membership_content(
     livekit_service_url: str,
     expires_ms: int,
     created_ts: int | None = None,
+    native_video: bool = False,
 ) -> dict[str, Any]:
     """Build ``org.matrix.msc3401.call.member`` content for a room-scoped call."""
     content: dict[str, Any] = {
@@ -107,6 +108,8 @@ def build_membership_content(
     }
     if created_ts is not None:
         content["created_ts"] = created_ts
+    if native_video:
+        content["io.mindroom.native_video"] = True
     return content
 
 

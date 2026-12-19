@@ -485,3 +485,16 @@ _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
 _.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)
+
+_._validate_native_video_model  # Pydantic model validator (src/mindroom/config/calls.py)
+
+# The pinned DuplexModel and DuplexSession invoke these through LiveKit (src/mindroom/matrix_rtc/live_webrtc.py).
+_.audio_gate
+_.audio_stream
+_._append_items
+_._generate_reply
+_._update_instructions
+_._update_options
+_._update_tools
+_.pts  # aiortc's encoder reads the PyAV media clock.
+_.time_base  # aiortc's encoder reads the PyAV media clock.
