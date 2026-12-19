@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, cast
 
 from mindroom.script_runs.models import ScriptCallRecord, ScriptCallState, ScriptToolGrant
+from mindroom.workers.backend_kinds import requests_dedicated_worker
 from mindroom.workflow_runs.models import (
     ATTEMPT_DURABLE_WAITS,
     LIVE_NODE_STATES,
@@ -147,7 +148,15 @@ def wire_digest(request: NodeRequest, *, reused: WorkflowNode | None = None) -> 
 
 def is_direct_agent(node: WorkflowNode) -> bool:
     """A broker-gated delegation displays as an agent but retains the original tool identity."""
-    return node.kind == "agent" and node.digest == node_digest("agent", node.request)
+    if node.kind != "agent":
+        return False
+    if node.digest == node_digest("agent", node.request):
+        return True
+    if node.request.get("sandbox") is not True:
+        return False
+    # Scratch placement may have made an implied sandbox explicit only in the stored request.
+    unprojected = {key: value for key, value in node.request.items() if key != "sandbox"}
+    return requests_dedicated_worker(unprojected) and node.digest == node_digest("agent", unprojected)
 
 
 def _unstarted_wait(node: WorkflowNode) -> bool:

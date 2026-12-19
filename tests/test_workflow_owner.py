@@ -699,8 +699,10 @@ async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
     [
         ("group", {"op": "parallel"}, {"members": [1]}),
         ("tool", {"toolkit": "counter", "function": 1, "arguments": {}}, {}),
+        ("ask", {"question": "Review?", "options": [f"Choice {i}" for i in range(21)]}, {}),
+        ("sleep", {"seconds": 10**20}, {}),
     ],
-    ids=["group-members", "tool-envelope"],
+    ids=["group-members", "tool-envelope", "ask-options", "sleep-overflow"],
 )
 async def test_candidate_must_validate_request_before_transfer(
     reload_stack: WorkflowStack,
@@ -708,7 +710,7 @@ async def test_candidate_must_validate_request_before_transfer(
     args: dict[str, object],
     meta: dict[str, object],
 ) -> None:
-    """A malformed first new root group is not evidence of a successful replay."""
+    """A first new root call that fails before recording is not evidence of a successful replay."""
     stack = reload_stack
     attempt = stack.attempt
     original = WORKFLOW_INITIAL_CONTINUATION

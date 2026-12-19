@@ -4364,7 +4364,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.workflow_runs.replay"
-depends_on = ["mindroom.workflow_runs.models", "mindroom.script_runs.models"]
+depends_on = ["mindroom.workflow_runs.models", "mindroom.script_runs.models", "mindroom.workers.backend_kinds"]
 
 [[interfaces]]
 from = ["mindroom.workflow_runs.replay"]

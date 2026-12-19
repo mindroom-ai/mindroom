@@ -554,8 +554,14 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
         _check_recovery_boundary(prefix, key)
     try:
         members = _members(request.meta) if request.kind == "group" else None
-        if candidate is not None and entry is None and request.kind == "tool":
-            _tool_grant(request.args)
+        if candidate is not None and entry is None:
+            # Only checks that would raise before recording a new call belong before transfer.
+            if request.kind == "tool":
+                _tool_grant(request.args)
+            elif request.kind == "ask":
+                validate_question_options(request.args.get("options"))
+            elif request.kind == "sleep":
+                _sleep_deadline(request.args, utc_timestamp())
     except WorkflowRunStoreError:
         if candidate is not None:
             await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")

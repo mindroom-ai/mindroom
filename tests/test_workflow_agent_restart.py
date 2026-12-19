@@ -27,11 +27,12 @@ from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.launch_contract import WORKFLOW_INITIAL_CONTINUATION
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs.runtime import JobAccessError
+from mindroom.workers.backend_kinds import project_scratch_sandbox
 from mindroom.workflow_runs import agent_nodes, amendments, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import NodeProtection, NodeRequest, WorkflowNodeState, WorkflowRunState
-from mindroom.workflow_runs.replay import Prefix
+from mindroom.workflow_runs.replay import Prefix, is_direct_agent, node_digest, wire_digest
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 from mindroom.workflow_runs.structured import schema_prompt
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
@@ -740,6 +741,85 @@ async def _claim_without_job_admission(
     assert not node.handle.dispatched
     assert stack.jobs.retained_job(node.handle.ref) is None
     return node
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("queued", [True, False], ids=["queued", "claimed"])
+async def test_scratch_agent_proved_unstarted_can_start_after_restart(
+    recovery_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    queued: bool,
+) -> None:
+    """Recover both real claim shapes from the persisted scratch projection without provisioning a worker."""
+    stack = recovery_stack
+    target = "@1" if queued else "@0"
+    run = stack.store.get_run(stack.run_id)
+    if queued:
+        stack.store.update_run(run.run_id, run.epoch, max_concurrent=1)
+        await _working(stack, after_append=True)
+        assert (await stack.submit(target, "agent", _PROMPT)).state == "queued"
+    else:
+        await _claim_without_job_admission(stack, monkeypatch, target)
+
+    arguments = _PROMPT | {"dedicated_worker": True}
+    projected = project_scratch_sandbox(arguments, scratch_placement=True)
+    digest = node_digest("agent", arguments)
+    wire = wire_digest(NodeRequest(target, "agent", arguments, {}))
+
+    def saved_projection(conn: WorkflowConnection) -> None:
+        conn.execute(
+            "UPDATE workflow_nodes SET request_json = ?, digest = ?, wire_digest = ? WHERE run_id = ? AND key = ?",
+            (json.dumps(projected), digest, wire, run.run_id, target),
+        )
+
+    stack.store.write(saved_projection, run_id=run.run_id)
+    first = _node(stack, target)
+    assert (first.request, first.digest, first.wire_digest) == (arguments | {"sandbox": True}, digest, wire)
+    assert (first.handle is None) is queued
+    delegated = tool_args("delegate", "run_subagent", task="Do the long task", dedicated_worker=True)
+    assert not is_direct_agent(replace(first, digest=node_digest("tool", delegated)))
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=stack.run_id,
+            source="def main(args):\n    return 'edited'\n",
+            reason="Review",
+        ),
+    )
+    await _restarted(stack, continued=False)
+    if queued:
+        assert _node(stack, target).abandoned
+        # The predecessor already made an effect, so replay cannot offer an earlier cut at its key.
+        with pytest.raises(NodeFailed) as prior:
+            await stack.result("@0", "agent", _PROMPT)
+        assert prior.value.kind == "indeterminate"
+    revision = proposal["id"]
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes_module.submit_node(
+            stack.engine,
+            stack.attempt,
+            NodeRequest(target, "agent", arguments, {}),
+            continuation=WORKFLOW_INITIAL_CONTINUATION,
+        )
+    assert _node(stack, target).abandoned
+    token = f"v:{revision}"
+    if queued:
+        await nodes_module.submit_node(
+            stack.engine,
+            stack.attempt,
+            NodeRequest("@0", "agent", _PROMPT, {}),
+            continuation=token,
+        )
+    new_call = NodeRequest(target, "tool", tool_args("counter", "append", line="after acceptance"), {})
+    with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+        await nodes_module.submit_node(stack.engine, stack.attempt, new_call, continuation=token)
+    await nodes_module.submit_node(stack.engine, stack.attempt, new_call, continuation=revision)
+    await stack.until(lambda: _node(stack, target).state is WorkflowNodeState.COMPLETED)
+    lines = ["a", "after acceptance"] if queued else ["after acceptance"]
+    assert (_node(stack, target).generation, stack.counting_tool.lines) == (2, lines)
 
 
 @pytest.mark.asyncio
