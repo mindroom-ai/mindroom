@@ -25,8 +25,9 @@ __all__ = [
     "current_native_control",
     "current_screen_image",
     "current_screen_turn",
-    "native_spoken_request",
+    "native_control_action",
     "parse_screen_share",
+    "verified_caller_turn",
 ]
 
 SCREEN_SHARE_EVENT = "io.mindroom.screen_share.v1"
@@ -127,16 +128,28 @@ class _Turn:
 _TURN: ContextVar[_Turn | None] = ContextVar("call_screen_turn", default=None)
 
 
-_NATIVE_SPOKEN_REQUEST = re.compile(
-    r"mind[ ]?room[,:.]?\s+ask the agent to\s+(\S.+?)[,.]?\s+end request[.!?]?",
+# Set by the parent only while running settled native caller words, also during explicit v1 stills.
+verified_caller_turn: ContextVar[bool] = ContextVar("verified_caller_turn", default=False)
+_EXPLICIT_CONTROL = re.compile(
+    r"mind[ ]?room[,:.]?\s+ask the agent to\s+"
+    r"(clear annotations|(?:click|drag|annotate) [\w]+(?:[ '\u2019-][\w]+)*)[,.]?\s+end request[.!?]?",
+    re.IGNORECASE,
+)
+_COMPOUND_OR_NEGATED = re.compile(
+    r"\b(?:and|or|nor|then|but|not|no|never|unless|instead|except|without|don['\u2019]t|"
+    r"click|drag|annotate|clear)\b",
     re.IGNORECASE,
 )
 
 
-def native_spoken_request(text: str) -> str | None:
-    """Find the explicitly delimited caller request, not an inferred provider turn."""
-    match = _NATIVE_SPOKEN_REQUEST.fullmatch(text)
-    return match[1] if match is not None else None
+def native_control_action(text: str) -> str | None:
+    """Recognize one explicitly delimited action, never a compound, correction or confirmation."""
+    if (match := _EXPLICIT_CONTROL.fullmatch(text.strip())) is None:
+        return None
+    action, target = match[1].lower().split(" ", 1)
+    if action == "clear":
+        return "clear_annotations"
+    return action if not _COMPOUND_OR_NEGATED.search(target) else None
 
 
 def current_native_control() -> str | None:
@@ -351,23 +364,16 @@ class ScreenConsent:
         return _Turn(self, share, self._captured, Image(content=jpeg, mime_type="image/jpeg"))
 
     @contextmanager
-    def turn(self, data: object, *, native_request: str | None = None) -> Iterator[ScreenShare | None]:
+    def turn(self, data: object, *, control_action: str | None = None) -> Iterator[ScreenShare | None]:
         """Invalidate even task-local copies when the serialized delegation exits."""
         turn = None
         if self._turn is None:
-            if self._native is not None:
-                if native_request is not None and (share := self.current()) is not None:
-                    request = (native_spoken_request(native_request) or "").lower()
-                    action = next(
-                        (verb for verb in ("click", "drag", "annotate") if request.startswith(verb + " ")),
-                        None,
-                    )
-                    if request == "clear annotations":
-                        action = "clear_annotations"
-                    turn = _Turn(self, share, self._captured, None, native_action=action)
-            else:
+            if self._native is None:
                 turn = self._decode(data)
+            elif control_action is not None and (share := self.current()) is not None:
+                turn = _Turn(self, share, self._captured, None)
         if turn is not None:
+            turn.native_action = control_action
             self._turn = turn
         token = _TURN.set(turn)
         try:

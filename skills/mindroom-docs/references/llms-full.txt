@@ -6657,10 +6657,10 @@ Do not share information you would not send to these services.
 
 Use a profile with native video enabled and choose the separate OpenAI live viewing option in the Mac picker.
 Ask questions about the live view naturally.
-After this call has admitted a native frame, request delegated work by saying “MindRoom, ask the agent to [request], end request.”
-Before native exposure, ordinary voice delegation works as before.
+Ask for ordinary delegated work, such as research, memory, or a speaking-rate change, in your own words, including after Stop.
 You can still explicitly choose still sharing instead of live viewing; a failed native share never falls back to stills.
-For paired window control, name the action explicitly, such as “MindRoom, ask the agent to click the blue button, end request.”
+Only paired window control needs a separate spoken request naming one action, such as “MindRoom, ask the agent to click the blue button, end request.”
+An ordinary request cannot use the paired controls, and a yes or a visual instruction cannot authorize them.
 The delegated agent gets the spoken request, not pixels from the video track; a paired helper must supply its own fresh observation before control is possible.
 This sends live video of the selected window to GPT-Live even during silence, so it can follow changes and comment without another spoken prompt.
 Readiness only lets the Mac begin capture; the active sharing indicator waits until the agent admits the first fresh frame, not until the model sees or understands it.

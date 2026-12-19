@@ -30,7 +30,6 @@ from livekit import rtc
 from livekit.agents import APIStatusError, llm
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import aio, audio, is_given
-from livekit.plugins.openai.realtime import GPTLiveDelegation
 
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 
@@ -39,13 +38,20 @@ if TYPE_CHECKING:
 
     from aiortc import MediaStreamTrack, RTCDataChannel
 
-__all__ = ["LiveWebRTCModel", "LiveWebRTCSession"]
+__all__ = ["LiveWebRTCModel", "LiveWebRTCSession", "SettledCallerRequest"]
 
 _LIVE_SESSIONS_URL = f"{OPENAI_BASE_URL_DEFAULT}/live/sessions"
 _MODEL = "gpt-live-1.2"
 _START_TIMEOUT = 15.0
 _CLOSE_TIMEOUT = 5.0  # Match the Live WebSocket plugin's budget for final usage.
-_SPEECH_GAP = 0.8  # Display grouping, not a provider turn marker or an authorization signal.
+_SPEECH_GAP = 0.8  # Match the WebSocket SDK's pause on the model timeline; not a provider turn marker.
+_REQUEST_MAX_AGE = 5.0
+_REQUEST_MAX_CHARS = 1800
+# These acknowledge a conversation, not a new independent request to the normal agent.
+_ACKNOWLEDGMENT = re.compile(
+    r"(?:yes|yeah|yep|sure|ok(?:ay)?|right|no)(?: please| thanks| go ahead| do (?:it|that)| that's (?:it|right|the window))?"
+    r"|go ahead|do (?:it|that)|please do|that's (?:it|right|the window)|thank you|thanks",
+)
 _OPUS_RATE = 48_000
 _AUDIO_STEP = 0.02  # aiortc's Opus encoder uses 20 ms frames.
 _AUDIO_SAMPLES = 960
@@ -55,7 +61,7 @@ _VIDEO_TIME_BASE = Fraction(1, 90_000)
 _VIDEO_STEP = 1 / 15
 _MAX_CONTROL_BYTES = 64 * 1024
 _MAX_PENDING_COMMANDS = 32
-_LiveEvent = Literal["openai_server_event_received", "openai_client_event_queued", "delegation_created"]
+_LiveEvent = Literal["openai_server_event_received", "openai_client_event_queued", "caller_delegation"]
 
 
 def _audio_bytes(frame: av.AudioFrame) -> bytes:
@@ -204,8 +210,22 @@ def _validate_answer(sdp: str) -> None:
 class _Speech:
     id: str
     started_at: float
+    start_ms: int | None
+    verified: bool
+    source: tuple[str, str] | None
     text: str = ""
     end_ms: int | None = None
+    expires_at: float = 0.0
+    delegation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SettledCallerRequest:
+    """Verified microphone text and the original receipt's deadline on the event loop clock."""
+
+    text: str
+    expires_at: float
+    source: tuple[str, str]
 
 
 class LiveWebRTCModel(llm.DuplexModel):
@@ -218,12 +238,14 @@ class LiveWebRTCModel(llm.DuplexModel):
         voice: str | dict[str, Any],
         instructions: str,
         on_session: Callable[[LiveWebRTCSession], None],
+        caller_speech_source: Callable[[], tuple[str, str] | None] | None = None,
     ) -> None:
         super().__init__(capabilities=llm.DuplexCapabilities(user_transcription=True, auto_tool_reply_generation=False))
         self._api_key = api_key
         self._voice = voice
         self._instructions = instructions
         self._on_session = on_session
+        self._caller_speech_source = caller_speech_source
         self._sessions: set[LiveWebRTCSession] = set()
         self._closed = False
 
@@ -281,6 +303,10 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
         self._audio_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._speech: _Speech | None = None
+        self._settled_speech: _Speech | None = None
+        self._caller_end_ms: int | None = None
+        self._caller_heard = False
+        self._delegation_ids: set[str] = set()
         self._speech_timer: asyncio.TimerHandle | None = None
 
     @property
@@ -483,7 +509,7 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             case {"type": "session.delegation.created", "delegation": {"target": "client", "id": str(identifier)}} if (
                 identifier
             ):
-                self.emit("delegation_created", GPTLiveDelegation(id=identifier, pending_transcript=""))
+                self._hint(identifier, event.get("offset_ms"))
             case {"type": "session.input_transcript.delta" | "session.output_transcript.delta"}:
                 self._transcript(event, user=kind == "session.input_transcript.delta")
 
@@ -506,25 +532,55 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
         if not user:
             self.emit("transcript_delta", llm.DuplexOutputTranscriptDelta(text=delta, start_ms=start, end_ms=end))
             return
+        source = self._caller_source()
+        previous_end = self._caller_end_ms
+        ordered = (
+            start is not None
+            and end is not None
+            and 0 <= start < end
+            and (previous_end is None or start >= previous_end)
+        )
+        separated = not self._caller_heard or (
+            previous_end is not None and start is not None and start - previous_end > _SPEECH_GAP * 1000
+        )
+        self._caller_heard = True
         speech = self._speech
         if (
             speech is not None
-            and start is not None
             and speech.end_ms is not None
+            and start is not None
             and start - speech.end_ms > _SPEECH_GAP * 1000
         ):
-            self._finish_speech()
+            # The other utterance has already begun. Do not start work from the old speech now.
+            self._finish_speech(settle=False)
             speech = None
         if speech is None:
-            self._speech = speech = _Speech(f"speech_{uuid4().hex}", time.time())
+            self._settled_speech = None
+            # A late fragment on the same audio timeline is not a fresh independent utterance.
+            self._speech = speech = _Speech(
+                f"speech_{uuid4().hex}",
+                time.time(),
+                start,
+                verified=separated,
+                source=source,
+            )
             self.emit("input_speech_started", llm.InputSpeechStartedEvent())
-        speech.text += delta
+        speech.verified = speech.verified and ordered and source is not None and source == speech.source
+        if len(speech.text) + len(delta) <= _REQUEST_MAX_CHARS:
+            speech.text += delta
+        else:
+            speech.verified = False
         if end is not None:
             speech.end_ms = max(end, speech.end_ms or 0)
+        # A malformed event might be the start of a sentence. Without a known end, the next fragment
+        # cannot establish a fresh boundary, even if it has good timestamps itself.
+        self._caller_end_ms = None if end is None else max(previous_end or 0, end)
+        loop = asyncio.get_running_loop()
+        speech.expires_at = loop.time() + _REQUEST_MAX_AGE
         self._emit_transcription(speech, final=False)
         if self._speech_timer is not None:
             self._speech_timer.cancel()
-        self._speech_timer = asyncio.get_running_loop().call_later(_SPEECH_GAP, self._finish_speech)
+        self._speech_timer = loop.call_later(_SPEECH_GAP, self._finish_speech)
 
     def _emit_transcription(self, speech: _Speech, *, final: bool) -> None:
         self.emit(
@@ -537,18 +593,77 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             ),
         )
 
-    def _finish_speech(self) -> None:
+    def _finish_speech(self, *, settle: bool = True) -> None:
         if self._speech_timer is not None:
             self._speech_timer.cancel()
             self._speech_timer = None
         speech, self._speech = self._speech, None
         if not self._closing and speech is not None:
+            self._settled_speech = (
+                speech if settle and speech.verified and self._caller_source() == speech.source else None
+            )
             self._emit_transcription(speech, final=True)
             self.emit("input_speech_stopped", llm.InputSpeechStoppedEvent(user_transcription_enabled=False))
+            self._dispatch_caller_request()
+
+    def _caller_source(self) -> tuple[str, str] | None:
+        source = self._model._caller_speech_source
+        return source() if source is not None else None
+
+    def retire_caller_speech(self) -> None:
+        """Discard authority without letting a late suffix of the old utterance become a new request."""
+        self._settled_speech = None
+        if self._speech is not None:
+            self._speech.verified = False
+
+    def _hint(self, identifier: str, offset: object) -> None:
+        if identifier in self._delegation_ids:
+            return
+        self._delegation_ids.add(identifier)
+        # Quietly acknowledge even a refused hint; OpenAI uses empty thinking to cancel auto-acknowledgment.
+        self.append_thinking("", delegation_id=identifier)
+        speech = self._speech or self._settled_speech
+        source = self._caller_source()
+        if speech is not None and (source is None or source != speech.source):
+            self.retire_caller_speech()
+            return
+        if (
+            speech is not None
+            and speech.verified
+            and speech.delegation_id is None
+            and asyncio.get_running_loop().time() < speech.expires_at
+            and type(offset) is int
+            and speech.start_ms is not None
+            and speech.end_ms is not None
+            and speech.start_ms <= offset <= speech.end_ms + _REQUEST_MAX_AGE * 1000
+        ):
+            speech.delegation_id = identifier
+            self._dispatch_caller_request()
+
+    def _dispatch_caller_request(self) -> None:
+        speech = self._settled_speech
+        if speech is None or speech.delegation_id is None:
+            return
+        self._settled_speech = None
+        text = speech.text
+        if (
+            asyncio.get_running_loop().time() >= speech.expires_at
+            or speech.source is None
+            or self._caller_source() != speech.source
+        ):
+            return
+        normalized = " ".join(re.findall(r"[^\W_]+(?:'[^\W_]+)*", text.lower().replace("\u2019", "'")))
+        if normalized and not _ACKNOWLEDGMENT.fullmatch(normalized):
+            caller = SettledCallerRequest(text, speech.expires_at, speech.source)
+            self.emit("caller_delegation", speech.delegation_id, caller)
 
     def append_instructions(self, text: str, *, delegation_id: str | None = None) -> None:
         """Append a standing rule without replaying or replacing session instructions."""
         self._append("session.instructions.append", text, delegation_id)
+
+    def append_thinking(self, text: str, *, delegation_id: str | None = None) -> None:
+        """Append quiet context or acknowledge a hint without asking Live to speak."""
+        self._append("session.thinking.append", text, delegation_id)
 
     def append_commentary(self, text: str, *, delegation_id: str | None = None) -> None:
         """Send spoken commentary, optionally tied to one client delegation."""
@@ -593,7 +708,7 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             raise llm.RealtimeError(msg)
         # The Live typed-input guide uses thinking.append to ask for an immediate spoken reply.
         text = instructions if is_given(instructions) else ""
-        self._append("session.thinking.append", f"{text}\nReply aloud now, then pause and listen.", None)
+        self.append_thinking(f"{text}\nReply aloud now, then pause and listen.")
 
     async def _update_instructions(self, instructions: str) -> None:
         if self._configured.is_set() and instructions != self._instructions:
@@ -632,6 +747,7 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
             self._screen.stop()
             self._mic.stop()
             self._pending.clear()
+            self.retire_caller_speech()
             self._finish_speech()
             self._close_task = asyncio.create_task(self._close(graceful=graceful), name="gpt-live-webrtc-close")
         return self._close_task

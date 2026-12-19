@@ -19,6 +19,7 @@ from mindroom.matrix_rtc.screen_share import (
     current_native_control,
     current_screen_image,
     current_screen_turn,
+    native_control_action,
     parse_screen_share,
 )
 
@@ -281,9 +282,10 @@ async def test_native_readiness_precedes_pixels_and_first_admission_is_generatio
     screen.sample(_SHARE.share_id, _NOW, generation=generation)
     assert events[-3:] == ["private", {"type": "AdmitScreen", "generation": generation}, ("ack", True)]
     assert screen.current() is _SHARE
-    with screen.turn(None, native_request="MindRoom, ask the agent to check the weather, end request."):
+    with screen.turn(None):
         assert current_native_control() is None
-    with screen.turn(_frame(), native_request="MindRoom, ask the agent to click the circle, end request."):
+        assert current_screen_turn() is None
+    with screen.turn(_frame(), control_action="click"):
         assert current_native_control() == "click"
         assert current_screen_turn() is _SHARE
         assert current_screen_image(_SHARE.room_id, _SHARE.user_id) is None
@@ -292,3 +294,23 @@ async def test_native_readiness_precedes_pixels_and_first_admission_is_generatio
         assert current_native_control() is None
     screen.sample(_SHARE.share_id, _NOW, generation=generation)
     assert screen.current() is None
+
+
+@pytest.mark.parametrize(
+    ("speech", "action"),
+    [
+        ("MindRoom, ask the agent to click the circle, end request.", "click"),
+        ("Mind Room, ask the agent to drag the marker to the upper right, end request.", "drag"),
+        ("MindRoom, ask the agent to clear annotations, end request.", "clear_annotations"),
+        ("click the circle", None),
+        ("Yes, please do it", None),
+        ("MindRoom, ask the agent to click the circle and the square, end request.", None),
+        ("MindRoom, ask the agent to click the circle but do not submit, end request.", None),
+        ("MindRoom, ask the agent to click the circle, end request. Actually, don't.", None),
+        ("MindRoom, ask the agent to click the circle, then drag it, end request.", None),
+        ("MindRoom, ask the agent to click the circle and send a message, end request.", None),
+    ],
+)
+def test_native_control_only_admits_one_explicit_action(speech: str, action: str | None) -> None:
+    """A delimited action is not an affirmative reply, mixed task or corrected request."""
+    assert native_control_action(speech) == action

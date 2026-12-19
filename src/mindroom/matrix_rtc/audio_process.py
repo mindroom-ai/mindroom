@@ -28,7 +28,7 @@ from mindroom.logging_config import current_log_file, exception_frames, get_logg
 from mindroom.matrix_rtc.audio_protocol import desktop_writable, encode_frame, encode_key, read_frame
 from mindroom.matrix_rtc.live_desktop import LiveDesktop, delegated_desktop
 from mindroom.matrix_rtc.live_relay import desktop_turn, valid_packet
-from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare
+from mindroom.matrix_rtc.screen_share import ScreenConsent, ScreenShare, native_control_action, verified_caller_turn
 from mindroom.matrix_rtc.voice_agent import LiveVoiceAgentOptions, LiveVoiceUsage
 
 if TYPE_CHECKING:
@@ -375,7 +375,6 @@ class ProcessLiveVoiceBridge:
                 "voice": options.voice,
                 "speed": options.speed,
                 "native_video": options.native_video,
-                "native_exposed": options.native_exposed,
                 "instructions": instructions,
                 "greeting_instructions": options.greeting_instructions,
             },
@@ -512,15 +511,15 @@ class ProcessLiveVoiceBridge:
         options = self._options
         # The child delegates only after StartAgent, which is sent after the options are set.
         assert options is not None
-        desktop_turn.set(desktop)
-        delegated_desktop.set(self.live_desktop)
+        action = native_control_action(prompt) if options.native_video else None
+        desktop_turn.set(desktop if not options.native_video or action is not None else None)
+        delegated_desktop.set(self.live_desktop if not options.native_video or action is not None else None)
+        verified_caller_turn.set(options.native_video)
         try:
             # Both IPC messages can arrive in the same read before this task has even started.
             with self._screen.turn(
                 screen_frame if request == self._screen_request else None,
-                native_request=prompt
-                if options.native_video and desktop is not None and self.current_desktop_turn()
-                else None,
+                control_action=action if desktop is not None and self.current_desktop_turn() else None,
             ) as admitted:
                 del screen_frame
                 if admitted is not None and options.on_screen_delegation is not None:

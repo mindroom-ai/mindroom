@@ -202,7 +202,6 @@ class _AudioChild:
             voice=message["voice"],
             speed=message.get("speed"),
             native_video=message.get("native_video", False),
-            native_exposed=message.get("native_exposed", False),
             respond=self._respond,
             speech_responder=self._speech_responder,
             desktop_relay=lambda: self._desktop,

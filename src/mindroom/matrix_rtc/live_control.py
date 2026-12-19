@@ -89,7 +89,7 @@ async def live_control_turn(  # noqa: C901 - short-lived closures must share a s
 
     def project(fn: ToolFunction) -> tuple[ToolFunction, ...]:
         if fn.registered_toolkit != "desktop":
-            return (fn,)
+            return () if native_action is not None else (fn,)
         if fn is not action or not frame:
             return ()
         return (

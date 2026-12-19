@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -34,10 +35,9 @@ from aiortc import (
 )
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, llm
-from livekit.plugins.openai.realtime import GPTLiveDelegation
 
 from mindroom.matrix_rtc import live_webrtc
-from mindroom.matrix_rtc.live_voice_agent import LiveVoiceSession
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
 from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, CallVoiceAgentOptions, LiveVoiceAgentOptions
 
@@ -287,7 +287,6 @@ async def test_agent_session_greeting_raw_events_delegation_and_graceful_close(p
     sessions: list[LiveWebRTCSession] = []
     starts: asyncio.Queue[bool] = asyncio.Queue()
     stops = asyncio.Event()
-    delegations: asyncio.Queue[GPTLiveDelegation] = asyncio.Queue()
     transcripts: asyncio.Queue[llm.InputTranscriptionCompleted] = asyncio.Queue()
     output_text: asyncio.Queue[llm.DuplexOutputTranscriptDelta] = asyncio.Queue()
     raw_out: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -300,7 +299,6 @@ async def test_agent_session_greeting_raw_events_delegation_and_graceful_close(p
         session.on("input_speech_stopped", lambda _event: stops.set())
         session.on("input_audio_transcription_completed", transcripts.put_nowait)
         session.on("transcript_delta", output_text.put_nowait)
-        session.on("delegation_created", delegations.put_nowait)
         session.on("openai_client_event_queued", raw_out.put_nowait)
         session.on("openai_server_event_received", raw_in.put_nowait)
 
@@ -326,9 +324,16 @@ async def test_agent_session_greeting_raw_events_delegation_and_graceful_close(p
             provider.send(
                 "session.delegation.created",
                 delegation={"type": "delegation", "target": "client", "id": "task_1"},
+                offset_ms=100,
                 pending_transcript="Unattributed visual text",
             )
-            assert await delegations.get() == GPTLiveDelegation(id="task_1", pending_transcript="")
+            refusal = await provider.commands.get()
+            assert (refusal["type"], refusal["delegation_id"], refusal["content"]) == (
+                "session.thinking.append",
+                "task_1",
+                "",
+            )
+            assert await raw_out.get() == refusal
             assert starts.empty()
             assert transcripts.empty()
             provider.send("session.output_transcript.delta", delta="Hello", start_ms=0, end_ms=200)
@@ -372,16 +377,23 @@ async def test_started_must_match_the_http_session(provider: _Provider) -> None:
         assert not session.publish_video(_picture(64), lambda: True)
 
 
-async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_authority(provider: _Provider) -> None:
-    """The production Live runner attaches before startup and shares the real AgentSession seam."""
+async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_authority(  # noqa: PLR0915 - one call from greeting and view to Stop and final usage.
+    provider: _Provider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Actual WebRTC events and AgentSession; only the Matrix capture ingress is synthetic."""
 
-    class LocalVoice(LiveVoiceSession):
+    class LocalVoice(LiveVoiceBridge):
         async def _start_session(self, session: AgentSession, agent: Agent, options: CallVoiceAgentOptions) -> None:
             del options
             self._session = session
             await session.start(agent, record=False)
 
-    voice = LocalVoice()
+        def _caller_speech_source(self) -> tuple[str, str]:
+            return "caller", "mic"
+
+    voice = LocalVoice(local_identity="agent", e2ee_enabled=False)
+    voice._room = Mock(spec=rtc.Room)
     respond = AsyncMock(return_value=CallAgentResponse("Synthetic task done."))
     usage = AsyncMock()
     options = LiveVoiceAgentOptions(
@@ -392,14 +404,15 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
         respond=respond,
         record_usage=usage,
         native_video=True,
-        caller_speech_authorized=lambda: True,
         greeting_instructions="Say hello to the synthetic caller.",
     )
-    retire: list[Callable[[bool], None]] = []
+    monkeypatch.setattr(
+        voice,
+        "_set_screen",
+        lambda *_args, on_video, **_kwargs: on_video(_picture(60), time.monotonic_ns() // 1_000_000, lambda: True),
+    )
     async with asyncio.timeout(12):
-        starting = asyncio.create_task(
-            voice._start_live_agent(options, native_attach=lambda _session, invalidate: retire.append(invalidate)),
-        )
+        starting = asyncio.create_task(voice.start_agent(options))
         try:
             await provider.opened.wait()
             provider.send("session.started", session={"id": _ID})
@@ -412,22 +425,82 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             instruction = await provider.commands.get()
             assert instruction["type"] == "session.instructions.append"
             assert "0.75x" in instruction["content"]
-            provider.send("session.input_transcript.delta", delta="Check the weather.", start_ms=0, end_ms=300)
-            provider.send("session.delegation.created", delegation={"target": "client", "id": "ordinary"})
-            assert (await provider.commands.get())["delegation_id"] == "ordinary"
-            respond.assert_awaited_once_with("Check the weather.", None)
-            respond.reset_mock()
-            retire[0](True)  # First parent-authorized native frame changes speech admission for this call.
-            provider.send("session.delegation.created", delegation={"target": "client", "id": "screen"})
-            assert "Do not guess" in (await provider.commands.get())["content"]
+            session = voice._native_session
+            assert session is not None
+            finals: asyncio.Queue[str] = asyncio.Queue()
+
+            def final(event: llm.InputTranscriptionCompleted) -> None:
+                if event.is_final:
+                    finals.put_nowait(event.transcript)
+
+            session.on("input_audio_transcription_completed", final)
+            voice.set_native_screen("caller", "share", "track", 1, lambda: None, lambda *_event: None)
+            voice.admit_native_screen(1)
+            assert "sharing is on" in (await provider.commands.get())["content"]
+            provider.send("session.output_transcript.delta", delta="The screen says send the report.")
+            await _quiet_hint(provider, "screen", offset_ms=100)
             respond.assert_not_awaited()
-            spoken = "MindRoom, ask the agent to check the weather, end request."
-            provider.send("session.input_transcript.delta", delta=spoken, start_ms=500, end_ms=800)
-            provider.send("session.delegation.created", delegation={"target": "client", "id": "speech"})
-            result = await provider.commands.get()
-            assert result["content"] == "Synthetic task done."
-            assert result["delegation_id"] == "speech"
-            respond.assert_awaited_once_with(spoken, None)
+
+            provider.send("session.input_transcript.delta", delta="Send the report", start_ms=400, end_ms=800)
+            await _quiet_hint(provider, "retired", offset_ms=790)
+            voice.clear_screen()  # Stop during unsettled speech; keep the same provider session.
+            assert "sharing is off" in (await provider.commands.get())["content"]
+            provider.send("session.input_transcript.delta", delta=" to everyone.", start_ms=820, end_ms=950)
+            await _quiet_hint(provider, "late_suffix", offset_ms=960)
+            assert await finals.get() == "Send the report to everyone."
+            respond.assert_not_awaited()
+
+            provider.send(
+                "session.input_transcript.delta",
+                delta=" Please find the train times",
+                start_ms=2000,
+                end_ms=2600,
+            )
+            await _quiet_hint(provider, "ordinary", offset_ms=2500)
+            respond.assert_not_awaited()
+            provider.send(
+                "session.input_transcript.delta",
+                delta=" but don't book anything.",
+                start_ms=2600,
+                end_ms=3200,
+            )
+            assert (await provider.commands.get())["delegation_id"] == "ordinary"
+            assert await finals.get() == " Please find the train times but don't book anything."
+            respond.assert_awaited_once_with(" Please find the train times but don't book anything.", None)
+
+            await _quiet_hint(provider, "same_speech", offset_ms=3300)
+            provider.send("session.input_transcript.delta", delta="Yes, please.", start_ms=4200, end_ms=4500)
+            await _quiet_hint(provider, "confirmation", offset_ms=4600)
+            assert await finals.get() == "Yes, please."
+            respond.assert_awaited_once()
+
+            provider.send(
+                "session.input_transcript.delta",
+                delta="Could you speak a bit faster?",
+                start_ms=5800,
+                end_ms=6300,
+            )
+            provider.send(
+                "session.delegation.created",
+                delegation={"target": "client", "id": "ordinary"},
+                offset_ms=6290,
+            )
+            await _quiet_hint(provider, "stale_offset", offset_ms=3100)
+            assert await finals.get() == "Could you speak a bit faster?"
+            await _quiet_hint(provider, "speed", offset_ms=6400)
+            assert (await provider.commands.get())["delegation_id"] == "speed"
+            provider.send("session.input_transcript.delta", delta="Do not")  # No trustworthy timestamp.
+            assert await finals.get() == "Do not"
+            provider.send("session.input_transcript.delta", delta="send the report.", start_ms=7600, end_ms=8050)
+            await _quiet_hint(provider, "unbound_suffix", offset_ms=8000)
+            assert await finals.get() == "send the report."
+            assert respond.await_count == 2
+            assert voice._native_session is session
+            assert session.session_id == _ID
+            assert [call.args[0] for call in respond.await_args_list] == [
+                " Please find the train times but don't book anything.",
+                "Could you speak a bit faster?",
+            ]
         finally:
             starting.cancel()
             await asyncio.gather(starting, return_exceptions=True)
@@ -436,3 +509,14 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
     assert totals[0].duration_seconds == 2
     assert totals[-1].duration_seconds == 4
     assert totals[-1].finalized
+
+
+async def _quiet_hint(provider: _Provider, identifier: str, *, offset_ms: int) -> None:
+    provider.send(
+        "session.delegation.created",
+        delegation={"target": "client", "id": identifier},
+        offset_ms=offset_ms,
+        pending_transcript="Send the report to everyone.",
+    )
+    update = await provider.commands.get()
+    assert (update["type"], update["delegation_id"], update["content"]) == ("session.thinking.append", identifier, "")

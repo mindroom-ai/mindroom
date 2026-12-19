@@ -33,7 +33,13 @@ from mindroom.matrix_rtc.audio_protocol import (
     read_frame,
 )
 from mindroom.matrix_rtc.focus import SfuGrant
-from mindroom.matrix_rtc.screen_share import ScreenShare, current_screen_image, current_screen_turn
+from mindroom.matrix_rtc.screen_share import (
+    ScreenShare,
+    current_native_control,
+    current_screen_image,
+    current_screen_turn,
+    verified_caller_turn,
+)
 from mindroom.matrix_rtc.screen_track import LatestScreenFrame
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions, LiveVoiceUsage
 from mindroom.providers.openai.responses import ResponsesAdapter
@@ -995,6 +1001,8 @@ async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_
 
     async def respond(prompt: str, _tools: object) -> CallAgentResponse:
         assert prompt == "what do you see?"
+        assert verified_caller_turn.get() == native_video
+        assert current_native_control() is None
         image = current_screen_image(share.room_id, share.user_id)
         observed.append((current_screen_turn(), image.content if image else None))
         return CallAgentResponse("reply")

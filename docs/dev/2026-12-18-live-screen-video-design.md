@@ -78,13 +78,19 @@ Replacing the provider session would interrupt speech and lose conversational co
 
 The speech model can comment proactively, but [visual delegation](https://developers.openai.com/api/docs/guides/live-delegation#add-images-and-visual-context) can also start without speech.
 Do not forward a model-written request, assistant transcript, visual text or buffered image as a caller instruction.
-For native viewing, admit delegated work only from a fresh attributable caller request, consumed once, and pass the caller's own words rather than an expanded model instruction.
-A transcript delta or unrelated speech must not authorize a separate request inferred from pixels.
-The provider supplies neither completed-turn markers nor a delegation-to-utterance identifier, so temporal proximity is insufficient evidence of intent.
-If the caller's words cannot independently establish a request, decline the delegation and ask for an explicit instruction rather than constructing a task from the model's commentary.
-Keep existing policy, local confirmation, pairing and helper-observation requirements for actions, and do not require a second model to accept an image just to establish a live control turn.
-Do not attach screen-track stills to native delegations or persist video in transcripts, tools, request logs, retries or checkpoints.
-A separately authorized action still requires the eligible delegate to receive its own fresh helper observation on that exact turn before acting once.
+On a native-capable call, ordinary requests for research, memory or voice preferences use natural speech before sharing, while sharing, and after Stop.
+Treat a provider delegation event only as a scheduling hint for one fresh, independently attributable and settled caller utterance; pass those words exactly and consume the candidate once.
+Use ordered caller-input transcript fragments bound to the same verified microphone and a pause aligned with the SDK.
+A provider offset can exclude stale hints but is not proof of intent or a completed-turn ID.
+A pause estimates a boundary, so late same-utterance continuations do not authorize new work.
+Reject uncertain fragments, bare confirmations and stale candidates rather than inferring a request from earlier speech or pixels.
+If there is no candidate, acknowledge the delegation quietly without generating a canned spoken prompt.
+Frame ordinary delegated turns as fresh caller requests: neither context, assistant speech, nor anything visible grants authority, and the caller's current words must independently support any tool use.
+Ordinary delegation cannot acquire a Desktop control turn even while paired.
+An explicitly chosen v1 still share on a native-capable profile retains its own image eligibility and stills transport; native video never falls back to v1 or becomes a still.
+For paired Desktop control, require a separate delimited spoken request for one named action, the exact live pairing, and the delegate's receipt of its own fresh helper image on that turn.
+Expose only that action to the delegate on a helper image turn; preserve existing policy and physical approvals, and do not retry a consumed action.
+Do not attach screen-track stills to v2 native delegations or persist video in transcripts, tools, request logs, retries or checkpoints.
 
 ## Acceptance boundary
 

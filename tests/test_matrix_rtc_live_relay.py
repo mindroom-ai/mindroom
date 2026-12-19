@@ -277,7 +277,12 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: 
     shown = asyncio.Event()
     link.host.approve(monkeypatch, shown)
     paths = tools.test_runtime_paths(tmp_path)
-    config = tools._ollama_config(paths, tools=["desktop"], include_default_tools=False, memory_backend="none")
+    config = tools._ollama_config(
+        paths,
+        tools=["desktop", "calculator"],
+        include_default_tools=False,
+        memory_backend="none",
+    )
     runtime = tools._runtime_context(config=config, runtime_paths=paths, target=tools._room_target())
     build = tools._cached_call_build(config, paths, runtime)
     call = ToolCallContext(run_id="turn", session_id="call", user_id=link.share.user_id)
@@ -296,6 +301,7 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: 
             ) as (selected, window):
                 assert window
                 if native_action is not None:
+                    assert set(selected.spec.model_functions) == {"desktop_control"}
                     tool = selected.spec.model_functions["desktop_control"]
                     assert tool.parameters["properties"]["action"]["enum"] == ["click"]
                     not_yet = await tool.entrypoint(action="click", x=5, y=20)
@@ -304,6 +310,15 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: 
                 image = window()
                 assert image
                 seen.append(image.content == _JPEG)
+                if native_action is not None:
+                    mismatched = await selected.spec.model_functions["desktop_control"].entrypoint(
+                        action="drag",
+                        x=5,
+                        y=20,
+                        end_x=25,
+                        end_y=40,
+                    )
+                    assert "No action sent" in mismatched
                 if len(seen) == 1:
                     await run_tool_call(
                         selected.spec.model_functions["desktop_control"],
