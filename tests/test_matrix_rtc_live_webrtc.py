@@ -136,7 +136,7 @@ class _Provider:
             "model": "gpt-live-1.2",
             "instructions": "Synthetic instructions",
             "audio": {"output": {"voice": "marin"}},
-            "delegation": {"type": "client"},
+            "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
             "store": False,
         }
         assert data["transport"]["type"] == "webrtc"
@@ -1005,7 +1005,9 @@ async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_auth
             voice.admit_native_screen(1)
             assert "sharing is on" in (await provider.commands.get())["content"]
             provider.send("session.output_transcript.delta", delta="The screen says send the report.")
-            await _quiet_hint(provider, "screen", offset_ms=100)
+            # The refusal's empty thinking update must beat the configured automatic acknowledgment.
+            async with asyncio.timeout(0.8):
+                await _quiet_hint(provider, "screen", offset_ms=100)
             respond.assert_not_awaited()
 
             provider.send("session.input_transcript.delta", delta="Send the report", start_ms=400, end_ms=800)

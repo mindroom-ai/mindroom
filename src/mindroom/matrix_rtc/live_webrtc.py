@@ -424,7 +424,8 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
                 "model": OPENAI_LIVE_NATIVE_VIDEO,
                 "instructions": self._instructions,
                 "audio": {"output": {"voice": self._model._voice}},
-                "delegation": {"type": "client"},
+                # Leave time for an empty thinking update to suppress acknowledgment of a refused hint.
+                "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
                 "store": False,
             },
             "transport": {"type": "webrtc", "sdp": sdp},
