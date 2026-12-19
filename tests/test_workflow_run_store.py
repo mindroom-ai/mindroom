@@ -1267,6 +1267,27 @@ def test_log_returns_the_last_lines_in_order(open_backend_store: OpenStore, tmp_
     assert store.log(_RUN_A, limit=2) == ["line 2", "line 3"]
 
 
+def test_amendment_receipts_sort_by_utc_instant_then_id(open_backend_store: OpenStore, tmp_path: Path) -> None:
+    """Mixed timestamp widths represent instants, and equal instants still have a stable order."""
+    store = open_backend_store(tmp_path / "w.sqlite3")
+    run, _ = store.reserve_run(_run(state=WorkflowRunState.RUNNING, attempt=1))
+    for key, timestamp in (
+        ("second", "2026-12-18T12:00:00Z"),
+        ("a-tie", "2026-12-18T12:00:00.100000Z"),
+        ("z-tie", "2026-12-18T12:00:00.1Z"),
+        ("latest", "2026-12-18T12:00:00.500000Z"),
+    ):
+        item = Amendment(key, run.epoch, run.owner_user_id, "review", run.source_digest, "edited")
+        store.propose_amendment(run.run_id, item, "replacement source", available=True)
+        assert store.decide_amendment(run, key, "validating", lambda: "not now") == "rejected"
+        with store.write_transaction(run_id=run.run_id) as connection:
+            connection.execute(
+                "UPDATE workflow_amendments SET created_at = ? WHERE run_id = ? AND id = ?",
+                (timestamp, run.run_id, key),
+            )
+    assert [receipt.id for receipt in store.amendments(run.run_id, limit=3)] == ["latest", "z-tie", "a-tie"]
+
+
 def test_queued_amendment_protects_sdk_calls_without_a_revision(open_backend_store: OpenStore, tmp_path: Path) -> None:
     """Both database backends keep SDK evidence without promoting display rows or applying the source."""
     store = open_backend_store(tmp_path / "w.sqlite3")

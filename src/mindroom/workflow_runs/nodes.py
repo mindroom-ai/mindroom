@@ -534,13 +534,14 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
             else:
                 request = replace(request, args=request.args | {"source_sha256": sha256})
     prefix.refresh(saved)
-    if candidate is not None:
-        entry = prefix.entries.get(key)
-        if entry is None:
-            await amendments.cross(engine, run, candidate, cut=key if root else None)
-        elif saved is None or saved.generation != entry.node.generation:
-            await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
-    if saved is not None and (strict or protected) and prefix.out_of_order(saved, strict=strict):
+    entry = prefix.entries.get(key) if candidate is not None else None
+    if candidate is not None and entry is not None and (saved is None or saved.generation != entry.node.generation):
+        await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
+    if (
+        saved is not None
+        and (entry is not None or (not strict and protected))
+        and prefix.out_of_order(saved, strict=strict)
+    ):
         await _changed_replay(engine, run, saved, prefix, candidate)
     if not strict and not protected:
         # Even adoption can attach to live work or expose an outcome outside the required history.
@@ -553,6 +554,8 @@ async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and recon
         if protected and saved is not None:
             _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
         raise
+    if candidate is not None and entry is None:
+        await amendments.cross(engine, run, candidate, cut=key if root else None)
     wire = wire_digest(request)
     cached = request.meta.get("cached") is not False
     digest = None

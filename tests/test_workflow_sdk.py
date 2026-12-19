@@ -1594,4 +1594,4 @@ def test_amendment_control_resets_consecutive_server_faults(sdk: ModuleType, mon
 
     monkeypatch.setattr(client._transport, "request_json", request)
     assert sdk.tool("test", "read") == "result"
-    assert decision.result() is True
+    assert decision.result(timeout=0) is True

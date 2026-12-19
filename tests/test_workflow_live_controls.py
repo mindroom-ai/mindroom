@@ -26,6 +26,7 @@ from tests.tool_job_helpers import wait_for_status
 from tests.workflow_helpers import HeldWrite
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     from starlette.types import Receive, Scope, Send
@@ -319,6 +320,7 @@ def main(args):
 @pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
 async def test_orphan_sleep_does_not_block_amendment_before_review(
     parity_stack: LocalWorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """An uncached list can lose its sleeping branch on ordinary recovery; edit the rest, not the orphan."""
@@ -326,6 +328,35 @@ async def test_orphan_sleep_does_not_block_amendment_before_review(
     stack.show()
     stack.counting_tool.answers[:] = [["one"], []]
     at_cut, release = tmp_path / "at-cut", tmp_path / "release"
+    old_engine, poll_receipt = stack.engine, nodes.node_receipt
+    polling, release_poll = asyncio.Event(), asyncio.Event()
+
+    async def hold_old_sleep(
+        engine: WorkflowEngine,
+        attempt: ScriptRunRecord,
+        node_id: str,
+        *,
+        wait: float,
+        known_state: str | None = None,
+        continuation: str | None = None,
+    ) -> NodeReceipt:
+        if engine is old_engine and attempt.workflow_run_id is not None:
+            node = await asyncio.to_thread(engine.store.node_by_id, attempt.workflow_run_id, node_id)
+            if node is not None and node.kind == "sleep":
+                polling.set()
+                await release_poll.wait()
+                msg = "The old listener was stopped."
+                raise ScriptRuntimeUnavailableError(msg)
+        return await poll_receipt(
+            engine,
+            attempt,
+            node_id,
+            wait=wait,
+            known_state=known_state,
+            continuation=continuation,
+        )
+
+    monkeypatch.setattr(nodes, "node_receipt", hold_old_sleep)
     source = """\
 from pathlib import Path
 import time
@@ -348,12 +379,15 @@ def main(args):
             None,
         )
 
-    await stack.until(lambda: waiting("sleep"))
-    orphan = waiting("sleep")
-    assert orphan is not None
-    assert not orphan.protected
-    await stack.restart(kill=True)
-    await stack.next_primary()
+    try:
+        await asyncio.wait_for(polling.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        orphan = waiting("sleep")
+        assert orphan is not None
+        assert not orphan.protected
+        await stack.restart(kill=True)
+        await stack.next_primary()
+    finally:
+        release_poll.set()
     await stack.until(at_cut.exists)
     assert stack.counting_tool.calls == 2
     assert stack.store.get_run(run_id).attempt == 2
@@ -1088,7 +1122,7 @@ def main(args):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tail", ["ask", "saved", "return"])
-async def test_shutdown_during_offer_persistence(  # noqa: C901, PLR0915 - ordered persistence, close and restart
+async def test_shutdown_during_offer_persistence(  # noqa: PLR0915 - ordered persistence, close and restart
     parity_stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
     tail: str,
@@ -1152,16 +1186,18 @@ async def test_shutdown_during_offer_persistence(  # noqa: C901, PLR0915 - order
     if tail != "return":
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             assert await response == "drain"
-        [offered] = local_stack.store.nodes(run_id)
-        assert (offered.key, offered.protected) == ("@0", NodeProtection.SEALED)
+        [original] = local_stack.store.nodes(run_id)
+        assert (original.key, original.protected) == ("@0", NodeProtection.NONE)
         assert local_stack.store.get_source(run_id, 1, "review") is None
         pending = local_stack.store.amendment(run_id, proposal["id"])
         assert pending is not None
-        assert pending.status == "validating"
+        assert pending.status == "queued"
     else:
         assert closing is not None
         await asyncio.wait_for(closing, timeout=SETTLE_TIMEOUT_SECONDS)
         assert local_stack.store.get_run(run_id).finished_at is not None
+        [original] = local_stack.store.nodes(run_id)
+        assert original.protected is NodeProtection.NONE
         assert not any(task.get_name() == f"workflow:{run_id}" for task in asyncio.all_tasks())
 
     await local_stack.restart()
@@ -1190,8 +1226,6 @@ async def test_shutdown_during_offer_persistence(  # noqa: C901, PLR0915 - order
         "return": ("original", 1, None, "overtaken"),
     }[tail]
     assert local_stack.counting_tool.lines == ["test"]
-    if tail != "return":
-        assert "resubmit" in (decision.detail or "")
 
 
 _SPILL = """\
@@ -1243,7 +1277,7 @@ def _damage_spill(stack: LocalWorkflowStack, node: WorkflowNode, *, missing: boo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery", ["skipped", "missing", "malformed", "retry"])
+@pytest.mark.parametrize("delivery", ["skipped", "missing", "unreadable", "malformed", "retry", "transient"])
 async def test_amendment_spill_delivery(
     parity_stack: LocalWorkflowStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1255,6 +1289,16 @@ async def test_amendment_spill_delivery(
     run = await stack.start(_SPILL)
     reads: list[str | None] = []
     record = nodes.node_record
+    stream = stack.store.iter_result_bytes
+    streams = 0
+    fault = PermissionError if delivery == "unreadable" else BlockingIOError
+
+    def read_spill(node: WorkflowNode) -> Generator[bytes]:
+        nonlocal streams
+        streams += 1
+        if streams == 1 or delivery == "unreadable":
+            raise fault(node.result_file)
+        yield from stream(node)
 
     async def retry_read(
         engine: WorkflowEngine,
@@ -1276,6 +1320,8 @@ async def test_amendment_spill_delivery(
             monkeypatch.setattr(nodes, "node_record", retry_read)
         if delivery in ("missing", "malformed"):
             _damage_spill(stack, spill, missing=delivery == "missing")
+        if delivery in ("unreadable", "transient"):
+            monkeypatch.setattr(stack.store, "iter_result_bytes", read_spill)
         candidate = _SPILL.replace('"original"', '"candidate"')
         if delivery == "skipped":
             # Simulate a client that admits the receipt but never GETs its spilled body.
@@ -1283,7 +1329,7 @@ async def test_amendment_spill_delivery(
                 "    replayed = parallel",
                 '    sdk._gateway().result = lambda node_id: "not read"\n    replayed = parallel',
             )
-        if delivery != "skipped":
+        else:
             take_over = '    tool("counter", "append", line="new")\n    return ["candidate"'
             candidate = candidate.replace('    return ["candidate"', take_over)
         await _amend(stack, run.run_id, source=candidate, reason="delivery")
@@ -1291,7 +1337,7 @@ async def test_amendment_spill_delivery(
         release.set()
     done = await stack.engine.wait(run.run_id)
     [decision] = stack.store.amendments(run.run_id)
-    accepted = delivery == "retry"
+    accepted = delivery in ("retry", "transient")
     assert (done.result, decision.status, stack.counting_tool.lines) == (
         ["candidate" if accepted else "original", [8388672, "recorded failure"]],
         "applied" if accepted else "rejected",
@@ -1299,8 +1345,8 @@ async def test_amendment_spill_delivery(
     )
     if delivery in ("retry", "missing"):
         assert set(reads) == {f"v:{decision.id}"}
-    if accepted:
-        assert len(reads) == 2
+        assert delivery == "missing" or len(reads) == 2
+    assert streams == {"unreadable": 1, "transient": 2}.get(delivery, 0)
 
 
 @pytest.mark.asyncio

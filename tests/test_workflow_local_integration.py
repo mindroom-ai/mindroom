@@ -157,10 +157,14 @@ async def _serve_stack(
             access_log=False,
         ) as port:
             stack.gateway_url = stack.scripts.gateway_url = f"http://127.0.0.1:{port}/api/script-gateway"
-            yield stack
-            for run in stack.store.list_runs(include_finished=False):
-                await stack.engine.cancel(run.run_id, reason="The test ended.")
-            await stack.close()
+            try:
+                yield stack
+            finally:
+                try:
+                    for run in stack.store.list_runs(include_finished=False):
+                        await stack.engine.cancel(run.run_id, reason="The test ended.")
+                finally:
+                    await stack.close()
 
 
 @pytest.fixture

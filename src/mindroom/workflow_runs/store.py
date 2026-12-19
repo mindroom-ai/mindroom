@@ -489,10 +489,12 @@ class WorkflowRunStore:
 
     def amendments(self, run_id: str, limit: int = 10) -> list[Amendment]:
         """Read the most recent proposal receipts without loading source."""
+        # Sort the UTC second and its zero-padded microseconds before the stable tie-break.
         with self.read_connection() as connection:
             rows = connection.execute(
                 f"SELECT {_AMENDMENT_FIELDS} FROM workflow_amendments WHERE run_id = ? "  # noqa: S608
-                "ORDER BY created_at DESC LIMIT ?",
+                "ORDER BY substr(created_at, 1, 19) DESC, "
+                "substr(replace(substr(created_at, 21), 'Z', '') || '000000', 1, 6) DESC, id DESC LIMIT ?",
                 (run_id, limit),
             ).fetchall()
         return [_amendment(row) for row in rows]
@@ -562,8 +564,9 @@ class WorkflowRunStore:
                 raise SupersededAttemptError(run.run_id)
             if status == "applied" and (pending["status"] != "validating" or pending["epoch"] != run.epoch):
                 raise SupersededAttemptError(run.run_id)
-            interrupted = status == pending["status"] == "validating"
-            refusal = _VALIDATION_INTERRUPTED if interrupted else admit()  # Re-admit on each transaction retry.
+            refusal = admit()  # Re-admit on each transaction retry, including interrupted offers.
+            if status == pending["status"] == "validating":
+                refusal = _VALIDATION_INTERRUPTED
             if status == "validating" and refusal is None:
                 return _offer_cut(connection, run, pending)
             decision = "rejected" if refusal is not None else status

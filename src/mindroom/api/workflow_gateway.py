@@ -258,7 +258,7 @@ async def _validate_spill(
         with closing(engine.store.iter_result_bytes(node)) as parts:
             async for part in iterate_in_threadpool(parts):
                 yield part
-    except FileNotFoundError:
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError):
         # The body already started; durably reject so the transport retry gets the control response.
         await nodes.result_delivery(engine, attempt, node, continuation, complete=False)
         raise

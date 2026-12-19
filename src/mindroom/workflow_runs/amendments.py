@@ -14,6 +14,7 @@ from mindroom.workflow_runs.replay import Prefix
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from threading import Event
 
     from mindroom.workflow_runs.engine import WorkflowEngine
@@ -55,6 +56,12 @@ def _require_open(shutdown: Event) -> None:
         raise ScriptRuntimeUnavailableError(msg)
 
 
+def _admit_while_open(shutdown: Event, refusal: Callable[[], str | None]) -> str | None:
+    detail = refusal()
+    _require_open(shutdown)
+    return detail
+
+
 def verify_continuation(engine: WorkflowEngine, run: WorkflowRun, token: str | None) -> Validation | None:
     """Route the current revision or its candidate, including a lost transfer acknowledgement."""
     current = engine.validations.get(run.run_id)
@@ -78,6 +85,25 @@ def _incompatible() -> str:
     return "This worker SDK cannot validate an amendment."
 
 
+async def _offer(engine: WorkflowEngine, run: WorkflowRun, cut: str, *, compatible: bool, drain_safe: bool) -> None:
+    pending = await run_blocking_until_complete(engine.store.pending_amendment, run.run_id)
+    if pending is None or engine.shutting_down:
+        return
+    _require_current(engine, run)
+    authorize = engine.live_control_refusal(run) if compatible else _incompatible
+    admit = partial(_admit_while_open, engine.shutdown_signal, authorize)
+    try:
+        offer = await run_blocking_until_complete(engine.store.decide_amendment, run, pending, "validating", admit)
+    except ScriptRuntimeUnavailableError:
+        if not (drain_safe and engine.shutting_down):
+            raise
+    else:
+        if isinstance(offer, tuple):
+            source, rows = offer
+            engine.validations[run.run_id] = Validation(pending, source, cut, Prefix.load(rows))
+    _require_current(engine, run)
+
+
 async def cross(
     engine: WorkflowEngine,
     run: WorkflowRun,
@@ -91,16 +117,7 @@ async def cross(
     _require_current(engine, run)
     run_id = run.run_id
     if candidate is None and cut is not None and not engine.shutting_down and run_id not in engine.validations:
-        pending = await run_blocking_until_complete(engine.store.pending_amendment, run_id)
-        if pending is not None and not engine.shutting_down:
-            _require_current(engine, run)
-            authorize = engine.live_control_refusal(run) if compatible else _incompatible
-            decide = engine.store.decide_amendment
-            offer = await run_blocking_until_complete(decide, run, pending, "validating", authorize)
-            if isinstance(offer, tuple):
-                source, rows = offer
-                engine.validations[run_id] = Validation(pending, source, cut, Prefix.load(rows))
-            _require_current(engine, run)
+        await _offer(engine, run, cut, compatible=compatible, drain_safe=drain_safe)
     if drain_safe and candidate is None and engine.shutting_down:
         return  # Current progress and reports can drain until actual revocation without offering a cut.
     _require_open(engine.shutdown_signal)
@@ -123,12 +140,7 @@ async def settle(engine: WorkflowEngine, run: WorkflowRun, candidate: Validation
     prefix = candidate.prefix
     prefix.failure = prefix.failure or detail
     refusal = engine.live_control_refusal(run) if prefix.failure is None else lambda: prefix.failure
-
-    def admit() -> str | None:
-        detail = refusal()
-        _require_open(engine.shutdown_signal)
-        return detail
-
+    admit = partial(_admit_while_open, engine.shutdown_signal, refusal)
     commit = partial(engine.store.decide_amendment, offered=[entry.node for entry in prefix.entries.values()])
     decision = await run_blocking_until_complete(commit, run, candidate.revision, "applied", admit)
     assert isinstance(decision, str)

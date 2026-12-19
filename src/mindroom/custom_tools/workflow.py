@@ -510,6 +510,9 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             status["amendments"] = [_amendment_receipt(item) for item in amendments]
         if include_source:
             status["source"] = run.source
+            if amendments:
+                # The run snapshot can precede the receipts during transfer.
+                status["source_digest"] = run.source_digest
         if messages:
             status["messages"] = await run_blocking_until_complete(all_messages, store, run.run_id)
             status["shared_state"] = await run_blocking_until_complete(all_state, store, run.run_id)

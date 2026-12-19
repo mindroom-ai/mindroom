@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
-from psycopg.errors import SerializationFailure
 
 from mindroom.budgets.run_budget import RunCostBudget, run_cost_budget_scope
 from mindroom.config.agent import TeamConfig
@@ -686,6 +685,70 @@ async def reload_stack(tmp_path: Path, workflow_database: ResolvedStoreDatabase)
 
 
 @pytest.mark.asyncio
+async def test_candidate_must_validate_group_members_before_transfer(reload_stack: WorkflowStack) -> None:
+    """A malformed first new root group is not evidence of a successful replay."""
+    stack = reload_stack
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    proposal = json.loads(
+        await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review"),
+    )
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    async with stack.http() as client:
+        invalid = await client.post(
+            "nodes",
+            json={"key": "@0", "kind": "group", "args": {"op": "parallel"}, "meta": {"members": [1]}},
+            headers={"X-Workflow-Continuation": f"v:{proposal['id']}"},
+        )
+    assert (invalid.status_code, invalid.json()["detail"]["amendment"]) == (412, "rejected")
+    await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    assert (_run(stack).revision, _run(stack).result, stack.store.nodes(stack.run_id)) == (None, "original", [])
+
+
+@pytest.mark.asyncio
+async def test_get_identifies_source_read_before_amendment_transfer(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The digest labels the included source even if the receipts are read after the transfer."""
+    stack = reload_stack
+    run = _run(stack)
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    proposal = json.loads(
+        await stack.call(
+            "workflow_write",
+            action="amend",
+            run_id=run.run_id,
+            source=SCRIPT + "\n# Edited\n",
+            reason="review",
+        ),
+    )
+    with pytest.raises(amendments.AmendmentControl, match=r"^offer$"):
+        await nodes.finish(stack.engine, attempt, result="original", error=None, continuation=original)
+    hold = HeldWrite(stack.store, "amendments", monkeypatch)
+    read = asyncio.create_task(stack.call("workflow_read", action="get", run_id=run.run_id, include_source=True))
+    try:
+        await hold.reached()
+        with pytest.raises(amendments.AmendmentControl, match=r"^applied$"):
+            await nodes.finish(stack.engine, attempt, result="edited", error=None, continuation=f"v:{proposal['id']}")
+    finally:
+        await hold.release()
+    observed = json.loads(await read)
+    [receipt] = observed["amendments"]
+    assert (observed["source"], observed["source_digest"]) == (run.source, run.source_digest)
+    assert (receipt["status"], receipt["from_digest"], receipt["to_digest"]) == (
+        "applied",
+        run.source_digest,
+        _run(stack).source_digest,
+    )
+    assert receipt["from_digest"] != receipt["to_digest"]
+    without_source = json.loads(await stack.call("workflow_read", action="get", run_id=run.run_id))
+    assert "source_digest" not in without_source
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("workflow_database", ["sqlite", "postgres"], indirect=True)
 @pytest.mark.parametrize("transport", ["crew", "relay"])
 @pytest.mark.parametrize("action", ["steer", "amend"])
@@ -893,6 +956,8 @@ async def test_live_control_rechecks_access_on_postgres_retry(
     action: str,
 ) -> None:
     """A fresh transaction that lost its first write to serialization must not use a stale admission."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
     stack = reload_stack
     config = stack.context.config
     stack.context = replace(stack.context, config_provider=lambda: config)
@@ -959,6 +1024,8 @@ async def test_amendment_requires_direct_workflow_after_reload(  # noqa: PLR0915
             nonlocal rolled_back
             updated = write(db, run, changes)
             if reload_at == "retry" and changes.get("revision") == revision and not rolled_back:
+                from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
                 rolled_back = True
                 raise SerializationFailure
             return updated
@@ -1024,6 +1091,52 @@ async def test_close_drains_report_before_its_first_task_step(stack: WorkflowSta
         await report
     await asyncio.wait_for(closing, timeout=SETTLE_TIMEOUT_SECONDS)
     assert _run(stack).result == "current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workflow_database", ["postgres"], indirect=True)
+async def test_offer_retry_rechecks_shutdown_before_sealing_cut(
+    reload_stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An offered cut rolled back by serialization cannot be created by its retry during drain."""
+    from psycopg.errors import SerializationFailure  # noqa: PLC0415 - Optional PostgreSQL test dependency.
+
+    stack = reload_stack
+    attempt = stack.attempt
+    original = WORKFLOW_INITIAL_CONTINUATION
+    await nodes.submit_node(stack.engine, attempt, NodeRequest("@0", "value", {"op": "now"}, {}), continuation=original)
+    await stack.call("workflow_write", action="amend", run_id=stack.run_id, source=SCRIPT, reason="review")
+    offer = store_module._offer_cut
+    calls = 0
+
+    def roll_back(*args: Any) -> tuple[str, list[WorkflowNode]] | None:  # noqa: ANN401 - store callback arguments
+        nonlocal calls
+        calls += 1
+        result = offer(*args)
+        if calls == 1:
+            raise SerializationFailure
+        return result
+
+    monkeypatch.setattr(store_module, "_offer_cut", roll_back)
+    hold = HeldWrite(store_module, "_offer_cut", monkeypatch)
+    report = asyncio.create_task(
+        nodes.finish(stack.engine, attempt, result="current", error=None, continuation=original),
+    )
+    try:
+        await hold.reached()
+        stack.engine.begin_shutdown()
+    finally:
+        await hold.release()
+    await report
+    [saved] = stack.store.nodes(stack.run_id)
+    [decision] = stack.store.amendments(stack.run_id)
+    assert (calls, saved.protected, decision.status, _run(stack).result) == (
+        1,
+        NodeProtection.NONE,
+        "overtaken",
+        "current",
+    )
 
 
 @pytest.mark.asyncio
