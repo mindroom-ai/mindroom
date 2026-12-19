@@ -91,7 +91,7 @@ def _roster(  # noqa: C901 - keep the ordered route checks together
     for agent in agents:
         agent_tools = resolve_agent_tools(config, agent, tools)
         entry = next((entry for entry in agent_tools.candidates() if entry.name == "shell"), None)
-        if entry is None or not tools.available("shell") or not agent_tools.runs_in_worker("shell", placement):
+        if entry is None or not tools.available("shell") or not agent_tools.ordinary_tool_route("shell", placement):
             continue
         for requester, login in requesters:
             try:

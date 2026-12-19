@@ -54,7 +54,7 @@ def resolve_computer_browser_provider(
     # Match normal toolkit placement.
     if tools is None:
         tools = config_plugins(config, runtime_paths).tools
-    if not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
+    if not resolve_agent_tools(config, agent_name, tools).ordinary_tool_route(
         provider,
         tool_placement(runtime_paths, tools),
     ):

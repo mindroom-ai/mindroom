@@ -243,6 +243,24 @@ async def _connect(
     )
 
 
+@pytest.mark.parametrize("scratch", [False, True], ids=["ordinary", "scratch"])
+def test_roster_only_advertises_available_ordinary_workers(
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    scratch: bool,
+) -> None:
+    """A scratch worker does not offer the named or private agent's ordinary SSH route."""
+    env = {**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"}
+    if scratch:
+        env["MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE"] = "https://workers.example.org/{worker}"
+    paths = replace(paths, process_env=env)
+    rows = desired_links(config, paths, AgentReplyMembershipIndex())
+    assert [row["allowed_logins"] for row in rows] == ([] if scratch else [["alice@github"], ["alice@github"]])
+    if scratch:
+        assert not read_links(paths).links
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("agent", "private_names"), [("mind", frozenset({"mind"})), ("mine", frozenset())])
 async def test_connect_order(
