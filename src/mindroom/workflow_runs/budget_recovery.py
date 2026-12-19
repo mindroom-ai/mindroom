@@ -102,7 +102,11 @@ class BudgetRecovery:
         )
 
     def _stopped(self, run: WorkflowRun) -> bool:
-        return self.engine.closed or self.engine.is_stopping(run.run_id) or run.state in TERMINAL_RUN_STATES
+        return (
+            self.engine.closed
+            or self.engine.is_stopping(run.run_id, epoch=run.epoch)
+            or run.state in TERMINAL_RUN_STATES
+        )
 
     async def ensure(self, run: WorkflowRun) -> None:
         """On the first admission, restore the outermost missing scope and its live descendants."""

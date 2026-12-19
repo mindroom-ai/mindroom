@@ -415,6 +415,20 @@ def agent_tool_middleware(build: AgentBuild) -> tuple[ToolMiddleware, ...]:
     return with_job_admission(build.tool_jobs, build.tool_policy)
 
 
+def _inline_workflow_control(call: ToolCall, *, depth: int) -> bool:
+    if (call.function.registered_toolkit, call.function.name) != ("workflow", "workflow_write") or (
+        call.arguments.get("action") not in ("steer", "amend")
+    ):
+        return False
+    if depth > 0:
+        msg = "Live workflow controls require the direct owner in the same conversation."
+        raise ValueError(msg)
+    if call.arguments.get(BACKGROUND_AFTER) is not None:
+        msg = f"Omit {BACKGROUND_AFTER} for inline workflow controls."
+        raise ValueError(msg)
+    return True
+
+
 async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCall, call_next: ToolNext) -> object:
     """Admit one call: run it here, as a managed job, or not at all when a job-gated call cannot become one."""
     scope = _job_scope()
@@ -422,6 +436,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     job_call = (
         None if tool is None else JobCall(tool=tool, arguments=call.arguments, context=call.context, team=actor.team)
     )
+    live_control = _inline_workflow_control(call, depth=actor.depth)
     service = read_service(call.function, call.arguments)
     # A call that asks for its approval as its job never runs without becoming one.
     job_approval = call.function.gate is ToolGate.JOB
@@ -436,7 +451,16 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
-    mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
+    mode = (
+        "inline"
+        if live_control
+        else wait_mode(
+            job_call.tool,
+            depth=actor.depth,
+            context=scope.context,
+            inline_only=actor.inline_only,
+        )
+    )
     if service:
         if mode != "managed":
             raise ValueError(SERVICE_REQUIRES_MANAGED_CALL)

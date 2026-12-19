@@ -1301,9 +1301,12 @@ def bot_in_room(bot: AgentBot | None, room_id: str | None) -> bool | None:
     A bot knows the rooms it is in once it has completed its first sync: one that is not built yet, or is still
     logging in, is starting as well.
     """
-    if bot is None or bot.client is None or not bot.first_sync_complete:
+    if bot is None:
         return None
-    return room_id in bot.client.rooms
+    client = bot.client
+    if client is None or not bot.first_sync_complete:
+        return None
+    return room_id in client.rooms
 
 
 def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: ToolRuntimeContext | None) -> bool:

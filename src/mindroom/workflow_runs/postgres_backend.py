@@ -28,9 +28,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
 
-__all__ = ["PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
+__all__ = ["AMENDMENT_SCHEMA", "PostgresBackend", "PostgresConnection", "PostgresSchemaError"]
 
-_PG_SCHEMA_VERSION = 3
+_PG_SCHEMA_VERSION = 5
 
 # SQLite's on-disk names are kept unchanged. Only SQL written by this package
 # goes through the renderer; all user values are bound as parameters.
@@ -43,6 +43,7 @@ _TABLE_NAMES = (
     "workflow_runs",
     "workflow_sources",
     "workflow_nodes",
+    "workflow_amendments",
     "workflow_log",
     "workflow_peer_names",
     "workflow_messages",
@@ -222,11 +223,35 @@ def _initialize(pool: ConnectionPool, schema: str | None, expected: UUID | None)
 
 
 def _upgrade(schema: str, version: int) -> Iterable[str] | None:
-    if version not in (1, 2):
+    if version == 4:
+        return (_render(schema, _ADD_ABANDONED),)
+    if version not in (1, 2, 3):
         return None
     # Early v1 builds also lacked attribution. Keep the existing generation and ledger intact.
     v2 = (_ADD_BUDGET_STOP, *_USAGE_OWNER_SCHEMA) if version == 1 else ()
-    return (_render(schema, statement) for statement in (*v2, *_SETTLEMENT_REVISION_UPGRADE))
+    v3 = _SETTLEMENT_REVISION_UPGRADE if version < 3 else ()
+    return (
+        _render(schema, statement) for statement in (*v2, *v3, *_AMENDMENT_COLUMNS, *AMENDMENT_SCHEMA, _ADD_ABANDONED)
+    )
+
+
+AMENDMENT_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_amendments (
+        run_id TEXT NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        id TEXT NOT NULL, epoch BIGINT NOT NULL, author TEXT NOT NULL, reason TEXT NOT NULL,
+        from_digest TEXT NOT NULL, to_digest TEXT NOT NULL, status TEXT NOT NULL, detail TEXT,
+        source TEXT, created_at TEXT NOT NULL, PRIMARY KEY (run_id, id)
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS workflow_amendment_pending ON workflow_amendments(run_id) WHERE source IS NOT NULL",
+)
+_AMENDMENT_COLUMNS = (
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS revision TEXT",
+    "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS wire_digest TEXT",
+    "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS protected INTEGER NOT NULL DEFAULT 0",
+)
+_ADD_ABANDONED = "ALTER TABLE workflow_nodes ADD COLUMN IF NOT EXISTS abandoned INTEGER NOT NULL DEFAULT 0"
 
 
 _ADD_BUDGET_STOP = "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS budget_stop_json TEXT NOT NULL DEFAULT 'null'"
@@ -271,7 +296,7 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS workflow_runs (
         run_id TEXT COLLATE "C" PRIMARY KEY, origin_job_id TEXT COLLATE "C" UNIQUE, reservation_digest TEXT NOT NULL,
         parent_run_id TEXT COLLATE "C", parent_node_key TEXT COLLATE "C", depth BIGINT NOT NULL,
-        epoch BIGINT NOT NULL, owner TEXT COLLATE "C", claims_json TEXT NOT NULL,
+        epoch BIGINT NOT NULL, owner TEXT COLLATE "C", claims_json TEXT NOT NULL, revision TEXT,
         agent_name TEXT COLLATE "C" NOT NULL, owner_user_id TEXT COLLATE "C" NOT NULL,
         room_id TEXT COLLATE "C" NOT NULL, thread_root_event_id TEXT COLLATE "C",
         execution_identity_json TEXT NOT NULL, persona_json TEXT NOT NULL, title TEXT, description TEXT, status_text BYTEA,
@@ -285,6 +310,7 @@ _SCHEMA = (
         settlement_revision BIGINT NOT NULL DEFAULT 0
     )
     """,
+    *AMENDMENT_SCHEMA,
     "CREATE INDEX IF NOT EXISTS workflow_runs_script_run_idx ON workflow_runs(script_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_parent_run_idx ON workflow_runs(parent_run_id)",
     "CREATE INDEX IF NOT EXISTS workflow_runs_owner_state_idx ON workflow_runs(agent_name, owner_user_id, parent_run_id, state)",
@@ -293,6 +319,7 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS workflow_nodes (
         run_id TEXT COLLATE "C" NOT NULL REFERENCES workflow_runs(run_id) ON DELETE CASCADE,
+        wire_digest TEXT, protected INTEGER NOT NULL DEFAULT 0, abandoned INTEGER NOT NULL DEFAULT 0,
         key TEXT COLLATE "C" NOT NULL, seq BIGINT NOT NULL, kind TEXT COLLATE "C" NOT NULL,
         lane TEXT COLLATE "C" NOT NULL, idx BIGINT NOT NULL,
         digest TEXT NOT NULL, request_json TEXT NOT NULL, generation BIGINT NOT NULL, attempt BIGINT NOT NULL,

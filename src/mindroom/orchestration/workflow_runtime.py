@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.config.main import Config
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
@@ -118,6 +119,7 @@ class WorkflowRuntimeLifecycle:
 
     async def start(self) -> None:
         """Follow each pass of the script runtime, which records the attempts that ended, and show the runs."""
+        self.engine.live_control_authorized = self._live_control_authorized
         self.engine.owner_access = self._access
         self.engine.owner_limits = workflow_limits
         self.engine.agents = self._agents
@@ -166,6 +168,10 @@ class WorkflowRuntimeLifecycle:
         """Return the name of the running bot that serves a run: the team's for a run of its member, as it posts."""
         bot = self.script_runtime.resolver.serving_bot(run)
         return None if bot is None else bot.agent_name
+
+    def _live_control_authorized(self, run: WorkflowRun, config: Config) -> bool:
+        """Check published Matrix access without resolving a context or waiting on the loop from the writer."""
+        return self.script_runtime.resolver.is_authorized(run, config=config) is True
 
     def _access(self, run: WorkflowRun) -> ResumeAccess:
         """Return what the next attempt of a run starts with, from its saved owner's live runtime.

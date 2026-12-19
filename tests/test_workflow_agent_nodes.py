@@ -2086,12 +2086,12 @@ async def test_call_is_waited_for_also_when_the_look_at_its_run_failed_as_it_sta
     stack.child_script(answer("done"))
     states, failed = stack.store.node_states, []
 
-    def fails_once(run_id: str) -> object:
+    def fails_once(run_id: str, attempt: int) -> object:
         if not failed:
             failed.append(run_id)
             msg = "database is locked"
             raise sqlite3.OperationalError(msg)
-        return states(run_id)
+        return states(run_id, attempt)
 
     monkeypatch.setattr(stack.store, "node_states", fails_once)
 

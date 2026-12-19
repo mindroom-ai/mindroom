@@ -10,7 +10,7 @@ import json
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -980,19 +980,41 @@ async def test_engine_remembers_an_attempt_only_until_it_has_ended(stack: Workfl
 
 
 @pytest.mark.asyncio
-async def test_request_that_was_let_in_before_its_attempt_was_replaced_gets_no_receipt(stack: WorkflowStack) -> None:
+async def test_request_that_was_let_in_before_its_attempt_was_replaced_gets_no_receipt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A request is let in when it arrives and decided under the run's lock, where the next attempt may be by then.
 
     Its key may be a call of that attempt already: the old script still gets the refusal, and no receipt of it.
     """
-    old, let_in = stack.attempt, stack.store.get_run(stack.run_id)
+    old = stack.attempt
     await stack.result("@0", "tool", _APPEND)
-    await stack.end_attempt(ScriptRunState.FAILED)
-    await stack.resume(stack.run_id)
-    assert (await stack.submit("@0", "tool", _APPEND)).cached
+    entering, release = asyncio.Event(), asyncio.Event()
+    condition = stack.engine.condition
 
-    with pytest.raises(SupersededAttemptError):
-        await nodes_module.admit(stack.engine, let_in, old, NodeRequest("@0", "tool", _APPEND, {}))
+    @asynccontextmanager
+    async def hold_entry(run_id: str) -> AsyncIterator[None]:
+        entering.set()
+        await release.wait()
+        async with condition(run_id):
+            yield
+
+    async def original_request() -> None:
+        with pytest.raises(SupersededAttemptError):
+            await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _APPEND, {}))
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as requests:
+        with monkeypatch.context() as patch:
+            patch.setattr(stack.engine, "condition", hold_entry)
+            requests.create_task(original_request())
+            await entering.wait()
+        try:
+            await stack.end_attempt(ScriptRunState.FAILED)
+            await stack.resume(stack.run_id)
+            assert (await stack.submit("@0", "tool", _APPEND)).cached
+        finally:
+            release.set()
     # And the engine keeps nothing for the attempt that the run left behind.
     assert list(stack.engine.launched) == [stack.attempt.run_id]
 
@@ -1904,7 +1926,7 @@ async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack:
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         await asyncio.gather(
-            nodes_module.append_log(stack.engine, stack.attempt, "The tide is in."),
+            nodes_module.write_progress(stack.engine, stack.attempt, "The tide is in.", status=False),
             *(stack.submit("@0", "tool", _APPEND) for _ in range(2)),
         )
         ticks_while_waiting = ticks

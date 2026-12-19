@@ -22,9 +22,10 @@ from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool c
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.lifecycle import budget_for_child_admission, running_child_id, running_child_run
 from mindroom.delegation.state import child_execution_identity
+from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
 from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
@@ -36,12 +37,14 @@ from mindroom.tool_jobs.runtime import (
     legacy_call_job_id,
     workflow_job_standing,
 )
+from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import (
     current_tool_call,
     get_detached_requester_context,
     get_tool_runtime_context,
 )
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.output_files import active_tool_output_file_request, current_tool_output_file_request
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
@@ -51,8 +54,9 @@ from mindroom.tool_system.runtime_context import (
     with_derived_turn_restrictions,
 )
 from mindroom.tool_system.tool_schema import closed_parameters, validated_entrypoint
-from mindroom.tool_system.worker_routing import durable_conversation_scope
+from mindroom.tool_system.worker_routing import durable_conversation_scope, parse_tool_execution_identity_payload
 from mindroom.tools.native_helpers import validate_action_params
+from mindroom.turn_origin import TurnIntent
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 from mindroom.workflow_constants import WORKFLOW_SCOPE_RECEIPT_PREFIX
 from mindroom.workflow_runs.answers import handle_workflow_answer
@@ -72,7 +76,9 @@ from mindroom.workflow_runs.limits import (
 from mindroom.workflow_runs.models import (
     LIVE_NODE_STATES,
     NESTED_CALLER_OWNER_PREFIX,
+    SERVED_RUN_STATES,
     TERMINAL_RUN_STATES,
+    Amendment,
     WorkflowNodeState,
     WorkflowRun,
     WorkflowRunState,
@@ -80,7 +86,7 @@ from mindroom.workflow_runs.models import (
     nested_owner_parent,
 )
 from mindroom.workflow_runs.nodes import resolve_source
-from mindroom.workflow_runs.peers import all_messages, all_state
+from mindroom.workflow_runs.peers import all_messages, all_state, steer
 from mindroom.workflow_runs.replay import calling_node, nested_key, result_digest
 from mindroom.workflow_runs.saved import list_saved, save_source
 from mindroom.workflow_runs.start import (
@@ -109,6 +115,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolExecutionContext
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
@@ -117,18 +124,19 @@ __all__ = ["WorkflowTools", "continued_workflow_job", "handle_workflow_event", "
 _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
-Run durable Python. `start` with one of `source`, `path`, or saved `name` (optional `args`, `title`, `description`, `max_concurrent`, `resource_profile`, `max_cost_usd`); `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
+Run durable Python with `start` using one of `source`, `path`, or saved `name` (optional `resource_profile`, `max_cost_usd`). Use `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
+In the run's conversation, `steer` sends `message` to its inbox, and `amend` queues a full replacement `source` or `path` with `reason`, keeping past calls. Check `workflow_read(action="get")` for the decision.
 
-    from mindroom.workflow import agent, foreach, parallel, spawn, shell, tool, PartialFailure
+    from mindroom.workflow import agent, parallel, shell
     def main(args):
-        try: notes = foreach(args["items"], lambda x: agent(f"Review {x}", agent_name=args.get("agent")))
-        except PartialFailure as e: notes = e.ok
-        checks = parallel([lambda: agent("Review", title="Review changes"), lambda: shell("pytest").output])
-        return spawn("editor", system_prompt="Edit the report").ask(str([notes, checks]))
+        return parallel([
+            lambda: agent(args["review"], agent_name=args.get("agent")),
+            lambda: shell("pytest").output,
+        ])
 
-agent(task, *, agent_name=None, title=None, name=None, model=None, system_prompt=None, schema=None, minimal=False, output_path=None, ...): fresh copy by default; title only labels, name addresses peers. shell(cmd) -> .ok, .exit_code, .output. tool("kit.fn", **kwargs) calls tools. status(text) updates live run progress. Return text or JSON; MindRoom calls main(args). Resume replays Python and reuses saved calls: write via shell/tool/agent; check indeterminate effects before rerun.
-Managed root starts/resumes return a job handle when background_after is omitted, null, or 0; headless waits for the run to bind. A positive background_after bounds the wait for the result, including headless setup. A headless handle omits run_id if the wait ends before binding. Nested calls stay inline; omit background_after. Headless jobs are cancelled and drained when the send ends: wait or collect before answering.
-Call workflow_read(action="help") for advanced features (peers, shared state, schemas), saved workflows, and available agents and models.
+agent(task, agent_name=...) runs a fresh agent. shell(cmd) -> .ok, .exit_code, .output. MindRoom calls main(args). Return text or JSON. Write through shell/tool/agent so replay keeps their results. Check indeterminate effects before rerunning.
+Managed root starts/resumes return jobs by default. A positive background_after bounds the wait. Nested calls and live controls stay inline; omit background_after. Headless jobs end when the send ends; wait or collect before answering.
+Call workflow_read(action="help") for the SDK, saved workflows, and available agents and models.
 """
 _WORKFLOW_SDK_GUIDE = """\
 Advanced workflow reference
@@ -180,6 +188,8 @@ _WRITE_ALLOWED: dict[str, frozenset[str]] = {
         },
     ),
     "cancel": frozenset({"run_id"}),
+    "steer": frozenset({"run_id", "message"}),
+    "amend": frozenset({"run_id", "source", "path", "reason"}),
     "resume": frozenset({"run_id", "source", "path", "rerun", "max_cost_usd"}),
     "save": frozenset({"run_id", "name", "description"}),
 }
@@ -191,6 +201,8 @@ _REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
     "get": ("run_id",),
     "node": ("run_id", "node_id"),
     "cancel": ("run_id",),
+    "steer": ("run_id", "message"),
+    "amend": ("run_id", "reason"),
     "resume": ("run_id",),
     "save": ("run_id", "name"),
 }
@@ -321,7 +333,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
     @tool(description=_WORKFLOW_WRITE_DESCRIPTION, offer_background_after=True, offer_output_path=False)
     async def workflow_write(
         self,
-        action: Literal["start", "cancel", "resume", "save"],
+        action: Literal["start", "cancel", "resume", "save", "steer", "amend"],
         run_id: str | None = None,
         source: str | None = None,
         path: str | None = None,
@@ -333,16 +345,19 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         max_cost_usd: float | None = None,
         rerun: list[str] | None = None,
         description: str | None = None,
+        message: str | None = None,
+        reason: str | None = None,
     ) -> str:
-        """Start, cancel, resume, or save durable background Python workflows."""
+        """Manage durable Python workflows and change the future of a live run."""
         arguments: dict[str, Any] = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         _validate_workflow_params(_WORKFLOW_WRITE, action, arguments)
         if action in ("start", "resume"):
             return await self._run_write(action, arguments)
-        if action == "cancel":
-            assert run_id is not None
-            return await self._cancel(run_id)
         assert run_id is not None
+        if action == "cancel":
+            return await self._cancel(run_id)
+        if action in ("steer", "amend"):
+            return await _live_control(action, run_id, arguments)
         assert name is not None
         async with _storage() as (store, owner):
             run = await run_blocking_until_complete(_owned, store, owner, run_id)
@@ -492,8 +507,13 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
                 if (node.kind != "group" or "child_run_id" in node.links) and node.state in shown
             ],
         }
+        if amendments := await run_blocking_until_complete(store.amendments, run.run_id):
+            status["amendments"] = [_amendment_receipt(item) for item in amendments]
         if include_source:
             status["source"] = run.source
+            if amendments:
+                # The run snapshot can precede the receipts during transfer.
+                status["source_digest"] = run.source_digest
         if messages:
             status["messages"] = await run_blocking_until_complete(all_messages, store, run.run_id)
             status["shared_state"] = await run_blocking_until_complete(all_state, store, run.run_id)
@@ -764,6 +784,128 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
         )
         await engine.nest(reopened)
         return reopened
+
+
+def _matches_live_owner(identity: ToolExecutionIdentity, run: WorkflowRun) -> bool:
+    try:
+        owner = parse_tool_execution_identity_payload(run.execution_identity)
+    except TypeError:
+        return False
+    # The resolved thread is stable across a thread's first turn and follow-ups; self transport can be implicit.
+    return owner.recipient == identity.recipient and identity == replace(
+        owner,
+        thread_id=identity.thread_id,
+        transport_agent_name=identity.transport_agent_name,
+    )
+
+
+def _require_live_owner(context: ToolRuntimeContext, run: WorkflowRun) -> None:
+    identity = context.execution_identity
+    call = current_tool_call()
+    if (
+        identity.channel != "matrix"
+        or identity.room_id is None
+        or identity.session_id in (None, DETACHED_SESSION_ID)
+        or identity.recipient != context.agent_name
+        or not _matches_live_owner(identity, run)
+        or (run.room_id, run.thread_root_event_id)
+        != (durable_conversation_scope(identity), identity.resolved_thread_id)
+        or run.parent_run_id is not None
+        or run.depth != 0
+        or context.is_delegated_child
+        or cli_dispatch_active()
+        or job_owns_execution()
+        or running_child_run() is not None
+        or calling_node() is not None
+        or context.tool_function_filter is not None
+        or context.persona is not None
+        or context.turn_restrictions.is_restricted
+        or is_automation_source_kind(context.source_kind)
+        or is_automation_source_kind(context.automation_origin)
+        or context.automation_origin == TurnIntent.JOB_FOLLOW_UP
+        or (context.correlation_id or "").startswith(("background-script:", "workflow:", "script-check:"))
+        or get_detached_requester_context() is not None
+        or call is None
+        or ((scope := call.context.history_scope) is not None and scope.kind == "team")
+        or (call.function.registered_toolkit, call.function.name) != ("workflow", _WORKFLOW_WRITE)
+        or call.context.session_id != identity.session_id
+    ):
+        msg = "Live workflow controls require the direct owner in the same conversation with current workflow access."
+        raise WorkflowRunStoreError(msg)
+
+
+def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
+    receipt: dict[str, object] = {
+        "id": amendment.id,
+        "status": amendment.status,
+        "author": amendment.author,
+        "reason": amendment.reason,
+        "from_digest": amendment.from_digest,
+        "to_digest": amendment.to_digest,
+    }
+    if amendment.detail is not None:
+        receipt["detail"] = amendment.detail
+    return receipt
+
+
+async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> str:
+    engine, context = _runtime()
+    run = await run_blocking_until_complete(_owned, engine.store, context, run_id)
+    _require_live_owner(context, run)
+    op_id = f"owner:{_inline_origin(context)}"
+    source, reason = None, ""
+    if action == "amend":
+        prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
+        if prior is not None:
+            return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
+        if run.state not in SERVED_RUN_STATES or run.finished_at is not None:
+            msg = "This workflow is no longer accepting live controls."
+            raise WorkflowRunStoreError(msg)
+        if (detail := engine.live_control_refusal(run, recheck_membership=False)()) is not None:
+            raise WorkflowRunStoreError(detail)
+        reason = arguments["reason"].strip()
+        if len(reason) > 1000 or "\0" in reason:
+            msg = "Give an amendment reason of at most 1,000 characters."
+            raise WorkflowRunStoreError(msg)
+        source = preflight_source(
+            await engine.scripts.resolve_source(context, source=arguments.get("source"), path=arguments.get("path")),
+        )
+    async with (condition := engine.condition(run.run_id)):
+        current = await run_blocking_until_complete(_owned, engine.store, context, run_id)
+        _require_live_owner(context, current)
+        refusal = engine.live_control_refusal(current)
+        available = current.epoch == run.epoch and not (
+            engine.is_stopping(run.run_id, epoch=current.epoch) or engine.shutting_down
+        )
+        if source is None:
+            receipt = await run_blocking_until_complete(
+                partial(
+                    steer,
+                    engine.store,
+                    run_id,
+                    op_id=op_id,
+                    text=arguments["message"],
+                    epoch=current.epoch if available else None,
+                    refusal=refusal,
+                ),
+            )
+        else:
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            proposed = Amendment(op_id, current.epoch, context.requester_id, reason, current.source_digest, digest)
+            receipt = _amendment_receipt(
+                await run_blocking_until_complete(
+                    partial(
+                        engine.store.propose_amendment,
+                        run_id,
+                        proposed,
+                        source,
+                        available=available,
+                        refusal=refusal,
+                    ),
+                ),
+            )
+        condition.notify_all()
+    return json.dumps({"run_id": run_id, **receipt})
 
 
 def _in_owner_chain(store: WorkflowRunStore, inside: str | None, target: str) -> bool:

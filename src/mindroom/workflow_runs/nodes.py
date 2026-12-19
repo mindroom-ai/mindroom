@@ -7,15 +7,15 @@ import hashlib
 import json
 import math
 import secrets
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Never, cast
 from uuid import NAMESPACE_OID, uuid5
 
 from mindroom.approval.placement import approval_arguments
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
 from mindroom.delegation.state import RUN_SUBAGENT, SubagentPersona
 from mindroom.delegation.workers import parse_delegation_sandbox
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
@@ -45,6 +45,7 @@ from mindroom.workers.named import (
     validate_effective_sandbox,
     validate_named_worker_options,
 )
+from mindroom.workflow_runs import amendments
 from mindroom.workflow_runs.agent_nodes import (
     AgentNodeError,
     delegated_request,
@@ -73,7 +74,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRun,
     WorkflowRunState,
 )
-from mindroom.workflow_runs.peers import script_op, session_turn_message, valid_wait_seconds, withdraw_unread
+from mindroom.workflow_runs.peers import finish_inbox, prepare_script_peer, session_turn_message, valid_wait_seconds
 from mindroom.workflow_runs.replay import (
     CALLING_NODE,
     DIRTY_DIGEST,
@@ -81,17 +82,24 @@ from mindroom.workflow_runs.replay import (
     NO_AGENTS,
     OWNER_NOT_READY,
     RUN_ENDED,
+    Action,
     Outcome,
+    Prefix,
     call_outcome,
     changed,
     decide,
     indeterminate,
+    is_direct_agent,
+    mandatory_history,
     nested_key,
     node_digest,
+    ordinary_digest,
     receipt,
     result_digest,
+    saved_workflow,
     split_key,
     unless_proven,
+    wire_digest,
 )
 from mindroom.workflow_runs.saved import WORKFLOWS_DIR, validate_workflow_name
 from mindroom.workflow_runs.store import (
@@ -103,7 +111,7 @@ from mindroom.workflow_runs.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from mindroom.delegation.state import DelegationChild
     from mindroom.script_runs.models import ScriptCallRecord, ScriptRunRecord
@@ -115,21 +123,21 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
-    "admit",
-    "append_log",
+    "SavedSourceMissingError",
     "finish",
-    "node_by_id",
+    "invalid_request",
     "node_receipt",
     "node_record",
     "reconcile",
     "resolve_source",
+    "result_delivery",
     "run_info",
     "saved_source",
-    "set_status",
     "settle_from_handle",
     "sleep_remaining",
     "start_gated",
     "submit_node",
+    "write_progress",
 ]
 
 _CHANGED_WITHOUT_EDIT = (
@@ -152,6 +160,10 @@ _TOOL_UNAVAILABLE = "Tool is unavailable"
 _DELEGATE_RUN = ScriptToolGrant("delegate", RUN_SUBAGENT)
 _SHELL_COMMAND = ScriptToolGrant("shell", "run_shell_command")
 _SHELL_WORKER_KEYS = ("worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only")
+
+
+class SavedSourceMissingError(LookupError):
+    """An unpinned source lookup missed without admitting the planned call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,10 +191,10 @@ def _broker_call_id(node: WorkflowNode) -> str:
     return uuid5(NAMESPACE_OID, f"{node.run_id}:{node.key}:{node.generation}").hex
 
 
-def _transcript_prompt(earlier: list[tuple[str, str]], message: str) -> str:
-    """Build the first prompt of a fresh session child from saved earlier exchanges and the new *message*."""
+def _transcript_prefix(earlier: list[tuple[str, str]]) -> str:
+    """Prefix the first prompt of a fresh session child with saved earlier exchanges."""
     sections = ["Earlier conversation:", *(f"User: {q}\nAssistant: {a}" for q, a in earlier)]
-    return "\n\n".join(sections) + f"\n\n{message}"
+    return "\n\n".join(sections) + "\n\n"
 
 
 def _tool_grant(request: dict[str, object]) -> tuple[ScriptToolGrant, dict[str, object]]:
@@ -256,26 +268,59 @@ async def _served_run(engine: WorkflowEngine, attempt: ScriptRunRecord, run_id: 
     return run
 
 
-async def _current_run(engine: WorkflowEngine, attempt: ScriptRunRecord) -> WorkflowRun:
-    """Return the run *attempt* is the current attempt of."""
+@asynccontextmanager
+async def _request_route(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    continuation: str | None,
+) -> AsyncIterator[tuple[WorkflowRun, amendments.Validation | None]]:
+    """Check the epoch and continuation under the same lock as the admitted request."""
     run_id = _attempt_run_id(attempt)
     async with engine.condition(run_id):
-        return await _served_run(engine, attempt, run_id)
+        run = await _served_run(engine, attempt, run_id)
+        candidate = amendments.verify_continuation(engine, run, continuation)
+        if candidate is not None and candidate.prefix.failure is not None:
+            await amendments.settle(engine, run, candidate, candidate.prefix.failure)
+        yield run, candidate
 
 
-def node_by_id(engine: WorkflowEngine, run_id: str, node_id: str) -> WorkflowNode:
-    """Return the saved node *node_id* of *run_id*, raising `LookupError` when missing."""
-    saved = engine.store.node_by_id(run_id, node_id)
-    if saved is None:
-        msg = f"Run {run_id} has no call {node_id}."
-        raise LookupError(msg)
-    return saved
+async def _recovery_prefix(engine: WorkflowEngine, run: WorkflowRun) -> Prefix:
+    prefix = engine.replays.get(run.run_id)
+    if prefix is None:
+        prefix = Prefix()
+        if run.attempt > 1:
+            rows = await run_blocking_until_complete(engine.store.protected_nodes, run.run_id)
+            prefix = Prefix.load(rows)
+        engine.replays[run.run_id] = prefix
+    if prefix.failure is not None:
+        raise WorkflowRunStoreError(prefix.failure)
+    return prefix
+
+
+def _recovery_mismatch(prefix: Prefix, detail: str) -> Never:
+    prefix.failure = detail
+    raise WorkflowRunStoreError(detail)
+
+
+def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
+    if key is not None and split_key(key)[0]:
+        if (group := prefix.closed_parent(key)) is not None:
+            _recovery_mismatch(prefix, f"Recovered script added work to protected group n{group.seq}.")
+    elif (missing := prefix.omitted()) is not None:
+        _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
 
 
 async def run_info(engine: WorkflowEngine, attempt: ScriptRunRecord) -> dict[str, object]:
     """Return what the attempt's script starts from."""
-    run = await _current_run(engine, attempt)
-    return {"run_id": run.run_id, "attempt": run.attempt, "args": run.args}
+    run_id = _attempt_run_id(attempt)
+    async with engine.condition(run_id):
+        run = await _served_run(engine, attempt, run_id)
+    return {
+        "run_id": run.run_id,
+        "attempt": run.attempt,
+        "args": run.args,
+        **({"revision": run.revision} if run.revision is not None else {}),
+    }
 
 
 async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, arguments: Mapping[str, Any]) -> bytes:
@@ -293,46 +338,59 @@ async def resolve_source(engine: WorkflowEngine, context: ToolExecutionContext, 
     return await engine.scripts.resolve_source(context, source=source, path=path, create_workspace=name is None)
 
 
-def _pinned_saved_source(
+def _source_pin(
     store: WorkflowRunStore,
     run: WorkflowRun,
     name: str,
-    key: str | None,
-) -> tuple[bytes, str] | None:
-    saved = store.get_node(run.run_id, key) if key is not None else None
-    if (
-        saved is not None
-        and saved.kind == "group"
-        and saved.request.get("op") == "run"
-        and saved.request.get("name") == name
-    ):
-        # Only a group explicitly named in rerun refreshes from disk, not one dirtied by an earlier call.
-        if saved.digest == "":
-            return store.get_source(run.run_id, run.attempt, name)
-        # A different group calling the same workflow may have refreshed the latest snapshot.
-        sha256 = saved.request.get("source_sha256")
-        if isinstance(sha256, str):
-            pinned = store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt, sha256=sha256)
-            if pinned is not None:
-                return pinned
-    return store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
-
-
-async def saved_source(
-    engine: WorkflowEngine,
-    attempt: ScriptRunRecord,
-    name: str,
+    saved: WorkflowNode | None,
+    sha256: str | None,
     *,
-    key: str | None = None,
-) -> tuple[bytes, str]:
-    """Return the pinned bytes and SHA-256 for a saved workflow call, snapshotting from disk if needed."""
-    run = await _current_run(engine, attempt)
+    exact: bool,
+) -> tuple[bytes, str] | None:
+    if not exact and sha256 is not None and saved is not None and saved.digest == "":
+        return store.get_source(run.run_id, run.attempt, name)
+    if sha256 is not None:
+        pin = store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt, sha256=sha256)
+        if pin is not None:
+            return pin
+    return None if exact else store.get_pinned_source(run.run_id, name, up_to_attempt=run.attempt)
+
+
+async def _acquire_saved_source(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    name: object,
+    *,
+    saved: WorkflowNode | None,
+    candidate: amendments.Validation | None,
+    protected: bool,
+) -> tuple[bytes, str | None] | None:
+    """Read under the request fence without admitting the key or snapshotting the source."""
+    if not isinstance(name, str):
+        msg = "A saved workflow call needs a name."
+        raise WorkflowRunStoreError(msg)
     try:
         validate_workflow_name(name)
     except ValueError as exc:
         raise WorkflowRunStoreError(str(exc)) from exc
-    if (existing := await asyncio.to_thread(_pinned_saved_source, engine.store, run, name, key)) is not None:
-        return existing
+    entry = candidate.prefix.entries.get(saved.key) if candidate is not None and saved is not None else None
+    offered = entry is not None and saved is not None and entry.node.generation == saved.generation
+    sha256 = saved_workflow(saved, name)
+    exact = (
+        sha256 is not None
+        and saved is not None
+        and (offered or protected or (saved.attempt == run.attempt and not saved.stale))
+    )
+    pin = await asyncio.to_thread(_source_pin, engine.store, run, name, saved, sha256, exact=exact)
+    deliver = candidate is None or (offered and exact)
+    if pin is not None:
+        if hashlib.sha256(pin[0]).hexdigest() != pin[1]:
+            msg = f"Saved workflow {name!r} failed digest check."
+            raise WorkflowRunStoreError(msg)
+        return pin if deliver else None
+    if exact:
+        msg = f"Pinned saved workflow {name!r} is unavailable."
+        raise WorkflowRunStoreError(msg)
     context = engine.authorize(run)
     if context is None:
         raise ScriptRuntimeUnavailableError(OWNER_NOT_READY)
@@ -341,55 +399,178 @@ async def saved_source(
     try:
         raw = await resolve_source(engine, context, {"name": name})
     except ValueError as exc:
-        missing = isinstance(exc.__cause__, FileNotFoundError)
-        if missing:
+        if isinstance(exc.__cause__, FileNotFoundError):
             msg = f"Saved workflow {name!r} not found."
-            raise LookupError(msg) from exc
+            raise SavedSourceMissingError(msg) from exc
         raise WorkflowRunStoreError(str(exc)) from exc
-    sha256 = hashlib.sha256(raw).hexdigest()
-    return await asyncio.to_thread(engine.store.put_source, run.run_id, run.attempt, run.epoch, name, raw, sha256)
+    # A different candidate call can prove availability, not read new input or transfer by GET.
+    return (raw, None) if candidate is None else None
 
 
-async def submit_node(engine: WorkflowEngine, attempt: ScriptRunRecord, request: NodeRequest) -> NodeReceipt:
-    """Save and dispatch one call of the attempt's script, or return the receipt of the node its key has."""
-    run = await _current_run(engine, attempt)
-    # The engine owns a call from its insert to its dispatch, so a caller that goes away strands no running node.
-    return await asyncio.shield(engine.spawn(None, admit(engine, run, attempt, request)))
-
-
-async def admit(
+async def saved_source(
     engine: WorkflowEngine,
-    asked_run: WorkflowRun,
+    attempt: ScriptRunRecord,
+    name: str,
+    *,
+    key: str | None = None,
+    continuation: str | None = None,
+) -> tuple[bytes, str]:
+    """Read a saved source, never transferring authority for a prefetch."""
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key) if key is not None else None
+        prefix = candidate.prefix if candidate is not None else await _recovery_prefix(engine, run)
+        protected = saved is not None and bool(saved.protected)
+        try:
+            source = await _acquire_saved_source(
+                engine,
+                run,
+                name,
+                saved=saved,
+                candidate=candidate,
+                protected=protected,
+            )
+        except WorkflowRunStoreError:
+            if candidate is None:
+                if protected and saved is not None and saved_workflow(saved, name) is not None:
+                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+                raise
+            source = None
+        if source is None:
+            assert candidate is not None
+            await amendments.settle(
+                engine,
+                run,
+                candidate,
+                "Candidate changed or could not read an original saved workflow.",
+            )
+        if protected and saved is not None and saved_workflow(saved, name) is None:
+            _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+        raw, sha256 = source
+        return (raw, sha256) if sha256 is not None else await _snapshot_saved_source(engine, run, name, raw)
+
+
+async def _snapshot_saved_source(engine: WorkflowEngine, run: WorkflowRun, name: str, raw: bytes) -> tuple[bytes, str]:
+    await amendments.cross(engine, run)
+    return await run_blocking_until_complete(
+        engine.store.put_source,
+        run.run_id,
+        run.attempt,
+        run.epoch,
+        name,
+        raw,
+        hashlib.sha256(raw).hexdigest(),
+    )
+
+
+async def submit_node(
+    engine: WorkflowEngine,
     attempt: ScriptRunRecord,
     request: NodeRequest,
+    *,
+    continuation: str | None = None,
 ) -> NodeReceipt:
-    """Admit one call under the run's lock and wake waiters once recorded."""
-    # Held from the lookup to the dispatch: two requests with one key cannot both find it free, and the run
-    # cannot end in between.
-    async with (condition := engine.condition(asked_run.run_id)):
-        current = await run_blocking_until_complete(engine.store.get_run, asked_run.run_id)
-        result = await _admit_gated(engine, current, asked_run.epoch, attempt, request)
-        if result.state not in LIVE_NODE_STATES and current.state is WorkflowRunState.WAITING:
-            await engine.restate(asked_run.run_id)
-        engine.wake_node(asked_run.run_id, result.id)
-        condition.notify_all()
+    """The engine owns admission through recording/dispatch even if the gateway request disconnects."""
+    return await asyncio.shield(engine.spawn(None, _admit(engine, attempt, request, continuation)))
+
+
+async def _admit(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    request: NodeRequest,
+    continuation: str | None,
+) -> NodeReceipt:
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        if refusal := engine.scratch_mode_refusal(run):
+            raise WorkflowRunStoreError(refusal)
+        key = request.key
+        if candidate is None:
+            prefix = await _recovery_prefix(engine, run)
+        else:
+            prefix = candidate.prefix
+        saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key)
+        result = await _admit_call(engine, run, attempt, request, saved, prefix, candidate, continuation)
+        if candidate is None:
+            prefix.mark(key)
+            if result.state not in LIVE_NODE_STATES and run.state is WorkflowRunState.WAITING:
+                await engine.restate(run.run_id)
+            engine.wake_node(run.run_id, result.id)
+            engine.condition(run.run_id).notify_all()
         return result
 
 
-async def _admit_gated(
+async def _admit_call(  # noqa: C901, PLR0912, PLR0915 - one admission and reconciliation loop
     engine: WorkflowEngine,
     run: WorkflowRun,
-    epoch: int,
     attempt: ScriptRunRecord,
     request: NodeRequest,
+    saved: WorkflowNode | None,
+    prefix: Prefix,
+    candidate: amendments.Validation | None,
+    continuation: str | None,
 ) -> NodeReceipt:
-    """Decide and save one call for the attempt that began with *epoch*, which every write here names."""
-    if run.epoch != epoch or run.state not in SERVED_RUN_STATES or engine.is_stopping(run.run_id):
-        # Before anything is kept for the attempt: one that the run left behind leaves nothing behind here.
-        msg = f"Run {run.run_id} takes no more calls from attempt {attempt.run_id}."
-        raise SupersededAttemptError(msg)
-    if refusal := engine.scratch_mode_refusal(run):
-        raise WorkflowRunStoreError(refusal)
+    strict = candidate is not None
+    key = request.key
+    root = not split_key(key)[0]
+    protected = saved is not None and bool(saved.protected) and mandatory_history(saved)
+    # A lookup miss does not visit the planned key, even if another call already occupies it.
+    snapshot = None
+    if request.kind == "group" and request.args.get("op") == "run" and "source_sha256" not in request.args:
+        name = request.args.get("name")
+        try:
+            source = await _acquire_saved_source(
+                engine,
+                run,
+                name,
+                saved=saved,
+                candidate=candidate,
+                protected=protected,
+            )
+        except WorkflowRunStoreError:
+            if candidate is not None:
+                await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+            recorded = saved_workflow(saved, name) if isinstance(name, str) else None
+            if protected and saved is not None and recorded is not None:
+                _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+            raise
+        if source is not None:
+            assert isinstance(name, str)
+            raw, sha256 = source
+            if sha256 is None:
+                snapshot = (name, raw)
+            else:
+                request = replace(request, args=request.args | {"source_sha256": sha256})
+    prefix.refresh(saved)
+    entry = prefix.entries.get(key) if candidate is not None else None
+    if candidate is not None and entry is not None and (saved is None or saved.generation != entry.node.generation):
+        await amendments.settle(engine, run, candidate, "An original outcome is unavailable.")
+    if (
+        saved is not None
+        and (entry is not None or (not strict and protected))
+        and prefix.out_of_order(saved, strict=strict)
+    ):
+        await _changed_replay(engine, run, saved, prefix, candidate)
+    if not strict and not protected:
+        # Even adoption can attach to live work or expose an outcome outside the required history.
+        _check_recovery_boundary(prefix, key)
+    try:
+        members = _members(request.meta) if request.kind == "group" else None
+        if candidate is not None and entry is None:
+            # Only checks that would raise before recording a new call belong before transfer.
+            if request.kind == "tool":
+                _tool_grant(request.args)
+            elif request.kind == "ask":
+                validate_question_options(request.args.get("options"))
+            elif request.kind == "sleep":
+                _sleep_deadline(request.args, utc_timestamp())
+    except WorkflowRunStoreError:
+        if candidate is not None:
+            await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+        if protected and saved is not None:
+            _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+        raise
+    if candidate is not None and entry is None:
+        await amendments.cross(engine, run, candidate, cut=key if root else None)
+    ordinary = request
     if (
         not run.scratch_workers
         and request.kind in ("agent", "session")
@@ -398,93 +579,118 @@ async def _admit_gated(
         and request.args.get("mount_dir") is None
         and request.args.get("mount_read_only") is not True
     ):
-        # Keep the ordinary digest from SDKs that omitted this default.
-        request = replace(request, args={key: value for key, value in request.args.items() if key != "sandbox"})
-    turn_ctx = (
-        await run_blocking_until_complete(_turn_context, engine, run, request.key, request.args)
-        if request.kind == "turn"
-        else None
-    )
-    digest = node_digest(request.kind, request.args) if turn_ctx is None else turn_ctx.digest
-    members = _members(request.meta) if request.kind == "group" else None
-    saved, previous, reused = await _resolve_saved(engine, run, epoch, request, turn_ctx, digest, members)
-    if reused is not None:
-        return reused
-    return await _dispatch_new(engine, run, epoch, attempt, request, turn_ctx, digest, members, saved, previous)
-
-
-async def _resolve_saved(  # noqa: C901, PLR0912 - replay decisions share the saved node and digest
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    epoch: int,
-    request: NodeRequest,
-    turn_ctx: _TurnContext | None,
-    digest: str,
-    members: tuple[str, ...] | None,
-) -> tuple[WorkflowNode | None, WorkflowNode | None, NodeReceipt | None]:
-    """Apply the replay rules to any saved row at `request.key`; return `(saved, previous, reused_receipt)`."""
-    saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key)
-    if saved is None:
-        return None, None, None
-    if saved.attempt == run.attempt and not saved.stale:
-        return saved, None, receipt(await asked(engine, run, saved, epoch))
-    if saved.kind in ATTEMPT_DURABLE_WAITS and saved.state is WorkflowNodeState.QUEUED:
-        # This wait never started. Replay must pass admission again, not attach to a question or timer.
-        return saved, None, None
-    if request.kind == "tool" and "toolkit" not in request.args:
-        # Compare against the saved effect without resolving today's owner.
-        if saved.kind == "tool" and saved.digest not in ("", DIRTY_DIGEST):
-            bare = {k: v for k, v in saved.request.items() if k != "toolkit"}
-            if node_digest("tool", bare) == digest:
-                digest = saved.digest
-        elif saved.kind == "agent" and request.args.get("function") == RUN_SUBAGENT:
-            digest = node_digest("tool", request.args | {"toolkit": "delegate"})
-    live, handle = False, None
-    if saved.state in LIVE_NODE_STATES:
-        # Reconciling a matching agent can start a schema-correction job before the node is restamped.
-        if saved.kind == "agent" and saved.digest == digest:
-            saved = replace(saved, label=_attempt_label(saved, request.meta))
-        live, handle = await reconcile(engine, run, saved, epoch), saved.handle
-        saved = cast("WorkflowNode", await run_blocking_until_complete(engine.store.get_node, run.run_id, request.key))
+        # Keep the old SDK's ordinary identity without weakening exact wire proof.
+        ordinary = replace(request, args={key: value for key, value in request.args.items() if key != "sandbox"})
+    wire = wire_digest(request)
     cached = request.meta.get("cached") is not False
-    action = decide(saved, digest, cached=cached)
-    if action != "run":
-        return saved, None, await _reuse_saved(engine, run, epoch, saved, request.meta, members, action)
-    if live and saved.kind == "ask":
+    digest = None
+    turn_ctx = None
+    live, handle = False, None
+    reconciled = False
+    while True:
+        action = decide(
+            saved,
+            digest,
+            cached=cached,
+            attempt=run.attempt,
+            wire=wire,
+            members=members,
+            strict=strict,
+            reconciled=reconciled,
+        )
+        if action == "identity" or (action == "reconcile" and digest is None and not protected):
+            if request.kind == "turn":
+                turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, key, request.args)
+            digest = ordinary_digest(ordinary, saved) if turn_ctx is None else turn_ctx.digest
+        elif action == "reconcile":
+            assert saved is not None
+            # Reconciliation can start a schema-correction job before the matching agent is restamped.
+            if saved.kind == "agent" and saved.digest == digest:
+                saved = replace(saved, label=_attempt_label(saved, request.meta))
+            await amendments.cross(engine, run)
+            live, handle = await reconcile(engine, run, saved, run.epoch), saved.handle
+            saved = await run_blocking_until_complete(engine.store.get_node, run.run_id, key)
+            prefix.refresh(saved)
+            reconciled = True
+        else:
+            break
+    if action == "mismatch":
+        assert saved is not None
+        await _changed_replay(engine, run, saved, prefix, candidate)
+    if candidate is not None:
+        assert saved is not None
+        assert action == "recorded"
+        prefix.mark(key)
+        return receipt(saved)
+    if saved is not None and action != "run":
+        await amendments.cross(engine, run)
+        if action == "current":
+            return receipt(await asked(engine, run, saved, run.epoch))
+        return await _reuse_saved(engine, run, saved, request, members, action)
+    if protected:
+        # A matching reconciliation can retire this obligation, but cannot skip any other one.
+        _check_recovery_boundary(prefix, key)
+    await amendments.cross(engine, run, cut=key if root else None, compatible=continuation is not None)
+    if live and saved is not None and saved.kind == "ask":
         await close_card(engine, run, saved, "cancelled")
     if live and handle is not None:
         await cast("AgentRuntime", engine.agents()).jobs.request_cancel(handle.ref)
         raise ScriptRuntimeUnavailableError(_STOPPING)
-    marked = saved.digest in ("", DIRTY_DIGEST)
-    previous = saved if saved.state is WorkflowNodeState.COMPLETED and not marked else None
-    lineage_reran = turn_ctx is not None and any(not turn.cached for turn in turn_ctx.earlier)
+    if snapshot is not None:
+        _, sha256 = await _snapshot_saved_source(engine, run, *snapshot)
+        ordinary = replace(request, args=request.args | {"source_sha256": sha256})
+        wire = wire_digest(ordinary)
+    if request.kind == "turn" and turn_ctx is None:
+        turn_ctx = await run_blocking_until_complete(_turn_context, engine, run, key, request.args)
+    digest = node_digest(ordinary.kind, ordinary.args) if turn_ctx is None else turn_ctx.digest
+    previous = (
+        saved
+        if saved is not None and saved.state is WorkflowNodeState.COMPLETED and saved.digest not in ("", DIRTY_DIGEST)
+        else None
+    )
     if (
         previous is not None
-        and previous.digest != digest
         and cached
-        and not lineage_reran
+        and not (turn_ctx and any(not turn.cached for turn in turn_ctx.earlier))
         and run.source_digest == run.previous_source_digest
     ):
         await asyncio.to_thread(
             engine.store.append_log,
             run.run_id,
-            epoch,
+            run.epoch,
             _CHANGED_WITHOUT_EDIT.format(seq=previous.seq),
         )
-    return saved, previous, None
+    return await _dispatch_new(engine, run, attempt, ordinary, turn_ctx, digest, members, saved, previous, wire=wire)
 
 
-async def _reuse_saved(
+async def _changed_replay(
     engine: WorkflowEngine,
     run: WorkflowRun,
-    epoch: int,
     saved: WorkflowNode,
-    meta: dict[str, object],
+    prefix: Prefix,
+    candidate: amendments.Validation | None,
+) -> Never:
+    if candidate is not None:
+        await amendments.settle(engine, run, candidate, f"Candidate changed original call n{saved.seq}.")
+    _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+
+
+async def _reuse_saved(  # noqa: C901, PLR0912 - shared adoption and reattachment
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    saved: WorkflowNode,
+    request: NodeRequest,
     members: tuple[str, ...] | None,
-    action: str,
+    action: Action,
 ) -> NodeReceipt:
-    """Adopt a saved node for this attempt (`hit`, `attach`, or `raise_indeterminate`)."""
-    extra: dict[str, object] = {}
+    """Adopt a saved outcome or live call for this attempt."""
+    if action == "recorded":
+        if saved.attempt != run.attempt:
+            await engine.stamp(saved, run.epoch, attempt=run.attempt, stale=False, cached=True)
+        return replace(receipt(saved), cached=True)
+    meta = request.meta
+    evidence = saved.wire_digest if saved.protected else wire_digest(request, reused=saved)
+    extra: dict[str, object] = {"wire_digest": evidence}
     can_relabel = action != "raise_indeterminate"
     label = _attempt_label(saved, meta) if can_relabel else saved.label
     if label != saved.label:
@@ -498,7 +704,7 @@ async def _reuse_saved(
         extra["members"] = members
     await engine.stamp(
         saved,
-        epoch,
+        run.epoch,
         ignore=False,
         dirty_after=regrouped,
         attempt=run.attempt,
@@ -511,11 +717,14 @@ async def _reuse_saved(
         return replace(receipt(saved), state=WorkflowNodeState.FAILED)
     if action == "attach":
         if saved.kind == "ask":
-            await asked(engine, run, saved, epoch)
+            await asked(engine, run, saved, run.epoch)
+        elif saved.kind == "inbox":
+            if not await engine.check_budget(run):
+                _spawn_inbox_wait(engine, run, saved)
         elif saved.kind != "sleep":
-            wait_for_agent(engine, run, replace(saved, label=label), epoch)
+            wait_for_agent(engine, run, replace(saved, label=label), run.epoch)
         elif sleep_remaining(saved) <= 0:
-            return receipt(await _wake_sleep(engine, saved, epoch))
+            return receipt(await _wake_sleep(engine, saved, run.epoch))
         await engine.restate(run.run_id)
     return replace(receipt(saved), cached=action == "hit")
 
@@ -700,7 +909,6 @@ async def _new_call_error(  # noqa: C901, PLR0911 - pre-dispatch refusals
 async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     engine: WorkflowEngine,
     run: WorkflowRun,
-    epoch: int,
     attempt: ScriptRunRecord,
     request: NodeRequest,
     turn_ctx: _TurnContext | None,
@@ -708,6 +916,8 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     members: tuple[str, ...] | None,
     saved: WorkflowNode | None,
     previous: WorkflowNode | None,
+    *,
+    wire: str,
 ) -> NodeReceipt:
     """Create and dispatch (or save as settled/failed) a new generation of `request.key`."""
     key, kind, meta = request.key, request.kind, request.meta
@@ -749,6 +959,7 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
         lane=lane,
         idx=index,
         digest=digest,
+        wire_digest=wire,
         request=asked_args,
         generation=generation,
         state=WorkflowNodeState.COMPLETED,
@@ -762,26 +973,30 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     )
     if (error := await _new_call_error(engine, run, attempt, node, grant, arguments, turn_ctx)) is not None:
         failed = replace(node, state=WorkflowNodeState.FAILED, error=error, ended_at=node.started_at)
-        return receipt(await asyncio.to_thread(engine.store.put_node, failed, epoch, dirty_after=True))
-    if saved is not None and shown in ("agent", "turn", "send"):
-        await asyncio.to_thread(withdraw_unread, engine.store, run.run_id, key, saved.generation)
+        return receipt(
+            await asyncio.to_thread(
+                engine.store.put_node,
+                failed,
+                run.epoch,
+                dirty_after=True,
+                withdraw_old_mail=False,
+            ),
+        )
     if shown in ("agent", "turn"):
         if grant is not None:
             return await _ask_gate(engine, run, attempt, node, (grant, arguments), bare=bare)
-        follow_up = None
+        follow_up, prepare = None, None
         if turn_ctx is not None:
-            prepared_turn = await _prepare_session_turn_node(
-                engine,
-                run,
-                node,
-                epoch,
-                turn_ctx=turn_ctx,
-                saved=saved,
-                asked_args=asked_args,
-            )
-            if isinstance(prepared_turn, NodeReceipt):
-                return prepared_turn
-            follow_up, node = prepared_turn
+            try:
+                follow_up, prefix = await _prepare_turn(engine, run, turn_ctx, saved)
+            except AgentNodeError as exc:
+                return await engine.refuse_dispatch(
+                    node,
+                    run.epoch,
+                    {"kind": "refused", "message": str(exc)},
+                    dirty_after=True,
+                )
+            prepare = partial(session_turn_message, session=turn_ctx.session, prev_turn=turn_ctx.prev, prefix=prefix)
         start = partial(
             dispatch_agent,
             engine,
@@ -790,7 +1005,7 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
             follow_up=follow_up,
             session=None if turn_ctx is None else turn_ctx.session,
         )
-        return await engine.enter(run, node, start)
+        return await engine.enter(run, node, start, prepare=prepare)
     if grant is not None:
         cached = meta.get("cached") is not False
         same_as = (
@@ -800,7 +1015,7 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
         )
         start = partial(_dispatch_tool, engine, run, attempt, tool_call=(grant, arguments), same_as=same_as)
         return await engine.enter(run, node, start, dirty_after=same_as is None)
-    return await _save_immediate(engine, run, epoch, node, request)
+    return await _save_immediate(engine, run, node)
 
 
 def _sleep_deadline(args: dict[str, object], started_at: str) -> datetime:
@@ -843,7 +1058,7 @@ def _timer_node(node: WorkflowNode) -> WorkflowNode:
     return replace(node, state=WorkflowNodeState.WAITING, waiting_on="timer")
 
 
-async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, epoch: int, node: WorkflowNode) -> NodeReceipt:
+async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode) -> NodeReceipt:
     if node.kind == "ask":
         if run.execution_identity.get("channel") == "headless":
             msg = "Headless workflows cannot use ask_user."
@@ -854,50 +1069,53 @@ async def _save_wait(engine: WorkflowEngine, run: WorkflowRun, epoch: int, node:
         node = _timer_node(node)
     if node.state is WorkflowNodeState.WAITING and await engine.check_budget(run):
         node = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
-    saved = await asyncio.to_thread(engine.store.put_node, node, epoch, dirty_after=True)
+    saved = await asyncio.to_thread(engine.store.put_node, node, run.epoch, dirty_after=True)
     if saved.state is WorkflowNodeState.WAITING:
         await engine.restate(run.run_id)
     if saved.kind == "ask":
-        saved = await asked(engine, run, saved, epoch)
+        saved = await asked(engine, run, saved, run.epoch)
     return receipt(saved)
+
+
+def _spawn_inbox_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowNode) -> None:
+    wait = valid_wait_seconds(node.request["wait_seconds"])
+    engine.spawn(run.run_id, wait_inbox(engine, node, run.epoch, wait))
 
 
 async def _save_immediate(
     engine: WorkflowEngine,
     run: WorkflowRun,
-    epoch: int,
     node: WorkflowNode,
-    request: NodeRequest,
 ) -> NodeReceipt:
     """Save a call that needs no execution slot."""
-    kind = request.kind
+    kind, args = node.kind, node.request
     if kind in ATTEMPT_DURABLE_WAITS:
-        return await _save_wait(engine, run, epoch, node)
+        return await _save_wait(engine, run, node)
     if kind in ("send", "inbox", "state"):
-        try:
-            done, value = await asyncio.to_thread(script_op, engine.store, node)
-        except WorkflowRunStoreError as exc:
-            node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "failed", "message": str(exc)})
-        else:
-            if not done:
-                if await engine.check_budget(run):
-                    queued = replace(node, state=WorkflowNodeState.QUEUED, waiting_on=None)
-                    return receipt(await asyncio.to_thread(engine.store.put_node, queued, epoch, dirty_after=True))
-                waiting = replace(node, state=WorkflowNodeState.WAITING, waiting_on="peer", ended_at=None)
-                wait_node = await asyncio.to_thread(engine.store.put_node, waiting, epoch, dirty_after=True)
-                engine.spawn(run.run_id, wait_inbox(engine, run, wait_node, epoch, valid_wait_seconds(value)))
-                return receipt(wait_node)
-            node = replace(node, result=value)
-    elif kind == "value":
-        node = replace(node, result=_value(request.args))
+        saved = await asyncio.to_thread(
+            engine.store.put_node,
+            node,
+            run.epoch,
+            dirty_after=True,
+            prepare=prepare_script_peer,
+        )
+        if saved.state is WorkflowNodeState.WAITING:
+            if await engine.check_budget(run):
+                await engine.stamp(saved, run.epoch, state=WorkflowNodeState.QUEUED, waiting_on=None)
+                saved = replace(saved, state=WorkflowNodeState.QUEUED, waiting_on=None)
+            else:
+                _spawn_inbox_wait(engine, run, saved)
+        return receipt(saved)
+    if kind == "value":
+        node = replace(node, result=_value(args))
     elif kind == "error":
-        message = f"{request.args.get('type')}: {request.args.get('message')}"
+        message = f"{args.get('type')}: {args.get('message')}"
         node = replace(node, state=WorkflowNodeState.FAILED, error={"kind": "error", "message": message})
     elif kind not in ("group", "session"):
         msg = f"This MindRoom cannot run a '{kind}' call in a workflow yet."
         raise WorkflowRunStoreError(msg)
     done_node = replace(node, ended_at=node.started_at)
-    return receipt(await asyncio.to_thread(engine.store.put_node, done_node, epoch, dirty_after=True))
+    return receipt(await asyncio.to_thread(engine.store.put_node, done_node, run.epoch, dirty_after=True))
 
 
 def _turn_number(turn: WorkflowNode) -> int:
@@ -936,48 +1154,11 @@ def _turn_context(engine: WorkflowEngine, run: WorkflowRun, key: str, args: dict
     return _TurnContext(session, in_attempt, earlier, prev, digest)
 
 
-async def _prepare_session_turn_node(
-    engine: WorkflowEngine,
-    run: WorkflowRun,
-    node: WorkflowNode,
-    epoch: int,
-    *,
-    turn_ctx: _TurnContext,
-    saved: WorkflowNode | None,
-    asked_args: dict[str, object],
-) -> tuple[DelegationChild | None, WorkflowNode] | NodeReceipt:
-    if is_sandboxed_workflow_request(turn_ctx.session.request):
-        turn_msg = str(asked_args["message"])
-    else:
-        mail = partial(
-            session_turn_message,
-            engine.store,
-            run.run_id,
-            turn_ctx.session,
-            node.key,
-            node.generation,
-            str(asked_args["message"]),
-        )
-        turn_msg = await asyncio.to_thread(mail, prev_turn=turn_ctx.prev)
-    try:
-        follow_up, prompt = await _prepare_turn(engine, run, turn_ctx, saved, turn_msg)
-    except AgentNodeError as exc:
-        failed = replace(
-            node,
-            state=WorkflowNodeState.FAILED,
-            error={"kind": "refused", "message": str(exc)},
-            ended_at=node.started_at,
-        )
-        return receipt(await asyncio.to_thread(engine.store.put_node, failed, epoch, dirty_after=True))
-    return follow_up, replace(node, request={**asked_args, "prompt": prompt, "effective_message": turn_msg})
-
-
 async def _prepare_turn(
     engine: WorkflowEngine,
     run: WorkflowRun,
     turn_ctx: _TurnContext,
     saved: WorkflowNode | None,
-    message: str,
 ) -> tuple[DelegationChild | None, str]:
     """Decide whether a session turn continues the saved child or starts a fresh child with a transcript."""
     completed = [turn for turn in turn_ctx.earlier if turn.state is WorkflowNodeState.COMPLETED]
@@ -1003,9 +1184,9 @@ async def _prepare_turn(
                 and not fits_ceiling(child.persona, SubagentPersona.from_dict(run.persona))
             )
             if child is not None and (child.workflow_node_key, child.workflow_generation) in allowed and fits:
-                return child, message
+                return child, ""
     if not completed:
-        return None, message
+        return None, ""
     sandboxed_session = is_sandboxed_workflow_request(turn_ctx.session.request)
     history = [
         (
@@ -1020,7 +1201,7 @@ async def _prepare_turn(
         )
         for turn in completed
     ]
-    return None, _transcript_prompt(history, message)
+    return None, _transcript_prefix(history)
 
 
 async def _ask_gate(
@@ -1059,8 +1240,8 @@ async def start_gated(
     outcome = await gate()
     async with (cond := engine.condition(run.run_id)):
         now = await asyncio.to_thread(engine.store.get_run, run.run_id)
-        if now.epoch != run.epoch or engine.is_stopping(run.run_id):
-            # The run ended while the gate was open: its end settled the call, and nothing of it starts now.
+        if now.epoch != run.epoch or engine.is_stopping(run.run_id, epoch=run.epoch):
+            # The run stopped while the gate was open: its end settled the call, and nothing of it starts now.
             return
         if outcome[0] is WorkflowNodeState.COMPLETED:
             if await engine.check_budget(now):
@@ -1148,7 +1329,7 @@ async def _dispatch_tool(
     return receipt(node)
 
 
-type _BrokerOutcome = tuple[Outcome, dict[str, str] | None, ScriptToolGrant | None]
+type _BrokerOutcome = tuple[Outcome, dict[str, str] | None, ScriptToolGrant | None, bool]
 
 
 def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome:
@@ -1159,7 +1340,8 @@ def _broker_result(node: WorkflowNode, call: ScriptCallRecord) -> _BrokerOutcome
     wait = metadata.get("worker_wait_ms")
     if isinstance(wait, int) and not isinstance(wait, bool) and wait >= 1000:
         links["worker_wait_ms"] = str(wait)
-    return call_outcome(node, call), links or None, call.grant
+    outcome, abandoned = call_outcome(node, call)
+    return outcome, links or None, call.grant, abandoned
 
 
 async def _broker_outcome(
@@ -1193,7 +1375,7 @@ async def _broker_outcome(
             except ScriptCallRateLimitError:
                 await asyncio.sleep(_RATE_WAIT_SECONDS)
             except (ScriptRunStoreError, ScriptRuntimeUnavailableError) as exc:
-                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None, None
+                return (WorkflowNodeState.FAILED, None, {"kind": "failed", "message": str(exc)}), None, None, False
 
     if shell_plan is None or shell_plan.owner_id is None:
         return await _run()
@@ -1231,6 +1413,16 @@ async def _run_tool_node(
         raise
 
 
+def _binds_worker_before_broker(node: WorkflowNode) -> bool:
+    """A named shell worker may bind a durable run resource before the broker sees its call."""
+    arguments = node.request.get("arguments")
+    return (
+        node.request.get("function") == _SHELL_COMMAND.function_name
+        and isinstance(arguments, dict)
+        and arguments.get("worker") is not None
+    )
+
+
 def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -> WorkflowNodeState:
     """Settle a node an ended attempt left unsettled from the broker receipt its handle names; return its state.
 
@@ -1249,8 +1441,9 @@ def settle_from_handle(engine: WorkflowEngine, node: WorkflowNode, epoch: int) -
             started: bool | None = False
         except ScriptRunNotFoundError:
             started = None
-        resolution = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED)), None, None
-    return _settle_broker(engine, node, epoch, resolution)
+        outcome = unless_proven(node, started, (WorkflowNodeState.FAILED, None, INTERRUPTED))
+        resolution = outcome, None, None, started is False
+    return _settle_broker(engine, node, epoch, resolution, recovering=True)
 
 
 def _settle_broker(
@@ -1258,8 +1451,10 @@ def _settle_broker(
     node: WorkflowNode,
     epoch: int,
     resolution: _BrokerOutcome,
+    *,
+    recovering: bool = False,
 ) -> WorkflowNodeState:
-    outcome, links, grant = resolution
+    outcome, links, grant, abandoned = resolution
     if outcome[0] is WorkflowNodeState.COMPLETED and grant is not None and grant.toolkit_name == "workflow":
         outcome = _nested_interrupted(engine, node) or outcome
     state, result, error = outcome
@@ -1273,6 +1468,7 @@ def _settle_broker(
         error=error,
         links=links,
         dirty_after=changed(node, outcome),
+        abandoned=recovering and abandoned and not _binds_worker_before_broker(node),
     )
     return state
 
@@ -1307,7 +1503,7 @@ async def _cancel_wait(engine: WorkflowEngine, run: WorkflowRun, node: WorkflowN
         await close_card(engine, run, node, "cancelled")
 
 
-async def reconcile(  # noqa: C901
+async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the saved handle
     engine: WorkflowEngine,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -1325,11 +1521,32 @@ async def reconcile(  # noqa: C901
         if stop:
             await _cancel_wait(engine, run, node, epoch)
         return not stop
+    if node.kind == "inbox" and node.state is WorkflowNodeState.WAITING:
+        if await asyncio.to_thread(finish_inbox, engine.store, node, epoch, recover=True):
+            engine.wake_node(run.run_id, f"n{node.seq}")
+            return False
+        if not stop:
+            return True  # Only the reattached caller may start reading fresh mail again.
     if node.handle is None or node.handle.kind == "run":
         # A queued call started nothing. A group only displays a child; `_stop_agents` stops runs by current owner.
         end = WorkflowNodeState.CANCELLED if stop else WorkflowNodeState.FAILED
         error = {"kind": "cancelled", "message": RUN_ENDED} if stop else INTERRUPTED
-        await engine.settle_node(node, epoch, state=end, error=error)
+        await engine.settle_node(
+            node,
+            epoch,
+            state=end,
+            error=error,
+            # A direct slot claim has not handed work over; settlement checks any committed peer effects.
+            # An agent made through tool() can return to queued after broker approval; its digest is for a tool.
+            abandoned=not stop
+            and node.state is WorkflowNodeState.QUEUED
+            and node.handle is None
+            and (
+                node.kind == "turn"
+                or is_direct_agent(node)
+                or (node.kind == "tool" and not _binds_worker_before_broker(node))
+            ),
+        )
         return False
     if node.handle.kind != "job":
         await asyncio.to_thread(settle_from_handle, engine, node, epoch)
@@ -1372,17 +1589,19 @@ async def node_receipt(
     *,
     wait: float,
     known_state: str | None = None,
+    continuation: str | None = None,
 ) -> NodeReceipt:
     """Return a node's receipt, held up to *wait* seconds until it settles or enters/leaves `waiting`."""
     run_id = _attempt_run_id(attempt)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait
     while True:
-        async with engine.condition(run_id):
+        async with _request_route(engine, attempt, continuation) as (run, candidate):
             # Subscribe before the read: some writers settle in a thread without the run's lock.
             event = engine.node_event(run_id, node_id)
-            run = await _served_run(engine, attempt, run_id)
-            saved = await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
+            saved = await _proved_node(engine, run, candidate, node_id)
+            if candidate is not None:
+                return receipt(saved)
             if saved.state not in LIVE_NODE_STATES:
                 # An off-lock settlement can be visible before its task frees the slot and restates the run.
                 if run.state is WorkflowRunState.WAITING:
@@ -1396,7 +1615,7 @@ async def node_receipt(
                 saved.kind == "sleep"
                 and saved.state is WorkflowNodeState.WAITING
                 and not engine.shutting_down
-                and not engine.is_stopping(run_id)
+                and not engine.is_stopping(run_id, epoch=run.epoch)
             ):
                 timer = sleep_remaining(saved)
                 if timer <= 0:
@@ -1414,25 +1633,82 @@ async def node_receipt(
                 await event.wait()
 
 
-async def node_record(engine: WorkflowEngine, attempt: ScriptRunRecord, node_id: str) -> WorkflowNode:
+async def node_record(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    node_id: str,
+    *,
+    continuation: str | None = None,
+) -> WorkflowNode:
     """Return one node of the attempt's run, for its whole result."""
-    run_id = _attempt_run_id(attempt)
-    async with engine.condition(run_id):
-        await _served_run(engine, attempt, run_id)
-        return await run_blocking_until_complete(node_by_id, engine, run_id, node_id)
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        return await _proved_node(engine, run, candidate, node_id)
 
 
-async def append_log(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str) -> None:
-    """Add one progress line to the attempt's run."""
-    run = await _current_run(engine, attempt)
-    await asyncio.to_thread(engine.store.append_log, run.run_id, run.epoch, text)
+async def result_delivery(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    node: WorkflowNode,
+    continuation: str,
+    *,
+    complete: bool,
+) -> None:
+    """Close the spill's coverage under the same attempt, revision and generation as its admission."""
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        assert candidate is not None
+        assert candidate.prefix.seen(node)
+        if not complete:
+            await amendments.settle(engine, run, candidate, f"Original result of n{node.seq} is unavailable.")
+        candidate.prefix.deliver(node)
 
 
-async def set_status(engine: WorkflowEngine, attempt: ScriptRunRecord, text: str | None) -> None:
-    """Set or clear live progress, preserving line boundaries for display redaction."""
-    run = await _current_run(engine, attempt)
-    normalized = None if text is None else text.strip() or None
-    await asyncio.to_thread(engine.store.set_status, run.run_id, run.epoch, normalized)
+async def _proved_node(
+    engine: WorkflowEngine,
+    run: WorkflowRun,
+    candidate: amendments.Validation | None,
+    node_id: str,
+) -> WorkflowNode:
+    saved = await run_blocking_until_complete(engine.store.node_by_id, run.run_id, node_id)
+    if candidate is not None and (saved is None or not candidate.prefix.seen(saved)):
+        await amendments.settle(engine, run, candidate, "Candidate requested an unverified result.")
+    if saved is None:
+        msg = f"Run {run.run_id} has no call {node_id}."
+        raise LookupError(msg)
+    return saved
+
+
+async def invalid_request(engine: WorkflowEngine, attempt: ScriptRunRecord, continuation: str) -> None:
+    """A malformed validation request cannot be caught and turned into a successful validation."""
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        if candidate is not None:
+            await amendments.settle(engine, run, candidate, "Candidate submitted an invalid workflow request.")
+
+
+async def write_progress(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    text: str | None,
+    *,
+    status: bool,
+    continuation: str | None = None,
+) -> None:
+    """Mute candidate progress and fence both writes against a continuation change."""
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        run_id = run.run_id
+        if candidate is not None or run_id in engine.validations:
+            return
+        await _recovery_prefix(engine, run)
+        await amendments.cross(engine, run, drain_safe=True)
+        if status:
+            await run_blocking_until_complete(
+                engine.store.set_status,
+                run_id,
+                run.epoch,
+                text.strip() or None if text else None,
+            )
+        else:
+            assert text is not None
+            await run_blocking_until_complete(engine.store.append_log, run_id, run.epoch, text)
 
 
 async def _observe_exit(engine: WorkflowEngine, run_id: str, script_run_id: str) -> None:
@@ -1448,23 +1724,50 @@ async def _observe_exit(engine: WorkflowEngine, run_id: str, script_run_id: str)
             break
 
 
-async def finish(engine: WorkflowEngine, attempt: ScriptRunRecord, *, result: object, error: str | None) -> None:
-    """Store what the script's `main` returned or raised; the run ends when the attempt's process has.
+async def finish(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    *,
+    result: object,
+    error: str | None,
+    continuation: str | None = None,
+) -> None:
+    """Report under the admission lock, keeping budget cancellation outside that lock."""
+    if engine.closed:
+        msg = "The workflow gateway is shutting down."
+        raise ScriptRuntimeUnavailableError(msg)
+    report = engine.spawn(None, _finish(engine, attempt, result, error, continuation), finishing=True)
+    await wait_for_future_until_complete(report)
 
-    Also for a run that shows `waiting`: a call an earlier attempt left with a person, which this attempt's
-    script did not reach, takes nothing from the report of the attempt the run serves.
-    """
+
+async def _finish(
+    engine: WorkflowEngine,
+    attempt: ScriptRunRecord,
+    result: object,
+    error: str | None,
+    continuation: str | None,
+) -> None:
     run_id = _attempt_run_id(attempt)
-    async with engine.condition(run_id):
-        run = await _served_run(engine, attempt, run_id)
+    cut = "finish" if error is None else None
+    async with _request_route(engine, attempt, continuation) as (run, candidate):
+        if candidate is not None:
+            if error is not None:
+                await amendments.settle(engine, run, candidate, "Candidate raised an error before validation finished.")
+            await amendments.cross(engine, run, candidate, cut=cut)
+        if run.finished_at is not None:
+            return  # An acknowledgement can be lost even though the report committed.
         reason = await engine.budget_stop_for_report(run)
-        if reason is not None and not engine.is_stopping(run_id) and await engine.defer_budget_stop(run):
+        if reason is None:
+            if error is None:
+                _check_recovery_boundary(await _recovery_prefix(engine, run), None)
+            await amendments.cross(engine, run, cut=cut, drain_safe=True, compatible=continuation is not None)
+            report = partial(engine.store.update_run, run_id, run.epoch, when=SERVED_RUN_STATES)
+            await run_blocking_until_complete(partial(report, result=result, error=error, finished_at=utc_timestamp()))
+            if not engine.closed:
+                engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))
+            return
+        if await engine.defer_budget_stop(run):
             raise ScriptRuntimeUnavailableError(_STOPPING)
-    epoch = run.epoch
-    if reason is not None:
-        # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
-        await engine.cancel(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=epoch, budget_stop=True)
-        raise SupersededAttemptError(reason)
-    report = partial(engine.store.update_run, run_id, epoch, when=SERVED_RUN_STATES)
-    await asyncio.to_thread(report, result=result, error=error, finished_at=utc_timestamp())
-    engine.spawn(run_id, _observe_exit(engine, run_id, attempt.run_id))
+    # Revoke durably before telling the script to exit, even if a budget stop is already scheduled.
+    await engine.cancel(run_id, reason=reason, state=WorkflowRunState.INTERRUPTED, epoch=run.epoch, budget_stop=True)
+    raise SupersededAttemptError(reason)

@@ -155,7 +155,7 @@ class ToolTraceEntry:
 
     def public_previews(self) -> tuple[str | None, str | None]:
         """Return previews for outbound traces without modifying the reply's internal entry."""
-        args = _tool_args(self.call) if self.tool_name == "call_tool" and self.call is not None else {}
+        args = _tool_args(self.call) if self.call is not None else None
         if _hide_public_previews(self.tool_name, args):
             return None, None
         return self.args_preview, self.result_preview
@@ -1439,13 +1439,33 @@ def _preview_target(tool_name: str | None, tool_args: dict[str, object]) -> str 
     return (name.strip().removeprefix("sharing.") or None) if isinstance(name, str) else None
 
 
-def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object]) -> bool:
-    # Bounded preview text cannot establish a deferred target when the full call is missing or malformed.
+def _private_workflow_call(tool_name: str | None, tool_args: dict[str, object]) -> bool:
     name = _preview_target(tool_name, tool_args)
-    return (tool_name == "call_tool" and name is None) or name in _PREVIEW_SAFE_ARG_VALUES
+    arguments = tool_args.get("arguments") if tool_name == "call_tool" else tool_args
+    action = arguments.get("action") if isinstance(arguments, dict) else None
+    match name.removeprefix("workflow.") if name else None:
+        case "workflow_write":
+            return action not in ("start", "resume", "cancel", "save")
+        case "workflow_read":
+            return action not in ("help", "list")
+        case _:
+            return False
+
+
+def _hide_public_previews(tool_name: str | None, tool_args: dict[str, object] | None) -> bool:
+    # Bounded preview text cannot establish a deferred target when the full call is missing or malformed.
+    name = _preview_target(tool_name, tool_args or {})
+    return (
+        (tool_name == "call_tool" and name is None)
+        or name in _PREVIEW_SAFE_ARG_VALUES
+        # Workflow preview producers already omit private arguments and results before saving the trace.
+        or (tool_args is not None and _private_workflow_call(tool_name, tool_args))
+    )
 
 
 def _preview_tool_args(tool_name: str | None, tool_args: dict[str, object]) -> dict[str, object]:
+    if _private_workflow_call(tool_name, tool_args):
+        return {}
     name = _preview_target(tool_name, tool_args)
     if name is None or (allowed := _PREVIEW_SAFE_ARG_VALUES.get(name)) is None:
         return tool_args
@@ -1546,7 +1566,7 @@ def format_tool_combined(
     """Format a complete tool call marker and its bounded previews, marked failed when ``is_error``."""
     args_preview, truncated = _format_tool_args(tool_args, tool_name=tool_name, preview_limits=preview_limits)
     result_display = ""
-    if result is not None and result != "":
+    if result is not None and result != "" and not _private_workflow_call(tool_name, tool_args):
         # Validation failures on calls with private arguments can quote the original rejected values.
         if is_error and _preview_tool_args(tool_name, tool_args) is not tool_args:
             result = "Private sharing call failed; details are hidden."
