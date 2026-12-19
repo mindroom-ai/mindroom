@@ -2635,7 +2635,7 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
 
 @pytest.mark.asyncio
 async def test_workflow_help_shows_how_to_change_a_running_workflow(stack: WorkflowStack) -> None:
-    """The offered description points to actionable live controls and complete replacement examples."""
+    """Check live-control hints in the help and offered description, and parse the help's examples."""
     guide = await stack.call("workflow_read", action="help")
     live_help, _, _ = guide.partition("\nAdvanced workflow reference")
     for hint in ('action="steer"', "inbox()", 'action="amend"', "include_source=True", "amendments", "overtaken"):

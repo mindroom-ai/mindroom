@@ -125,8 +125,8 @@ _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\
 Run durable Python with `start` using one of `source`, `path`, or saved `name` (optional `resource_profile`, `max_cost_usd`). Use `resume` (optional `source`/`path`/`rerun`), `cancel`, or `save` by `run_id`.
-Same conversation: `steer` advises via `inbox()`; `amend` queues full `source` or `path` with `reason` for future steps.
-Read source with `workflow_read(action="get", include_source=True)` and check `amendments` (`queued` isn't applied).
+Same conversation: `steer` sends an advisory `message` to `inbox()`; `amend` queues full `source` or `path` with `reason` for future steps.
+Read source with `workflow_read(action="get", run_id=run_id, include_source=True)` and check `amendments` (`queued` isn't applied).
 
     from mindroom.workflow import agent, parallel, shell
     def main(args):
@@ -149,7 +149,8 @@ Both controls return inline; omit `background_after`.
 - To change future steps, fetch the current `source` with `workflow_read(action="get", run_id=run_id, include_source=True)`.
   Pass the complete replacement with `workflow_write(action="amend", run_id=run_id, source=replacement_source, reason="Benchmark before review")`, or give a workspace `path` instead of `source`.
   Keep completed and in-flight SDK calls identical, including their arguments, order, and parallel groups.
-  No hook or checkpoint is needed: validation starts at the next safe top-level boundary, before a new SDK call or successful return, without interrupting active calls, groups, or nested workflows.
+  No hook or checkpoint is needed: validation starts before a new top-level durable call or successful return from `main`, without interrupting active calls, groups, or nested workflows.
+  A pending peer or human wait can delay that boundary indefinitely.
   Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
   A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (the original keeps running), or `overtaken`.
 
