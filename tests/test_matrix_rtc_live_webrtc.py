@@ -37,7 +37,9 @@ from livekit import rtc
 from livekit.agents import Agent, AgentSession, llm
 
 from mindroom.matrix_rtc import live_webrtc
-from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
+from mindroom.matrix_rtc.audio_child import _AudioChild
+from mindroom.matrix_rtc.audio_protocol import encode_frame, read_frame
+from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _build_live_agent, _LiveDelegationRunner
 from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, CallVoiceAgentOptions, LiveVoiceAgentOptions
 
@@ -500,6 +502,7 @@ async def test_native_bridge_releases_room_listeners_on_terminal_boundary(
     voice = LiveVoiceBridge(local_identity="agent", e2ee_enabled=False)
     voice._room = room
     session, terminated = Mock(), Mock()
+    voice._fence_shutdown = session.stop
     voice._attach_native(session, Mock(), terminated)
     if reconnect:
         room.emit("reconnecting")
@@ -514,6 +517,171 @@ async def test_native_bridge_releases_room_listeners_on_terminal_boundary(
     assert added.call_count == 4
     room.emit("moved")
     assert terminated.call_count == int(reconnect)
+
+
+@pytest.mark.parametrize("owner", ["child-close", "child-eof", "bridge", "agent-exit"])
+async def test_owner_fences_native_media_before_blocked_cleanup(  # noqa: PLR0915 - one lifecycle from wire or SDK entry to the usage receipt.
+    provider: _Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: str,
+) -> None:
+    """Pending child startup, screen, and delegate cleanup must not extend real media admission."""
+    provider.confirm_close = False
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_cleanup(*_args: object) -> None:
+        blocked.set()
+        await release.wait()
+
+    async def pending_start() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await slow_cleanup()
+
+    voice = LiveVoiceBridge(local_identity="agent", e2ee_enabled=False)
+    voice._room = Mock(spec=rtc.Room)
+    incoming, outgoing = asyncio.StreamReader(), asyncio.StreamReader()
+    writer = Mock(spec=asyncio.StreamWriter, drain=AsyncMock())
+    writer.is_closing.return_value = False
+    writer.write.side_effect = outgoing.feed_data
+    child = _AudioChild(incoming, writer, bridge_factory=lambda *_args: voice)
+    record_usage = AsyncMock(side_effect=child._record_usage)
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        respond=AsyncMock(),
+        record_usage=record_usage,
+        native_video=True,
+    )
+    agent, _pace, attach, invalidate, voice._fence_shutdown = _build_live_agent(
+        options,
+        "Synthetic instructions",
+        Mock(),
+    )
+    voice._live_agent = agent
+
+    def install(session: LiveWebRTCSession) -> None:
+        if attach(session):
+            voice._attach_native(session, invalidate, None)
+
+    async with _model(install) as model, asyncio.timeout(9):
+        session = model.session()
+        await session._update_session()
+        await provider.opened.wait()
+        provider.send("session.started", session={"id": _ID})
+        await session.wait_ready()
+        output = await anext(aiter(session.audio_stream))
+        if session._audio.empty():
+            session._audio.send_nowait(output)
+        pcm = rtc.AudioFrame(_pcm(500, 48000), 48000, 1, 960)
+        session.push_audio(pcm)
+        assert session._mic._queue
+        if owner.startswith("child"):
+            incoming.feed_data(encode_frame({"type": "Start", "local_identity": "agent", "e2ee": False}))
+            child._request(1, pending_start())
+            stopping = asyncio.create_task(child.serve())
+            if owner == "child-close":
+                incoming.feed_data(encode_frame({"type": "Close"}))
+            else:
+                incoming.feed_eof()
+        elif owner == "bridge":
+            voice._screen = Mock(clear=Mock(), aclose=slow_cleanup)
+            stopping = asyncio.create_task(voice.aclose())
+        else:
+            monkeypatch.setattr(_LiveDelegationRunner, "aclose", slow_cleanup)
+            stopping = asyncio.create_task(agent.on_exit())
+        try:
+            await blocked.wait()
+            assert not session.video_ready
+            assert session._mic.readyState == "live"
+            session.push_audio(pcm)
+            assert not session._mic._queue
+            assert session._audio.empty()
+            assert await anext(aiter(session.audio_stream), None) is None
+            assert not session.publish_video(_picture(80), lambda: True)
+            frame = await session._mic.recv()
+            assert not frame.to_ndarray().any()
+            assert (await provider.commands.get())["type"] == "session.close"
+            provider.send("session.closed", reason="close_requested", usage={"seconds": 11})
+            usage = await read_frame(outgoing)
+            assert usage is not None
+            assert (usage["type"], usage["duration_seconds"], usage["finalized"]) == ("Usage", 11, True)
+            assert not stopping.done()
+        finally:
+            release.set()
+            await stopping
+        assert session._mic.readyState == "ended"
+        if owner == "child-close":
+            assert await read_frame(outgoing) == {"type": "Closed"}
+
+
+async def test_agent_exit_before_native_attach_prevents_late_offer(provider: _Provider) -> None:
+    """LiveKit can exit before its model attaches; that late peer must never negotiate."""
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        respond=AsyncMock(),
+        native_video=True,
+    )
+    agent, _pace, attach, _invalidate, _fence = _build_live_agent(options, "Synthetic instructions", Mock())
+
+    def attempt_attach(session: LiveWebRTCSession) -> None:
+        assert not attach(session)
+
+    async with _model(attempt_attach) as model, asyncio.timeout(8):
+        await agent.on_exit()
+        session = model.session()
+        await session._update_session()
+        assert session._closing
+        await session.aclose()
+        assert not provider.offer_seen
+
+
+@pytest.mark.usefixtures("provider")
+async def test_shutdown_during_offer_setup_never_sends_the_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Completing local negotiation on the same loop turn cannot bypass the shutdown fence."""
+    setup, finish = asyncio.Event(), asyncio.Event()
+    set_local = RTCPeerConnection.setLocalDescription
+
+    async def blocked_local(peer: RTCPeerConnection, description: RTCSessionDescription) -> None:
+        await set_local(peer, description)
+        setup.set()
+        await finish.wait()
+
+    monkeypatch.setattr(RTCPeerConnection, "setLocalDescription", blocked_local)
+    exchange = AsyncMock(side_effect=AssertionError("shutdown must not send an offer"))
+    monkeypatch.setattr(live_webrtc.LiveWebRTCSession, "_exchange", exchange)
+    voice = LiveVoiceBridge(local_identity="agent", e2ee_enabled=False)
+    options = LiveVoiceAgentOptions(
+        get_instructions=AsyncMock(),
+        model="gpt-live-1.2",
+        api_key="synthetic",
+        voice="marin",
+        respond=AsyncMock(),
+        native_video=True,
+    )
+    voice._live_agent, _pace, attach, _invalidate, voice._fence_shutdown = _build_live_agent(
+        options,
+        "Synthetic instructions",
+        Mock(),
+    )
+
+    def install(session: LiveWebRTCSession) -> None:
+        assert attach(session)
+
+    async with _model(install) as model, asyncio.timeout(8):
+        session = model.session()
+        await session._update_session()
+        await setup.wait()
+        finish.set()
+        voice.fence_shutdown()
+        await voice.aclose()
+        exchange.assert_not_awaited()
 
 
 async def test_native_voice_runner_keeps_sdk_greeting_rate_usage_and_caller_authority(  # noqa: PLR0915 - one call from greeting and view to Stop and final usage.

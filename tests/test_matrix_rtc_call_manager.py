@@ -93,6 +93,7 @@ from mindroom.matrix_rtc.call_manager import (
     _PendingFrameKey,
     _queue_pending_key,
     _RoomCall,
+    _StartingCall,
     _stop_session,
     maybe_build_call_manager,
     preload_matrix_call_dependencies,
@@ -1195,6 +1196,81 @@ async def test_shutdown_awaits_a_pending_reconcile_retry(tmp_path: Path) -> None
     await manager.shutdown()
 
     assert retry_task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_signals_active_and_starting_process_bridges_before_waiting(tmp_path: Path) -> None:
+    """The process bridge fence must not wait behind direct-call or pending startup cleanup."""
+    client = _client()
+    manager = _manager(client, FakeBridge(), tmp_path)
+    active, starting = (_plain_session(client, FakeBridge()) for _ in range(2))
+    first, second = MagicMock(), MagicMock()
+    active.deps.begin_bridge_close = first
+    starting.deps.begin_bridge_close = second
+    task = asyncio.create_task(asyncio.Event().wait())
+    manager._rooms[ROOM_ID] = _RoomCall(_room(), session=active)
+    other = "!other:example.org"
+    manager._rooms[other] = _RoomCall(_room(room_id=other), starting_call=_StartingCall(starting, task))
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def close_direct(*_args: object, **_kwargs: object) -> None:
+        waiting.set()
+        await release.wait()
+
+    manager._ws_calls[ROOM_ID] = MagicMock()
+    with patch.object(manager, "_close_ws_call", close_direct):
+        stopping = asyncio.create_task(manager.shutdown())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            first.assert_called_once_with()
+            second.assert_called_once_with()
+        finally:
+            release.set()
+            await asyncio.wait_for(stopping, 5)
+
+
+@pytest.mark.asyncio
+async def test_late_service_discovery_cannot_create_a_bridge_during_shutdown(tmp_path: Path) -> None:
+    """A join not yet tracked when shutdown signals rooms must not allocate a new bridge afterward."""
+    manager = _manager(_client(), FakeBridge(), tmp_path)
+    room = _room()
+    room_call = manager._rooms[ROOM_ID] = _RoomCall(room)
+    caller = _member("@alice:example.org", "ALICE")
+    logical_call = room_call.start_logical_call(caller.user_id)
+    discovering, shutdown_waiting = asyncio.Event(), asyncio.Event()
+    discovered, release_shutdown = asyncio.Event(), asyncio.Event()
+    factory = MagicMock(return_value=FakeBridge())
+
+    async def discover(*_args: object, **_kwargs: object) -> str:
+        discovering.set()
+        await discovered.wait()
+        return SERVICE_URL
+
+    async def close_direct(*_args: object, **_kwargs: object) -> None:
+        shutdown_waiting.set()
+        await release_shutdown.wait()
+
+    manager._ws_calls[ROOM_ID] = MagicMock()
+    async with asyncio.timeout(5):
+        with (
+            patch("mindroom.matrix_rtc.call_manager.resolve_livekit_service", discover),
+            patch.object(manager, "_bridge_factory", factory),
+            patch.object(manager, "_close_ws_call", close_direct),
+            patch.object(manager, "_resolve_voice_backend", return_value=MagicMock()),
+        ):
+            awaiting_join = asyncio.create_task(
+                manager._join(room, room_call, logical_call, [caller], agent_call_events=()),
+            )
+            await discovering.wait()
+            stopping = asyncio.create_task(manager.shutdown())
+            try:
+                await shutdown_waiting.wait()
+                discovered.set()
+                await awaiting_join
+                factory.assert_not_called()
+            finally:
+                release_shutdown.set()
+                await stopping
 
 
 @pytest.mark.asyncio

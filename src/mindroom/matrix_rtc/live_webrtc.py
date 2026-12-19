@@ -403,6 +403,8 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
                 await peer.setLocalDescription(
                     RTCSessionDescription(offer.sdp[:video_start] + video_sdp + offer.sdp[video_end:], "offer"),
                 )
+                if self._closing:
+                    return
                 local = peer.localDescription
                 if local is None:
                     self._fail(llm.RealtimeError("GPT-Live WebRTC did not create a local offer"))
@@ -778,7 +780,7 @@ class LiveWebRTCSession(llm.DuplexSession[_LiveEvent]):
         return self._close_task
 
     def stop(self) -> None:
-        """Retire the peer immediately when its MatrixRTC connection changes."""
+        """Fence real media immediately and leave provider usage subscribed during graceful close."""
         self._begin_close(graceful=True)
 
     async def aclose(self) -> None:

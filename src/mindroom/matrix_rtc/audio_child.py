@@ -327,9 +327,9 @@ class _AudioChild:
         if self._closed:
             return
         self._closed = True
-        # An already resolved future can still wake a runner; fence the runner before the first await.
+        # Fence native media and any runner with an already resolved result before startup cleanup can wait.
         if self._bridge is not None:
-            self._bridge.fence_delegation()
+            self._bridge.fence_shutdown()
         for response in self._responses.values():
             response.cancel()
         self._close_desktop()

@@ -1416,9 +1416,19 @@ class CallManager:
                 requester_ids=sorted(requester_ids),
             )
 
+    def _fence_process_bridges(self) -> None:
+        """Signal process-owned media before waiting on direct calls or startup cleanup."""
+        for room_call in self._rooms.values():
+            if (session := room_call.current_session) is not None and session.deps.begin_bridge_close is not None:
+                try:
+                    session.deps.begin_bridge_close()
+                except Exception:
+                    logger.warning("call_process_shutdown_signal_failed", room_id=session.room_id, exc_info=True)
+
     async def shutdown(self) -> None:
         """Leave every active call."""
         self._shutting_down = True
+        self._fence_process_bridges()
         results = await asyncio.gather(
             *(self._close_ws_call(room_id, call, reason="shutdown") for room_id, call in self._ws_calls.items()),
             return_exceptions=True,
@@ -1882,7 +1892,7 @@ class CallManager:
             screen_pair=pair,
         )
 
-    async def _join(  # noqa: C901, PLR0911
+    async def _join(  # noqa: C901, PLR0911, PLR0915 - keep shutdown and startup checks next to bridge allocation.
         self,
         room: nio.MatrixRoom,
         room_call: _RoomCall,
@@ -1910,6 +1920,8 @@ class CallManager:
         except ValueError as error:
             logger.warning("call_service_discovery_failed", room_id=room_id, agent=self._agent_name, error=str(error))
             return "config_skip"
+        if self._shutting_down:
+            return "skip"
         if service is None:
             logger.warning("call_join_skipped_no_livekit_service", room_id=room_id, agent=self._agent_name)
             return "config_skip"

@@ -364,7 +364,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
 ) -> tuple[
     Agent,
     Callable[[float], None],
-    Callable[[GPTLiveSession | LiveWebRTCSession], None],
+    Callable[[GPTLiveSession | LiveWebRTCSession], bool],
     Callable[[bool], None],
     Callable[[], None],
 ]:
@@ -404,7 +404,10 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 raise TypeError(msg)
             self.attach(session)
 
-        def attach(self, session: GPTLiveSession | LiveWebRTCSession) -> None:
+        def attach(self, session: GPTLiveSession | LiveWebRTCSession) -> bool:
+            if self._exiting and not isinstance(session, GPTLiveSession):
+                session.stop()
+                return False
             self._live_session = session
             self._delegations = _LiveDelegationRunner(options, session)
             if self._exiting:
@@ -419,6 +422,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             session.on("openai_client_event_queued", self._on_client_event)
             if self._speaking_rate is not None:
                 session.append_instructions(_live_speaking_rate_instruction(self._speaking_rate))
+            return True
 
         def _on_delegation(self, event: GPTLiveDelegation) -> None:
             # A delegation can follow the accepted start in the same receive-loop turn.
@@ -548,7 +552,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             self._end_provider_session(retryable=True)
 
         def _end_provider_session(self, *, retryable: bool) -> None:
-            self.fence_delegation()
+            self.fence_shutdown()
             if self._live_session is not None:
                 # Close the queue before the SDK can reconnect, even with max_retry=0.
                 self._provider_close_task = asyncio.create_task(self._live_session.aclose())
@@ -596,14 +600,16 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 else:
                     self._saved_voice_usage[session_id] = usage
 
-        def fence_delegation(self) -> None:
+        def fence_shutdown(self) -> None:
             self._exiting = True
             self._cancel_recovery_deadline()
+            if self._live_session is not None and not isinstance(self._live_session, GPTLiveSession):
+                self._live_session.stop()
             if self._delegations is not None:
                 self._delegations.stop()
 
         async def on_exit(self) -> None:
-            self.fence_delegation()
+            self.fence_shutdown()
             if self._exit_task is None:
                 self._exit_task = asyncio.create_task(self._close())
             await wait_for_future_until_complete(self._exit_task)
@@ -637,7 +643,7 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
 
     agent = LiveCallAgent()
 
-    return agent, agent.set_speaking_rate, agent.attach, agent.retire_speech, agent.fence_delegation
+    return agent, agent.set_speaking_rate, agent.attach, agent.retire_speech, agent.fence_shutdown
 
 
 class LiveVoiceSession(VoiceSession):
@@ -645,12 +651,12 @@ class LiveVoiceSession(VoiceSession):
 
     _live_agent: Agent | None = None
     _suppress_wrapped_error = False
-    _fence_delegation: Callable[[], None] | None = None
+    _fence_shutdown: Callable[[], None] | None = None
 
-    def fence_delegation(self) -> None:
-        """Stop admitting and speaking delegated work without detaching provider usage listeners."""
-        if self._fence_delegation is not None:
-            self._fence_delegation()
+    def fence_shutdown(self) -> None:
+        """Retire native media and delegated work without detaching provider usage listeners."""
+        if self._fence_shutdown is not None:
+            self._fence_shutdown()
 
     def _mark_moderation_error(self) -> None:
         # The SDK emits the wrapped error synchronously after the raw event and drops its code.
@@ -685,7 +691,7 @@ class LiveVoiceSession(VoiceSession):
         self._pending_speaking_rate = None
         if startup_speed is not None and startup_speed != 1.0:
             instructions = f"{instructions}\n\n{_live_speaking_rate_instruction(startup_speed)}"
-        self._live_agent, self._set_model_speaking_rate, attach, invalidate, self._fence_delegation = _build_live_agent(
+        self._live_agent, self._set_model_speaking_rate, attach, invalidate, self._fence_shutdown = _build_live_agent(
             options,
             instructions,
             self._mark_moderation_error,
@@ -699,8 +705,8 @@ class LiveVoiceSession(VoiceSession):
             def attach_native(session: LiveWebRTCSession) -> None:
                 nonlocal native_session
                 native_session = session
-                attach(session)
-                native_attach(session, invalidate)
+                if attach(session):
+                    native_attach(session, invalidate)
 
             model = LiveWebRTCModel(
                 api_key=options.api_key,
@@ -730,7 +736,7 @@ class LiveVoiceSession(VoiceSession):
     async def aclose(self) -> None:
         """Settle delegates before the parent closes the normal agent cache."""
         agent, self._live_agent = self._live_agent, None
-        self._fence_delegation = None
+        self._fence_shutdown = None
         try:
             if agent is not None:
                 await agent.on_exit()
@@ -909,8 +915,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         def connection_changed(*_event: object) -> None:
             if self._native_interrupted:
                 return
-            self._retire_native_media()
-            session.stop()
+            self.fence_shutdown()
             if terminate is not None:
                 terminate(True)
 
@@ -922,9 +927,10 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
         for event in events:
             room.on(event, connection_changed)
 
-    def _retire_native_media(self) -> None:
+    def fence_shutdown(self) -> None:
+        """Revoke native media and detach room listeners before any teardown can wait."""
         self._native_interrupted = True
-        self.fence_delegation()
+        super().fence_shutdown()
         detach, self._detach_native_room_listeners = self._detach_native_room_listeners, None
         if detach is not None:
             detach()
@@ -989,7 +995,7 @@ class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
 
     async def aclose(self) -> None:
         """Unsubscribe before tearing down the room or waiting for pending voice work."""
-        self._retire_native_media()
+        self.fence_shutdown()
         if self._screen is not None:
             await self._screen.aclose()
         await super().aclose()

@@ -208,9 +208,9 @@ class FakeLiveBridge:
                 self.start_cancelled = True
                 raise
 
-    def fence_delegation(self) -> None:
+    def fence_shutdown(self) -> None:
         """Record terminal delegation fencing separately from media close."""
-        self.calls.append(("fence_delegation",))
+        self.calls.append(("fence_shutdown",))
 
     async def aclose(self) -> None:
         """Run the configured close hook."""
