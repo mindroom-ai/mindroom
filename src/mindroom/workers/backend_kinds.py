@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mindroom.config.worker_backend import scratch_workers_enabled, worker_backend_kind
 
@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "project_scratch_sandbox",
     "requests_dedicated_worker",
     "worker_mounts_agent_workspace",
 ]
@@ -23,6 +24,11 @@ _STATIC_RUNNER_AGENT_STORAGE_ENV = "MINDROOM_STATIC_RUNNER_AGENT_STORAGE"
 def requests_dedicated_worker(args: Mapping[str, object]) -> bool:
     """Whether a fresh delegation explicitly selects a dedicated worker or requests a sandbox."""
     return args.get("dedicated_worker") is True or args.get("sandbox") is True or args.get("mount_dir") is not None
+
+
+def project_scratch_sandbox(arguments: dict[str, Any], *, scratch_placement: bool) -> dict[str, Any]:
+    """Make an implicit scratch sandbox explicit, leaving authored flags for validation."""
+    return {**arguments, "sandbox": True} if scratch_placement and arguments.get("sandbox") is None else arguments
 
 
 def worker_mounts_agent_workspace(runtime_paths: RuntimePaths) -> bool:

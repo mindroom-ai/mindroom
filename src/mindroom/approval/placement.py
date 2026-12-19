@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.event_journal.approval_calls import approval_arguments_digest
-from mindroom.workers.backend_kinds import requests_dedicated_worker
+from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -39,9 +39,7 @@ def _scratch_placement(name: str, arguments: Mapping[str, object] | None, runtim
 def approval_arguments(name: str, arguments: dict[str, Any] | None, runtime_paths: RuntimePaths) -> dict[str, Any]:
     """Show and judge the effective sandbox, preserving explicitly conflicting input for refusal."""
     args = dict(arguments or {})
-    if args.get("sandbox") is None and _scratch_placement(name, args, runtime_paths):
-        args["sandbox"] = True
-    return args
+    return project_scratch_sandbox(args, scratch_placement=_scratch_placement(name, args, runtime_paths))
 
 
 def approval_tool_digest(

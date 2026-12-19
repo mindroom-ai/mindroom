@@ -95,6 +95,11 @@ class AgentTools:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
 
+    def ordinary_tool_route(self, tool_name: str, placement: ToolPlacement) -> bool | None:
+        """Return True for a worker, False for local, or None if scratch mode excludes the toolkit."""
+        routed = self.runs_in_worker(tool_name, placement)
+        return None if routed and scratch_workers_enabled(placement.runtime_paths) else routed
+
     def runs_in_sandbox(self, tool_name: str, placement: ToolPlacement) -> bool:
         """Return whether a sandbox child may route this toolkit, regardless of its parent's local placement."""
         return tool_name in SANDBOX_ALLOWED_TOOLKITS and (

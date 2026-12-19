@@ -2720,15 +2720,40 @@ async def test_off_cluster_dedicated_child_of_local_agent_has_only_sandbox_tools
         )
         is None
     )
+    model = TurnModel("default", "default", None, False)
+    provider = ScriptedModel(answer("ok"))
+    plugins = config_plugins(cfg, paths)
+    primary = create_agent(
+        "leader",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        provider=provider,
+        plugins=plugins,
+    )
+    worker_only = create_agent(
+        "helper",
+        cfg,
+        paths,
+        identity,
+        knowledge=None,
+        model=model,
+        provider=provider,
+        plugins=plugins,
+    )
+    assert "worker" in primary.spec.functions["run_shell_command"].parameters["properties"]
+    assert "run_shell_command" not in worker_only.spec.functions
     build = create_agent(
         "leader",
         cfg,
         paths,
         identity,
         knowledge=None,
-        model=TurnModel("default", "default", None, False),
-        provider=ScriptedModel(answer("ok")),
-        plugins=config_plugins(cfg, paths),
+        model=model,
+        provider=provider,
+        plugins=plugins,
         delegation_depth=1,
         worker_sandbox=WorkerSandboxConfig(),
     )

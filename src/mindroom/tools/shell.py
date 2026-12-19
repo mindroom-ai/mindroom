@@ -513,6 +513,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             properties = {
                 name: value for name, value in function.parameters["properties"].items() if name not in hidden
             }
+            if self._scratch_workers and self._named_workers:
+                properties["worker"] = {
+                    **properties["worker"],
+                    "description": "Named worker (1-32 lowercase letters/digits/hyphens); omit or set null to run locally.",
+                }
             return replace(
                 function,
                 description="\n\n".join((description, unmanaged, *notes)).strip(),

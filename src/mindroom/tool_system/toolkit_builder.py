@@ -6,7 +6,6 @@ from copy import copy
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.config.models import EffectiveToolConfig
-from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
@@ -75,8 +74,8 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
         if not routed:
             return None
     else:
-        routed = agent_tools.runs_in_worker(tool_name, placement)
-        if routed and scratch_workers_enabled(runtime_paths):
+        routed = agent_tools.ordinary_tool_route(tool_name, placement)
+        if routed is None:
             return None
     config = agent_tools.config
     agent_name = agent_tools.agent_name

@@ -1337,7 +1337,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     else:
         if scratch_workers_enabled(runtime_paths):
             disabled_tool_names |= {
-                name for name in agent_tools.tool_names if agent_tools.runs_in_worker(name, placement)
+                name for name in agent_tools.tool_names if agent_tools.ordinary_tool_route(name, placement) is None
             }
         selected = agent_tools.candidates(
             depth=delegation_depth,

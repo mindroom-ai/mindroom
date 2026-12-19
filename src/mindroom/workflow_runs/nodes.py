@@ -31,7 +31,7 @@ from mindroom.script_runs.store import (
 from mindroom.tool_jobs.resources import ExecutionResources, bind_execution_resources, execution_resources
 from mindroom.tool_system.tool_function import read_shell_service
 from mindroom.tool_system.worker_routing import shared_storage_root, visible_workspace_roots
-from mindroom.workers.backend_kinds import requests_dedicated_worker
+from mindroom.workers.backend_kinds import project_scratch_sandbox, requests_dedicated_worker
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES
 from mindroom.workers.named import (
     LockedWorkerSpec,
@@ -735,13 +735,8 @@ async def _dispatch_new(  # noqa: C901, PLR0912 - dispatch by node kind
     if grant is not None and grant in (_DELEGATE_RUN, _SHELL_COMMAND):
         arguments = approval_arguments(grant.function_name, arguments, engine.runtime_paths)
     shown, asked_args = ("agent", delegated_request(arguments)) if delegated else (kind, request.args)
-    if (
-        run.scratch_workers
-        and kind in ("agent", "session")
-        and requests_dedicated_worker(asked_args)
-        and asked_args.get("sandbox") is None
-    ):
-        asked_args = {**asked_args, "sandbox": True}
+    if run.scratch_workers and kind in ("agent", "session"):
+        asked_args = project_scratch_sandbox(asked_args, scratch_placement=requests_dedicated_worker(asked_args))
     node_name = cast("str | None", meta.get("name"))
     if turn_ctx is not None:
         node_name = turn_ctx.session.name or node_name

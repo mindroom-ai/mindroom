@@ -55,6 +55,7 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
+from mindroom.workers.backend_kinds import project_scratch_sandbox
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -218,7 +219,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if isinstance(placement, str):
             return placement
         _, _, sandbox = placement
-        return {**arguments, "sandbox": True} if sandbox is not None and arguments.get("sandbox") is None else arguments
+        return project_scratch_sandbox(arguments, scratch_placement=sandbox is not None)
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""

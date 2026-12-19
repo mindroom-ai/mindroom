@@ -2384,6 +2384,8 @@ async def test_off_cluster_scratch_model_calls_keep_literal_worker_names(
         async with execution_resources(response=True):
             record = await run_job_turn(actor, model)
 
+    [definition] = model.requests[0].tools
+    assert "omit or set null to run locally" in definition.parameters["properties"]["worker"]["description"]
     named, invalid, local = record.tools
     assert named.result == f"[worker: {worker}, started]\nsandbox-result"
     assert invalid.is_error
