@@ -102,8 +102,11 @@ In an encrypted call the active outbound voice key must have been exposed only t
 After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
 Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
-Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
+The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
@@ -183,6 +186,8 @@ A human penetration test of the proxy core is recommended before the broker is e
 
 [Worker scopes](../deployment/sandbox-proxy.md#worker-scopes) lists the workspaces each dedicated worker mounts.
 A `user` worker mounts several agents' workspaces, so code working in one of them can read and write the others.
+For a recorded requester scope, the primary prepares the authorized workspace mounts together so an agent's first use does not replace a worker already serving its sibling.
+A mount reservation alone does not make the instance discoverable or eligible for background work.
 
 A shared directory lives at `shared_directories/<owner>/<name>/` and mounts read-write into its owner's dedicated workers and read-only into each member's.
 No dedicated worker mounts `shared_directories/` or an owner directory below it, so worker code cannot replace a directory another worker mounts; the primary creates and empties these directories through no-follow descriptors, reads and writes files there only through the path tools' no-follow confinement and atomic writes, and indexes a knowledge base configured inside one without following links.

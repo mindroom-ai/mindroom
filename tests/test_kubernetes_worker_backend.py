@@ -232,10 +232,20 @@ def _strategic_merge_service(target: dict[str, Any], patch: dict[str, Any]) -> d
 
 
 def _to_namespace(value: object, *, key: str | None = None) -> object:
+    if key == "volumeMounts" and isinstance(value, list):
+        return [
+            SimpleNamespace(name=mount["name"], mount_path=mount["mountPath"], sub_path=mount.get("subPath"))
+            for mount in value
+        ]
     if isinstance(value, dict):
         if key in _MAPPING_KEYS:
             return deepcopy(value)
-        return SimpleNamespace(**{item_key: _to_namespace(item, key=item_key) for item_key, item in value.items()})
+        return SimpleNamespace(
+            **{
+                ("volume_mounts" if item_key == "volumeMounts" else item_key): _to_namespace(item, key=item_key)
+                for item_key, item in value.items()
+            },
+        )
     if isinstance(value, list):
         return [_to_namespace(item) for item in value]
     return value

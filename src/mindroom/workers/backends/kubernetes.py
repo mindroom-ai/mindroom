@@ -1160,6 +1160,7 @@ class _KubernetesWorkerBackend:
         launch: WorkerLaunchConfig,
         *,
         create_shared: bool,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         return self._resources.plan_workspace_mounts(
             spec.worker_key,
@@ -1169,6 +1170,7 @@ class _KubernetesWorkerBackend:
             sandbox=spec.sandbox,
             sandbox_agent_name=spec.sandbox_agent_name,
             create_shared=create_shared,
+            prepare_private=prepare_private,
         )
 
     def _plan_shared_directory_mounts(
@@ -1197,15 +1199,17 @@ class _KubernetesWorkerBackend:
         # User workers and unmounted workers can gain a workspace while running, and mounted sandbox workers
         # must re-verify mount_dir existence and inode on cache hits.
         state_scope_worker_key = resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key)
+        prepare_private = resolved_worker_key_scope(state_scope_worker_key) == "user"
         recheck_workspace_mounts = (
             not entry.workspace_mounts
-            or resolved_worker_key_scope(state_scope_worker_key) == "user"
+            or prepare_private
             or (spec.sandbox is not None and spec.sandbox.mount_dir is not None)
         )
         if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
             spec,
             launch,
             create_shared=False,
+            prepare_private=prepare_private,
         ):
             self._invalidate_ready_worker(spec.worker_key)
             return None

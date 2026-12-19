@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,10 +21,12 @@ from mindroom.constants import (
     resolve_session_state_root,
 )
 from mindroom.private_storage.private_instance_identity_store import (
+    PrivateInstanceIdentity,
     PrivateInstanceIdentityError,
     ensure_private_instance_identity,
     is_recorded_private_instance,
 )
+from mindroom.private_storage.workspace_reservations import workspace_initialization, workspace_needs_setup
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.tool_system.worker_routing import (
     agent_scope_root_path,
@@ -192,21 +195,17 @@ def record_private_instance_owner(
     agent_name: str,
     resolved_execution: ResolvedAgentExecution,
     runtime_paths: RuntimePaths,
-) -> None:
-    """Record who owns a private instance before the primary stores its first data there.
-
-    A scope that already holds data when its record is first written stays undiscoverable, so every primary path
-    that creates private state calls this first.
-    """
+) -> PrivateInstanceIdentity | None:
+    """Record who owns a private instance before the primary stores its first data there."""
     # An identity record in primary-only tracking is never written by a runner.
     if not resolved_execution.policy.private_workspace_enabled or runs_in_sandbox_runner(runtime_paths):
-        return
+        return None
     execution_identity = resolved_execution.execution_identity
     worker_key = resolved_execution.worker_key
     if execution_identity is None or worker_key is None or execution_identity.requester_id is None:
         msg = f"Private agent '{agent_name}' has unresolved private execution state"
         raise ValueError(msg)
-    ensure_private_instance_identity(
+    return ensure_private_instance_identity(
         runtime_paths.storage_root,
         worker_key=worker_key,
         requester_id=execution_identity.requester_id,
@@ -230,44 +229,57 @@ def resolve_agent_runtime(
         execution_identity=execution_identity,
     )
     resolved_execution = resolved_storage.execution
-    if create:
-        record_private_instance_owner(agent_name, resolved_execution, runtime_paths)
-
-    workspace = resolved_storage.workspace(config, runtime_paths, create=create)
-    if create or workspace.root.exists():
-        workspace_knowledge_root = resolve_workspace_relative_path(
-            workspace.root,
-            "knowledge",
-            field_name="workspace knowledge root",
-        )
-        protected_knowledge_paths = {
-            configured_path
-            for base_config in config.knowledge_bases.values()
-            if (
-                configured_path := resolve_config_relative_path_preserving_leaf(base_config.path, runtime_paths)
-            ).is_relative_to(workspace_knowledge_root)
-        }
-        knowledge_paths: dict[str, Path] = {}
-        for base_id in agent_knowledge_base_ids(config, agent_name):
-            base_config = config.get_knowledge_base_config(base_id)
-            if config.get_private_knowledge_base_agent(base_id) is None:
-                knowledge_paths[base_id] = resolve_config_relative_path(base_config.path, runtime_paths).resolve()
-            else:
-                knowledge_paths[base_id] = resolve_workspace_relative_path(
-                    workspace.root,
-                    base_config.path,
-                    field_name="private.knowledge.path",
-                )
-        ensure_workspace_knowledge_links(
-            workspace.root,
-            knowledge_paths=knowledge_paths,
-            protected_paths=protected_knowledge_paths,
-        )
+    owner = record_private_instance_owner(agent_name, resolved_execution, runtime_paths) if create else None
+    base = runtime_paths.storage_root
+    setup = (
+        workspace_initialization(base, resolved_storage.workspace(config, runtime_paths).root)
+        if owner is not None and resolved_execution.execution_scope == "user"
+        else nullcontext()
+    )
+    with setup:
+        workspace = resolved_storage.workspace(config, runtime_paths, create=create)
+        if create or (
+            workspace.root.is_dir()
+            if runs_in_sandbox_runner(runtime_paths)
+            else not workspace_needs_setup(base, workspace.root)
+        ):
+            _reconcile_workspace_knowledge(agent_name, workspace.root, config, runtime_paths)
     runtime = resolved_storage.with_workspace(workspace)
     if not for_tools:
         return runtime
     target = resolved_execution.tool_worker_target(config, runtime_paths)
     return replace(runtime, execution=replace(resolved_execution, worker_target=target))
+
+
+def _reconcile_workspace_knowledge(agent_name: str, root: Path, config: Config, runtime_paths: RuntimePaths) -> None:
+    workspace_knowledge_root = resolve_workspace_relative_path(
+        root,
+        "knowledge",
+        field_name="workspace knowledge root",
+    )
+    protected_knowledge_paths = {
+        configured_path
+        for base_config in config.knowledge_bases.values()
+        if (
+            configured_path := resolve_config_relative_path_preserving_leaf(base_config.path, runtime_paths)
+        ).is_relative_to(workspace_knowledge_root)
+    }
+    knowledge_paths: dict[str, Path] = {}
+    for base_id in agent_knowledge_base_ids(config, agent_name):
+        base_config = config.get_knowledge_base_config(base_id)
+        if config.get_private_knowledge_base_agent(base_id) is None:
+            knowledge_paths[base_id] = resolve_config_relative_path(base_config.path, runtime_paths).resolve()
+        else:
+            knowledge_paths[base_id] = resolve_workspace_relative_path(
+                root,
+                base_config.path,
+                field_name="private.knowledge.path",
+            )
+    ensure_workspace_knowledge_links(
+        root,
+        knowledge_paths=knowledge_paths,
+        protected_paths=protected_knowledge_paths,
+    )
 
 
 def resolve_shared_agent_state_root(agent_name: str, runtime_paths: RuntimePaths) -> Path:
