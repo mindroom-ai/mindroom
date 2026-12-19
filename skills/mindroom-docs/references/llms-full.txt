@@ -27828,9 +27828,10 @@ The call that started it shows `worker <name>: preparing (<n>s)` while it waits 
 A command that streams its output, as `workers run` does, and a viewer that only shows the worker do not wait for that: the worker launches such a command itself, without the tool runtime.
 The tool runtime imports the plugins that set [`worker_preload`](https://docs.mindroom.chat/plugins/#importing-once-per-worker) once for all the worker's calls.
 
-Each worker's `/tmp` is disk-backed, and exceeding its size limit evicts that worker pod rather than refusing writes.
+On ordinary PVC-backed workers, `/tmp` is disk-backed, and exceeding its size limit evicts the pod rather than refusing writes.
+Tool subprocesses on those workers get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
 `MINDROOM_KUBERNETES_WORKER_TMP_SIZE_LIMIT` (for example `4Gi`) also requests and limits the same amount of container `ephemeral-storage`, which clusters such as GKE Autopilot otherwise cap at 1 GiB.
-On ordinary PVC-backed workers, tool subprocesses get a `TMPDIR` on persistent storage, so only explicit `/tmp` paths use the temporary volume.
+Off-cluster scratch workers use [memory-backed temporary storage](#off-cluster-scratch-workers) instead.
 
 Each Kubernetes worker's `sandbox-runner` container (not sidecars or the pod as a whole; Docker workers do not get these) receives its own limits from the Kubernetes downward API as `MINDROOM_KUBERNETES_POD_CPU_LIMIT` (CPU limit rounded up to whole CPUs, or node allocatable when no limit is set) and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` (memory limit in bytes, or node allocatable when unset).
 From those container markers, tool subprocesses, background scripts, plugin services, and `.mindroom/worker-env.sh` hooks receive `MINDROOM_WORKER_CPUS`, `MINDROOM_WORKER_MEMORY_BYTES`, `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS`, so GNU coreutils `nproc` (the worker image; BusyBox `nproc` ignores `OMP_NUM_THREADS`), OpenMP/BLAS, Python 3.13+ `os.cpu_count()`/`os.process_cpu_count()`, and `pytest -n auto` match the worker container instead of the node while keeping the runner process's own thread-pool budget unchanged.
@@ -27906,6 +27907,8 @@ Before changing the worker backend, Kubernetes namespace, or scratch mode, finis
 Worker ownership does not transfer to the new configuration, so start new workflow runs rather than resuming the old ones.
 Before upgrading from a release that put local identities in scratch worker metadata, drain the old scratch calls and retire their workers; the new primary does not adopt them, and cleanup and independent expiry can still remove them.
 Removing old workers does not remove data already retained by cluster logs or backups.
+Before rotating the scratch runner token, finish or cancel and drain active scratch work, then stop the old primary before starting the new one with the new token.
+Do not overlap primaries managing the same scratch worker namespace during rotation, because a primary can retire workers using the other token.
 
 1. Run the primary with `MINDROOM_WORKER_BACKEND=kubernetes`, `MINDROOM_KUBERNETES_WORKER_IMAGE`, `MINDROOM_KUBERNETES_WORKER_NAMESPACE`, the runner authentication setting above, and idle-worker cleanup enabled.
    Set `MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE` to a private HTTPS URL prefix, such as `https://{worker}.scratch.example.org` or `https://scratch.example.org/workers/{worker}`.

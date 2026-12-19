@@ -9483,6 +9483,8 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(
         sandbox=WorkerSandboxConfig(),
         resource_profile="large" if pin is named_worker_key else None,
     )
+    storage_root = paths.storage_root
+    storage_before = storage_root.exists(), set(storage_root.rglob("*"))
     for denied in (
         _spec(_TEST_SCOPED_WORKER_KEY_A),
         _named_spec(),
@@ -9494,7 +9496,7 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(
     handle = backend.ensure_worker(spec)
     worker_id = handle.worker_id
     assert handle.endpoint == f"https://workers.example.org/{worker_id}/api/sandbox-runner/execute"
-    assert not (paths.storage_root / config.storage_subpath_prefix).exists()
+    assert (storage_root.exists(), set(storage_root.rglob("*"))) == storage_before
     opaque_key = _assert_scratch_manifests(apps, core, paths, config, handle, spec)
     assert handle.worker_key == spec.worker_key
     with pytest.raises(WorkerBackendError, match="empty scratch"):

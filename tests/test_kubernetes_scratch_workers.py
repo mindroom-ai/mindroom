@@ -10,19 +10,22 @@ import pytest
 from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.tool_system.worker_routing import subagent_worker_key
 from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
-from tests.test_kubernetes_worker_backend import _named_backend, _wire_fake_apis
+from tests.test_kubernetes_worker_backend import _FakeApiError, _named_backend, _wire_fake_apis
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend
+    from mindroom.workers.models import WorkerHandle
+    from tests.test_kubernetes_worker_backend import _FakeAppsApi, _FakeCoreApi
 
-@pytest.mark.parametrize("worker_limit", [1, 16], ids=["mindroom-quota", "namespace-quota"])
-def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
+_SCOPE = "v1:test:user_agent:~@test:example.org:agent"
+
+
+def _rotated_scratch_backend(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     worker_limit: int,
-) -> None:
-    """A recent paused child can resume without an extra slot or waiting for expiry."""
+) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi, WorkerSpec, WorkerHandle]:
     before, apps, core = _named_backend(tmp_path)
     config = replace(
         before.config,
@@ -32,8 +35,7 @@ def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
     )
     before.config = before._resources.config = config
     before.named_workers_max = config.named_workers_max
-    scope = "v1:test:user_agent:~@test:example.org:agent"
-    spec = WorkerSpec(subagent_worker_key(scope, "a" * 32), sandbox=WorkerSandboxConfig())
+    spec = WorkerSpec(subagent_worker_key(_SCOPE, "a" * 32), sandbox=WorkerSandboxConfig())
     paused = before.ensure_worker(spec, now=1)
     before.shutdown()
 
@@ -42,6 +44,17 @@ def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
     after.named_workers_max = config.named_workers_max
     after.auth_token = after._resources.auth_token = "new-test-token"  # noqa: S105
     _wire_fake_apis(after, apps, core)
+    return after, apps, core, spec, paused
+
+
+@pytest.mark.parametrize("worker_limit", [1, 16], ids=["mindroom-quota", "namespace-quota"])
+def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_limit: int,
+) -> None:
+    """A recent paused child can resume without an extra slot or waiting for expiry."""
+    after, apps, core, spec, paused = _rotated_scratch_backend(tmp_path, worker_limit)
     create = apps.create_namespaced_deployment
 
     def create_with_pod_quota(namespace: str, body: dict[str, object]) -> object:
@@ -61,7 +74,35 @@ def test_scratch_child_resumes_at_quota_after_runner_auth_rotation(
     assert resumed.incarnation != paused.incarnation
     assert set(apps.deployments) == set(core.services) == set(core.secrets) == {resumed.worker_id}
     if worker_limit == 1:
-        other = replace(spec, worker_key=subagent_worker_key(scope, "b" * 32))
+        other = replace(spec, worker_key=subagent_worker_key(_SCOPE, "b" * 32))
         with pytest.raises(WorkerBackendError, match="limit of 1 ephemeral"):
             after.ensure_worker(other, now=3)
         assert set(apps.deployments) == {resumed.worker_id}
+
+
+def test_failed_scratch_retirement_counts_toward_quota_and_can_be_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unrelated deletion failure cannot block a free slot or let later starts oversubscribe it."""
+    after, apps, core, spec, old = _rotated_scratch_backend(tmp_path, 2)
+    other = replace(spec, worker_key=subagent_worker_key(_SCOPE, "b" * 32))
+
+    def fail_service_delete(name: str, _namespace: str) -> None:
+        assert name == old.worker_id
+        error = _FakeApiError(503)
+        error.args += ("private Service error sentinel",)
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "delete_namespaced_service", fail_service_delete)
+        resumed = after.ensure_worker(spec, now=2)
+        with pytest.raises(WorkerBackendError, match="limit of 2 ephemeral"):
+            after.ensure_worker(other, now=3)
+        assert set(apps.deployments) == {old.worker_id, resumed.worker_id}
+    assert "could not be retired" in caplog.text
+    assert "private Service error sentinel" not in caplog.text
+
+    started = after.ensure_worker(other, now=4)
+    assert set(apps.deployments) == set(core.services) == set(core.secrets) == {resumed.worker_id, started.worker_id}

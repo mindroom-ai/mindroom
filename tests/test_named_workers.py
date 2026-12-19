@@ -41,6 +41,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
 from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
+    named_worker_key,
     pinned_worker_kind,
     pinned_worker_state_scope_key,
     resolve_worker_target,
@@ -64,7 +65,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_relation_lookup
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend
+from tests.test_kubernetes_worker_backend import _FakeAppsApi, _named_backend, _wire_fake_apis
 from tests.test_response_turn import _collect_turn, _ctx
 from tests.test_sandbox_proxy import (
     _offered_entrypoint,
@@ -2268,6 +2269,53 @@ def scratch_paths(runtime_paths: RuntimePaths) -> RuntimePaths:
             "MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://workers.example.org/{worker}",
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_named_scratch_reclaims_its_quota_after_runner_auth_rotation(
+    scratch_paths: RuntimePaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new reply can start at full quota after restart, but only once the stale pod's slot is free."""
+    before, apps, core = _named_backend(tmp_path)
+    backend_config = replace(
+        before.config,
+        scratch_url_template="https://workers.example.org/{worker}",
+        named_workers_max=1,
+    )
+    before.config = before._resources.config = backend_config
+    before.named_workers_max = backend_config.named_workers_max
+    old = before.ensure_worker(WorkerSpec(named_worker_key(_ALICE, "a" * 32), sandbox=WorkerSandboxConfig()))
+    before.shutdown()
+    after, _, _ = _named_backend(tmp_path)
+    after.config = after._resources.config = backend_config
+    after.named_workers_max = backend_config.named_workers_max
+    after.auth_token = after._resources.auth_token = "rotated-test-token"  # noqa: S105
+    _wire_fake_apis(after, apps, core)
+    monkeypatch.setattr(
+        named_module,
+        "lease_configured_primary_worker_manager",
+        lambda _paths: _static_worker_manager_lease(after),
+    )
+    create = apps.create_namespaced_deployment
+
+    def create_in_single_pod_namespace(namespace: str, body: dict[str, Any]) -> object:
+        assert not apps.deployments, "The old pod must be gone before provisioning its replacement."
+        return create(namespace, body)
+
+    monkeypatch.setattr(apps, "create_namespaced_deployment", create_in_single_pod_namespace)
+    config = _CONFIG.model_copy(deep=True)
+    config.agents["code"].worker_tools = []
+    async with execution_resources(response=True):
+        current = _run(after, _call(scratch_paths, "build", config=config))
+        assert current.status == "ready"
+        assert current.auth_token != old.auth_token
+        assert set(apps.deployments) == set(core.services) == set(core.secrets) == {current.worker_id}
+        assert apps.deleted_bodies == [{"propagationPolicy": "Foreground", "preconditions": {"uid": old.incarnation}}]
+        with pytest.raises(NamedWorkerError, match="deployment already has its limit of 1 named workers"):
+            _run(after, _call(scratch_paths, "other", config=config))
+    assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
 
 
 def _scratch_shell(paths: RuntimePaths, *, named_workers: int = 2) -> tuple[Toolkit, Config]:

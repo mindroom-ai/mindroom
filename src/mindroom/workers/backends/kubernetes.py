@@ -791,7 +791,9 @@ class _KubernetesWorkerBackend:
             self._starting_ephemeral_workers.add(worker_key)
 
     def _retire_stale_scratch_worker(self, worker_key: str, *, worker_id: str) -> bool:
-        """Free a slot only when the worker is gone or its runner token no longer matches."""
+        """Free a slot only after confirming the stale worker is gone."""
+        from urllib3 import exceptions  # noqa: PLC0415 - Keep the optional Kubernetes transport off the import path.
+
         if worker_id != self._worker_id(worker_key):
             return False
         lock = self._worker_locks.for_key(worker_key)
@@ -800,28 +802,39 @@ class _KubernetesWorkerBackend:
         try:
             with _named_worker_admission_read() as timeout:
                 deployment = self._resources.read_deployment(worker_id, request_timeout=timeout)
-            if deployment is None:
-                return True
-            if not self._resources.matches_discovery_labels(deployment):
-                return False
-            self._require_scratch_identity(deployment, worker_key)
-            if not self._resources.has_stale_runner_auth(deployment, worker_key):
-                return False
-            self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
+            if deployment is not None:
+                if not self._resources.matches_discovery_labels(deployment):
+                    return False
+                self._require_scratch_identity(deployment, worker_key)
+                if not self._resources.has_stale_runner_auth(deployment, worker_key):
+                    return False
+                self._delete_worker_resources(worker_key, worker_id, uid=deployment.metadata.uid)
+        except (WorkerBackendError, self._resources.api_exception, exceptions.HTTPError, OSError) as exc:
+            logger.warning(
+                "Stale scratch worker %s could not be retired (%s)",
+                worker_log_id(worker_key),
+                type(exc).__name__,
+            )
+            return False
+        else:
             return True
         finally:
             lock.release()
 
     def named_worker_keys(self) -> frozenset[str]:
-        """Return the key of every named worker that exists, running or stopped, and is not being removed."""
+        """Return the keys of running or stopped named workers that can still be reached."""
         with _named_worker_admission_read() as timeout:
             deployments = self._resources.list_deployments(request_timeout=timeout)
-        keys = (
-            (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY, "")
-            for deployment in deployments
-            if deployment.metadata.deletion_timestamp is None
-        )
-        return frozenset(self.named_worker_inventory_key(key) for key in keys if pinned_worker_kind(key) == "named")
+        keys = set()
+        for deployment in deployments:
+            key = (deployment.metadata.annotations or {}).get(resources.ANNOTATION_WORKER_KEY, "")
+            if deployment.metadata.deletion_timestamp is not None or pinned_worker_kind(key) != "named":
+                continue
+            # Rotated scratch workers no longer belong to the named fleet, but still take physical slots until retired.
+            if self.config.scratch_only and self._resources.has_stale_runner_auth(deployment, key):
+                continue
+            keys.add(self.named_worker_inventory_key(key))
+        return frozenset(keys)
 
     def named_worker_inventory_key(self, worker_key: str) -> str:
         """Use the same opaque key for named-worker quota accounting and external discovery."""
