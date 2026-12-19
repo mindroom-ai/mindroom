@@ -21,6 +21,7 @@ from mindroom.config.main import Config
 from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix_content_keys import REPLY_ID_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -256,7 +257,7 @@ async def _anchored_canvas_case(tmp_path: Path) -> dict[str, object]:
             f"Choose a plan.\n\n{place}\n\nThen review your selection.",
             thread_event_id=CONTRACT_THREAD_ID,
             reply_to_event_id="$request",
-            extra_content={"io.mindroom.reply_id": reply_id},
+            extra_content={REPLY_ID_CONTENT_KEY: reply_id},
         ),
     }
     edit_id = f"{event_id}-edit"

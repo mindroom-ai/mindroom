@@ -166,6 +166,8 @@ The room header's **Canvas** button lists the conversation's canvases, newest up
 With `inline=True`, `show_canvas` shows the page in the conversation itself, at the width of a reply, instead of in the panel; its height follows the content.
 Agents prefer it for anything the user should see or answer in the flow: charts, diagrams, mockups, pickers, short forms, and multi-step questions.
 They use the panel for what stays open beside the conversation: dashboards, slides, long documents, and pages the user returns to.
+When the agent places a canvas link between paragraphs of its reply, Chat shows the inline page there instead of in a separate row.
+If the reply does not place the page, it remains available from its own notice.
 An inline page sends answers and keeps inputs and saved state like a panel canvas.
 Chat never opens the panel for it; **Open canvas** shows it there, and the thread then shows "Shown in the panel" in its place.
 Updates keep a canvas inline.
@@ -247,6 +249,8 @@ Each copy stays in the room's history like a message, and logging out does not r
 ## Update a canvas
 
 `show_canvas` returns the canvas `event_id`.
+For a new inline canvas bound to the current reply, it also returns a Markdown `place` link, which the agent copies verbatim as its own paragraph with blank lines around it.
+An update does not return another `place` link.
 Calling `show_canvas` again with `canvas_event_id` set to that ID replaces the page in place, for the next step of a flow or a new version of a file the agent edited, and the conversation keeps one card.
 An update may leave out `title` to keep the title the canvas was first shown with.
 An open panel switches to the new page at once, unless the user has been working in it; then Chat shows "*agent* updated this panel." with a **Load update** button, so unsent work is not lost.
