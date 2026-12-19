@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import io
 import json
+import sys
 import threading
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -602,6 +603,7 @@ def test_name_main_guard_is_harmless(gateway: FakeWorkflowGateway, run_source: C
     """The script loads as `__workflow__`, so its `__main__` guard is false."""
     run_source('def main(args):\n    return "ok"\n\nif __name__ == "__main__":\n    main()\n')
     assert gateway.finished == {"result": "ok"}
+    assert "__workflow__" not in sys.modules
 
 
 def test_main_receives_the_runs_args(gateway: FakeWorkflowGateway, run_source: Callable[[str], None]) -> None:
@@ -639,6 +641,7 @@ def test_missing_main_reports_what_to_do(gateway: FakeWorkflowGateway, run_sourc
     with pytest.raises(SystemExit):
         run_source("report = 1\n")
     assert "Define def main(args): and return the report. MindRoom calls it." in gateway.finished["error"]
+    assert "__workflow__" not in sys.modules
 
 
 def test_missing_workflow_source_reports_the_error(

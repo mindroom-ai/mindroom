@@ -104,6 +104,7 @@ _RAW_THREAD_CALL = (
     "Call agent() from main or inside foreach()/parallel(). "
     "Raw threads are not tracked, so resume could not match their calls."
 )
+_ROOT_MODULE = "__workflow__"
 _NO_MAIN = "Define def main(args): and return the report. MindRoom calls it."
 _BAD_OPTIONS = "options must be a list of strings, such as ['Yes', 'No']."
 # How many lanes of one foreach() or parallel() run at once in the script; the run's own limit is the gateway's.
@@ -1478,9 +1479,8 @@ def run(name: str, args: object = None) -> object:
 def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _Continuation) -> None:
     """Load pristine arguments and a root lane bound to this continuation, including during cleanup."""
     previous, _local.continuation = _local.continuation, script
-    module_name = "__workflow__" if script.decision is None else f"__workflow_amend_{script.revision}__"
     try:
-        main = _load_main(read_source(), script.filename, module_name)
+        main = _load_main(read_source(), script.filename, _ROOT_MODULE)
         _local.lane = _Lane("")
         try:
             result = main(deepcopy(script.args))
@@ -1500,7 +1500,6 @@ def _execute_main(gateway: _Gateway, read_source: Callable[[], bytes], script: _
         raise SystemExit(1) from None
     finally:
         _local.continuation = previous
-        sys.modules.pop(module_name, None)
 
 
 def _validate_amendment(gateway: _Gateway, original: _Continuation, revision: str, source: str) -> None:
@@ -1521,10 +1520,15 @@ def _validate_amendment(gateway: _Gateway, original: _Continuation, revision: st
         else:
             script.outcome.set_result(None)
 
-    threading.Thread(target=candidate, name="workflow-amendment", daemon=True).start()
-    if decision.result():
-        original.successor = script
-        raise _HandedOff
+    module = sys.modules[_ROOT_MODULE]
+    try:
+        threading.Thread(target=candidate, name="workflow-amendment", daemon=True).start()
+        if decision.result():
+            original.successor = script
+            raise _HandedOff
+    finally:
+        if original.successor is None:
+            sys.modules[_ROOT_MODULE] = module
 
 
 def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
@@ -1541,11 +1545,15 @@ def run_workflow(source_path: str, *, fresh_attempt: bool = False) -> None:
     except BaseException:
         if script.successor is None:
             raise
-    # Join each retired continuation, without leaving a chain of parked candidate threads.
-    while script.successor is not None:
-        script = script.successor
+    finally:
         try:
-            script.outcome.result()
-        except BaseException:
-            if script.successor is None:
-                raise
+            # Join each retired continuation, without leaving a chain of parked candidate threads.
+            while script.successor is not None:
+                script = script.successor
+                try:
+                    script.outcome.result()
+                except BaseException:
+                    if script.successor is None:
+                        raise
+        finally:
+            sys.modules.pop(_ROOT_MODULE, None)

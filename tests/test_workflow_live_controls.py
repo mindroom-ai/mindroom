@@ -495,20 +495,25 @@ def main(args):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", ["prefix", "suffix"])
 async def test_accepted_prefix_survives_restart_but_explicit_resume_can_rerun_it(
     local_stack: LocalWorkflowStack,
     tmp_path: Path,
+    checkpoint: str,
 ) -> None:
-    """Restart launches the accepted source and keeps its uncached prefix, unlike an explicit resume."""
+    """The accepted source replays the same module name and checkpoint without rerunning its sealed prefix."""
     reached, release = _hold_tool(local_stack)
     marker = tmp_path / "accepted"
+    save_checkpoint = '    state.set("checkpoint", __name__)\n'
     original = """\
-from mindroom.workflow import tool
+from mindroom.workflow import state, tool
 
 def main(args):
     tool("counter", "append", cached=False, line="write")
     return "original"
 """
+    if checkpoint == "prefix":
+        original = original.replace("def main(args):\n", "def main(args):\n" + save_checkpoint)
     handle = await _start_job(local_stack, original, args={"marker": str(marker)})
     run_id = local_stack.run_id
     try:
@@ -523,9 +528,11 @@ def main(args):
         marker.touch()
         time.sleep(600)
     tool("counter", "append", line="benchmark")
-    return "review"
+    return state.get_versioned("checkpoint")
 """,
         )
+        if checkpoint == "suffix":
+            candidate = candidate.replace("    marker =", save_checkpoint + "    marker =")
         receipt = await _amend(
             local_stack,
             run_id,
@@ -534,7 +541,7 @@ def main(args):
         )
     finally:
         release.set()
-    await local_stack.until(marker.exists)
+    await local_stack.until(lambda: marker.exists() or local_stack.store.get_run(run_id).finished_at is not None)
     accepted = local_stack.store.get_run(run_id)
     assert (accepted.revision, accepted.source, accepted.finished_at) == (receipt["id"], candidate, None)
 
@@ -546,14 +553,16 @@ def main(args):
         2,
         original_run.owner,
         original_run.job_id,
-        "review",
+        {"found": True, "value": "__workflow__", "version": 1},
     )
     assert local_stack.counting_tool.lines == ["write", "unprotected", "unprotected", "benchmark"]
-    assert nodes[0].protected
-    assert (nodes[0].generation, nodes[0].attempt) == (1, 2)
+    write = nodes[1] if checkpoint == "prefix" else nodes[0]
+    saved = nodes[0] if checkpoint == "prefix" else nodes[2]
+    assert write.protected
+    assert (write.generation, write.attempt, saved.generation, saved.attempt) == (1, 2, 1, 2)
 
     resume = json.loads(
-        await local_stack.call("workflow_write", action="resume", run_id=run_id, rerun=[f"n{nodes[0].seq}"]),
+        await local_stack.call("workflow_write", action="resume", run_id=run_id, rerun=[f"n{write.seq}"]),
     )
     await wait_for_status(local_stack.jobs, resume["job_id"], "completed")
     assert local_stack.counting_tool.lines[-3:] == ["write", "unprotected", "benchmark"]
@@ -942,7 +951,19 @@ async def test_second_amendment_keeps_both_prefixes_in_one_attempt(local_stack: 
 
     local_stack.counting_tool.after_effect = hold
     source = """\
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from typing import ClassVar
+
 from mindroom.workflow import tool
+
+assert "Report" not in globals()
+
+@dataclass
+class Report:
+    text: ClassVar[str] = "second edit"
 
 def main(args):
     tool("counter", "append", cached=False, line="test")
@@ -955,6 +976,7 @@ def main(args):
     try:
         tool("counter", "append", cached=False, line="benchmark")
         tool("counter", "append", cached=False, line="clarify")
+        assert sys.modules[__name__].__dict__ is globals()
         tool("counter", "append", line="superseded review")
     finally:
         tool("counter", "append", line="superseded cleanup")
@@ -967,7 +989,8 @@ def main(args):
     tool("counter", "append", cached=False, line="benchmark")
     tool("counter", "append", cached=False, line="clarify")
     tool("counter", "append", line="review")
-    return "second edit"
+    assert sys.modules["__workflow__"].__dict__ is globals()
+    return Report.text
 """,
     )
     try:
@@ -985,6 +1008,7 @@ def main(args):
         for gate in release.values():
             gate.set()
     done = await local_stack.engine.wait(run.run_id)
+    assert done.error is None, done.error
     assert (done.result, done.attempt, done.script_run_id) == ("second edit", run.attempt, run.script_run_id)
     assert local_stack.counting_tool.lines == ["test", "benchmark", "clarify", "review"]
     latest, rejected, first = local_stack.store.amendments(run.run_id)
